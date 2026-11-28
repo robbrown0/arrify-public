@@ -51,6 +51,9 @@ import CryptoKit
         let query = query, filter = filter, library = library, sort = sort, author = author, series = series, page = more ? next ?? 0 : 0
         loading = true
         if !needsRecovery { message = nil }
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["ARRIFY_UI_TESTING"] == "1" { print("UI bookshelf load page=\(page) more=\(more) cancelled=\(Task.isCancelled)") }
+        #endif
         defer { if generation == token { loading = false } }
         do {
             let value = try await ReadRecovery.load(wait:wait, valid:{ self.generation == token && self.account == owner && self.requestKey == key }) {
@@ -66,12 +69,19 @@ import CryptoKit
                 }
             } else { items = incoming }
             libraries = value.libraries; next = value.nextPage; hasLoaded = true; needsRecovery = false; failedMore = false; message = nil
-        } catch where RequestCancellation.matches(error) || Task.isCancelled {} catch {
+        } catch where RequestCancellation.matches(error) || Task.isCancelled {
+            #if DEBUG
+            if ProcessInfo.processInfo.environment["ARRIFY_UI_TESTING"] == "1" { print("UI bookshelf cancelled page=\(page) reason=\(ReadRecovery.reason(error)) task=\(Task.isCancelled)") }
+            #endif
+        } catch {
             guard generation == token, owner == account, key == requestKey else { return }
             failedMore = more
             needsRecovery = ReadRecovery.delay(error, attempt:0) != nil
             if case APIError.retryDeferred = error { needsRecovery = true }
             message = needsRecovery ? "Reconnecting to your bookshelf…" : "Your bookshelf couldn’t be updated."
+            #if DEBUG
+            if ProcessInfo.processInfo.environment["ARRIFY_UI_TESTING"] == "1" { print("UI bookshelf failed page=\(page) reason=\(ReadRecovery.reason(error)) more=\(failedMore) recovery=\(needsRecovery)") }
+            #endif
             PlaybackDiagnostics.event("bookshelf-read-deferred reason=\(ReadRecovery.reason(error))")
         }
     }

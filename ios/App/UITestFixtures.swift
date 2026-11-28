@@ -47,6 +47,9 @@ actor UITestTransport: HTTPTransport {
     private var bookPageFailed = false
     func send(_ request: URLRequest) async throws -> HTTPResult {
         let path = request.url!.path
+        if path.hasSuffix("/audiobooks/library") {
+            print("UI bookshelf request \(request.url!.query ?? "") reads=\(bookshelfReads) page-failed=\(bookPageFailed) paging-failure=\(ProcessInfo.processInfo.environment["ARRIFY_UI_BOOK_PAGE_FAILURE"] ?? "unset") recovery=\(ProcessInfo.processInfo.environment["ARRIFY_UI_SHELF_RECOVERY"] ?? "unset")")
+        }
         if path.hasPrefix("/api/v1/audiobooks/"), ProcessInfo.processInfo.environment["ARRIFY_UI_AUDIOBOOKS"] == "1" {
             if path.hasSuffix("/play"), ProcessInfo.processInfo.environment["ARRIFY_UI_BOOK_EDITION_CONFLICT"] == "1", !bookEditionChanged {
                 bookEditionChanged = true; bookPosition = 20; bookStamp += 1
