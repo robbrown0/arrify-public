@@ -145,7 +145,7 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
     private weak var music: PlaybackCoordinator?
     private let audioSession: any PlaybackAudioSession
     private let localMedia: ((Audiobook, AudiobookPart) -> URL?)?
-    private var player = AVPlayer()
+    private var player: AVPlayer
     private var observer: Any?
     private var notifications: [NSObjectProtocol] = []
     private var generation = UUID()
@@ -258,8 +258,9 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
         return AudiobookEdition.matches(checkpoint,fresh)
     }
     func savedPlaces(for id: String) -> [AudiobookSavedPlace] { savedPlaces.filter { $0.checkpoint.bookId == id } }
-    init(api: APIClient, music: PlaybackCoordinator, audioSession: (any PlaybackAudioSession)? = nil, localMedia: ((Audiobook, AudiobookPart) -> URL?)? = nil, downloads: AudiobookDownloads? = nil) {
+    init(api: APIClient, music: PlaybackCoordinator, audioSession: (any PlaybackAudioSession)? = nil, localMedia: ((Audiobook, AudiobookPart) -> URL?)? = nil, downloads: AudiobookDownloads? = nil, player: AVPlayer = AVPlayer()) {
         self.api = api; self.music = music; self.downloads = downloads ?? AudiobookDownloads(api:api); shelf = AudiobookShelfStore(api:api)
+        self.player = player
         self.localMedia = localMedia
         self.audioSession = audioSession ?? SystemPlaybackAudioSession()
         installTimeObserver()
@@ -357,7 +358,7 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
             while !Task.isCancelled {
                 do { try await Task.sleep(for:.seconds(10)) } catch { return }
                 guard let self else { return }
-                if self.active { self.save(); self.recoverStall() }
+                if self.active { self.save(); self.checkPlaybackProgress() }
                 await self.synchronize()
                 if self.active && self.offline { await self.connectLocalPlayback(token:self.generation, account:self.accountGeneration) }
             }
@@ -624,8 +625,8 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
         if Date().timeIntervalSince(lastSaved) >= 10 { save(); Task { await synchronize() } }
         publish()
     }
-    private func recoverStall() {
-        guard active, wantsPlayback, !preparing, !interrupted, !finishing, Date().timeIntervalSince(lastAudioProgress) > 8 else { return }
+    func checkPlaybackProgress(now: Date = Date()) {
+        guard active, wantsPlayback, !preparing, !interrupted, !finishing, now.timeIntervalSince(lastAudioProgress) > 8 else { return }
         guard recoveryAttempts < 3 else { pause(); message = "Playback is paused. Your place is saved. Tap Play to reconnect."; return }
         recoveryAttempts += 1; PlaybackDiagnostics.event("audiobook-recovery attempt=\(recoveryAttempts)"); resume()
     }

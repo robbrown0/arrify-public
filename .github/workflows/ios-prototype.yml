@@ -110,7 +110,7 @@ jobs:
             ONLY_TESTS=(-only-testing:ArrifyUITests/LaunchTests/testAudiobookListLoadsPagesRetriesAndKeepsPositionAfterDetails -only-testing:ArrifyUITests/LaunchTests/testAudiobookGridLoadsPagesAfterChangingFilters -only-testing:ArrifyUITests/LaunchTests/testAudiobookShelfRecoversAndKeepsKnownBooksDuringOutage)
           fi
           if [ "$BOOK_CONTROLS_ONLY" = "true" ]; then
-            ONLY_TESTS=(-only-testing:ArrifyAppTests/AudiobookSessionTests -only-testing:ArrifyAppTests/AudiobookDownloadTests/testMetadataCorrectionKeepsOfflineAudioButNewMediaNeedsAnUpdate -only-testing:ArrifyUITests/LaunchTests/testAudiobookChapterJumpHighlightsPlayingChapterAndCanMarkUnread -only-testing:ArrifyUITests/LaunchTests/testAudiobookRecoveryKeepsChaptersAndPlayerOpensBookDetails)
+            ONLY_TESTS=(-only-testing:ArrifyAppTests/AudiobookDownloadTests/testDownloadedStartupStallRecoversLocalProgressWithoutAnotherServerSession -only-testing:ArrifyAppTests/AudiobookDownloadTests/testPauseCancelsLocalRecoveryWaitingForAudioActivation)
           fi
           if [ "$BOOK_PAGING_ONLY" = "true" ]; then
             ONLY_TESTS=(-only-testing:ArrifyAppTests/AudiobookSessionTests -only-testing:ArrifyUITests/LaunchTests/testAudiobookListLoadsPagesRetriesAndKeepsPositionAfterDetails -only-testing:ArrifyUITests/LaunchTests/testAudiobookGridLoadsPagesAfterChangingFilters -only-testing:ArrifyUITests/LaunchTests/testAudiobookShelfRecoversAndKeepsKnownBooksDuringOutage)
