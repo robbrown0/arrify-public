@@ -27,6 +27,7 @@ import CryptoKit
     private var delegate: BookDownloadDelegate?
     private var epoch = UUID()
     private(set) var records: [String: Record] = [:]
+    private var editionReads: [String: Date] = [:]
     private(set) var working: Set<String> = []
     private(set) var errors: [String: String] = [:]
     private var transferProgress: [String: (Int64, Int64)] = [:]
@@ -40,7 +41,7 @@ import CryptoKit
         let directory = URL.applicationSupportDirectory.appending(path:"Audiobooks/" + key)
         if root == directory { return }
         session?.invalidateAndCancel(); epoch = UUID(); let ticket = epoch
-        root = directory; records = [:]; errors = [:]; working = []; transferProgress = [:]
+        root = directory; records = [:]; editionReads = [:]; errors = [:]; working = []; transferProgress = [:]
         do {
             try FileManager.default.createDirectory(at:directory, withIntermediateDirectories:true,
                 attributes:[.protectionKey:FileProtectionType.completeUntilFirstUserAuthentication])
@@ -103,11 +104,13 @@ import CryptoKit
         guard let stored = records[book.id]?.book, book.sourceRevision != nil || book.audioRevision != nil else { return false }
         return !AudiobookEdition.matches(stored,book)
     }
-    func observeCurrentEdition(_ book: Audiobook) {
-        guard records[book.id] != nil, book.sourceRevision != nil || book.audioRevision != nil else { return }
+    func observeCurrentEdition(_ book: Audiobook, readStartedAt: Date = Date()) {
+        guard records[book.id] != nil, book.sourceRevision != nil || book.audioRevision != nil,
+              readStartedAt >= (editionReads[book.id] ?? .distantPast) else { return }
         // Remember the server edition separately from the manifest proving the
         // saved audio. A metadata read must never relabel or remove those files.
         records[book.id]?.latestBook = book
+        editionReads[book.id] = readStartedAt
         try? persist(book.id)
     }
     func latestBook(for fallback: Audiobook) -> Audiobook {
@@ -167,6 +170,7 @@ import CryptoKit
             }
             records[id] = Record(manifest:manifest, addresses:urls, transferId:old?.transferId ?? UUID().uuidString.lowercased(),
                 lastPosition:old?.lastPosition, remoteStamp:old?.remoteStamp, finished:old?.finished, latestBook:manifest.book); errors[id] = nil
+            editionReads[id] = Date()
             try persist(id); await schedule(id)
         } catch where RequestCancellation.matches(error) {} catch {
             if epoch == ticket { errors[id] = "Download paused. Your completed parts are saved. Try again when connected." }
@@ -206,13 +210,13 @@ import CryptoKit
         guard let root else { return }; let ticket = epoch
         if let session { for task in await session.allTasks where task.taskDescription?.hasPrefix(id + "/") == true { task.cancel() } }
         guard epoch == ticket else { return }
-        records.removeValue(forKey:id); working.remove(id); errors.removeValue(forKey:id); transferProgress.removeValue(forKey:id)
+        records.removeValue(forKey:id); editionReads.removeValue(forKey:id); working.remove(id); errors.removeValue(forKey:id); transferProgress.removeValue(forKey:id)
         try? FileManager.default.removeItem(at:root.appending(path:id)); try? FileManager.default.removeItem(at:root.appending(path:id + ".json")); revision += 1
     }
     func clear() {
         epoch = UUID(); delegate?.invalidate(); session?.invalidateAndCancel(); session = nil; delegate = nil
         if let root { try? FileManager.default.removeItem(at:root) }
-        root = nil; records = [:]; working = []; errors = [:]; transferProgress = [:]; revision += 1
+        root = nil; records = [:]; editionReads = [:]; working = []; errors = [:]; transferProgress = [:]; revision += 1
     }
     func checkpoint(_ id: String, position: Double? = nil, remoteStamp: Double? = nil, finished: Bool? = nil) {
         guard records[id] != nil else { return }

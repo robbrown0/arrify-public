@@ -288,12 +288,13 @@ struct AudiobookDetail: View {
             .toolbar { ToolbarItem(placement:.topBarTrailing) { AudiobookActionsMenu(model:model,initial:book,showsDetails:false,onListen:onListen,identifier:fromPlayer ? "playerDetailBookActions" : "detailBookActions") } }
             .task {
                 let generation = detailGeneration
+                let readStartedAt = Date()
                 do {
                     let value = try await model.api.audiobook(initial.id)
                     guard generation == detailGeneration, !Task.isCancelled else { return }
-                    model.books.downloads.observeCurrentEdition(value)
+                    model.books.downloads.observeCurrentEdition(value,readStartedAt:readStartedAt)
                     model.books.shelf.applyProgress(value,refreshMembership:false)
-                    detail = value
+                    detail = model.books.downloads.latestBook(for:value)
                 } catch {
                     guard generation == detailGeneration, !Task.isCancelled else { return }
                     detail = model.books.downloads.records[initial.id]?.book
