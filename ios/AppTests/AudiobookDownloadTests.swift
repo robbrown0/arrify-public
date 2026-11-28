@@ -80,6 +80,71 @@ final class AudiobookDownloadTests: XCTestCase {
         XCTAssertNil(books.message)
         books.clear(); await transport.releaseProgress(); music.stop(); await api.logout()
     }
+    @MainActor func testDownloadedStartupStallRecoversLocalProgressWithoutAnotherServerSession() async throws {
+        let transport = DownloadContractTransport(fail:false,longAudio:true)
+        let api = APIClient(transport:transport,store:UITestStore())
+        try await api.login(endpoint:"https://book-download.invalid",username:"fixture",password:"fixture",deviceName:"Test")
+        let downloads = AudiobookDownloads(api:api,configuration:Self.configuration)
+        await downloads.download("book-one")
+        for _ in 0..<300 where !downloads.complete("book-one") { try await Task.sleep(for:.milliseconds(20)) }
+        let record = try XCTUnwrap(downloads.records["book-one"])
+        let file = try XCTUnwrap(downloads.file(record.book,part:try XCTUnwrap(record.book.parts?.first)))
+        let music = PlaybackCoordinator(api:api,audioSession:UITestAudioSession())
+        let stalled = StalledBookPlayer()
+        let books = AudiobookStore(api:api,music:music,audioSession:DownloadPlaybackAudio(),downloads:downloads,player:stalled)
+        defer { books.clear(); music.stop() }
+        await books.restore(); books.play(record.book,startingAt:20)
+        for _ in 0..<500 where books.preparing || books.manifest == nil { try await Task.sleep(for:.milliseconds(20)) }
+        XCTAssertNotNil(books.manifest,"A local player must retain its audio while acquiring the online lease")
+        XCTAssertFalse(books.offline)
+        XCTAssertEqual(books.position,20,accuracy:0.01)
+        XCTAssertTrue(books.showsPauseControl)
+        let lease = books.manifest?.lease
+        let beginCount = await transport.beginRequests
+        let stateCount = await transport.stateRequests
+        // The already-requested local audio must recover even if Wi-Fi drops
+        // after the ownership handshake. The first player never advances.
+        await transport.setOffline(true)
+        books.checkPlaybackProgress(now:Date().addingTimeInterval(9))
+        for _ in 0..<500 where books.position < 20.25 { try await Task.sleep(for:.milliseconds(20)) }
+        XCTAssertGreaterThan(books.position,20.25,"Recovery must restore observed AVPlayer progress, not just a Playing flag")
+        XCTAssertTrue(books.playing,books.message ?? "Local recovery did not resume")
+        XCTAssertEqual(books.manifest?.lease,lease)
+        XCTAssertEqual(books.book?.id,record.book.id)
+        XCTAssertTrue(FileManager.default.fileExists(atPath:file.path))
+        XCTAssertEqual(downloads.records[record.book.id]?.transferId,record.transferId)
+        let finalBegins = await transport.beginRequests, finalStates = await transport.stateRequests
+        XCTAssertEqual(finalBegins,beginCount,"A decoder stall must not create another playback session")
+        XCTAssertEqual(finalStates,stateCount,"Local stall recovery must not wait for a network ownership read")
+        books.pause()
+        XCTAssertEqual(try XCTUnwrap(downloads.records[record.book.id]?.lastPosition),books.position,accuracy:0.01)
+        XCTAssertGreaterThan(books.position,20.25,"The recovered place must remain durable")
+    }
+    @MainActor func testPauseCancelsLocalRecoveryWaitingForAudioActivation() async throws {
+        let transport = DownloadContractTransport(fail:false,longAudio:true)
+        let api = APIClient(transport:transport,store:UITestStore())
+        try await api.login(endpoint:"https://book-download.invalid",username:"fixture",password:"fixture",deviceName:"Test")
+        let downloads = AudiobookDownloads(api:api,configuration:Self.configuration)
+        await downloads.download("book-one")
+        for _ in 0..<300 where !downloads.complete("book-one") { try await Task.sleep(for:.milliseconds(20)) }
+        let book = try XCTUnwrap(downloads.records["book-one"]?.book)
+        let music = PlaybackCoordinator(api:api,audioSession:UITestAudioSession())
+        let audio = RecoveryPlaybackAudio()
+        let books = AudiobookStore(api:api,music:music,audioSession:audio,downloads:downloads,player:StalledBookPlayer())
+        defer { audio.release(); books.clear(); music.stop() }
+        await books.restore(); books.play(book,startingAt:20)
+        for _ in 0..<500 where books.preparing || books.manifest == nil { try await Task.sleep(for:.milliseconds(20)) }
+        books.checkPlaybackProgress(now:Date().addingTimeInterval(9))
+        for _ in 0..<500 where !audio.waiting { try await Task.sleep(for:.milliseconds(20)) }
+        XCTAssertTrue(audio.waiting,"Exercise a suspended recovery, not a completed retry")
+        books.pause(); let paused = books.position
+        audio.release()
+        try await Task.sleep(for:.milliseconds(150))
+        books.receivePlaybackTime(90)
+        XCTAssertFalse(books.showsPauseControl); XCTAssertFalse(books.playing); XCTAssertFalse(books.preparing)
+        XCTAssertEqual(books.position,paused,accuracy:0.01,"A cancelled recovery must not restart or rewind the saved place")
+        XCTAssertTrue(downloads.complete(book.id))
+    }
     @MainActor func testTruncatedDownloadIsNeverReportedComplete() async throws {
         let api = try await makeAPI()
         let downloads = AudiobookDownloads(api:api, configuration:Self.configuration)
@@ -310,6 +375,8 @@ private actor DownloadContractTransport: HTTPTransport {
     private var remotePosition = 0.0
     private var remoteStamp = 0.0
     private(set) var downloadRequests = 0
+    private(set) var beginRequests = 0
+    private(set) var stateRequests = 0
     private var offline = false
     private(set) var acceptedOfflinePositions: [Double] = []
     func setOffline(_ value: Bool) { offline = value }
@@ -341,10 +408,12 @@ private actor DownloadContractTransport: HTTPTransport {
     let fail: Bool
     let empty: Bool
     let holdTransfer: Bool
+    let longAudio: Bool
     let session = UUID().uuidString.lowercased()
-    init(fail: Bool, empty: Bool = false, holdTransfer: Bool = false) { self.fail = fail; self.empty = empty; self.holdTransfer = holdTransfer }
+    init(fail: Bool, empty: Bool = false, holdTransfer: Bool = false, longAudio: Bool = false) { self.fail = fail; self.empty = empty; self.holdTransfer = holdTransfer; self.longAudio = longAudio }
     func send(_ request: URLRequest) async throws -> HTTPResult {
         let path = request.url!.path
+        if path.hasSuffix("/audiobooks/state") { stateRequests += 1 }
         if offline { throw URLError(.notConnectedToInternet) }
         if path.hasSuffix("/offline-progress"), let data = request.httpBody,
            let value = try JSONSerialization.jsonObject(with:data) as? [String:Any], let position = value["position"] as? Double { acceptedOfflinePositions.append(position) }
@@ -356,14 +425,17 @@ private actor DownloadContractTransport: HTTPTransport {
             object = ["access_token":"fixture", "refresh_token":"fixture", "expires_in":3600,"refresh_expires_in":86400,"session_id":session]
         } else if path.hasSuffix("/audiobooks/download") || path.hasSuffix("/audiobooks/play") || path.contains("/audiobooks/book/") {
             if path.hasSuffix("/download") { downloadRequests += 1 }
+            if path.hasSuffix("/play") { beginRequests += 1 }
             if path.hasSuffix("/play"), holdPlay {
                 holdPlay = false
                 await withCheckedContinuation { playWaiter = $0; playWaiting = true; playObserver?.resume(); playObserver = nil }
                 playWaiting = false
             }
-            let lease = String(repeating:fail ? "b" : empty ? "c" : holdTransfer ? "d" : "a", count:43)
-            let book: [String:Any] = ["id":"book-one","library_id":"books","title":"Downloaded story","author":"Author","narrator":"Reader","series":"","description":"","cover":"/api/v1/audiobooks/cover/book-one","source_revision":"fixture","audio_revision":"fixture-audio","duration":1,
-                "parts":[["index":0,"start":0,"duration":1,"size_bytes":BookAudioProtocol.audio.count,"mime":"audio/wav","url":"/api/v1/audiobooks/stream/"+lease+"/0"]],"chapters":[["title":"Chapter","start":0,"end":1]],"progress":["currentTime":remotePosition,"lastUpdate":remoteStamp,"isFinished":false]]
+            let lease = String(repeating:fail ? "b" : empty ? "c" : holdTransfer ? "d" : longAudio ? "e" : "a", count:43)
+            let duration = longAudio ? 120 : 1
+            let bytes = longAudio ? BookAudioProtocol.longAudio.count : BookAudioProtocol.audio.count
+            let book: [String:Any] = ["id":"book-one","library_id":"books","title":"Downloaded story","author":"Author","narrator":"Reader","series":"","description":"","cover":"/api/v1/audiobooks/cover/book-one","source_revision":"fixture","audio_revision":"fixture-audio","duration":duration,
+                "parts":[["index":0,"start":0,"duration":duration,"size_bytes":bytes,"mime":"audio/wav","url":"/api/v1/audiobooks/stream/"+lease+"/0"]],"chapters":[["title":"Chapter","start":0,"end":duration]],"progress":["currentTime":remotePosition,"lastUpdate":remoteStamp,"isFinished":false]]
             if path.contains("/book/"), holdBookRead {
                 holdBookRead = false
                 await withCheckedContinuation { bookReadWaiter = $0; bookReadWaiting = true; bookReadObserver?.resume(); bookReadObserver = nil }
@@ -382,20 +454,23 @@ private actor DownloadContractTransport: HTTPTransport {
 /// Real URLSession download delegates receive deterministic audio and HTTP errors.
 /// The application still validates the enrolled HTTPS origin and opaque grant path.
 private final class BookAudioProtocol: URLProtocol, @unchecked Sendable {
-    static let audio: Data = {
+    static let audio = makeAudio(seconds:1)
+    static let longAudio = makeAudio(seconds:120)
+    private static func makeAudio(seconds: Int) -> Data {
         var data = Data()
         func text(_ value: String) { data.append(contentsOf:value.utf8) }
         func u16(_ value: UInt16) { var n = value.littleEndian; withUnsafeBytes(of:&n) { data.append(contentsOf:$0) } }
         func u32(_ value: UInt32) { var n = value.littleEndian; withUnsafeBytes(of:&n) { data.append(contentsOf:$0) } }
-        text("RIFF"); u32(16036); text("WAVEfmt "); u32(16); u16(1); u16(1); u32(8000); u32(16000); u16(2); u16(16); text("data"); u32(16000)
-        data.append(Data(repeating:0,count:16000)); return data
-    }()
+        let payload = 16000 * seconds
+        text("RIFF"); u32(UInt32(payload+36)); text("WAVEfmt "); u32(16); u16(1); u16(1); u32(8000); u32(16000); u16(2); u16(16); text("data"); u32(UInt32(payload))
+        data.append(Data(repeating:0,count:payload)); return data
+    }
     override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "book-download.invalid" }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
         guard let url = request.url else { return }
         let failed = url.path.contains(String(repeating:"b",count:43))
-        let bytes = failed || url.path.contains(String(repeating:"c",count:43)) ? Data() : Self.audio
+        let bytes = failed || url.path.contains(String(repeating:"c",count:43)) ? Data() : url.path.contains(String(repeating:"e",count:43)) ? Self.longAudio : Self.audio
         let response = HTTPURLResponse(url:url,statusCode:failed ? 503 : 200,httpVersion:"HTTP/1.1",headerFields:["Content-Type":"audio/wav","Content-Length":String(bytes.count)])!
         client?.urlProtocol(self,didReceive:response,cacheStoragePolicy:.notAllowed)
         if url.path.contains(String(repeating:"d",count:43)) {
@@ -409,6 +484,26 @@ private final class BookAudioProtocol: URLProtocol, @unchecked Sendable {
 @MainActor private final class DownloadPlaybackAudio: PlaybackAudioSession {
     var activations = 0
     func activate() async throws { activations += 1 }
+    func deactivate() async throws {}
+    func invalidate() {}
+}
+
+/// Simulate a decoder that accepts a seek/play request but never advances.
+/// A real replacement AVPlayer must play the same downloaded WAV after recovery.
+private final class StalledBookPlayer: AVPlayer, @unchecked Sendable {
+    override var rate: Float { get { super.rate } set { super.rate = 0 } }
+    override func playImmediately(atRate rate: Float) { super.pause() }
+}
+
+@MainActor private final class RecoveryPlaybackAudio: PlaybackAudioSession {
+    private var activations = 0
+    private var continuation: CheckedContinuation<Void,Never>?
+    var waiting: Bool { continuation != nil }
+    func activate() async throws {
+        activations += 1
+        if activations > 1 { await withCheckedContinuation { continuation = $0 } }
+    }
+    func release() { continuation?.resume(); continuation = nil }
     func deactivate() async throws {}
     func invalidate() {}
 }
