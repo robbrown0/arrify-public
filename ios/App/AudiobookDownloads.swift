@@ -112,7 +112,8 @@ import CryptoKit
     }
     func latestBook(for fallback: Audiobook) -> Audiobook {
         guard let record = records[fallback.id], var latest = record.latestBook else { return fallback }
-        if let local = record.book.progress, (local.lastUpdate ?? 0) >= (latest.progress?.lastUpdate ?? 0) { latest.progress = local }
+        if AudiobookEdition.matches(record.manifest.book,latest), let local = record.book.progress,
+           (local.lastUpdate ?? 0) >= (latest.progress?.lastUpdate ?? 0) { latest.progress = local }
         return latest
     }
     func complete(_ book: Audiobook) -> Bool { !needsUpdate(book) && complete(book.id) }

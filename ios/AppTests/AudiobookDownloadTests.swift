@@ -233,6 +233,7 @@ final class AudiobookDownloadTests: XCTestCase {
         downloads.observeCurrentEdition(changed)
         let listed = downloads.latestBook(for:original)
         XCTAssertEqual(listed.audioRevision,changed.audioRevision)
+        XCTAssertEqual(listed.progress?.currentTime,changed.progress?.currentTime,"An old edition's offline position must not become the new edition's progress")
         XCTAssertTrue(downloads.needsUpdate(listed),"The Downloaded shelf must use the same known edition as book details")
         XCTAssertEqual(downloads.records["book-one"]?.lastPosition,0.4)
         XCTAssertNotNil(downloads.file(original,part:part),"Observing an update must retain the original offline audio")
