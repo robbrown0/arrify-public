@@ -209,6 +209,20 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
     var showsPauseControl: Bool { wantsPlayback || preparing }
     var playbackControlLabel: String { preparing ? "Cancel opening audiobook" : showsPauseControl ? "Pause audiobook" : "Play audiobook" }
     var chapter: AudiobookChapter? { AudiobookTimeline.chapter(book?.chapters ?? [], at:position) }
+    func isCurrentBook(_ id: String) -> Bool { book?.id == id && (active || preparing) && !conflict }
+    func isCurrentChapter(_ chapter: AudiobookChapter, in value: Audiobook) -> Bool {
+        isCurrentBook(value.id) && self.chapter?.id == chapter.id
+    }
+    func togglePlayback(for value: Audiobook) {
+        if isCurrentBook(value.id) { toggle() }
+        else { play(value) }
+    }
+    func selectChapter(_ chapter: AudiobookChapter, in value: Audiobook) {
+        if isCurrentChapter(chapter, in:value) { toggle() }
+        else if book?.id == value.id, conflict { play(value,useRemote:true,startingAt:chapter.start) }
+        else if book?.id == value.id, active { seek(chapter.start,resumePlayback:true) }
+        else { play(value,startingAt:chapter.start) }
+    }
     var visible: Bool { enabled && preferences.visible }
     var resumeBooks: [Audiobook] {
         var values = continueListening.map(presentation)

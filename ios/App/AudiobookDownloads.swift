@@ -11,6 +11,7 @@ import CryptoKit
         var lastPosition: Double?
         var remoteStamp: Double?
         var finished: Bool?
+        var latestBook: Audiobook? = nil
         var book: Audiobook {
             var value = manifest.book
             if let lastPosition {
@@ -102,6 +103,18 @@ import CryptoKit
         guard let stored = records[book.id]?.book, book.sourceRevision != nil || book.audioRevision != nil else { return false }
         return !AudiobookEdition.matches(stored,book)
     }
+    func observeCurrentEdition(_ book: Audiobook) {
+        guard records[book.id] != nil, book.sourceRevision != nil || book.audioRevision != nil else { return }
+        // Remember the server edition separately from the manifest proving the
+        // saved audio. A metadata read must never relabel or remove those files.
+        records[book.id]?.latestBook = book
+        try? persist(book.id)
+    }
+    func latestBook(for fallback: Audiobook) -> Audiobook {
+        guard let record = records[fallback.id], var latest = record.latestBook else { return fallback }
+        if let local = record.book.progress, (local.lastUpdate ?? 0) >= (latest.progress?.lastUpdate ?? 0) { latest.progress = local }
+        return latest
+    }
     func complete(_ book: Audiobook) -> Bool { !needsUpdate(book) && complete(book.id) }
     func completedParts(_ id: String) -> Int {
         guard let book = records[id]?.manifest.book else { return 0 }
@@ -152,7 +165,7 @@ import CryptoKit
                 }
             }
             records[id] = Record(manifest:manifest, addresses:urls, transferId:old?.transferId ?? UUID().uuidString.lowercased(),
-                lastPosition:old?.lastPosition, remoteStamp:old?.remoteStamp, finished:old?.finished); errors[id] = nil
+                lastPosition:old?.lastPosition, remoteStamp:old?.remoteStamp, finished:old?.finished, latestBook:manifest.book); errors[id] = nil
             try persist(id); await schedule(id)
         } catch where RequestCancellation.matches(error) {} catch {
             if epoch == ticket { errors[id] = "Download paused. Your completed parts are saved. Try again when connected." }

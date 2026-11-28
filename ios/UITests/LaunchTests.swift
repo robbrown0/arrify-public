@@ -135,12 +135,37 @@ final class LaunchTests: XCTestCase {
         let screenshot = XCTAttachment(screenshot:app.screenshot()); screenshot.name = "Playing chapter and download indicator"; screenshot.lifetime = .keepAlways; add(screenshot)
         XCTAssertEqual(result,.completed,"Chapter selected=\(playingChapter.isSelected), value=\(String(describing:playingChapter.value)), player=\(player.label)")
         XCTAssertTrue(playingChapter.isSelected)
+        playingChapter.tap()
+        XCTAssertEqual(XCTWaiter.wait(for:[XCTNSPredicateExpectation(predicate:NSPredicate(format:"value == %@","Paused"),object:playingChapter)],timeout:10),.completed,"The playing chapter pauses instead of restarting")
+        XCTAssertEqual(player.label,"Play audiobook")
+        playingChapter.tap()
+        XCTAssertEqual(XCTWaiter.wait(for:[XCTNSPredicateExpectation(predicate:NSPredicate(format:"value == %@","Playing"),object:playingChapter)],timeout:20),.completed)
+        playingChapter.tap()
+        XCTAssertEqual(XCTWaiter.wait(for:[XCTNSPredicateExpectation(predicate:NSPredicate(format:"value == %@","Paused"),object:playingChapter)],timeout:10),.completed)
         let download = app.descendants(matching:.any).matching(identifier:"audiobookPlayerDownload").firstMatch
         for _ in 0..<5 where !download.isHittable { app.swipeDown() }
         XCTAssertTrue(download.waitForExistence(timeout:10))
         XCTAssertGreaterThanOrEqual(download.frame.height,44)
         XCTAssertTrue(download.label.lowercased().contains("download"))
         let downloadScreenshot = XCTAttachment(screenshot:app.screenshot()); downloadScreenshot.name = "Audiobook cover and download circle"; downloadScreenshot.lifetime = .keepAlways; add(downloadScreenshot)
+        let cover = app.buttons["audiobookPlayerCoverDetails"]
+        for _ in 0..<5 where !cover.isHittable { app.scrollViews["audiobookPlayerScroll"].swipeDown() }
+        XCTAssertTrue(cover.isHittable); cover.tap()
+        let detailsListen = app.buttons["listenAudiobook"]
+        XCTAssertTrue(detailsListen.waitForExistence(timeout:10))
+        XCTAssertEqual(detailsListen.label,"Play audiobook")
+        detailsListen.tap()
+        XCTAssertEqual(XCTWaiter.wait(for:[XCTNSPredicateExpectation(predicate:NSPredicate(format:"label == %@","Pause audiobook"),object:detailsListen)],timeout:20),.completed,"Details follows live playback without reopening the player")
+        detailsListen.tap()
+        XCTAssertEqual(XCTWaiter.wait(for:[XCTNSPredicateExpectation(predicate:NSPredicate(format:"label == %@","Play audiobook"),object:detailsListen)],timeout:10),.completed)
+        for _ in 0..<5 where !chapter.isHittable { detailScroll.swipeUp() }
+        XCTAssertTrue(chapter.isHittable); XCTAssertTrue(chapter.isSelected)
+        chapter.tap()
+        XCTAssertEqual(XCTWaiter.wait(for:[XCTNSPredicateExpectation(predicate:NSPredicate(format:"value == %@","Playing"),object:chapter)],timeout:20),.completed)
+        chapter.tap()
+        XCTAssertEqual(XCTWaiter.wait(for:[XCTNSPredicateExpectation(predicate:NSPredicate(format:"value == %@","Paused"),object:chapter)],timeout:10),.completed,"The current chapter also toggles safely from book details")
+        let controls = XCTAttachment(screenshot:app.screenshot()); controls.name = "Current chapter pauses without leaving book details"; controls.lifetime = .keepAlways; add(controls)
+        app.navigationBars["Audiobook"].buttons.element(boundBy:0).tap()
         app.buttons["Close audiobook player"].tap()
         app.buttons["detailBookActions"].tap()
         let unread = app.buttons["markAudiobookUnread"]
