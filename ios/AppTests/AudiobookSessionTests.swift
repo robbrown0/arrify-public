@@ -277,6 +277,16 @@ final class AudiobookSessionTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(books.position,59.99); XCTAssertLessThan(books.position,65)
         let begins = await transport.beginRequests
         XCTAssertEqual(begins,1,"A chapter change in the active book uses its current session")
+        let encoder = JSONEncoder(); encoder.keyEncodingStrategy = .convertToSnakeCase
+        var changed = try XCTUnwrap(JSONSerialization.jsonObject(with:encoder.encode(book)) as? [String:Any])
+        changed["audio_revision"] = "replacement-audio"
+        let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let replacement = try decoder.decode(Audiobook.self,from:JSONSerialization.data(withJSONObject:changed))
+        XCTAssertFalse(books.isCurrentChapter(next,in:replacement),"Equal chapter starts do not prove matching editions")
+        books.selectChapter(next,in:replacement)
+        for _ in 0..<500 where !books.conflict { try await Task.sleep(for:.milliseconds(20)) }
+        XCTAssertTrue(books.conflict,"A replacement edition must use the guarded opening path instead of seeking through old audio")
+        XCTAssertFalse(books.playing)
     }
     @MainActor func testDetailsToggleCancelsOpeningInsteadOfBeginningTwice() async throws {
         let transport = BookSessionTransport()
