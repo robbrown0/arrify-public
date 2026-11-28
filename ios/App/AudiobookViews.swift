@@ -22,7 +22,7 @@ struct AudiobookShelf: View {
     private var recoveryKey: String { taskKey + ":" + String(shelf.needsRecovery) }
     var body: some View {
         ScrollView {
-            LazyVStack(alignment:.leading, spacing:20) {
+            VStack(alignment:.leading, spacing:20) {
                 Picker("Browse audiobooks", selection:$section) {
                     Text("Books").tag("books"); Text("Authors").tag("authors"); Text("Series").tag("series")
                 }.pickerStyle(.segmented).accessibilityIdentifier("audiobookBrowseSections")
@@ -156,9 +156,9 @@ private extension EnvironmentValues {
     }
 }
 
-/// Use the same measured viewport boundary as Songs and Albums, keeping reads
-/// independent of native scroll-visibility delivery during lazy page insertion.
-/// A stable task identity keeps repeated geometry events from cancelling a read.
+/// Observe only visibility, not every pixel of lazy-layout geometry. Once a
+/// page read starts, scrolling does not cancel it; the owning store coalesces
+/// duplicate callbacks and rejects stale pages, scopes and accounts.
 private struct AutomaticAudiobookPage: View {
     let page: Int
     let loading: Bool
@@ -166,36 +166,32 @@ private struct AutomaticAudiobookPage: View {
     let load: @MainActor (Int) async -> Void
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.audiobookScrollViewport) private var viewport
-    @State private var boundary = CatalogPageBoundary()
-    @State private var request = 0
+    @State private var visible = false
     var body: some View {
-        // Capture the task's request value. @State getters in an old cancelled
-        // task can already see the new request and release its boundary claim.
-        let identity = request
-        return ProgressView().frame(maxWidth:.infinity,minHeight:44).accessibilityLabel(label)
-            .onGeometryChange(for:CGRect.self) { $0.frame(in:.global) } action: { frame in
-                boundary.update(offset:page,frame:frame,currentOffset:page); requestPage()
+        Group {
+            if loading { ProgressView().accessibilityLabel(label) }
+            else { Color.clear.accessibilityHidden(true) }
+        }.frame(maxWidth:.infinity,minHeight:44,maxHeight:44)
+            .onGeometryChange(for:Bool.self) { geometry in
+                !viewport.isEmpty && viewport.intersects(geometry.frame(in:.global))
+            } action: { value in
+                visible = value
+                if value { requestPage() }
             }
-            .onChange(of:viewport) { requestPage() }
             .onChange(of:loading) { if !loading { requestPage() } }
             .onChange(of:scenePhase) { if scenePhase == .active { requestPage() } }
-            .onDisappear { boundary.remove(offset:page) }
-            .task(id:identity) {
-                guard identity > 0, !Task.isCancelled, boundary.inFlight else { return }
-                defer { if request == identity { boundary.finish() } }
-                await load(page)
-            }
+            .onDisappear { visible = false }
     }
     private func requestPage() {
-        guard scenePhase == .active,
-              boundary.begin(currentOffset:page,viewport:viewport,loading:loading,hasError:false) else { return }
-        request += 1
+        guard scenePhase == .active, visible, !loading else { return }
+        Task { await load(page) }
     }
 }
 
 private struct AudiobookShelfNextPage: View {
     let shelf: AudiobookShelfStore
     var body: some View {
+        let scope = shelf.requestKey
         if shelf.failedNextPage, let message = shelf.message {
             VStack(spacing:8) {
                 Text(message).font(.footnote).foregroundStyle(.secondary)
@@ -203,7 +199,10 @@ private struct AudiobookShelfNextPage: View {
                 Button("Retry") { Task { await shelf.retry() } }.disabled(shelf.loading).accessibilityIdentifier("audiobookPageRetry")
             }.frame(maxWidth:.infinity).padding(.vertical,8)
         } else if let page = shelf.next {
-            AutomaticAudiobookPage(page:page,loading:shelf.loading,label:"Loading more books") { await shelf.loadNextPage($0) }
+            AutomaticAudiobookPage(page:page,loading:shelf.loading,label:"Loading more books") { page in
+                guard shelf.requestKey == scope else { return }
+                await shelf.loadNextPage(page)
+            }
                 .id(shelf.requestKey + ":page:" + String(page))
         }
     }
@@ -755,6 +754,7 @@ private struct AudiobookGroupBrowser: View {
     @State private var identity = UUID()
     private var key: String { kind + "\u{0}" + library + "\u{0}" + query + "\u{0}" + author }
     var body: some View {
+        let owner = identity
         LazyVStack(spacing:0) {
             ForEach(items) { item in
                 NavigationLink {
@@ -771,7 +771,7 @@ private struct AudiobookGroupBrowser: View {
             if let message { Text(message).foregroundStyle(.secondary).padding(); Button("Retry") { Task { await load(more:failedMore) } }.disabled(loading) }
             else if let page = next {
                 AutomaticAudiobookPage(page:page,loading:loading,label:"Loading more " + kind) { page in
-                    guard next == page, !loading, message == nil else { return }; await load(more:true)
+                    guard identity == owner, next == page, !loading, message == nil else { return }; await load(more:true)
                 }.id(key + ":page:" + String(page))
             }
         }.task(id:key) { await load(more:false) }
