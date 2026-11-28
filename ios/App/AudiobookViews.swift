@@ -234,6 +234,7 @@ struct AudiobookDetail: View {
     let model: AppModel
     let initial: Audiobook
     var onListen: (() -> Void)? = nil
+    var fromPlayer = false
     @State private var detail: Audiobook?
     @State private var error: String?
     @State private var detailGeneration = UUID()
@@ -266,7 +267,7 @@ struct AudiobookDetail: View {
                         .frame(maxWidth:.infinity, minHeight:44)
                 }.buttonStyle(.borderedProminent)
                     .accessibilityLabel(current ? model.books.playbackControlLabel : book.listenTitle)
-                    .accessibilityIdentifier("listenAudiobook")
+                    .accessibilityIdentifier(fromPlayer ? "listenAudiobookFromPlayer" : "listenAudiobook")
                     .disabled(model.books.isUpdatingReadingState(book.id))
                 downloadControls
                 if model.books.hasPendingReadingState(book.id) { Label("Saved on this device · Waiting to sync",systemImage:"icloud").font(.caption).foregroundStyle(.secondary) }
@@ -276,15 +277,15 @@ struct AudiobookDetail: View {
                     Text("Chapters").font(.title2.bold())
                     ForEach(chapters) { chapter in
                         let current = model.books.isCurrentChapter(chapter,in:book)
-                        AudiobookChapterRow(chapter:chapter, current:current, playing:model.books.playing, waiting:model.books.showsPauseControl && !model.books.playing) {
+                        AudiobookChapterRow(chapter:chapter, current:current, playing:model.books.playing, waiting:model.books.showsPauseControl && !model.books.playing,identifierPrefix:fromPlayer ? "audiobookPlayerDetailChapter" : "audiobookChapter") {
                             model.books.selectChapter(chapter,in:book)
                             if !current { onListen?() }
                         }
                     }
                 }
             }.padding(24)
-        }.accessibilityIdentifier("audiobookDetailScroll").background(Color.black).navigationTitle("Audiobook").navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement:.topBarTrailing) { AudiobookActionsMenu(model:model,initial:book,showsDetails:false,onListen:onListen,identifier:"detailBookActions") } }
+        }.accessibilityIdentifier(fromPlayer ? "audiobookPlayerDetailScroll" : "audiobookDetailScroll").background(Color.black).navigationTitle("Audiobook").navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement:.topBarTrailing) { AudiobookActionsMenu(model:model,initial:book,showsDetails:false,onListen:onListen,identifier:fromPlayer ? "playerDetailBookActions" : "detailBookActions") } }
             .task {
                 let generation = detailGeneration
                 do {
@@ -396,7 +397,7 @@ struct AudiobookPlayer: View {
                     }
                 }
                 .navigationDestination(isPresented:$showingDetails) {
-                    if let book = model.books.book { AudiobookDetail(model:model,initial:book,onListen:{ showingDetails = false }) }
+                    if let book = model.books.book { AudiobookDetail(model:model,initial:book,onListen:{ showingDetails = false },fromPlayer:true) }
                 }
         }.onChange(of:tab) { if tab == "Up Next" { Task { await model.books.refreshQueue() } } }
             .sheet(isPresented:$reviewingPlace) { AudiobookPlaceReview(books:model.books) }

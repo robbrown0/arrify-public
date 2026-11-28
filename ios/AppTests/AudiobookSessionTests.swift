@@ -521,7 +521,7 @@ private actor BookSessionTransport: HTTPTransport {
         else if path.hasSuffix("/status") { object = ["enabled":true,"preferences":preferences] }
         else if path.hasSuffix("/continue") { object = ["items":[]] }
         else if path.hasSuffix("/play") { object = ["book":book,"position":0,"lease":String(repeating:"a",count:43),"revision":1,"preferences":preferences,"music_epoch":1,"music_intent":1] }
-        else if path.hasSuffix("/state") { object = ["active":true,"preferences":preferences,"queue":[]] }
+        else if path.hasSuffix("/state") { object = ["active":true,"book_id":"book-one","lease":String(repeating:"a",count:43),"position":0,"preferences":preferences,"queue":[]] }
         else { object = ["saved":true,"pending":false,"active":true,"remote_stamp":0] }
         return HTTPResult(status:200,data:try JSONSerialization.data(withJSONObject:object))
     }
