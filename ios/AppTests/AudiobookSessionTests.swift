@@ -1,8 +1,42 @@
 import XCTest
 import ArrifyCore
+@preconcurrency import AVFoundation
 @testable import Arrify
 
 final class AudiobookSessionTests: XCTestCase {
+    @MainActor func testLocalM4BAdvancesAfterResumeAndChapterSeek() async throws {
+        let wave = try UITestAudiobookAudio.make()
+        let exported = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".m4a")
+        let audio = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".m4b")
+        defer { try? FileManager.default.removeItem(at:wave); try? FileManager.default.removeItem(at:exported); try? FileManager.default.removeItem(at:audio) }
+        let export = try XCTUnwrap(AVAssetExportSession(asset:AVURLAsset(url:wave),presetName:AVAssetExportPresetAppleM4A))
+        try await export.export(to:exported,as:.m4a)
+        try FileManager.default.moveItem(at:exported,to:audio)
+        let transport = BookSessionTransport(splitChapters:true)
+        let api = APIClient(transport:transport,store:UITestStore())
+        try await api.login(endpoint:"https://fixture.invalid",username:"fixture",password:"fixture",deviceName:"Test")
+        let music = PlaybackCoordinator(api:api,audioSession:UITestAudioSession())
+        await transport.owner(music.deviceId)
+        let books = AudiobookStore(api:api,music:music,audioSession:BookSessionAudio(),localMedia:{ _,_ in audio })
+        let previousAutomatic = books.automaticDownloads; books.automaticDownloads = false
+        defer { books.automaticDownloads = previousAutomatic; books.clear(); music.stop() }
+        await books.restore(); let book = try await api.audiobook("book-one")
+        books.play(book,startingAt:20)
+        for _ in 0..<500 where books.position < 20.25 { try await Task.sleep(for:.milliseconds(20)) }
+        XCTAssertGreaterThan(books.position,20.25,"AAC in a local M4B must advance beyond its initial decoded fragment")
+        XCTAssertTrue(books.playing,books.message ?? "Local AAC did not start")
+        books.pause(); let paused = books.position
+        books.resume()
+        for _ in 0..<500 where books.position < paused+0.25 { try await Task.sleep(for:.milliseconds(20)) }
+        XCTAssertGreaterThan(books.position,paused+0.25,"Resume must keep advancing from the current place")
+        books.selectChapter(try XCTUnwrap(book.chapters?.last),in:book)
+        for _ in 0..<500 where books.position < 60.25 { try await Task.sleep(for:.milliseconds(20)) }
+        XCTAssertGreaterThan(books.position,60.25,"A chapter seek must recover sustained native AAC playback")
+        XCTAssertTrue(books.playing)
+        let begins = await transport.beginRequests
+        XCTAssertEqual(begins,1,"Resume and same-edition chapter changes retain the playback lease")
+        books.pause()
+    }
     @MainActor private func pagingShelf(_ transport: BookPageTransport) async throws -> AudiobookShelfStore {
         let api = APIClient(transport:transport,store:UITestStore())
         try await api.login(endpoint:"https://fixture.invalid",username:"fixture",password:"fixture",deviceName:"Test")
