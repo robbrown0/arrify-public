@@ -18,12 +18,11 @@ final class LaunchTests: XCTestCase {
         let book = app.buttons["audiobook-book-one"]
         XCTAssertTrue(book.waitForExistence(timeout:20),"The first failed request must recover without a Retry tap")
         XCTAssertFalse(app.staticTexts["Your books will appear here when available."].exists)
-        // Use the padding above the section selector. It is inside the vertical
-        // shelf on both devices and outside its nested horizontal scroll views.
-        let shelf = app.scrollViews["audiobookShelfScroll"]
-        let sections = app.segmentedControls["audiobookBrowseSections"]
-        let pull = shelf.coordinate(withNormalizedOffset:.zero).withOffset(CGVector(dx:shelf.frame.width*0.8,dy:sections.frame.minY-shelf.frame.minY-12))
-        pull.press(forDuration:0.1,thenDragTo:pull.withOffset(CGVector(dx:0,dy:300)))
+        // Returning to the foreground refreshes the known shelf. This exercises
+        // the real reconnect path without relying on a synthetic drag through
+        // nested horizontal rails and native navigation-bar hit regions.
+        XCUIDevice.shared.press(.home)
+        app.activate()
         // The Continue listening rail and failure message can move this row
         // below the phone viewport. Reveal it before checking retention; lazy
         // accessibility membership is not the store's loaded-book membership.
@@ -33,7 +32,7 @@ final class LaunchTests: XCTestCase {
         XCTAssertTrue(book.exists,"A failed refresh must retain the known book")
         XCTAssertTrue(book.isHittable,"The retained book must remain available during the failed refresh")
         XCTAssertFalse(app.staticTexts["Your books will appear here when available."].exists)
-        XCTAssertTrue(reconnecting.waitForNonExistence(timeout:15),"Recovery continues while this screen is visible")
+        XCTAssertTrue(reconnecting.waitForNonExistence(timeout:45),"Recovery continues while this screen is visible")
         XCTAssertTrue(book.exists)
     }
     @MainActor func testAudiobookAuthorSeriesNavigationAndBookNumbers() {

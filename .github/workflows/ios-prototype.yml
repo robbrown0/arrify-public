@@ -31,6 +31,10 @@ on:
         description: Audiobook continuous scrolling, page retry and pagination ownership checks
         type: boolean
         default: false
+      book_shelf_recovery_only:
+        description: Isolate the known-books foreground recovery UI scenario on both devices
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -42,7 +46,7 @@ jobs:
       fail-fast: false
       matrix:
         device: ${{ fromJSON((inputs.ipad_only || inputs.volume_alignment_only) && '["iPad"]' || '["iPhone","iPad"]') }}
-        suite: ${{ fromJSON((inputs.book_paging_only || inputs.volume_alignment_only || inputs.navigation_refresh_only || inputs.read_recovery_only || inputs.audiobooks_only) && '["targeted"]' || '["app","ui"]') }}
+        suite: ${{ fromJSON(inputs.book_shelf_recovery_only && '["ui"]' || (inputs.book_paging_only || inputs.volume_alignment_only || inputs.navigation_refresh_only || inputs.read_recovery_only || inputs.audiobooks_only) && '["targeted"]' || '["app","ui"]') }}
     runs-on: macos-26
     timeout-minutes: 60
     env:
@@ -79,9 +83,13 @@ jobs:
           RECOVERY_ONLY: ${{ inputs.read_recovery_only }}
           AUDIOBOOKS_ONLY: ${{ inputs.audiobooks_only }}
           BOOK_PAGING_ONLY: ${{ inputs.book_paging_only }}
+          BOOK_RECOVERY_ONLY: ${{ inputs.book_shelf_recovery_only }}
         run: |
           DEVICE=$(xcrun simctl list devices available -j | python3 -c 'import json,os,sys; d=json.load(sys.stdin); print(next(x["udid"] for group in d["devices"].values() for x in group if x["name"].startswith(os.environ["DEVICE_FAMILY"])))')
           ONLY_TESTS=(-only-testing:ArrifyUITests)
+          if [ "$BOOK_RECOVERY_ONLY" = "true" ]; then
+            ONLY_TESTS=(-only-testing:ArrifyUITests/LaunchTests/testAudiobookShelfRecoversAndKeepsKnownBooksDuringOutage)
+          fi
           if [ "$BOOK_PAGING_ONLY" = "true" ]; then
             ONLY_TESTS=(-only-testing:ArrifyAppTests/AudiobookSessionTests -only-testing:ArrifyUITests/LaunchTests/testAudiobookListLoadsPagesRetriesAndKeepsPositionAfterDetails -only-testing:ArrifyUITests/LaunchTests/testAudiobookGridLoadsPagesAfterChangingFilters -only-testing:ArrifyUITests/LaunchTests/testAudiobookShelfRecoversAndKeepsKnownBooksDuringOutage)
           fi
