@@ -229,6 +229,21 @@ final class AudiobookDownloadTests: XCTestCase {
         XCTAssertTrue(downloads.needsUpdate(changed)); XCTAssertFalse(downloads.complete(changed))
         XCTAssertTrue(downloads.complete("book-one"),"The earlier copy remains intact until the user updates it")
         XCTAssertNil(downloads.file(changed,part:part),"Never play earlier audio as the new version")
+        downloads.checkpoint("book-one",position:0.4,remoteStamp:10)
+        downloads.observeCurrentEdition(changed)
+        downloads.observeCurrentEdition(original,readStartedAt:Date().addingTimeInterval(-60))
+        let listed = downloads.latestBook(for:original)
+        XCTAssertEqual(listed.audioRevision,changed.audioRevision,"A late response from an older details view must not clear a known update")
+        XCTAssertEqual(listed.progress?.currentTime,changed.progress?.currentTime,"An old edition's offline position must not become the new edition's progress")
+        XCTAssertTrue(downloads.needsUpdate(listed),"The Downloaded shelf must use the same known edition as book details")
+        XCTAssertEqual(downloads.records["book-one"]?.lastPosition,0.4)
+        XCTAssertNotNil(downloads.file(original,part:part),"Observing an update must retain the original offline audio")
+        let restored = AudiobookDownloads(api:api,configuration:Self.configuration)
+        defer { restored.clear() }
+        await restored.configure()
+        XCTAssertTrue(restored.needsUpdate(restored.latestBook(for:original)),"Known updates must survive relaunch")
+        XCTAssertTrue(restored.complete("book-one"),"The saved edition remains physically available")
+        XCTAssertEqual(restored.records["book-one"]?.lastPosition,0.4)
     }
 
     @MainActor func testOfflineUnreadSurvivesStoreRecreationAndSynchronizesWithoutPlayback() async throws {

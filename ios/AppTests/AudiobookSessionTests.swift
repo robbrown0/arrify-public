@@ -222,6 +222,88 @@ final class AudiobookSessionTests: XCTestCase {
         XCTAssertTrue(books.showsPauseControl)
         books.pause(); XCTAssertFalse(books.showsPauseControl)
     }
+    @MainActor func testBookDetailsToggleUsesLivePositionWithoutStartingAnotherSession() async throws {
+        let transport = BookSessionTransport()
+        let api = APIClient(transport:transport,store:UITestStore())
+        try await api.login(endpoint:"https://fixture.invalid",username:"fixture",password:"fixture",deviceName:"Test")
+        let music = PlaybackCoordinator(api:api,audioSession:UITestAudioSession())
+        await transport.owner(music.deviceId)
+        let file = try UITestAudiobookAudio.make()
+        let books = AudiobookStore(api:api,music:music,audioSession:BookSessionAudio(),localMedia:{ _,_ in file })
+        let automatic = books.automaticDownloads; books.automaticDownloads = false
+        defer { books.automaticDownloads = automatic; books.clear(); music.stop(); try? FileManager.default.removeItem(at:file) }
+        await books.restore(); let staleDetails = try await api.audiobook("book-one")
+        books.play(staleDetails,startingAt:20)
+        for _ in 0..<500 where !books.playing { try await Task.sleep(for:.milliseconds(20)) }
+        XCTAssertTrue(books.playing,books.message ?? "Book did not start")
+        XCTAssertTrue(books.isCurrentBook(staleDetails.id)); XCTAssertTrue(books.showsPauseControl)
+        XCTAssertFalse(books.isCurrentBook("another-book"))
+        books.togglePlayback(for:staleDetails)
+        XCTAssertFalse(books.playing); XCTAssertFalse(books.showsPauseControl)
+        let saved = books.position
+        XCTAssertGreaterThanOrEqual(saved,19.99,"Pause must use the live position rather than the stale details cursor")
+        books.togglePlayback(for:staleDetails)
+        for _ in 0..<500 where !books.playing { try await Task.sleep(for:.milliseconds(20)) }
+        XCTAssertTrue(books.playing,books.message ?? "Book did not resume")
+        XCTAssertGreaterThanOrEqual(books.position,saved-0.01)
+        let begins = await transport.beginRequests
+        XCTAssertEqual(begins,1,"Pause/resume in details must retain the current session")
+    }
+    @MainActor func testCurrentChapterToggleKeepsPositionAndAnotherChapterStillJumps() async throws {
+        let transport = BookSessionTransport(splitChapters:true)
+        let api = APIClient(transport:transport,store:UITestStore())
+        try await api.login(endpoint:"https://fixture.invalid",username:"fixture",password:"fixture",deviceName:"Test")
+        let music = PlaybackCoordinator(api:api,audioSession:UITestAudioSession())
+        await transport.owner(music.deviceId)
+        let file = try UITestAudiobookAudio.make()
+        let books = AudiobookStore(api:api,music:music,audioSession:BookSessionAudio(),localMedia:{ _,_ in file })
+        let automatic = books.automaticDownloads; books.automaticDownloads = false
+        defer { books.automaticDownloads = automatic; books.clear(); music.stop(); try? FileManager.default.removeItem(at:file) }
+        await books.restore(); let book = try await api.audiobook("book-one")
+        let first = try XCTUnwrap(book.chapters?.first), next = try XCTUnwrap(book.chapters?.last)
+        books.play(book,startingAt:20)
+        for _ in 0..<500 where !books.playing { try await Task.sleep(for:.milliseconds(20)) }
+        XCTAssertTrue(books.playing); XCTAssertTrue(books.isCurrentChapter(first,in:book))
+        books.selectChapter(first,in:book)
+        XCTAssertFalse(books.playing); XCTAssertFalse(books.preparing)
+        let saved = books.position
+        XCTAssertGreaterThanOrEqual(saved,19.99,"Tapping the current chapter must not seek to its beginning")
+        books.selectChapter(first,in:book)
+        for _ in 0..<500 where !books.playing { try await Task.sleep(for:.milliseconds(20)) }
+        XCTAssertTrue(books.playing); XCTAssertGreaterThanOrEqual(books.position,saved-0.01)
+        books.selectChapter(next,in:book)
+        for _ in 0..<500 where books.preparing || !books.playing { try await Task.sleep(for:.milliseconds(20)) }
+        XCTAssertTrue(books.playing); XCTAssertEqual(books.chapter?.id,next.id)
+        XCTAssertGreaterThanOrEqual(books.position,59.99); XCTAssertLessThan(books.position,65)
+        let begins = await transport.beginRequests
+        XCTAssertEqual(begins,1,"A chapter change in the active book uses its current session")
+        let encoder = JSONEncoder(); encoder.keyEncodingStrategy = .convertToSnakeCase
+        var changed = try XCTUnwrap(JSONSerialization.jsonObject(with:encoder.encode(book)) as? [String:Any])
+        changed["audio_revision"] = "replacement-audio"
+        let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let replacement = try decoder.decode(Audiobook.self,from:JSONSerialization.data(withJSONObject:changed))
+        XCTAssertFalse(books.isCurrentChapter(next,in:replacement),"Equal chapter starts do not prove matching editions")
+        books.selectChapter(next,in:replacement)
+        for _ in 0..<500 where !books.conflict { try await Task.sleep(for:.milliseconds(20)) }
+        XCTAssertTrue(books.conflict,"A replacement edition must use the guarded opening path instead of seeking through old audio")
+        XCTAssertFalse(books.playing)
+    }
+    @MainActor func testDetailsToggleCancelsOpeningInsteadOfBeginningTwice() async throws {
+        let transport = BookSessionTransport()
+        let api = APIClient(transport:transport,store:UITestStore())
+        try await api.login(endpoint:"https://fixture.invalid",username:"fixture",password:"fixture",deviceName:"Test")
+        let music = PlaybackCoordinator(api:api,audioSession:UITestAudioSession())
+        let books = AudiobookStore(api:api,music:music,audioSession:BookSessionAudio())
+        defer { books.clear(); music.stop() }
+        await books.restore(); let book = try await api.audiobook("book-one")
+        books.play(book)
+        XCTAssertTrue(books.isCurrentBook(book.id)); XCTAssertTrue(books.preparing)
+        books.togglePlayback(for:book)
+        try await Task.sleep(for:.milliseconds(100))
+        XCTAssertFalse(books.playing); XCTAssertFalse(books.preparing)
+        let begins = await transport.beginRequests
+        XCTAssertEqual(begins,0)
+    }
     @MainActor func testMarkUnreadResetsProgressWithoutStartingPlayback() async throws {
         let transport = BookSessionTransport()
         let api = APIClient(transport:transport,store:UITestStore())
@@ -368,6 +450,7 @@ private actor BookPageTransport: HTTPTransport {
 }
 private actor BookSessionTransport: HTTPTransport {
     private(set) var progressRequests = 0
+    private(set) var beginRequests = 0
     private(set) var offlinePositions: [Double] = []
     private var holdLibrary = false
     private var libraryWaiting = false
@@ -379,7 +462,8 @@ private actor BookSessionTransport: HTTPTransport {
     let base = CallResumeTransitionTransport()
     let session = UUID().uuidString.lowercased()
     let multipart: Bool
-    init(multipart: Bool = false) { self.multipart = multipart }
+    let splitChapters: Bool
+    init(multipart: Bool = false, splitChapters: Bool = false) { self.multipart = multipart; self.splitChapters = splitChapters }
     private var rejectProgress = false
     private var rejectEdition = false
     private var source = "fixture"
@@ -403,6 +487,7 @@ private actor BookSessionTransport: HTTPTransport {
             return HTTPResult(status:200,data:try JSONSerialization.data(withJSONObject:["access_token":"fixture","refresh_token":"fixture","expires_in":3600,"refresh_expires_in":86400,"session_id":session]))
         }
         guard path.hasPrefix("/api/v1/audiobooks/") else { return try await base.send(request) }
+        if path.hasSuffix("/play") { beginRequests += 1 }
         if path.hasSuffix("/play"), rejectEdition {
             rejectEdition = false; source = "new-edition"
             return HTTPResult(status:409,data:Data(#"{"error":{"code":"audiobook_edition_changed","message":"This audiobook changed."}}"#.utf8))
@@ -410,6 +495,7 @@ private actor BookSessionTransport: HTTPTransport {
         let preferences: [String:Any] = ["visible":true,"continuous":false,"speed":1,"back_seconds":30,"forward_seconds":30]
         var book: [String:Any] = ["id":"book-one","library_id":"books","title":"A Story","author":"Author","narrator":"Reader","series":"","description":"","cover":"/api/v1/audiobooks/cover/book-one","source_revision":source,"audio_revision":source,"duration":120,
             "parts":[["index":0,"start":0,"duration":120,"mime":"audio/wav","url":"/api/v1/audiobooks/stream/"+String(repeating:"a",count:43)+"/0"]],"chapters":[["title":"Chapter","start":0,"end":120]],"progress":["currentTime":0,"lastUpdate":0,"isFinished":false]]
+        if splitChapters { book["chapters"] = [["title":"First chapter","start":0,"end":60],["title":"Next chapter","start":60,"end":120]] }
         if multipart {
             book["duration"] = 1.5
             book["parts"] = [
@@ -435,7 +521,7 @@ private actor BookSessionTransport: HTTPTransport {
         else if path.hasSuffix("/status") { object = ["enabled":true,"preferences":preferences] }
         else if path.hasSuffix("/continue") { object = ["items":[]] }
         else if path.hasSuffix("/play") { object = ["book":book,"position":0,"lease":String(repeating:"a",count:43),"revision":1,"preferences":preferences,"music_epoch":1,"music_intent":1] }
-        else if path.hasSuffix("/state") { object = ["active":true,"preferences":preferences,"queue":[]] }
+        else if path.hasSuffix("/state") { object = ["active":true,"book_id":"book-one","lease":String(repeating:"a",count:43),"position":0,"preferences":preferences,"queue":[]] }
         else { object = ["saved":true,"pending":false,"active":true,"remote_stamp":0] }
         return HTTPResult(status:200,data:try JSONSerialization.data(withJSONObject:object))
     }

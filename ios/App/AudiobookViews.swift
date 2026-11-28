@@ -134,7 +134,7 @@ struct AudiobookShelf: View {
             .accessibilityIdentifier("audiobookFilter-" + value)
     }
     private var displayed: [Audiobook] {
-        if shelf.filter == "downloads" { return model.books.downloads.records.values.map { $0.book }.filter { shelf.query.isEmpty || ($0.title + " " + $0.author).localizedCaseInsensitiveContains(shelf.query) }.sorted { left, right in
+        if shelf.filter == "downloads" { return model.books.downloads.records.values.map { model.books.downloads.latestBook(for:$0.book) }.filter { shelf.query.isEmpty || ($0.title + " " + $0.author).localizedCaseInsensitiveContains(shelf.query) }.sorted { left, right in
             switch savedSort {
             case "author": return left.author.localizedStandardCompare(right.author) == .orderedAscending
             case "release": return (left.publishedYear ?? "") > (right.publishedYear ?? "")
@@ -234,6 +234,7 @@ struct AudiobookDetail: View {
     let model: AppModel
     let initial: Audiobook
     var onListen: (() -> Void)? = nil
+    var fromPlayer = false
     @State private var detail: Audiobook?
     @State private var error: String?
     @State private var detailGeneration = UUID()
@@ -256,8 +257,17 @@ struct AudiobookDetail: View {
                 if let release = book.publishedDate ?? book.publishedYear { Text("Published " + release).font(.subheadline).foregroundStyle(.secondary) }
                 if !book.narrator.isEmpty { Text("Narrated by " + book.narrator).foregroundStyle(.secondary) }
                 Text(AudiobookTimeline.time(book.duration)).foregroundStyle(.secondary)
-                Button { model.books.play(book); onListen?() } label: { Label(book.listenTitle, systemImage:"play.fill").frame(maxWidth:.infinity, minHeight:44) }.buttonStyle(.borderedProminent)
-                    .accessibilityIdentifier("listenAudiobook")
+                let current = model.books.isCurrentBook(book.id)
+                let pauses = current && model.books.showsPauseControl
+                Button {
+                    model.books.togglePlayback(for:book)
+                    if !current { onListen?() }
+                } label: {
+                    Label(current ? (pauses ? "Pause" : "Continue listening") : book.listenTitle, systemImage:pauses ? "pause.fill" : "play.fill")
+                        .frame(maxWidth:.infinity, minHeight:44)
+                }.buttonStyle(.borderedProminent)
+                    .accessibilityLabel(current ? model.books.playbackControlLabel : book.listenTitle)
+                    .accessibilityIdentifier(fromPlayer ? "listenAudiobookFromPlayer" : "listenAudiobook")
                     .disabled(model.books.isUpdatingReadingState(book.id))
                 downloadControls
                 if model.books.hasPendingReadingState(book.id) { Label("Saved on this device · Waiting to sync",systemImage:"icloud").font(.caption).foregroundStyle(.secondary) }
@@ -266,22 +276,25 @@ struct AudiobookDetail: View {
                 if let chapters = book.chapters {
                     Text("Chapters").font(.title2.bold())
                     ForEach(chapters) { chapter in
-                        AudiobookChapterRow(chapter:chapter, current:model.books.book?.id == book.id && model.books.chapter?.id == chapter.id, playing:model.books.playing, waiting:model.books.showsPauseControl && !model.books.playing) {
-                            if model.books.conflict, model.books.book?.id == book.id { model.books.play(book,useRemote:true,startingAt:chapter.start); onListen?() }
-                            else if model.books.active, model.books.book?.id == book.id { model.books.seek(chapter.start,resumePlayback:true); onListen?() }
-                            else { model.books.play(book,startingAt:chapter.start) }
+                        let current = model.books.isCurrentChapter(chapter,in:book)
+                        AudiobookChapterRow(chapter:chapter, current:current, playing:model.books.playing, waiting:model.books.showsPauseControl && !model.books.playing,identifierPrefix:fromPlayer ? "audiobookPlayerDetailChapter" : "audiobookChapter") {
+                            model.books.selectChapter(chapter,in:book)
+                            if !current { onListen?() }
                         }
                     }
                 }
             }.padding(24)
-        }.accessibilityIdentifier("audiobookDetailScroll").background(Color.black).navigationTitle("Audiobook").navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement:.topBarTrailing) { AudiobookActionsMenu(model:model,initial:book,showsDetails:false,onListen:onListen,identifier:"detailBookActions") } }
+        }.accessibilityIdentifier(fromPlayer ? "audiobookPlayerDetailScroll" : "audiobookDetailScroll").background(Color.black).navigationTitle("Audiobook").navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement:.topBarTrailing) { AudiobookActionsMenu(model:model,initial:book,showsDetails:false,onListen:onListen,identifier:fromPlayer ? "playerDetailBookActions" : "detailBookActions") } }
             .task {
                 let generation = detailGeneration
+                let readStartedAt = Date()
                 do {
                     let value = try await model.api.audiobook(initial.id)
                     guard generation == detailGeneration, !Task.isCancelled else { return }
-                    detail = value
+                    model.books.downloads.observeCurrentEdition(value,readStartedAt:readStartedAt)
+                    model.books.shelf.applyProgress(value,refreshMembership:false)
+                    detail = model.books.downloads.latestBook(for:value)
                 } catch {
                     guard generation == detailGeneration, !Task.isCancelled else { return }
                     detail = model.books.downloads.records[initial.id]?.book
@@ -385,7 +398,7 @@ struct AudiobookPlayer: View {
                     }
                 }
                 .navigationDestination(isPresented:$showingDetails) {
-                    if let book = model.books.book { AudiobookDetail(model:model,initial:book,onListen:{ showingDetails = false }) }
+                    if let book = model.books.book { AudiobookDetail(model:model,initial:book,onListen:{ showingDetails = false },fromPlayer:true) }
                 }
         }.onChange(of:tab) { if tab == "Up Next" { Task { await model.books.refreshQueue() } } }
             .sheet(isPresented:$reviewingPlace) { AudiobookPlaceReview(books:model.books) }
@@ -394,9 +407,8 @@ struct AudiobookPlayer: View {
         switch tab {
         case "Chapters":
             ForEach(book.chapters ?? []) { chapter in
-                AudiobookChapterRow(chapter:chapter,current:!model.books.conflict && model.books.chapter?.id == chapter.id,playing:model.books.playing,waiting:model.books.showsPauseControl && !model.books.playing,identifierPrefix:"audiobookPlayerChapter") {
-                    if model.books.conflict { model.books.play(book,useRemote:true,startingAt:chapter.start) }
-                    else { model.books.seek(chapter.start,resumePlayback:true) }
+                AudiobookChapterRow(chapter:chapter,current:model.books.isCurrentChapter(chapter,in:book),playing:model.books.playing,waiting:model.books.showsPauseControl && !model.books.playing,identifierPrefix:"audiobookPlayerChapter") {
+                    model.books.selectChapter(chapter,in:book)
                 }
             }
         case "Up Next":
@@ -436,7 +448,7 @@ private struct AudiobookChapterRow: View {
     var body: some View {
         Button(action:action) {
             HStack(spacing:12) {
-                Image(systemName:current ? (playing ? "waveform" : waiting ? "ellipsis.circle" : "pause.circle.fill") : "play.circle")
+                Image(systemName:current ? (playing ? "waveform" : waiting ? "ellipsis.circle" : "play.circle.fill") : "play.circle")
                     .frame(width:24).accessibilityHidden(true)
                 VStack(alignment:.leading,spacing:3) {
                     Text(chapter.title).multilineTextAlignment(.leading)
@@ -447,7 +459,7 @@ private struct AudiobookChapterRow: View {
             }.padding(.horizontal,10).frame(maxWidth:.infinity,minHeight:52).contentShape(Rectangle())
                 .background(current ? Color.green.opacity(0.12) : Color.clear,in:RoundedRectangle(cornerRadius:10))
         }.buttonStyle(.plain).foregroundStyle(current ? Color.green : Color.primary)
-            .accessibilityLabel("Play chapter: " + chapter.title)
+            .accessibilityLabel((current ? (playing ? "Pause chapter: " : waiting ? "Cancel opening chapter: " : "Resume chapter: ") : "Play chapter: ") + chapter.title)
             .accessibilityValue(current ? (playing ? "Playing" : waiting ? "Starting" : "Paused") : "")
             .accessibilityAddTraits(current ? .isSelected : [])
             .accessibilityIdentifier("\(identifierPrefix)-\(chapter.start)")
@@ -485,8 +497,9 @@ private struct AudiobookDownloadStatus: View {
     let downloads: AudiobookDownloads
     let book: Audiobook
     var body: some View {
+        let book = downloads.latestBook(for:self.book)
         Group {
-            if downloads.needsUpdate(book) { Label("Update available",systemImage:"arrow.triangle.2.circlepath").foregroundStyle(.secondary) }
+            if downloads.needsUpdate(book) { Label(downloads.complete(book.id) ? "Downloaded · Update available" : "Update available",systemImage:"arrow.triangle.2.circlepath").foregroundStyle(.secondary) }
             else if downloads.complete(book) { Label("Downloaded", systemImage:"checkmark.circle.fill").foregroundStyle(.green) }
             else if downloads.working.contains(book.id) { Text("Downloading · \(Int(downloads.fraction(book.id)*100))%") }
             else if downloads.records[book.id] != nil { Label("Download paused", systemImage:"pause.circle") }
@@ -501,11 +514,12 @@ private struct AudiobookDownloadControl: View {
     @State private var actionError: String?
     private var downloads: AudiobookDownloads { books.downloads }
     var body: some View {
+        let book = downloads.latestBook(for:self.book)
         let update = downloads.needsUpdate(book)
         let complete = downloads.complete(book), working = downloads.working.contains(book.id) && !update
         let progress = update ? 0 : downloads.fraction(book.id), paused = downloads.records[book.id] != nil && !working && !complete && !update
         let action = update ? "Update download" : working ? "Pause download" : paused ? "Resume download" : "Download"
-        let status = pendingAction ?? (update ? "A newer version is available" : working ? "Downloading · \(Int(progress*100))%" : paused ? "Paused · \(Int(progress*100))%" : "Listen offline")
+        let status = pendingAction ?? (update ? (downloads.complete(book.id) ? "Saved offline · Update available" : "A newer version is available") : working ? "Downloading · \(Int(progress*100))%" : paused ? "Paused · \(Int(progress*100))%" : "Listen offline")
         Group {
             if complete {
                 circle(complete:true,paused:false,progress:1).frame(width:44,height:44)
@@ -523,14 +537,14 @@ private struct AudiobookDownloadControl: View {
                         }
                     }
                 } label: {
-                    circle(complete:false,paused:paused,progress:progress).frame(width:44,height:44).contentShape(Circle())
+                    circle(complete:false,paused:paused,progress:progress,update:update).frame(width:44,height:44).contentShape(Circle())
                 }.buttonStyle(AudiobookDownloadButtonStyle()).disabled(pendingAction != nil)
                     .accessibilityLabel(action).accessibilityValue(status)
             }
         }.accessibilityIdentifier(identifier)
             .alert("Couldn’t update the download",isPresented:Binding(get:{ actionError != nil },set:{ if !$0 { actionError = nil } })) { Button("OK",role:.cancel) {} } message: { Text(actionError ?? "") }
     }
-    private func circle(complete: Bool, paused: Bool, progress: Double) -> some View {
+    private func circle(complete: Bool, paused: Bool, progress: Double, update: Bool = false) -> some View {
         ZStack {
             Circle().fill(complete ? Color.green : Color.primary.opacity(0.12))
             if !complete {
@@ -542,7 +556,7 @@ private struct AudiobookDownloadControl: View {
             } else if pendingAction != nil {
                 ProgressView().controlSize(.small)
             } else {
-                Image(systemName:paused ? "pause.fill" : "arrow.down").font(.subheadline.bold()).foregroundStyle(paused ? Color.yellow : Color.green)
+                Image(systemName:update ? "arrow.triangle.2.circlepath" : paused ? "pause.fill" : "arrow.down").font(.subheadline.bold()).foregroundStyle(paused ? Color.yellow : Color.green)
             }
         }.frame(width:36,height:36).foregroundStyle(.green).accessibilityElement(children:.ignore)
     }
@@ -607,9 +621,15 @@ private struct AudiobookActionsMenu: View {
     @State private var error: String?
     private var book: Audiobook { model.books.presentation(initial) }
     var body: some View {
+        let current = model.books.isCurrentBook(book.id)
+        let pauses = current && model.books.showsPauseControl
+        let downloadBook = model.books.downloads.latestBook(for:book)
         Menu {
             if showsDetails { Button("Book details",systemImage:"info.circle") { if let onDetails { onDetails() } else { showingDetails = true } } }
-            Button(book.listenTitle,systemImage:"play.fill") { model.books.play(book); onListen?() }
+            Button(current ? (pauses ? "Pause" : "Continue listening") : book.listenTitle,systemImage:pauses ? "pause.fill" : "play.fill") {
+                model.books.togglePlayback(for:book)
+                if !current { onListen?() }
+            }
             Section {
                 Button("Play next",systemImage:"text.line.first.and.arrowtriangle.forward") { perform { await model.books.queueBook(book.id,action:"next") } }
                 Button("Add to Up Next",systemImage:"text.badge.plus") { perform { await model.books.queueBook(book.id,action:"last") } }
@@ -626,11 +646,11 @@ private struct AudiobookActionsMenu: View {
                 if !model.books.savedPlaces(for:book.id).isEmpty { Button("Saved places",systemImage:"clock.arrow.circlepath") { showingPlaces = true } }
             }
             Section {
-                if model.books.downloads.needsUpdate(book) {
-                    Button("Update download",systemImage:"arrow.down.circle") { perform { try model.books.preservePlaceBeforeDownload(book); await model.books.downloads.download(book.id) } }
+                if model.books.downloads.needsUpdate(downloadBook) {
+                    Button("Update download",systemImage:"arrow.triangle.2.circlepath") { perform { try model.books.preservePlaceBeforeDownload(downloadBook); await model.books.downloads.download(book.id) } }
                 } else if model.books.downloads.working.contains(book.id) {
                     Button("Pause download",systemImage:"pause.circle") { perform { await model.books.downloads.pause(book.id) } }
-                } else if !model.books.downloads.complete(book) {
+                } else if !model.books.downloads.complete(downloadBook) {
                     Button(model.books.downloads.records[book.id] == nil ? "Download" : "Resume download",systemImage:"arrow.down.circle") { perform { await model.books.downloads.download(book.id) } }
                 }
                 if model.books.downloads.records[book.id] != nil {
