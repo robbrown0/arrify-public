@@ -169,7 +169,10 @@ private struct AutomaticAudiobookPage: View {
     @State private var boundary = CatalogPageBoundary()
     @State private var request = 0
     var body: some View {
-        ProgressView().frame(maxWidth:.infinity,minHeight:44).accessibilityLabel(label)
+        // Capture the task's request value. @State getters in an old cancelled
+        // task can already see the new request and release its boundary claim.
+        let identity = request
+        return ProgressView().frame(maxWidth:.infinity,minHeight:44).accessibilityLabel(label)
             .onGeometryChange(for:CGRect.self) { $0.frame(in:.global) } action: { frame in
                 boundary.update(offset:page,frame:frame,currentOffset:page); requestPage()
             }
@@ -177,10 +180,9 @@ private struct AutomaticAudiobookPage: View {
             .onChange(of:loading) { if !loading { requestPage() } }
             .onChange(of:scenePhase) { if scenePhase == .active { requestPage() } }
             .onDisappear { boundary.remove(offset:page) }
-            .task(id:request) {
-                guard request > 0, boundary.inFlight else { return }
-                defer { boundary.finish() }
-                guard !Task.isCancelled else { return }
+            .task(id:identity) {
+                guard identity > 0, !Task.isCancelled, boundary.inFlight else { return }
+                defer { if request == identity { boundary.finish() } }
                 await load(page)
             }
     }

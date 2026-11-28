@@ -18,9 +18,9 @@ final class LaunchTests: XCTestCase {
         let book = app.buttons["audiobook-book-one"]
         XCTAssertTrue(book.waitForExistence(timeout:20),"The first failed request must recover without a Retry tap")
         XCTAssertFalse(app.staticTexts["Your books will appear here when available."].exists)
-        // Start the failed refresh from the known loaded shelf. A fixed viewport
-        // coordinate stays stable while native refresh changes the content offset.
-        let pull = app.scrollViews["audiobookShelfScroll"].coordinate(withNormalizedOffset:CGVector(dx:0.8,dy:0.2))
+        // Start below the nested horizontal Continue listening rail so the
+        // vertical shelf receives the native pull-to-refresh gesture.
+        let pull = app.scrollViews["audiobookShelfScroll"].coordinate(withNormalizedOffset:CGVector(dx:0.8,dy:0.55))
         pull.press(forDuration:0.1,thenDragTo:pull.withOffset(CGVector(dx:0,dy:300)))
         // The Continue listening rail and failure message can move this row
         // below the phone viewport. Reveal it before checking retention; lazy

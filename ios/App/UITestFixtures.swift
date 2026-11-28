@@ -16,6 +16,9 @@ actor UITestStore: CredentialStore {
     func clear() { credential = nil }
 }
 actor UITestTransport: HTTPTransport {
+    // A simulator relaunch starts a new fixture account session. Keep downloads
+    // and progress from earlier UI cases out of the next case's bookshelf.
+    private let sessionID = ProcessInfo.processInfo.environment["ARRIFY_UI_TESTING"] == "1" ? UUID().uuidString : "fixture"
     private var bookPreferences: [String:Any] = ["visible":true,"continuous":false,"speed":1.0,"back_seconds":30,"forward_seconds":30]
     private var bookPosition = 40.0
     private var bookFinished = false
@@ -200,7 +203,7 @@ actor UITestTransport: HTTPTransport {
         } else if path.hasSuffix("capabilities") {
             value = #"{"server_id":"fixture","features":["rotating_refresh","refresh_recovery_v1","native_media_manifest_v1","native_catalog_v1","native_playback_v1","native_library_v1"]}"#
         } else if path.hasSuffix("sessions") || path.hasSuffix("refresh") {
-            value = #"{"access_token":"fixture","refresh_token":"fixture","expires_in":900,"refresh_expires_in":3600,"session_id":"fixture"}"#
+            value = #"{"access_token":"fixture","refresh_token":"fixture","expires_in":900,"refresh_expires_in":3600,"session_id":"\#(sessionID)"}"#
         } else if path.hasSuffix("/favorites") {
             if request.httpMethod == "POST", let body = request.httpBody,
                let values = try JSONSerialization.jsonObject(with: body) as? [String: Any],
