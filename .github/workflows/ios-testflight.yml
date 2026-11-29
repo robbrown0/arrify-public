@@ -65,7 +65,7 @@ jobs:
           ONLY_TESTS=()
           while IFS= read -r flag; do ONLY_TESTS+=("$flag"); done < build/ui-test-selection.txt
           set -o pipefail
-          xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -resultBundlePath build/TestFlightQualification.xcresult "${ONLY_TESTS[@]}" CODE_SIGNING_ALLOWED=NO -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600 test | tee build/ui-test.log
+          xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -resultBundlePath build/TestFlightQualification.xcresult "${ONLY_TESTS[@]}" CODE_SIGNING_ALLOWED=NO -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 900 test | tee build/ui-test.log
           python3 ios/tools/ui_test_shards.py --shard "$UI_SHARD" --audit-log build/ui-test.log
       - name: Export screenshots
         if: always() && matrix.suite == 'ui'

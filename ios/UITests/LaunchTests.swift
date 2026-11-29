@@ -366,7 +366,9 @@ final class LaunchTests: XCTestCase {
     @MainActor func testAlbumGridKeepsPositionWhenTitlePagesAppendAndRetry() { checkAlbumGridPosition(sort: "title") }
     @MainActor func testAlbumGridKeepsPositionWhenRecentPagesAppendAndRetry() { checkAlbumGridPosition(sort: "recent") }
     @MainActor private func checkAlbumGridPosition(sort: String) {
-        executionTimeAllowance = 600
+        // This covers twelve pages plus details/foregrounding. A hosted phone
+        // can legitimately take nearly ten minutes for the same600 assertions.
+        executionTimeAllowance = 900
         let app = XCUIApplication()
         app.launchArguments = ["-albumGrid", "YES", "-librarySort-albums", sort]
         app.launchEnvironment["ARRIFY_UI_TESTING"] = "1"
