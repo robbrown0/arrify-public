@@ -1,0 +1,94 @@
+name: Release qualified iOS source
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Exact qualified commit already merged into main
+        required: true
+        type: string
+      native_run:
+        description: Successful complete iOS prototype qualification run
+        required: true
+        type: string
+      baseline_run:
+        description: Successful release baseline run for the identical source tree
+        required: true
+        type: string
+      build_number:
+        description: New unused App Store build number
+        required: true
+        type: string
+      internal_only:
+        description: Restrict the archive to internal testers
+        type: boolean
+        default: false
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: arrify-testflight
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+      - name: Verify guard rejection cases
+        run: python3 -m unittest discover -s tests -p test_testflight_qualification.py -v
+      - name: Verify complete qualification and identical archive source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          NATIVE_RUN: ${{ inputs.native_run }}
+          BASELINE_RUN: ${{ inputs.baseline_run }}
+        run: python3 tools/testflight_qualification.py --repo "$GITHUB_REPOSITORY" --source "$SOURCE_SHA" --native-run "$NATIVE_RUN" --baseline-run "$BASELINE_RUN" --output build/qualified-source.json
+      - name: Preserve source qualification receipt
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qualified-source-${{ inputs.build_number }}-${{ github.run_attempt }}
+          path: build/qualified-source.json
+          retention-days: 30
+  distribute:
+    needs: verify
+    if: github.ref == 'refs/heads/main'
+    environment: testflight
+    runs-on: macos-26
+    timeout-minutes: 30
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ inputs.source_sha }}
+      - name: Confirm exact archive checkout
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+      - name: Sign and upload TestFlight build
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+          BUILD_NUMBER: ${{ inputs.build_number }}
+          INTERNAL_ONLY: ${{ inputs.internal_only }}
+        run: bash ios/tools/testflight.sh
+      - name: Assign processed build to internal groups only
+        if: inputs.internal_only
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+          BUILD_NUMBER: ${{ inputs.build_number }}
+          APP_VERSION: '0.3.0'
+        run: python3 tools/testflight_internal.py
+      - name: Preserve size report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: testflight-size-${{ inputs.build_number }}-${{ github.run_attempt }}
+          path: build/bundle-size.txt
+          retention-days: 30
