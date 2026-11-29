@@ -44,7 +44,7 @@ from .listening import Listening
 from .listening_events import ListeningEvents
 from .library import Library, Player, PlaybackConflict
 from . import requests as acquisition
-from app.errors import CatalogError
+from app.errors import CatalogError, HTTPError as Error
 
 DATA=os.environ.get('ARRIFY_DATA','/data')
 ORIGIN=os.environ.get('ARRIFY_ORIGIN','http://localhost:8792').rstrip('/')
@@ -54,9 +54,6 @@ SETUP_NETWORKS=[ipaddress.ip_network(n.strip()) for n in os.environ.get('ARRIFY_
 from .web_assets import WebAssets
 WEB=Path('/opt/arrify/web')
 WEB_ASSETS=WebAssets(WEB)
-
-class Error(Exception):
-    def __init__(self,status,message): self.status,self.message=status,message
 
 class ArrifyHTTPServer(ThreadingHTTPServer):
     """Bound native threads when HTTP/2 proxies fan out artwork requests."""

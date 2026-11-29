@@ -11,6 +11,7 @@ import re
 import time
 from pathlib import Path
 from urllib.parse import urlsplit
+from .errors import HTTPError as Error
 
 PREFIX = '/api/v1/integrations/edgewatch'
 MUSIC_WINDOW = 20
@@ -108,7 +109,6 @@ def snapshot(server, now=None):
 
 def dispatch(handler, path):
     if not (path == PREFIX or path.startswith(PREFIX + '/')): return False
-    from .server import Error
     try:
         expected = (Path(handler.server.accounts.directory) / 'secrets/edgewatch-token').read_text().strip()
     except OSError:
