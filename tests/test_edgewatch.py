@@ -107,3 +107,14 @@ class EdgewatchTests(unittest.TestCase):
         h=self.handler();h.identity=Mock(side_effect=AssertionError('must not use account auth'))
         with patch('app.edgewatch.time.time',return_value=self.now):h.get()
         self.assertEqual(h.json.call_args.args[0]['summary']['playing'],1)
+
+    def test_rate_limit_returns_429(self):
+        h=self.handler()
+        with patch.object(self.a,'rate_limit',side_effect=ValueError('rate limited')):
+            with self.assertRaises(Error) as e:dispatch(h,h.path)
+        self.assertEqual(e.exception.status,429)
+    def test_two_users_can_have_independent_sessions(self):
+        self.a.db.execute('INSERT INTO player VALUES(2,?)',(json.dumps(self.s),))
+        rows=self.snap()['sessions']
+        self.assertEqual([x['user']['id'] for x in rows],[1,2])
+        self.assertNotEqual(rows[0]['session_id'],rows[1]['session_id'])

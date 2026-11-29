@@ -117,7 +117,10 @@ def dispatch(handler, path):
     supplied = handler.headers.get('Authorization', '')
     if not hmac.compare_digest(hashlib.sha256(supplied.encode()).digest(), hashlib.sha256(('Bearer ' + expected).encode()).digest()):
         raise Error(401, 'A valid Edgewatch bearer token is required.')
-    handler.server.accounts.rate_limit(('edgewatch-integration',), 120, 60)
+    try:
+        handler.server.accounts.rate_limit(('edgewatch-integration',), 120, 60)
+    except ValueError:
+        raise Error(429, 'Too many integration requests. Retry shortly.') from None
     if path == PREFIX + '/now-playing':
         handler.json(snapshot(handler.server)); return True
     match = re.fullmatch(re.escape(PREFIX) + r'/artwork/([0-9]+)/(music|audiobook)/([A-Za-z0-9_-]+)', path)
