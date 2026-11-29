@@ -93,6 +93,13 @@ import Network
     var duration = 0.0
     var busy = false
     var message: String?
+    private static let changedQueueMessage = "The queue changed. Tap Play to continue."
+    private func clearPreparationMessage() {
+        // Reconciliation can prepare the server's new current item while
+        // waiting for explicit consent. Keep the reason for that pause visible.
+        if permission.needsUserResume, message == Self.changedQueueMessage { return }
+        message = nil
+    }
     var serverConnection = ServerConnection()
     @ObservationIgnored private var networkMonitor: NWPathMonitor?
     var connectionInterrupted = false
@@ -964,7 +971,7 @@ import Network
             player.advanceToNextItem()
             desiredKey = key; loadedKey = key; seekIntent = state.seekIntent
             position = 0; duration = 0; resetProgressClock()
-            busy = false; message = nil; updateReceiverMetadata()
+            busy = false; clearPreparationMessage(); updateReceiverMetadata()
             // A prebuffered item still needs asynchronous session activation.
             // Keep protection through that handoff just as for a newly prepared item.
             let token = preparationGeneration
@@ -982,6 +989,7 @@ import Network
         if desiredKey != key {
             desiredKey = key; aheadTask?.cancel(); aheadTask = nil; aheadCompletedRevision = nil
             cache.prioritizePlaybackStartup()
+            if player.status == .failed || player.currentItem?.status == .unknown { resetPlayerEngine() }
             player.pause(); player.removeAllItems(); queuedTracks = [:]; loadedKey = nil; busy = true
             position = max(0, state.positionSeconds); duration = 0
             let preparationToken = preparationGeneration
@@ -1115,24 +1123,32 @@ import Network
                               let alternate = try await self.api.alternateMediaURL(retryURL) {
                         url = alternate
                     } else {
+                        PlaybackDiagnostics.event("recovery-manifest-start attempt=\(attempt + 1)")
                         let manifest = try await self.api.manifest(deviceId: self.deviceId, epoch: epoch, profile: self.loadedProfile, retry: true)
                         guard manifest.ownerEpoch == epoch,
                               let media = manifest.items.first(where: { $0.trackId == id && $0.state == "ready" }) else { throw PlaybackFailure() }
                         guard self.recoveryGeneration == token, !Task.isCancelled else { return }
+                        PlaybackDiagnostics.event("recovery-manifest-ready")
                         self.remember(manifest)
                         url = try await self.api.mediaURL(media)
                     }
                     guard self.recoveryGeneration == token, self.loadedKey == key, self.ownsOutput, !Task.isCancelled else { return }
                     if !url.isFileURL { retryURL = url }
-                    if self.player.status == .failed { self.resetPlayerEngine() }
+                    PlaybackDiagnostics.event("recovery-item-install attempt=\(attempt + 1) cached=\(url.isFileURL)")
+                    // An engine still opening its first item can retain that
+                    // stalled load after the item is replaced. Give recovery
+                    // a fresh engine as well as a fresh authorized item.
+                    if self.player.status == .failed || self.player.currentItem?.status == .unknown { self.resetPlayerEngine() }
                     let replacement = AVPlayerItem(url: url)
                     self.player.removeAllItems(); self.queuedTracks = [ObjectIdentifier(replacement): id]
                     self.player.insert(replacement, after: nil)
+                    let itemStarted = ProcessInfo.processInfo.systemUptime
                     do { try await self.readyAndSeek(replacement, position: resumePosition) }
                     catch {
                         if url.isFileURL { self.cache.invalidate(id) }
                         throw error
                     }
+                    PlaybackDiagnostics.event("recovery-item-ready ms=\(Int((ProcessInfo.processInfo.systemUptime - itemStarted) * 1000))")
                     guard self.recoveryGeneration == token, !Task.isCancelled,
                           self.permission.allowsPlayback(ownsOutput: self.ownsOutput, serverPlaying: self.state?.playing == true, mediaReady: true) else { return }
                     try await self.audioSession.activate()
@@ -1163,7 +1179,7 @@ import Network
                     if let failedURL = (self.player.currentItem?.asset as? AVURLAsset)?.url, failedURL.isFileURL {
                         self.cache.invalidate(id, matching: failedURL)
                     }
-                    PlaybackDiagnostics.event("recovery-attempt-failed attempt=\(attempt + 1)")
+                    PlaybackDiagnostics.event("recovery-attempt-failed attempt=\(attempt + 1) code=\((error as NSError).code)")
                     do { try await Task.sleep(for: .seconds(1)) } catch { return }
                 }
             }
@@ -1174,11 +1190,15 @@ import Network
         let deadline = ProcessInfo.processInfo.systemUptime + 8
         while item.status == .unknown {
             try Task.checkCancellation()
-            guard player.currentItem === item, ProcessInfo.processInfo.systemUptime < deadline else { throw PlaybackFailure() }
+            guard player.currentItem === item else { throw CancellationError() }
+            guard ProcessInfo.processInfo.systemUptime < deadline else {
+                PlaybackDiagnostics.event("item-readiness-timeout code=\((item.error as NSError?)?.code ?? 0)")
+                throw PlaybackFailure()
+            }
             try await Task.sleep(for: .milliseconds(50))
         }
         guard item.status == .readyToPlay else {
-            PlaybackDiagnostics.record("item-not-ready code=\((item.error as NSError?)?.code ?? 0)")
+            PlaybackDiagnostics.event("item-not-ready code=\((item.error as NSError?)?.code ?? 0)")
             throw PlaybackFailure()
         }
         // A newly installed item already at zero needs no frame-accurate seek.
@@ -1194,7 +1214,12 @@ import Network
         }
         while completion.finished == nil {
             try Task.checkCancellation()
-            guard player.currentItem === item, ProcessInfo.processInfo.systemUptime < deadline else { item.cancelPendingSeeks(); throw PlaybackFailure() }
+            guard player.currentItem === item else { item.cancelPendingSeeks(); throw CancellationError() }
+            guard ProcessInfo.processInfo.systemUptime < deadline else {
+                item.cancelPendingSeeks()
+                PlaybackDiagnostics.event("item-seek-timeout")
+                throw PlaybackFailure()
+            }
             try await Task.sleep(for: .milliseconds(50))
         }
         guard completion.finished == true else { throw PlaybackFailure() }
@@ -1241,11 +1266,28 @@ import Network
                     player.removeAllItems(); queuedTracks = [ObjectIdentifier(current): id]; queuedEpoch = epoch
                     player.insert(current, after: nil)
                     updateReceiverMetadata()
-                    loadedKey = key; loadedProfile = requestedProfile; message = nil
+                    loadedKey = key; loadedProfile = requestedProfile; clearPreparationMessage()
                     preparationSeeking = true
                     seekIntent = state?.seekIntent ?? -1
+                    let initialPosition = max(0, state?.positionSeconds ?? 0)
+                    resumeCheckpoint = initialPosition
                     let itemStarted = ProcessInfo.processInfo.systemUptime
-                    try await readyAndSeek(current, position: state?.positionSeconds ?? 0)
+                    do { try await readyAndSeek(current, position: initialPosition) }
+                    catch {
+                        guard !Task.isCancelled, !RequestCancellation.matches(error),
+                              preparationGeneration == preparationToken, desiredKey == key,
+                              player.currentItem === current else { throw error }
+                        // The control command already authorized this song. A
+                        // failed first media open should use the same bounded
+                        // recovery as a later stall, without replaying the command.
+                        preparationSeeking = false; busy = false
+                        recoverServerRoute()
+                        if recovering {
+                            PlaybackDiagnostics.event("preparation-recovering cached=\(url.isFileURL)")
+                            return
+                        }
+                        throw error
+                    }
                     PlaybackDiagnostics.event("preparation-item-ready ms=\(Int((ProcessInfo.processInfo.systemUptime-itemStarted)*1000)) cached=\(url.isFileURL)")
                     guard !Task.isCancelled, desiredKey == key else { return }
                     preparationSeeking = false; busy = false; playbackFailed = false; resumeCheckpoint = nil; resetProgressClock()
@@ -1260,7 +1302,11 @@ import Network
             }
             throw PlaybackFailure()
         } catch where RequestCancellation.matches(error) || Task.isCancelled {} catch {
-            if desiredKey == key { preparationSeeking = false; busy = false; playbackFailed = true; finishNavigation(); message = "This song could not be prepared. Tap Retry or choose another song." }
+            if desiredKey == key, preparationGeneration == preparationToken {
+                preparationSeeking = false; busy = false; playbackFailed = true; finishNavigation()
+                message = "This song could not be prepared. Tap Retry or choose another song."
+                PlaybackDiagnostics.event("preparation-failed code=\((error as NSError).code)")
+            }
         }
     }
     private func waitForPreparedPlayback(key: String, token: UUID, started: TimeInterval) async throws {
@@ -1281,7 +1327,11 @@ import Network
     /// files from the last authorized window qualify; unknown songs never do.
     private func advanceCachedSuccessor(automatic: Bool = true) -> Bool {
         let started = ProcessInfo.processInfo.systemUptime
-        guard cachedTransitions.count < 3, !cachedReconcileRequired, !busy, !recovering, let before = state,
+        // A queued successor cannot repair an engine still opening its first
+        // item. Use normal authorized preparation so that selection gets a
+        // fresh engine; keep the immediate path for healthy buffered playback.
+        guard player.status == .readyToPlay, player.currentItem?.status == .readyToPlay,
+              cachedTransitions.count < 3, !cachedReconcileRequired, !busy, !recovering, let before = state,
               permission.allowsPlayback(ownsOutput: ownsOutput, serverPlaying: before.playing, mediaReady: true),
               ownsOutput, profile == loadedProfile, let id = before.upcomingTrackIds?.first,
               let media = mediaWindow[id], let file = cache.file(for: media),
@@ -1386,7 +1436,7 @@ import Network
                         self.cachedTransitions = []; self.cachedReconcileRequired = true
                         self.aheadTask?.cancel(); self.aheadTask = nil
                         self.player.pause(); self.permission.userPause(); self.cancelRecovery()
-                        self.finishNavigation(); self.message = "The queue changed. Tap Play to continue."
+                        self.finishNavigation(); self.message = Self.changedQueueMessage
                         self.publishNowPlaying()
                         PlaybackDiagnostics.event("cached-transition tail-changed")
                         return

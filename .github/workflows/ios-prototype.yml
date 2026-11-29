@@ -19,6 +19,10 @@ on:
         description: Playback app regressions plus Home and saved-song recovery UI checks
         type: boolean
         default: false
+      music_startup_only:
+        description: Initial media readiness timeout, automatic recovery, and cancellation checks
+        type: boolean
+        default: false
       navigation_refresh_only:
         description: Targeted chart refresh, music destination, and catalog paging checks
         type: boolean
@@ -58,7 +62,10 @@ jobs:
       fail-fast: false
       matrix:
         device: ${{ fromJSON((inputs.ipad_only || inputs.volume_alignment_only) && '["iPad"]' || '["iPhone","iPad"]') }}
-        suite: ${{ fromJSON((inputs.album_grid_only || inputs.book_ui_only || inputs.book_shelf_recovery_only) && '["ui"]' || (inputs.book_controls_only || inputs.book_paging_only || inputs.volume_alignment_only || inputs.navigation_refresh_only || inputs.read_recovery_only || inputs.audiobooks_only) && '["targeted"]' || '["app","ui"]') }}
+        suite: ${{ fromJSON((inputs.album_grid_only || inputs.book_ui_only || inputs.book_shelf_recovery_only) && '["ui"]' || (inputs.music_startup_only || inputs.book_controls_only || inputs.book_paging_only || inputs.volume_alignment_only || inputs.navigation_refresh_only || inputs.read_recovery_only || inputs.audiobooks_only) && '["targeted"]' || '["app","ui"]') }}
+        shard: ${{ fromJSON((inputs.album_grid_only || inputs.book_ui_only || inputs.book_shelf_recovery_only || inputs.music_startup_only || inputs.book_controls_only || inputs.book_paging_only || inputs.volume_alignment_only || inputs.navigation_refresh_only || inputs.read_recovery_only || inputs.audiobooks_only) && '["all"]' || '["0","1"]') }}
+        exclude:
+          - { suite: app, shard: '1' }
     runs-on: macos-26
     timeout-minutes: 60
     env:
@@ -80,10 +87,10 @@ jobs:
         working-directory: ios
         run: swift test
       - name: Build for physical devices without signing
-        if: matrix.suite != 'ui' && !inputs.book_controls_only && (matrix.device == 'iPhone' || inputs.ipad_only || inputs.volume_alignment_only)
+        if: matrix.suite != 'ui' && !inputs.music_startup_only && !inputs.book_controls_only && (matrix.device == 'iPhone' || inputs.ipad_only || inputs.volume_alignment_only)
         run: xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -configuration Release -destination 'generic/platform=iOS' -derivedDataPath build/device CODE_SIGNING_ALLOWED=NO build
       - name: Verify archive capability preservation
-        if: matrix.suite != 'ui' && !inputs.book_controls_only && (matrix.device == 'iPhone' || inputs.ipad_only || inputs.volume_alignment_only)
+        if: matrix.suite != 'ui' && !inputs.music_startup_only && !inputs.book_controls_only && (matrix.device == 'iPhone' || inputs.ipad_only || inputs.volume_alignment_only)
         run: bash ios/tools/prepare_entitlements.sh build/device/Build/Products/Release-iphoneos/Arrify.app ios/App/Arrify.entitlements
       - name: Qualify playback app regressions
         if: matrix.suite == 'app'
@@ -97,8 +104,10 @@ jobs:
         env:
           DEVICE_FAMILY: ${{ matrix.device }}
           VOLUME_ONLY: ${{ inputs.volume_alignment_only }}
+          UI_SHARD: ${{ matrix.shard }}
           NAVIGATION_ONLY: ${{ inputs.navigation_refresh_only }}
           RECOVERY_ONLY: ${{ inputs.read_recovery_only }}
+          MUSIC_STARTUP_ONLY: ${{ inputs.music_startup_only }}
           AUDIOBOOKS_ONLY: ${{ inputs.audiobooks_only }}
           BOOK_PAGING_ONLY: ${{ inputs.book_paging_only }}
           BOOK_RECOVERY_ONLY: ${{ inputs.book_shelf_recovery_only }}
@@ -108,6 +117,15 @@ jobs:
         run: |
           DEVICE=$(xcrun simctl list devices available -j | python3 -c 'import json,os,sys; d=json.load(sys.stdin); print(next(x["udid"] for group in d["devices"].values() for x in group if x["name"].startswith(os.environ["DEVICE_FAMILY"])))')
           ONLY_TESTS=(-only-testing:ArrifyUITests)
+          mkdir -p build
+          if [ "$UI_SHARD" != "all" ]; then
+            python3 ios/tools/ui_test_shards.py --shard "$UI_SHARD" > build/ui-test-selection.txt
+            ONLY_TESTS=()
+            while IFS= read -r flag; do ONLY_TESTS+=("$flag"); done < build/ui-test-selection.txt
+          fi
+          if [ "$MUSIC_STARTUP_ONLY" = "true" ]; then
+            ONLY_TESTS=(-only-testing:ArrifyAppTests/MusicStartupRecoveryTests)
+          fi
           if [ "$ALBUM_GRID_ONLY" = "true" ]; then
             ONLY_TESTS=(-only-testing:ArrifyUITests/LaunchTests/testAlbumGridKeepsPositionWhenTitlePagesAppendAndRetry -only-testing:ArrifyUITests/LaunchTests/testAlbumGridKeepsPositionWhenRecentPagesAppendAndRetry)
           fi
@@ -135,7 +153,11 @@ jobs:
           if [ "$NAVIGATION_ONLY" = "true" ]; then
             ONLY_TESTS=(-only-testing:ArrifyUITests/LaunchTests/testBrowseCategoriesChartsAndRequests -only-testing:ArrifyUITests/LaunchTests/testEmptyPlayerAndSingleTapAlbumActions -only-testing:ArrifyUITests/LaunchTests/testArtistsSelectDistinctItemsAndVisiblePageRetry)
           fi
-          xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator -resultBundlePath "build/${DEVICE_FAMILY}Tests.xcresult" "${ONLY_TESTS[@]}" CODE_SIGNING_ALLOWED=NO -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 900 test
+          set -o pipefail
+          xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator -resultBundlePath "build/${DEVICE_FAMILY}Tests.xcresult" "${ONLY_TESTS[@]}" CODE_SIGNING_ALLOWED=NO -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 900 test | tee build/ui-test.log
+          if [ "$UI_SHARD" != "all" ]; then
+            python3 ios/tools/ui_test_shards.py --shard "$UI_SHARD" --audit-log build/ui-test.log
+          fi
       - name: Export test screenshots
         if: always() && matrix.suite != 'app'
         env:
@@ -148,10 +170,12 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: arrify-prototype-${{ github.sha }}-${{ matrix.device }}-${{ matrix.suite }}
+          name: arrify-prototype-${{ github.sha }}-${{ matrix.device }}-${{ matrix.suite }}-${{ matrix.shard }}
           path: |
             build/screenshots
             build/*Tests.xcresult
+            build/ui-test-selection.txt
+            build/ui-test.log
             build/simulator/Build/Products/Debug-iphonesimulator/Arrify.app
           retention-days: 7
   apple-build:
