@@ -1269,8 +1269,10 @@ import Network
                     loadedKey = key; loadedProfile = requestedProfile; clearPreparationMessage()
                     preparationSeeking = true
                     seekIntent = state?.seekIntent ?? -1
+                    let initialPosition = max(0, state?.positionSeconds ?? 0)
+                    resumeCheckpoint = initialPosition
                     let itemStarted = ProcessInfo.processInfo.systemUptime
-                    do { try await readyAndSeek(current, position: state?.positionSeconds ?? 0) }
+                    do { try await readyAndSeek(current, position: initialPosition) }
                     catch {
                         guard !Task.isCancelled, !RequestCancellation.matches(error),
                               preparationGeneration == preparationToken, desiredKey == key,

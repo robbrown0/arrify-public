@@ -1104,7 +1104,7 @@ final class PlaybackTransitionTests: XCTestCase {
 final class MusicStartupRecoveryTests: XCTestCase {
     override func setUp() { super.setUp(); executionTimeAllowance = 60 }
 
-    @MainActor private func startup() async throws -> (PlaybackCoordinator, CallResumeTransitionTransport, SilentMediaConnection) {
+    @MainActor private func startup(position: Double = 0) async throws -> (PlaybackCoordinator, CallResumeTransitionTransport, SilentMediaConnection) {
         let server = try SilentMediaConnection()
         for _ in 0..<200 where server.port == nil { try await Task.sleep(for: .milliseconds(10)) }
         let port = try XCTUnwrap(server.port)
@@ -1113,6 +1113,7 @@ final class MusicStartupRecoveryTests: XCTestCase {
         try await api.login(endpoint: "https://fixture.invalid", username: "fixture", password: "fixture", deviceName: "Test")
         let bytes = UITestAudiobookAudio.data(seconds: 180)
         await transport.setSize(bytes.count)
+        await transport.setPosition(position)
         let cache = AudioCache(download: { url in
             let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
             try bytes.write(to: file)
@@ -1183,6 +1184,27 @@ final class MusicStartupRecoveryTests: XCTestCase {
         XCTAssertEqual(player.player.rate, 0)
         let waiting = await transport.mediaWaiting
         XCTAssertFalse(waiting)
+    }
+
+    @MainActor func testInitialReadinessRecoveryPreservesTheRequestedResumePosition() async throws {
+        let (player, transport, server) = try await startup(position: 37.25)
+        defer { player.stop(); server.stop() }
+        for _ in 0..<750 {
+            if player.isPlaying, !player.recovering, player.player.currentTime().seconds > 37.30 { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        if !player.isPlaying || player.player.currentTime().seconds < 37 { try await printStartupDiagnostics(player) }
+        XCTAssertTrue(player.isPlaying)
+        XCTAssertFalse(player.recovering)
+        XCTAssertFalse(player.playbackFailed)
+        XCTAssertNil(player.message)
+        XCTAssertEqual(player.player.currentTime().seconds, 37.25, accuracy: 2,
+                       "Recovering an unready item must not replace the requested resume point with its initial zero clock")
+        XCTAssertEqual(player.state?.currentTrackId, 1)
+        let requests = await transport.resumeRequests
+        XCTAssertEqual(requests, 1)
+        let next = await transport.nextRequests
+        XCTAssertEqual(next, 0)
     }
 
     @MainActor func testPauseCancelsAutomaticStartupRecoveryAndIgnoresLateManifest() async throws {
