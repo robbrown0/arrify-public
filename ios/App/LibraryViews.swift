@@ -615,8 +615,13 @@ struct FollowingSongList<Content: View>: View {
         if let offset = browser.nextOffset, browser.error == nil {
             ProgressView().frame(maxWidth: .infinity)
                 .accessibilityLabel("Loading more items")
-                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
-                    nextBoundary.update(offset: offset, frame: frame, currentOffset: browser.nextOffset)
+                // A long grid's offscreen footer moves on every scroll pixel.
+                // Publish only entry/exit from the viewport, as the bookshelf
+                // does, so manual scrolling does not rebuild the entire grid.
+                .onGeometryChange(for: Bool.self) { geometry in
+                    !viewport.isEmpty && viewport.intersects(geometry.frame(in: .global))
+                } action: { visible in
+                    nextBoundary.update(offset: offset, frame: visible ? viewport : .zero, currentOffset: browser.nextOffset)
                     requestNext()
                 }
                 .onDisappear { nextBoundary.remove(offset: offset) }
