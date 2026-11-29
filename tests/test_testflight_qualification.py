@@ -1,0 +1,117 @@
+import copy
+import unittest
+
+from tools.testflight_qualification import QualificationError, verify
+
+
+class TestFlightQualificationTests(unittest.TestCase):
+    def setUp(self):
+        self.repo = 'fixture/arrify'
+        self.source, self.checkout, self.tree = 'a' * 40, 'b' * 40, 'c' * 40
+        self.trees = {self.source: self.tree, self.checkout: self.tree}
+        self.data, self.logs = {}, {}
+        for run, path in [(1, 'ios-prototype.yml'), (2, 'release-baseline.yml')]:
+            self.data[f'actions/runs/{run}'] = {
+                'status': 'completed', 'conclusion': 'success', 'path': '.github/workflows/' + path,
+                'repository': {'full_name': self.repo}, 'head_repository': {'full_name': self.repo},
+            }
+        names = [f'qualify ({device}, {suite}, {shard})' for device in ('iPhone', 'iPad')
+                 for suite, shard in [('app', '0'), ('ui', '0'), ('ui', '1')]] + ['apple-build']
+        self.jobs = [{'id': i, 'name': name, 'status': 'completed', 'conclusion': 'success'}
+                     for i, name in enumerate(names + ['server', 'web'], 1)]
+        self.data['actions/runs/1/jobs?per_page=100'] = {'jobs': self.jobs[:7]}
+        self.data['actions/runs/2/jobs?per_page=100'] = {'jobs': self.jobs[7:]}
+        for job in self.jobs:
+            name = job['name']
+            log = '2026-11-29T00:00:00Z ' + self.checkout + '\n'
+            if ', app,' in name:
+                log += 'Executed 74 tests, with 0 failures (0 unexpected)\nExecuted 175 tests, with 0 failures (0 unexpected)\n** TEST SUCCEEDED **\n'
+            elif ', ui,' in name:
+                shard = 0 if ', 0)' in name else 1
+                count = 22 if shard == 0 else 21
+                skips = (1 if shard == 0 else 2) if 'iPhone' in name else 0
+                skipped = f'{skips} tests skipped and ' if skips else ''
+                log += f'Executed {count} tests, with {skipped}0 failures (0 unexpected)\n** TEST SUCCEEDED **\nUI coverage verified: {count}/43 methods in shard {shard+1}/2\n'
+            elif name == 'server':
+                log += 'Ran 802 tests\nMP3/AAC/FLAC encode, probe, decode passed\n503/401/200/404/429 and rotation/revocation passed\n'
+            elif name == 'web':
+                log += '# tests 193\n# fail 0\nRan 5 tests\n'
+            self.logs[job['id']] = log
+
+    def get(self, path):
+        if path.startswith('git/commits/'):
+            return {'tree': {'sha': self.trees[path.split('/')[-1]]}}
+        return copy.deepcopy(self.data[path])
+
+    def check(self):
+        return verify(self.repo, self.source, 1, 2, self.get, self.logs.__getitem__)
+
+    def test_identical_tree_allows_a_qualified_squash_merge(self):
+        receipt = self.check()
+        self.assertEqual(receipt['source'], self.source)
+        self.assertEqual(receipt['tree'], self.tree)
+        self.assertEqual(len(receipt['jobs']), 8)
+
+    def test_rejects_different_tested_source(self):
+        self.trees[self.checkout] = 'd' * 40
+        with self.assertRaises(QualificationError): self.check()
+
+    def test_rejects_missing_checkout_proof(self):
+        self.logs[1] = self.logs[1].split('\n', 1)[1]
+        with self.assertRaises(QualificationError): self.check()
+
+    def test_rejects_incomplete_or_failed_workflow(self):
+        for field, value in [('status', 'in_progress'), ('conclusion', 'failure')]:
+            with self.subTest(field=field):
+                original = self.data['actions/runs/1'][field]
+                self.data['actions/runs/1'][field] = value
+                with self.assertRaises(QualificationError): self.check()
+                self.data['actions/runs/1'][field] = original
+
+    def test_rejects_partial_or_duplicate_job_sets(self):
+        original = self.data['actions/runs/1/jobs?per_page=100']['jobs']
+        for jobs in [original[:1], original[:-1] + [original[0]]]:
+            self.data['actions/runs/1/jobs?per_page=100']['jobs'] = jobs
+            with self.assertRaises(QualificationError): self.check()
+
+    def test_rejects_wrong_workflow_and_fork(self):
+        self.data['actions/runs/1']['path'] = '.github/workflows/other.yml'
+        with self.assertRaises(QualificationError): self.check()
+        self.data['actions/runs/1']['path'] = '.github/workflows/ios-prototype.yml'
+        self.data['actions/runs/1']['head_repository']['full_name'] = 'other/repo'
+        with self.assertRaises(QualificationError): self.check()
+
+    def test_rejects_failed_job_even_if_run_says_success(self):
+        self.jobs[0]['conclusion'] = 'failure'
+        with self.assertRaises(QualificationError): self.check()
+
+    def test_rejects_failed_or_reduced_app_results(self):
+        original = self.logs[1]
+        for text in [original.replace('175 tests', '174 tests'), original.replace('0 failures', '1 failures')]:
+            self.logs[1] = text
+            with self.assertRaises(QualificationError): self.check()
+
+    def test_rejects_missing_ui_audit(self):
+        self.logs[2] = self.logs[2].split('UI coverage verified:')[0]
+        with self.assertRaises(QualificationError): self.check()
+
+    def test_rejects_inconsistent_ui_partition_totals(self):
+        self.logs[3] = self.logs[3].replace('21/43', '21/44')
+        with self.assertRaises(QualificationError): self.check()
+
+    def test_rejects_unexpected_ui_skips(self):
+        self.logs[2] = self.logs[2].replace('1 tests skipped', '2 tests skipped')
+        with self.assertRaises(QualificationError): self.check()
+
+    def test_rejects_incomplete_runtime_baseline(self):
+        self.logs[8] = self.logs[8].replace('MP3/AAC/FLAC encode, probe, decode passed', '')
+        with self.assertRaises(QualificationError): self.check()
+
+    def test_allows_additional_baseline_tests(self):
+        self.logs[8] = self.logs[8].replace('802 tests', '814 tests')
+        self.logs[9] = self.logs[9].replace('193', '194').replace('5 tests', '6 tests')
+        self.assertEqual(self.check()['source'], self.source)
+
+
+if __name__ == '__main__':
+    unittest.main()

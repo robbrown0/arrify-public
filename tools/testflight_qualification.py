@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+"""Verify complete existing CI results against the exact source to archive."""
+import argparse
+import json
+from pathlib import Path
+import re
+import subprocess
+
+
+class QualificationError(RuntimeError):
+    pass
+
+
+def require(condition, message):
+    if not condition:
+        raise QualificationError(message)
+
+
+def verify(repo, source, native_run, baseline_run, get, logs):
+    require(re.fullmatch(r'[0-9a-f]{40}', source), 'Expected a full source SHA')
+    tree = get(f'git/commits/{source}')['tree']['sha']
+    evidence = []
+    ui = {}
+    for run_id, workflow in [(native_run, 'ios-prototype.yml'), (baseline_run, 'release-baseline.yml')]:
+        run = get(f'actions/runs/{int(run_id)}')
+        require(run['status'] == 'completed' and run['conclusion'] == 'success', 'Qualification run has not passed')
+        require(run['repository']['full_name'] == repo and run['head_repository']['full_name'] == repo, 'Unexpected qualification repository')
+        require(run['path'].split('@')[0] == '.github/workflows/' + workflow, 'Unexpected qualification workflow')
+        jobs = get(f'actions/runs/{int(run_id)}/jobs?per_page=100')['jobs']
+        expected = {'server', 'web'} if workflow == 'release-baseline.yml' else {'apple-build'} | {
+            f'qualify ({device}, {suite}, {shard})'
+            for device in ('iPhone', 'iPad') for suite, shard in [('app', '0'), ('ui', '0'), ('ui', '1')]
+        }
+        require(len(jobs) == len(expected) and {j['name'] for j in jobs} == expected, 'Incomplete full qualification job set')
+        for job in jobs:
+            require(job['status'] == 'completed' and job['conclusion'] == 'success', 'A qualification job has not passed')
+            if job['name'] == 'apple-build':
+                continue
+            log = logs(job['id'])
+            commits = re.findall(r'(?m)^\S+Z ([0-9a-f]{40})\s*$', log)
+            require(commits, 'Missing checkout SHA in qualification log')
+            require(get(f'git/commits/{commits[0]}')['tree']['sha'] == tree, 'Tested source tree differs from archive source')
+            item = {'job': job['id'], 'name': job['name'], 'checkout': commits[0]}
+            if job['name'].startswith('qualify'):
+                counts = re.findall(r'Executed (\d+) tests?, with (?:(\d+) tests? skipped and )?(\d+) failures \((\d+) unexpected\)', log)
+                require(counts and '** TEST SUCCEEDED **' in log, 'Missing successful XCTest result')
+                total, skipped, failed, unexpected = map(int, (counts[-1][0], counts[-1][1] or 0, counts[-1][2], counts[-1][3]))
+                require(failed == unexpected == 0, 'XCTest failures remain')
+                item.update(methods=total, skips=skipped)
+                if ', app,' in job['name']:
+                    require(total >= 175 and skipped == 0 and 'Executed 74 tests, with 0 failures' in log, 'Incomplete app/core regression coverage')
+                else:
+                    device, shard = re.fullmatch(r'qualify \((iPhone|iPad), ui, ([01])\)', job['name']).groups()
+                    audit = re.search(r'UI coverage verified: (\d+)/(\d+) methods in shard (\d+)/2', log)
+                    require(audit and int(audit[1]) == total and int(audit[3]) == int(shard) + 1, 'Missing UI runtime coverage audit')
+                    require(skipped == ((1 if shard == '0' else 2) if device == 'iPhone' else 0), 'Unexpected UI skips')
+                    ui[(device, shard)] = (total, int(audit[2]))
+            elif job['name'] == 'server':
+                server_count = re.search(r'Ran (\d+) tests', log)
+                require(server_count and int(server_count[1]) >= 802 and 'MP3/AAC/FLAC encode, probe, decode passed' in log
+                        and '503/401/200/404/429 and rotation/revocation passed' in log, 'Incomplete server/runtime/audio baseline')
+            else:
+                web_count = re.search(r'# tests (\d+)', log)
+                partition_count = re.search(r'Ran (\d+) tests', log)
+                require(web_count and int(web_count[1]) >= 193 and '# fail 0' in log
+                        and partition_count and int(partition_count[1]) >= 5, 'Incomplete web/partition baseline')
+            evidence.append(item)
+    for device in ('iPhone', 'iPad'):
+        first, second = ui[(device, '0')], ui[(device, '1')]
+        require(first[1] == second[1] and first[1] >= 43 and first[0] + second[0] == first[1], 'UI partitions omit or duplicate coverage')
+    return {'source': source, 'tree': tree, 'native_run': int(native_run), 'baseline_run': int(baseline_run), 'jobs': evidence}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--repo', required=True)
+    parser.add_argument('--source', required=True)
+    parser.add_argument('--native-run', required=True, type=int)
+    parser.add_argument('--baseline-run', required=True, type=int)
+    parser.add_argument('--output', required=True, type=Path)
+    args = parser.parse_args()
+    require(re.fullmatch(r'[0-9a-f]{40}', args.source), 'Expected a full source SHA')
+    subprocess.run(['git', 'merge-base', '--is-ancestor', args.source, 'origin/main'], check=True)
+    def api(path):
+        return subprocess.check_output(['gh', 'api', f'repos/{args.repo}/{path}'], text=True)
+    result = verify(args.repo, args.source, args.native_run, args.baseline_run,
+                    lambda path: json.loads(api(path)), lambda job: api(f'actions/jobs/{job}/logs'))
+    require(subprocess.check_output(['git', 'rev-parse', args.source + '^{tree}'], text=True).strip() == result['tree'], 'Local archive tree differs')
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(json.dumps(result, indent=2) + '\n')
+    print(json.dumps(result, indent=2))
+
+
+if __name__ == '__main__':
+    main()
