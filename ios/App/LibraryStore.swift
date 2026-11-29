@@ -233,7 +233,7 @@ nonisolated enum ArtworkDecoder {
     private var pending: [String: Task<UIImage?, Never>] = [:]
     private var logoDownloads: [String: Task<Data?, Never>] = [:]
     private var cachedAt: [String: Date] = [:]
-    private var fallbackPaths: Set<String> = []
+    private var fallbackPaths: [String: Date] = [:]
     private var branding: ServerBranding?
     private var generation = UUID()
     init(api: APIClient, disk: ArtworkDiskCache = ArtworkDiskCache()) { self.api = api; self.disk = disk; cache.totalCostLimit = 24 * 1024 * 1024; cache.countLimit = 160 }
@@ -278,7 +278,10 @@ nonisolated enum ArtworkDecoder {
         return (token == generation ? image : nil, previous != nil && previous != branding.revision)
     }
     func cachedImage(_ path: String, pixels: Int = 384) -> UIImage? {
-        if fallbackPaths.contains(path), let branding { return cachedImage(branding.iconUrl, pixels: pixels) }
+        if let date = fallbackPaths[path] {
+            guard Date().timeIntervalSince(date) < 86400 else { fallbackPaths[path] = nil; return nil }
+            if let branding { return cachedImage(branding.iconUrl, pixels: pixels) }
+        }
         let path = "\(pixels):\(path)"
         guard let date = cachedAt[path], Date().timeIntervalSince(date) < 86400 else {
             cache.removeObject(forKey: path as NSString); cachedAt[path] = nil; return nil
@@ -305,7 +308,7 @@ nonisolated enum ArtworkDecoder {
             if let scope, let data = await disk.read(scope: scope, path: path) {
                 if let reference = try? JSONDecoder().decode(ArtworkBrandingReference.self, from: data), reference.branding.valid,
                    let self, token == self.generation {
-                    self.fallbackPaths.insert(path)
+                    self.fallbackPaths[path] = Date()
                     if self.branding == nil { self.branding = reference.branding }
                     return await self.image(self.branding!.iconUrl, pixels: pixels)
                 }
@@ -317,7 +320,7 @@ nonisolated enum ArtworkDecoder {
             switch resource {
             case .branding(let value):
                 guard let self, token == self.generation else { return nil }
-                self.fallbackPaths.insert(path)
+                self.fallbackPaths[path] = Date()
                 // A version check may have completed while this song request
                 // was in flight. An older reference must not roll it back.
                 if self.branding == requestedBranding { self.branding = value }
@@ -332,7 +335,7 @@ nonisolated enum ArtworkDecoder {
                 }
                 guard token == self.generation, !Task.isCancelled else { return nil }
                 return await self.image(current.iconUrl, pixels: pixels)
-            case .image(let bytes): data = bytes
+            case .image(let bytes): self?.fallbackPaths[path] = nil; data = bytes
             }
             let image = await Task.detached(priority: .utility) { ArtworkDecoder.image(data, pixels: 2048) }.value
             if let scope, token == self?.generation, let image, let thumbnail = ArtworkDecoder.cacheData(image), !Task.isCancelled {
@@ -348,7 +351,7 @@ nonisolated enum ArtworkDecoder {
         let image = await task.value
         guard token == generation else { return nil }
         pending[key] = nil
-        if let image, !fallbackPaths.contains(path) { cachedAt[key] = Date(); cache.setObject(image, forKey: key as NSString, cost: Int(image.size.width * image.size.height * 4)) }
+        if let image, fallbackPaths[path] == nil { cachedAt[key] = Date(); cache.setObject(image, forKey: key as NSString, cost: Int(image.size.width * image.size.height * 4)) }
         return image
     }
     func clearPersistentCache() async { clear(); await disk.clear() }
