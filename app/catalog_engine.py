@@ -891,8 +891,8 @@ class Catalog:
             self.artwork_cache_bytes += size
 
 
-    def _stored_artwork(self, track_id):
-        """Read confirmed/cached artwork without accessing a source filesystem."""
+    def _stored_artwork(self, track_id, *, cached=True):
+        """Read confirmed art first; cached versions may inspect sidecar files."""
         with self.lock:
             row = self.db.execute("SELECT " + CATALOG_COLUMNS + CATALOG_JOIN +
                                   "WHERE t.id=? AND t.available=1", (track_id,)).fetchone()
@@ -910,6 +910,8 @@ class Catalog:
             if confirmed is not None:
                 return row, None, (str(confirmed["mime_type"]), bytes(confirmed["image"]), "confirmed")
 
+        if not cached:
+            return row, None, None
         cache_key = (track_id, int(self.artwork_version(track_id), 16))
         with self.lock:
             cached = self.artwork_cache.pop(cache_key, None)
@@ -933,7 +935,9 @@ class Catalog:
 
     def bounded_artwork(self, track_id):
         from .artwork_reads import ArtworkReads
-        row, _, stored = self._stored_artwork(track_id)
+        # Version lookup includes NAS directory/stat reads. Only confirmed DB
+        # covers are safe here; every filesystem operation stays in the worker.
+        row, _, stored = self._stored_artwork(track_id, cached=False)
         if stored is not None:
             return stored
         with self.lock:
