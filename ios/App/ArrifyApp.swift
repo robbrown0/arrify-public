@@ -358,9 +358,10 @@ struct SettingsView: View {
 
 struct ArtworkView: View {
     let image: UIImage?
+    @ObservedObject var artwork: ArtworkStore
     var body: some View {
         Group {
-            if let image { Image(uiImage: image).resizable().scaledToFit() }
+            if let image = image ?? artwork.placeholderImage { Image(uiImage: image).resizable().scaledToFit() }
             else { Rectangle().fill(.white.opacity(0.05)).overlay { Image(systemName: "music.note").font(.largeTitle).foregroundStyle(.green) } }
         }.accessibilityHidden(true)
     }

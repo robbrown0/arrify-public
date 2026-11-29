@@ -28,7 +28,7 @@ struct MiniPlayerView: View {
                 HStack(spacing: 8) {
                     Button(action: expand) {
                         HStack(spacing: 10) {
-                            ArtworkView(image: playback.artwork).frame(width: 40, height: 40)
+                            ArtworkView(image: playback.artwork, artwork: playback.artworkStore).frame(width: 40, height: 40)
                                 .clipShape(RoundedRectangle(cornerRadius: 7))
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(track.title).font(.subheadline.weight(.semibold)).lineLimit(1)
@@ -105,7 +105,7 @@ struct NowPlayingView: View {
     }
     private var cover: some View {
         Button { showArtwork = true } label: {
-            ArtworkView(image: playback.artwork).aspectRatio(1, contentMode: .fit)
+            ArtworkView(image: playback.artwork, artwork: playback.artworkStore).aspectRatio(1, contentMode: .fit)
                 .clipShape(RoundedRectangle(cornerRadius: 12))
                 .shadow(color: .black.opacity(0.25), radius: 20, y: 12)
         }.buttonStyle(.plain).accessibilityLabel("Show artwork")
@@ -329,7 +329,7 @@ struct ArtworkPresentationView: View {
         GeometryReader { proxy in
             ZStack {
                 Color.black.ignoresSafeArea()
-                ArtworkView(image: playback.artwork).frame(width: min(proxy.size.width, proxy.size.height), height: min(proxy.size.width, proxy.size.height))
+                ArtworkView(image: playback.artwork, artwork: playback.artworkStore).frame(width: min(proxy.size.width, proxy.size.height), height: min(proxy.size.width, proxy.size.height))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 VStack {
                     HStack { Button("Close artwork", systemImage: "xmark") { dismiss() }.labelStyle(.iconOnly).frame(width: 44, height: 44).background(.ultraThinMaterial, in: Circle()); Spacer() }
@@ -396,7 +396,7 @@ struct TabletPlayerBar: View {
             HStack(spacing: 12) {
                 Button(action: expand) {
                     HStack(spacing: 12) {
-                        ArtworkView(image: playback.artwork).frame(width: 56, height: 56).clipShape(RoundedRectangle(cornerRadius: 9))
+                        ArtworkView(image: playback.artwork, artwork: playback.artworkStore).frame(width: 56, height: 56).clipShape(RoundedRectangle(cornerRadius: 9))
                         VStack(alignment: .leading, spacing: 4) {
                             Text(track.title).font(.headline).lineLimit(1)
                             Text(track.artist).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)

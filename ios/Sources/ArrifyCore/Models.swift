@@ -52,6 +52,7 @@ public struct ArtworkBrandingReference: Codable, Sendable {
 public enum ArtworkResource: Sendable {
     case image(Data)
     case branding(ServerBranding)
+    case deferred
 }
 public struct CatalogPage: Codable, Sendable {
     public var offset: Int?
