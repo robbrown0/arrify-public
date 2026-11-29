@@ -43,6 +43,10 @@ on:
         description: Audiobook local playback recovery, live controls, downloads and nested details
         type: boolean
         default: false
+      album_grid_only:
+        description: Album cover-grid position across page appends in title and recent order
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -54,7 +58,7 @@ jobs:
       fail-fast: false
       matrix:
         device: ${{ fromJSON((inputs.ipad_only || inputs.volume_alignment_only) && '["iPad"]' || '["iPhone","iPad"]') }}
-        suite: ${{ fromJSON((inputs.book_ui_only || inputs.book_shelf_recovery_only) && '["ui"]' || (inputs.book_controls_only || inputs.book_paging_only || inputs.volume_alignment_only || inputs.navigation_refresh_only || inputs.read_recovery_only || inputs.audiobooks_only) && '["targeted"]' || '["app","ui"]') }}
+        suite: ${{ fromJSON((inputs.album_grid_only || inputs.book_ui_only || inputs.book_shelf_recovery_only) && '["ui"]' || (inputs.book_controls_only || inputs.book_paging_only || inputs.volume_alignment_only || inputs.navigation_refresh_only || inputs.read_recovery_only || inputs.audiobooks_only) && '["targeted"]' || '["app","ui"]') }}
     runs-on: macos-26
     timeout-minutes: 60
     env:
@@ -100,9 +104,13 @@ jobs:
           BOOK_RECOVERY_ONLY: ${{ inputs.book_shelf_recovery_only }}
           BOOK_UI_ONLY: ${{ inputs.book_ui_only }}
           BOOK_CONTROLS_ONLY: ${{ inputs.book_controls_only }}
+          ALBUM_GRID_ONLY: ${{ inputs.album_grid_only }}
         run: |
           DEVICE=$(xcrun simctl list devices available -j | python3 -c 'import json,os,sys; d=json.load(sys.stdin); print(next(x["udid"] for group in d["devices"].values() for x in group if x["name"].startswith(os.environ["DEVICE_FAMILY"])))')
           ONLY_TESTS=(-only-testing:ArrifyUITests)
+          if [ "$ALBUM_GRID_ONLY" = "true" ]; then
+            ONLY_TESTS=(-only-testing:ArrifyUITests/LaunchTests/testAlbumGridKeepsPositionWhenTitlePagesAppendAndRetry -only-testing:ArrifyUITests/LaunchTests/testAlbumGridKeepsPositionWhenRecentPagesAppendAndRetry)
+          fi
           if [ "$BOOK_RECOVERY_ONLY" = "true" ]; then
             ONLY_TESTS=(-only-testing:ArrifyUITests/LaunchTests/testAudiobookShelfRecoversAndKeepsKnownBooksDuringOutage)
           fi
