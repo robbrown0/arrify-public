@@ -389,13 +389,15 @@ struct BrowserScreen: View {
             // rows here can dismiss a native menu or reset manual browsing.
             // New queries/navigation and explicit pull-to-refresh still load.
             if !isOpening, loadedRequestKey == requestKey, browser.updated != nil { return }
-            loadedRequestKey = nil
+            // Keep the identity of the request being displayed, including when
+            // its first read succeeds through Retry. A successful retry sets
+            // browser.updated; returning from details must then retain its pages.
+            loadedRequestKey = requestKey
             if !isOpening { browser.navigationRevision += 1 }
             browser.sort = effectiveSort; browser.likedOnly = likedOnly; browser.artist = artist
             browser.resetSearch()
             do { try await Task.sleep(for: .milliseconds(activeQuery.isEmpty ? 0 : 150)) } catch { return }
             await browser.load(query: activeQuery, around: isOpening && activeQuery.isEmpty && !likedOnly && browser.kind == "tracks" ? activeTrackID : nil)
-            if !Task.isCancelled && browser.error == nil { loadedRequestKey = requestKey }
         }
         .refreshable { await browser.load(query: activeQuery) }
         .task(id:browser.needsRecovery && scenePhase == .active) {
