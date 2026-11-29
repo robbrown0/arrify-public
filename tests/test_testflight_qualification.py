@@ -1,7 +1,9 @@
 import copy
+import subprocess
 import unittest
+from unittest.mock import patch
 
-from tools.testflight_qualification import QualificationError, verify
+from tools.testflight_qualification import QualificationError, github_api, verify
 
 
 class TestFlightQualificationTests(unittest.TestCase):
@@ -111,6 +113,31 @@ class TestFlightQualificationTests(unittest.TestCase):
         self.logs[8] = self.logs[8].replace('802 tests', '814 tests')
         self.logs[9] = self.logs[9].replace('193', '194').replace('5 tests', '6 tests')
         self.assertEqual(self.check()['source'], self.source)
+
+    def test_captures_logs_with_older_cli_without_new_flags(self):
+        with patch('tools.testflight_qualification.subprocess.check_output', return_value='raw log') as command:
+            self.assertEqual(github_api(self.repo, 'actions/jobs/1/logs'), 'raw log')
+        self.assertEqual(command.call_count, 1)
+        self.assertNotIn('--allow-escape-sequences', command.call_args.args[0])
+
+    def test_handles_recorded_new_cli_ansi_rejection(self):
+        rejection = subprocess.CalledProcessError(1, ['gh'], stderr='the response contains terminal escape sequences; pass --allow-escape-sequences to output it anyway')
+        with patch('tools.testflight_qualification.subprocess.check_output', side_effect=[rejection, 'raw log']) as command:
+            self.assertEqual(github_api(self.repo, 'actions/jobs/1/logs'), 'raw log')
+        self.assertEqual(command.call_count, 2)
+        self.assertEqual(command.call_args.args[0][-1], '--allow-escape-sequences')
+
+    def test_does_not_retry_auth_or_network_errors(self):
+        rejection = subprocess.CalledProcessError(1, ['gh'], stderr='HTTP 403')
+        with patch('tools.testflight_qualification.subprocess.check_output', side_effect=rejection) as command:
+            with self.assertRaises(subprocess.CalledProcessError): github_api(self.repo, 'actions/jobs/1/logs')
+        self.assertEqual(command.call_count, 1)
+
+    def test_does_not_enable_raw_terminal_output_for_other_endpoints(self):
+        rejection = subprocess.CalledProcessError(1, ['gh'], stderr='--allow-escape-sequences')
+        with patch('tools.testflight_qualification.subprocess.check_output', side_effect=rejection) as command:
+            with self.assertRaises(subprocess.CalledProcessError): github_api(self.repo, 'actions/runs/1')
+        self.assertEqual(command.call_count, 1)
 
 
 if __name__ == '__main__':
