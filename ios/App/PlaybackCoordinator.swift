@@ -93,6 +93,13 @@ import Network
     var duration = 0.0
     var busy = false
     var message: String?
+    private static let changedQueueMessage = "The queue changed. Tap Play to continue."
+    private func clearPreparationMessage() {
+        // Reconciliation can prepare the server's new current item while
+        // waiting for explicit consent. Keep the reason for that pause visible.
+        if permission.needsUserResume, message == Self.changedQueueMessage { return }
+        message = nil
+    }
     var serverConnection = ServerConnection()
     @ObservationIgnored private var networkMonitor: NWPathMonitor?
     var connectionInterrupted = false
@@ -964,7 +971,7 @@ import Network
             player.advanceToNextItem()
             desiredKey = key; loadedKey = key; seekIntent = state.seekIntent
             position = 0; duration = 0; resetProgressClock()
-            busy = false; message = nil; updateReceiverMetadata()
+            busy = false; clearPreparationMessage(); updateReceiverMetadata()
             // A prebuffered item still needs asynchronous session activation.
             // Keep protection through that handoff just as for a newly prepared item.
             let token = preparationGeneration
@@ -1259,7 +1266,7 @@ import Network
                     player.removeAllItems(); queuedTracks = [ObjectIdentifier(current): id]; queuedEpoch = epoch
                     player.insert(current, after: nil)
                     updateReceiverMetadata()
-                    loadedKey = key; loadedProfile = requestedProfile; message = nil
+                    loadedKey = key; loadedProfile = requestedProfile; clearPreparationMessage()
                     preparationSeeking = true
                     seekIntent = state?.seekIntent ?? -1
                     let itemStarted = ProcessInfo.processInfo.systemUptime
@@ -1427,7 +1434,7 @@ import Network
                         self.cachedTransitions = []; self.cachedReconcileRequired = true
                         self.aheadTask?.cancel(); self.aheadTask = nil
                         self.player.pause(); self.permission.userPause(); self.cancelRecovery()
-                        self.finishNavigation(); self.message = "The queue changed. Tap Play to continue."
+                        self.finishNavigation(); self.message = Self.changedQueueMessage
                         self.publishNowPlaying()
                         PlaybackDiagnostics.event("cached-transition tail-changed")
                         return

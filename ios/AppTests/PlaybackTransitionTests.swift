@@ -418,6 +418,14 @@ final class PlaybackTransitionTests: XCTestCase {
         XCTAssertEqual(player.message,"The queue changed. Tap Play to continue.")
         XCTAssertEqual(player.player.rate,0)
         XCTAssertFalse(player.showsPauseControl)
+        // A later successful poll may prepare the server's current song, but
+        // must retain both the pause and its explanation until explicit Play.
+        await player.reconcile(report: false)
+        for _ in 0..<200 where player.state?.currentTrackId != 2 || player.busy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(player.state?.currentTrackId, 2)
+        XCTAssertEqual(player.message,"The queue changed. Tap Play to continue.")
+        XCTAssertEqual(player.player.rate,0)
+        XCTAssertFalse(player.showsPauseControl)
         await transport.releaseNext()
     }
 
