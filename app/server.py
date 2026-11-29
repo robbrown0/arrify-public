@@ -32,6 +32,7 @@ from .apple_music import AppleMusic
 from .spotify import Spotify
 from .native_media import NativeMedia
 from .media_type import audio_mime
+from . import edgewatch
 from . import audiobooks_http
 from . import native_http
 from . import spotify_http
@@ -206,6 +207,7 @@ class Handler(BaseHTTPRequestHandler):
     def get(self):
         parsed=urlparse(self.path); path=unquote(parsed.path); q=parse_qs(parsed.query)
         a,lib,player=self.server.accounts,self.server.library,self.server.player
+        if edgewatch.dispatch(self,path):return
         if native_http.dispatch(self,path):return
         if path.startswith('/api/v1/audiobooks/') or path=='/api/v1/admin/audiobooks':
             if audiobooks_http.dispatch(self,path):return
@@ -437,50 +439,54 @@ class Handler(BaseHTTPRequestHandler):
                 raise Error(404,'Artist artwork not found.')
             return self.send(200,image.read_bytes(),'image/jpeg',{'Cache-Control':'private, max-age=3600'})
         if re.fullmatch('/api/v1/artwork/[0-9]+',path):
-            artwork_headers={'Cache-Control':'private, no-store' if 'grant' in q else 'private, max-age=300'}
-            deferred=False
-            try:
-                read_artwork=getattr(lib.music,'bounded_artwork',lib.music.artwork)
-                mime,data,source=read_artwork(int(path.rsplit('/',1)[1]))
-                deferred=source=='deferred'
-                if deferred:source='fallback'
-            except FileNotFoundError:
-                # Missing local artwork continues through Arrify's fallback chain.
-                mime,data,source='',b'','fallback'
-            # Preserve administrator-confirmed album covers ahead of recording
-            # recognition results, which may belong to another release.
-            if source!='confirmed':
-                identified=lib.supplemental_artwork(int(path.rsplit('/',1)[1]),directory='/data/recognition-artwork')
-                if identified is not None:
-                    return self.send(200,identified,'image/jpeg',artwork_headers)
-            if source=='fallback':
-                supplemental=lib.supplemental_artwork(int(path.rsplit('/',1)[1]))
-                if supplemental is not None:
-                    return self.send(200,supplemental,'image/jpeg',artwork_headers)
-            if source=='fallback':
-                related=lib.related_artwork(int(path.rsplit('/',1)[1]))
-                if related is not None:
-                    mime,data=related
-                    return self.send(200,data,mime,artwork_headers)
-            if source=='fallback':
-                if deferred:
-                    # Do not turn a temporary NAS outage into a saved device
-                    # cover. Existing clients treat an empty image as a local
-                    # placeholder without invalidating the verified API route.
-                    return self.send(204,b'','image/png',{'Cache-Control':'private, no-store'})
-                mime='image/png'
-                if q.get('placeholder') == ['reference']:
-                    # Native clients store one server logo and tiny references
-                    # for missing covers, rather than downloading it per song.
-                    return self.json({'branding':self.server.branding.status()})
-                data=self.server.branding.image()
-                # A placeholder follows server branding, rather than becoming
-                # a stale, independently cached album cover.
-                artwork_headers={'Cache-Control':'private, no-store'}
-            return self.send(200,data,mime,artwork_headers)
+            return self.artwork(int(path.rsplit('/',1)[1]),q)
         if re.fullmatch('/api/v1/stream/[0-9]+',path):
             return self.stream(int(path.rsplit('/',1)[1]),q)
         raise Error(404,'Not found.')
+
+    def artwork(self,track_id,q):
+        lib=self.server.library
+        artwork_headers={'Cache-Control':'private, no-store' if 'grant' in q else 'private, max-age=300'}
+        deferred=False
+        try:
+            read_artwork=getattr(lib.music,'bounded_artwork',lib.music.artwork)
+            mime,data,source=read_artwork(track_id)
+            deferred=source=='deferred'
+            if deferred:source='fallback'
+        except FileNotFoundError:
+            # Missing local artwork continues through Arrify's fallback chain.
+            mime,data,source='',b'','fallback'
+        # Preserve administrator-confirmed album covers ahead of recording
+        # recognition results, which may belong to another release.
+        if source!='confirmed':
+            identified=lib.supplemental_artwork(track_id,directory='/data/recognition-artwork')
+            if identified is not None:
+                return self.send(200,identified,'image/jpeg',artwork_headers)
+        if source=='fallback':
+            supplemental=lib.supplemental_artwork(track_id)
+            if supplemental is not None:
+                return self.send(200,supplemental,'image/jpeg',artwork_headers)
+        if source=='fallback':
+            related=lib.related_artwork(track_id)
+            if related is not None:
+                mime,data=related
+                return self.send(200,data,mime,artwork_headers)
+        if source=='fallback':
+            if deferred:
+                # Do not turn a temporary NAS outage into a saved device
+                # cover. Existing clients treat an empty image as a local
+                # placeholder without invalidating the verified API route.
+                return self.send(204,b'','image/png',{'Cache-Control':'private, no-store'})
+            mime='image/png'
+            if q.get('placeholder') == ['reference']:
+                # Native clients store one server logo and tiny references
+                # for missing covers, rather than downloading it per song.
+                return self.json({'branding':self.server.branding.status()})
+            data=self.server.branding.image()
+            # A placeholder follows server branding, rather than becoming
+            # a stale, independently cached album cover.
+            artwork_headers={'Cache-Control':'private, no-store'}
+        return self.send(200,data,mime,artwork_headers)
 
     def post(self):
         path=urlparse(self.path).path
