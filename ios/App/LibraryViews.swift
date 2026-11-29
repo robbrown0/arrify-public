@@ -557,6 +557,7 @@ struct FollowingSongList<Content: View>: View {
     @State private var viewport = CGRect.zero
     @State private var nextBoundary = CatalogPageBoundary()
     @State private var nextRequest = 0
+    @ScaledMetric(relativeTo: .footnote) private var gridFooterHeight: CGFloat = 88
     private var currentID: Int? { model.playback.state?.currentTrackId }
     var body: some View {
         ScrollViewReader { proxy in
@@ -598,6 +599,19 @@ struct FollowingSongList<Content: View>: View {
                 .id("previous-page-\(browser.previousOffset ?? 0)")
         }
         content { suspendFollowing() }
+        if gridLayout {
+            if browser.nextOffset != nil || browser.error != nil {
+                // Keep the bottom boundary's height during Retry -> loading.
+                // Shrinking it clamps a scroll view already at its bottom and
+                // shifts the visible covers before the new page arrives.
+                VStack(spacing: 8) { pageControls }
+                    .frame(maxWidth: .infinity, minHeight: gridFooterHeight)
+            }
+        } else {
+            pageControls
+        }
+    }
+    @ViewBuilder private var pageControls: some View {
         if let offset = browser.nextOffset, browser.error == nil {
             ProgressView().frame(maxWidth: .infinity)
                 .accessibilityLabel("Loading more items")
