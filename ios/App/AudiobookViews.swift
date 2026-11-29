@@ -86,7 +86,7 @@ struct AudiobookShelf: View {
                 if loadedTaskKey == key && shelf.hasLoaded { return }
                 do {
                     if !shelf.query.isEmpty { try await Task.sleep(for:.milliseconds(250)) }
-                    await shelf.load()
+                    await shelf.load(preservingPages: shelf.hasLoaded)
                     if !Task.isCancelled && taskKey == key && shelf.message == nil { loadedTaskKey = key }
                 } catch {}
             }

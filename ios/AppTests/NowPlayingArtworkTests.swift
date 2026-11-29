@@ -836,6 +836,7 @@ extension NowPlayingArtworkTests {
         await transport.deferArtwork(3)
         let unavailable = await store.image("/api/v1/artwork/1")
         XCTAssertNil(unavailable)
+        XCTAssertTrue(store.shouldRetry("/api/v1/artwork/1"), "A visible cover must keep recovering after the short retry budget")
         XCTAssertNil(store.cachedImage("/api/v1/artwork/1"))
         let cacheScope = await api.artworkCacheScope()
         let scope = try XCTUnwrap(cacheScope)
@@ -845,6 +846,7 @@ extension NowPlayingArtworkTests {
         XCTAssertEqual(waits, 2, "A persistently unavailable source has bounded retries")
         let recovered = await store.image("/api/v1/artwork/1")
         XCTAssertNotNil(recovered)
+        XCTAssertFalse(store.shouldRetry("/api/v1/artwork/1"))
         XCTAssertFalse(recovered === logo)
         let requests = await transport.artworkRequests
         let logoRequests = await transport.logoRequests

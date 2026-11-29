@@ -34,8 +34,18 @@ struct RemoteCover: View {
         .task(id: path) {
             guard let path else { image = nil; loadedPath = nil; return }
             if let cached = artwork.cachedImage(path) { image = cached; loadedPath = path; return }
-            let result = await artwork.image(path)
-            if !Task.isCancelled { image = result; loadedPath = path }
+            var retry = 0
+            repeat {
+                let result = await artwork.image(path)
+                guard !Task.isCancelled else { return }
+                image = result; loadedPath = path
+                guard result == nil, artwork.shouldRetry(path) else { return }
+                // Keep a visible cover recoverable after a longer outage. The
+                // view task stops waiting as soon as this cell leaves the list.
+                retry += 1
+                do { try await Task.sleep(for: .seconds(artwork.retryDelay(path, attempt: retry))) }
+                catch { return }
+            } while !Task.isCancelled
         }.accessibilityHidden(true)
     }
 }
@@ -491,6 +501,38 @@ struct CatalogPageBoundary {
     mutating func finish() { inFlight = false }
 }
 
+/// Shared visibility boundary for Browse categories and the playback queue.
+struct AutomaticCatalogPage: View {
+    let offset: Int
+    let loading: Bool
+    let viewport: CGRect
+    let load: @MainActor () async -> Void
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var boundary = CatalogPageBoundary()
+    @State private var request = 0
+    var body: some View {
+        ProgressView().frame(maxWidth: .infinity, minHeight: 44)
+            .accessibilityLabel("Loading more items")
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
+                boundary.update(offset: offset, frame: frame, currentOffset: offset); requestPage()
+            }
+            .onChange(of: viewport) { requestPage() }
+            .onChange(of: loading) { if !loading { requestPage() } }
+            .onChange(of: scenePhase) { if scenePhase == .active { requestPage() } }
+            .onDisappear { boundary.remove(offset: offset) }
+            .task(id: request) {
+                guard request > 0, boundary.inFlight, !Task.isCancelled else { return }
+                defer { boundary.finish() }
+                await load()
+            }
+    }
+    private func requestPage() {
+        guard scenePhase == .active,
+              boundary.begin(currentOffset: offset, viewport: viewport, loading: loading, hasError: false) else { return }
+        request += 1
+    }
+}
+
 /// User-driven scrolling always wins over playback following. Only the active
 /// collection (or the unfiltered Songs view) follows, never a different playlist.
 struct FollowingSongList<Content: View>: View {
@@ -860,7 +902,7 @@ struct DetailScreen: View {
             }
         }.scrollContentBackground(.hidden).background(Color.black)
         .navigationTitle(item.name).navigationBarTitleDisplayMode(.inline)
-        .task { if browser.updated == nil || Date().timeIntervalSince(browser.updated!) >= 30 { await browser.load(around: model.playback.isCurrentSource(item.source) ? model.playback.state?.currentTrackId : nil) }; await browser.refreshPopularity() }.refreshable { await browser.load() }
+        .task { if browser.updated == nil { await browser.load(around: model.playback.isCurrentSource(item.source) ? model.playback.state?.currentTrackId : nil) }; await browser.refreshPopularity() }.refreshable { await browser.load() }
     }
 }
 

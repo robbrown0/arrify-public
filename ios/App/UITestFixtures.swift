@@ -141,13 +141,19 @@ actor UITestTransport: HTTPTransport {
         if ProcessInfo.processInfo.environment["ARRIFY_UI_CATALOG_PAGING"] == "1",
            path.hasSuffix("/catalog") || path.hasSuffix("/library/detail") {
             let kind = parameter("kind").isEmpty ? "tracks" : parameter("kind")
-            let offset = Int(parameter("offset")) ?? 0
+            let anchor = Int(parameter("around"))
+            let offset = anchor.map { max(0, $0 - 26) } ?? Int(parameter("offset")) ?? 0
             let detail = path.hasSuffix("/library/detail")
             let artist = parameter("artist")
             let failureKey = kind + ":" + artist + ":" + String(offset)
             if !detail && artist.isEmpty && (offset == 0 || offset == 50), !catalogFailures.contains(failureKey) {
                 catalogFailures.insert(failureKey)
                 return HTTPResult(status: 429, data: Data(#"{"error":{"code":"rate_limited","message":"Retry shortly."}}"#.utf8))
+            }
+            if !detail, artist.isEmpty, offset == 100, anchor == nil {
+                // A background import lands while the third page is requested.
+                // Returning page one here used to discard the user's position.
+                return HTTPResult(status:409, data:Data(#"{"error":{"code":"catalog_changed","message":"Restart paging from the first page."}}"#.utf8))
             }
             func entry(_ id: Int, kind: String) -> [String: Any] {
                 ["id": String(id), "kind": kind, "name": String(format: "Catalog %@ %03d", kind == "artists" ? "Artist" : "Album", id),

@@ -228,6 +228,8 @@ struct UpNextView: View {
     @State private var error: String?
     @State private var following = true
     @State private var editMode: EditMode = .inactive
+    @State private var viewport = CGRect.zero
+    @State private var failedOffset = 0
     var body: some View {
         NavigationStack {
             ScrollViewReader { proxy in
@@ -243,7 +245,6 @@ struct UpNextView: View {
                     } header: { Text("Current track") } footer: { Text(playback.contextName) }
                 }
                 Section("Up Next · \(total)") {
-                    if let error { Text(error).foregroundStyle(.orange) }
                     ForEach(entries) { entry in
                         Button { Task { await change("queue_jump", index: entry.index) } } label: {
                             HStack { trackRow(entry.track); Spacer(); Image(systemName: "play.fill").font(.caption) }
@@ -265,11 +266,18 @@ struct UpNextView: View {
                         Task { await change("reorder", from: entries[first].index, to: entries[target].index) }
                     }.deleteDisabled(playback.state?.queueControlsAvailable != true)
                         .moveDisabled(playback.state?.queueControlsAvailable != true)
-                    if loading { ProgressView() }
-                    else if let nextOffset { ProgressView().task(id: nextOffset) { await load(offset: nextOffset) } }
+                    if let error {
+                        Text(error).foregroundStyle(.orange)
+                        Button("Retry") { Task { await load(offset: failedOffset, preservingPages: failedOffset == 0) } }.disabled(loading)
+                    }
+                    if error == nil, let nextOffset {
+                        AutomaticCatalogPage(offset: nextOffset, loading: loading, viewport: viewport) { await load(offset: nextOffset) }.id(nextOffset)
+                    }
+                    else if loading { ProgressView() }
                     else if entries.isEmpty { Text("Nothing queued.").foregroundStyle(.secondary) }
                 }
             }
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { viewport = $0 }
                 .onScrollPhaseChange { _, phase in
                     if phase == .interacting || phase == .tracking { following = false }
                 }
@@ -287,7 +295,7 @@ struct UpNextView: View {
                     ToolbarItem(placement: .topBarLeading) { if playback.state?.queueControlsAvailable == true { EditButton() } }
                     ToolbarItem(placement: .topBarTrailing) { Button("Done") { dismiss() } }
                 }
-                .task(id: playback.state?.queueRevision) { await load() }
+                .task(id: playback.state?.queueRevision) { await load(preservingPages: true) }
                 .refreshable { await load() }
                 .disabled(editing)
             }
@@ -300,17 +308,19 @@ struct UpNextView: View {
             if let status { TrackPlaybackLabel(status: status) }
         }.accessibilityElement(children: .combine).accessibilityValue(status?.rawValue ?? "")
     }
-    private func load(offset: Int = 0) async {
+    private func load(offset: Int = 0, preservingPages: Bool = false) async {
         guard offset == 0 || !loading else { return }
         let generation = UUID(); loadGeneration = generation; loading = true; error = nil
         defer { if loadGeneration == generation { loading = false } }
         do {
-            let page = try await playback.api.queue(offset: offset, revision: offset == 0 ? nil : revision)
+            let result = try await QueueWindow.load(api: playback.api, offset: offset, revision: revision,
+                retaining: preservingPages ? entries.count : 0, valid: { loadGeneration == generation })
             guard loadGeneration == generation, !Task.isCancelled else { return }
-            if offset == 0 { entries = page.items } else { entries += page.items }
+            let page = result.page
+            if offset == 0 { entries = result.items } else { entries += result.items }
             revision = page.revision; nextOffset = page.nextOffset; total = page.total
         } catch {
-            if loadGeneration == generation, !Task.isCancelled { self.error = "Queue changed or unavailable. Pull to refresh." }
+            if loadGeneration == generation, !Task.isCancelled { failedOffset = offset; self.error = "Queue changed or unavailable. Pull to refresh." }
         }
     }
     private func change(_ action: String, index: Int? = nil, from: Int? = nil, to: Int? = nil) async {

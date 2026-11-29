@@ -170,3 +170,274 @@ private final class ArtworkConnectionFixture: @unchecked Sendable {
     }
     func stop() { listener.cancel(); lock.lock(); let all = connections; lock.unlock(); all.forEach { $0.cancel() } }
 }
+
+
+final class CatalogScrollTests: XCTestCase {
+    @MainActor func testQueueRefreshRetainsTheLoadedExtentAndDuplicateOccurrences() async throws {
+        let transport = LongQueueTransport()
+        let api = APIClient(transport: transport, store: UITestStore())
+        try await api.login(endpoint: "https://fixture.invalid", username: "fixture", password: "fixture", deviceName: "Test")
+        let window = try await QueueWindow.load(api: api, offset: 0, revision: nil, retaining: 250, wait: { _ in }, valid: { true })
+        XCTAssertEqual(window.items.map(\.index), Array(0..<300))
+        XCTAssertEqual(window.items.map { $0.track.id }, (0..<300).map { $0 % 12 + 1 })
+        XCTAssertEqual(window.page.nextOffset, 300)
+        let offsets = await transport.offsets
+        XCTAssertEqual(offsets, [0,100,200], "Refreshing must retain loaded pages without draining the rest of the queue")
+        let next = try await QueueWindow.load(api: api, offset: 300, revision: window.page.revision, retaining: 0, wait: { _ in }, valid: { true })
+        XCTAssertEqual(next.items.map(\.index), Array(300..<350)); XCTAssertNil(next.page.nextOffset)
+    }
+    @MainActor func testLargePlaylistRebasesWithoutLosingRepeatedSongOccurrences() async throws {
+        let transport = ChangingDetailTransport()
+        let api = APIClient(transport: transport, store: UITestStore())
+        try await api.login(endpoint: "https://fixture.invalid", username: "fixture", password: "fixture", deviceName: "Test")
+        let browser = LibraryBrowser(api: api, source: LibrarySource(kind: "playlists", id: "42"), retryWait: { _ in })
+        await browser.load(); await browser.load(more: true)
+        let before = browser.trackRows.map(\.id), tracks = browser.tracks.map(\.id)
+        XCTAssertEqual(tracks.count, 100); XCTAssertLessThan(Set(tracks).count, 100)
+        await transport.change()
+        await browser.load(more: true)
+        XCTAssertNil(browser.error)
+        XCTAssertEqual(Array(browser.tracks.prefix(100)).map(\.id), tracks)
+        XCTAssertEqual(Array(browser.trackRows.prefix(100)).map(\.id), before)
+        while browser.nextOffset != nil, browser.error == nil { await browser.load(more: true) }
+        XCTAssertEqual(browser.tracks.map(\.id), (0..<180).map { $0 % 12 + 1 })
+        XCTAssertEqual(browser.trackRows.map(\.id), Array(0..<180))
+    }
+    @MainActor private func browser(_ transport: ChangingCatalogTransport, kind: String) async throws -> LibraryBrowser {
+        let api = APIClient(transport: transport, store: UITestStore())
+        try await api.login(endpoint: "https://fixture.invalid", username: "fixture", password: "fixture", deviceName: "Test")
+        return LibraryBrowser(api: api, kind: kind, retryWait: { _ in })
+    }
+    @MainActor func testImportsDuringDeepScrollingKeepExistingRowsAndResumeAfterTheirLastID() async throws {
+        for kind in ["tracks", "albums", "artists"] {
+            let transport = ChangingCatalogTransport()
+            let browser = try await browser(transport, kind: kind)
+            browser.sort = "recent"; browser.artist = kind == "tracks" ? nil : "selected-artist"
+            browser.likedOnly = kind == "tracks"
+            await browser.load(query: "selection"); await browser.load(query: "selection", more: true)
+            let first = ids(browser)
+            XCTAssertEqual(first, (1...100).map(String.init))
+            await transport.change()
+            await browser.load(query: "selection", more: true)
+            XCTAssertNil(browser.error, kind)
+            XCTAssertEqual(Array(ids(browser).prefix(100)), first, "An import must not replace any previously loaded row")
+            XCTAssertGreaterThan(ids(browser).count, 100)
+            while browser.nextOffset != nil, browser.error == nil { await browser.load(query: "selection", more: true) }
+            XCTAssertEqual(ids(browser), (1...170).map(String.init), "Moved rows must not appear twice after rebasing")
+            let requests = await transport.requests
+            XCTAssertEqual(requests.filter { $0["offset"] == "0" && $0["around"] == nil }.count, 1, "Only opening the screen starts at page one")
+            let resumed = try XCTUnwrap(requests.first { $0["around"] == "100" })
+            XCTAssertEqual(resumed["q"], "selection"); XCTAssertEqual(resumed["sort"], "recent")
+            if kind == "tracks" { XCTAssertEqual(resumed["liked"], "true") }
+            else { XCTAssertEqual(resumed["artist"], "selected-artist") }
+        }
+    }
+    @MainActor func testRemovedResumeAnchorKeepsTheLoadedAlbumsAndRetryBoundary() async throws {
+        let transport = ChangingCatalogTransport()
+        let browser = try await browser(transport, kind: "albums")
+        await browser.load(); await browser.load(more: true)
+        let before = browser.entries
+        await transport.change(removeAnchor: true)
+        await browser.load(more: true)
+        XCTAssertEqual(browser.entries, before)
+        XCTAssertEqual(browser.nextOffset, 100)
+        XCTAssertNotNil(browser.error, "A disappeared anchor must not silently return to the beginning")
+        await browser.retry()
+        XCTAssertEqual(browser.entries, before)
+    }
+    @MainActor func testLateRebaseCannotRestoreRowsAfterTheSearchChanges() async throws {
+        let transport = ChangingCatalogTransport()
+        let browser = try await browser(transport, kind: "albums")
+        await browser.load(); await browser.load(more: true)
+        await transport.change(holdRebase: true)
+        let old = Task { await browser.load(more: true) }
+        for _ in 0..<200 {
+            if await transport.waiting { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let waiting = await transport.waiting; XCTAssertTrue(waiting)
+        await browser.load(query: "new search")
+        let newRows = browser.entries
+        await transport.release(); await old.value
+        XCTAssertEqual(browser.entries, newRows)
+        XCTAssertEqual(browser.entries.first?.id, "-1")
+        XCTAssertFalse(browser.loading)
+    }
+    @MainActor private func ids(_ browser: LibraryBrowser) -> [String] {
+        browser.kind == "tracks" ? browser.tracks.map { String($0.id) } : browser.entries.map(\.id)
+    }
+}
+
+private actor ChangingCatalogTransport: HTTPTransport {
+    private let fallback = UITestTransport()
+    private var ids = Array(1...170)
+    private var revision = "before"
+    private var holdRebase = false
+    private var continuation: CheckedContinuation<Void, Never>?
+    private(set) var requests: [[String: String]] = []
+    var waiting: Bool { continuation != nil }
+    func release() { holdRebase = false; continuation?.resume(); continuation = nil }
+    func change(removeAnchor: Bool = false, holdRebase: Bool = false) {
+        // A new import is inserted before the viewport, and an already visited
+        // row moves beyond it. Stable IDs keep the old browsing order intact.
+        ids.removeAll { $0 == 20 || (removeAnchor && $0 == 100) }
+        ids.insert(-1, at: 0); ids.insert(20, at: ids.count - 10)
+        revision = "after"; self.holdRebase = holdRebase
+    }
+    func send(_ request: URLRequest) async throws -> HTTPResult {
+        guard request.url!.path.hasSuffix("/catalog") else { return try await fallback.send(request) }
+        let query = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)!.queryItems ?? []
+        let values = Dictionary(query.map { ($0.name, $0.value ?? "") }, uniquingKeysWith: { _, last in last })
+        requests.append(values)
+        if let supplied = values["revision"], supplied != revision {
+            return HTTPResult(status:409, data:Data(#"{"error":{"code":"catalog_changed","message":"Restart paging from the first page."}}"#.utf8))
+        }
+        var offset = Int(values["offset"] ?? "0") ?? 0
+        if let anchor = values["around"].flatMap(Int.init) {
+            if holdRebase { await withCheckedContinuation { continuation = $0 } }
+            offset = ids.firstIndex(of: anchor).map { max(0, $0 - 25) } ?? 0
+        }
+        let selected = Array(ids.dropFirst(offset).prefix(50))
+        let kind = values["kind"] ?? "tracks"
+        let rows: [[String: Any]] = selected.map { id in
+            kind == "tracks" ? ["id": id, "title": "Song \(id)", "artist": "Artist", "album": "Album"] :
+                ["id": String(id), "kind": kind, "name": "Album \(id)", "subtitle": "Artist", "section": "", "track_count": 1]
+        }
+        return HTTPResult(status:200, data:try JSONSerialization.data(withJSONObject:
+            ["items": rows, "offset": offset, "total": ids.count, "revision": revision,
+             "next_offset": offset + rows.count < ids.count ? offset + rows.count as Any : NSNull()]))
+    }
+}
+
+private actor ChangingDetailTransport: HTTPTransport {
+    private let fallback = UITestTransport()
+    private var revision = "before"
+    func change() { revision = "after" }
+    func send(_ request: URLRequest) async throws -> HTTPResult {
+        guard request.url!.path.hasSuffix("/library/detail") else { return try await fallback.send(request) }
+        let query = URLComponents(url:request.url!, resolvingAgainstBaseURL:false)!.queryItems ?? []
+        let values = Dictionary(query.map { ($0.name, $0.value ?? "") }, uniquingKeysWith: { _, last in last })
+        if let supplied = values["revision"], supplied != revision {
+            return HTTPResult(status:409, data:Data(#"{"error":{"code":"catalog_changed","message":"This list changed. Refresh to continue."}}"#.utf8))
+        }
+        let offset = Int(values["offset"] ?? "0") ?? 0
+        let rows = (offset..<min(180, offset+50)).map { ["id": $0 % 12 + 1, "title": "Repeated song", "artist": "Artist", "album": "Album"] as [String: Any] }
+        let item: [String: Any] = ["id":"42", "kind":"playlists", "name":"Large mix", "subtitle":"", "section":"", "track_count":180]
+        return HTTPResult(status:200, data:try JSONSerialization.data(withJSONObject:
+            ["item":item, "items":rows, "offset":offset, "total":180, "revision":revision,
+             "next_offset":offset+rows.count < 180 ? offset+rows.count as Any : NSNull()]))
+    }
+}
+
+private actor LongQueueTransport: HTTPTransport {
+    private let fallback = UITestTransport()
+    private(set) var offsets: [Int] = []
+    func send(_ request: URLRequest) async throws -> HTTPResult {
+        guard request.url!.path.hasSuffix("/playback/queue") else { return try await fallback.send(request) }
+        let query = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)!.queryItems ?? []
+        let offset = Int(query.first { $0.name == "offset" }?.value ?? "0") ?? 0
+        offsets.append(offset)
+        let rows = (offset..<min(350, offset+100)).map { ["index": $0,
+            "track": ["id":$0 % 12 + 1, "title":"Repeated song", "artist":"Artist", "album":"Album"]] as [String:Any] }
+        return HTTPResult(status:200, data:try JSONSerialization.data(withJSONObject:
+            ["revision":2, "total":350, "items":rows, "next_offset":offset+rows.count < 350 ? offset+rows.count as Any : NSNull()]))
+    }
+}
+
+final class ArtworkScrollingTests: XCTestCase {
+    @MainActor private func store(_ transport: ScrollingArtworkTransport) async throws -> ArtworkStore {
+        let api = APIClient(transport: transport, store: UITestStore())
+        try await api.login(endpoint: "https://fixture.invalid", username: UUID().uuidString, password: "fixture", deviceName: "Test")
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        return ArtworkStore(api: api, disk: ArtworkDiskCache(root: root), retryWait: { _ in })
+    }
+    @MainActor func testRapidScrollingBoundsTransfersAndDiscardsOffscreenRequestsBeforeTheyStart() async throws {
+        let transport = ScrollingArtworkTransport(), store = try await store(transport)
+        let tasks = (1...12).map { id in Task { await store.image("/api/v1/artwork/\(id)") } }
+        defer { tasks.forEach { $0.cancel() } }
+        for _ in 0..<200 {
+            if await transport.started.count == 2 { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let started = await transport.started
+        XCTAssertEqual(started.count, 2, "The app must bound requests even when HTTP/2 could multiplex every cover")
+        // Keep the last two cells visible and remove all the earlier cells.
+        for task in tasks.prefix(10) { task.cancel() }
+        for _ in 0..<200 {
+            if await transport.started.contains("/api/v1/artwork/12") { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        await transport.release("/api/v1/artwork/11"); await transport.release("/api/v1/artwork/12")
+        let images = await [tasks[10].value, tasks[11].value]
+        XCTAssertNotNil(images[0]); XCTAssertNotNil(images[1])
+        let final = await transport.started, maximum = await transport.maximum
+        XCTAssertLessThanOrEqual(maximum, 2)
+        XCTAssertEqual(Set(final), Set(started + ["/api/v1/artwork/11", "/api/v1/artwork/12"]), "Offscreen queued covers must not delay the visible cells")
+        for task in tasks.prefix(10) { let result = await task.value; XCTAssertNil(result) }
+    }
+    @MainActor func testCancellingOneVisibleCopyKeepsTheSharedCoverRequestForTheOther() async throws {
+        let transport = ScrollingArtworkTransport(), store = try await store(transport)
+        let path = "/api/v1/artwork/1"
+        let first = Task { await store.image(path) }
+        let second = Task { await store.image(path) }
+        for _ in 0..<200 {
+            if await transport.started.contains(path) { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        first.cancel()
+        try await Task.sleep(for: .milliseconds(20))
+        await transport.release(path)
+        let cancelled = await first.value, retained = await second.value
+        XCTAssertNil(cancelled); XCTAssertNotNil(retained)
+        let started = await transport.started, cancelledPaths = await transport.cancelled
+        XCTAssertEqual(started, [path]); XCTAssertTrue(cancelledPaths.isEmpty)
+        let cached = await store.image(path)
+        XCTAssertTrue(cached === retained)
+    }
+    @MainActor func testTransientHttpFailureRemainsRecoverableButMissingCoverDoesNotRetry() async throws {
+        let transport = ScrollingArtworkTransport(), store = try await store(transport)
+        await transport.respond(503)
+        let temporary = await store.image("/api/v1/artwork/1")
+        XCTAssertNil(temporary); XCTAssertTrue(store.shouldRetry("/api/v1/artwork/1"))
+        await transport.respond(404)
+        let missing = await store.image("/api/v1/artwork/1")
+        XCTAssertNil(missing); XCTAssertFalse(store.shouldRetry("/api/v1/artwork/1"))
+        await transport.respond(429, retryAfter: 60)
+        let limited = await store.image("/api/v1/artwork/2")
+        XCTAssertNil(limited); XCTAssertTrue(store.shouldRetry("/api/v1/artwork/2"))
+        XCTAssertGreaterThan(store.retryDelay("/api/v1/artwork/2", attempt: 1), 55, "Visible retries must honor Retry-After")
+        store.clear(); XCTAssertFalse(store.shouldRetry("/api/v1/artwork/2"))
+    }
+}
+
+private actor ScrollingArtworkTransport: HTTPTransport {
+    private let fallback = UITestTransport()
+    private var pending: [String: CheckedContinuation<HTTPResult, any Error>] = [:]
+    private var active = 0
+    private(set) var maximum = 0
+    private(set) var started: [String] = []
+    private(set) var cancelled: [String] = []
+    private var response: Int?
+    private var retryAfter: Double?
+    func respond(_ status: Int, retryAfter: Double? = nil) { response = status; self.retryAfter = retryAfter }
+    func release(_ path: String) {
+        let image = Data(base64Encoded:"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=")!
+        pending.removeValue(forKey: path)?.resume(returning: HTTPResult(status: 200, data: image))
+    }
+    private func cancel(_ path: String) {
+        guard let continuation = pending.removeValue(forKey: path) else { return }
+        cancelled.append(path); continuation.resume(throwing: CancellationError())
+    }
+    func send(_ request: URLRequest) async throws -> HTTPResult {
+        let path = request.url!.path
+        guard path.hasPrefix("/api/v1/artwork/") else { return try await fallback.send(request) }
+        try Task.checkCancellation()
+        started.append(path); active += 1; maximum = max(maximum, active)
+        defer { active -= 1 }
+        if let response { return HTTPResult(status: response, data: Data(), retryAfterSeconds: retryAfter) }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in pending[path] = continuation }
+        } onCancel: { Task { await self.cancel(path) } }
+    }
+}
