@@ -772,6 +772,7 @@ private struct AudiobookGroupBrowser: View {
     @State private var message: String?
     @State private var failedMore = false
     @State private var identity = UUID()
+    @State private var loadedKey: String?
     private var key: String { kind + "\u{0}" + library + "\u{0}" + query + "\u{0}" + author }
     var body: some View {
         let owner = identity
@@ -794,7 +795,10 @@ private struct AudiobookGroupBrowser: View {
                     guard identity == owner, next == page, !loading, message == nil else { return }; await load(more:true)
                 }.id(key + ":page:" + String(page))
             }
-        }.task(id:key) { await load(more:false) }
+        }.task(id:key) {
+            if loadedKey == key, loaded { return }
+            await load(more:false)
+        }
     }
     @MainActor private func load(more: Bool) async {
         if more { guard !loading, loaded, next != nil else { return } }
@@ -811,7 +815,7 @@ private struct AudiobookGroupBrowser: View {
                     if let index = items.firstIndex(where:{ $0.id == item.id }) { items[index] = item } else { items.append(item) }
                 }
             } else { items = result.items }
-            next = result.nextPage; loaded = true; failedMore = false
+            next = result.nextPage; loaded = true; loadedKey = key; failedMore = false
         } catch where RequestCancellation.matches(error) || Task.isCancelled {} catch {
             guard identity == ticket else { return }; failedMore = more; message = "This view couldn’t be updated. Try again."
         }

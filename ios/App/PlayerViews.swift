@@ -249,6 +249,7 @@ struct UpNextView: View {
                         Button { Task { await change("queue_jump", index: entry.index) } } label: {
                             HStack { trackRow(entry.track); Spacer(); Image(systemName: "play.fill").font(.caption) }
                         }.buttonStyle(.plain).accessibilityLabel("Play queued \(entry.track.title)")
+                            .accessibilityIdentifier("queueEntry-\(entry.index)")
                             .contextMenu {
                                 Button("Play now", systemImage: "play.fill") { Task { await change("queue_jump", index: entry.index) } }
                                 if playback.state?.queueControlsAvailable == true {

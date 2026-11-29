@@ -280,6 +280,10 @@ final class LaunchTests: XCTestCase {
         app.navigationBars["Audiobook"].buttons.element(boundBy:0).tap()
         XCTAssertTrue(last.isHittable,"Returning from details must retain all loaded pages")
         XCTAssertEqual(last.frame.minY,beforeDetails,accuracy:3,"Returning from details must preserve the browsing position")
+        XCUIDevice.shared.press(.home); app.activate()
+        XCTAssertTrue(last.waitForExistence(timeout: 15))
+        XCTAssertTrue(last.isHittable, "Foreground refresh must retain every loaded shelf page")
+        XCTAssertEqual(last.frame.minY, beforeDetails, accuracy: 3, "Foreground metadata refresh must preserve the book being viewed")
         let list = XCTAttachment(screenshot:app.screenshot()); list.name = "Audiobook continuous list reaches final page"; list.lifetime = .keepAlways; add(list)
     }
 
@@ -1147,6 +1151,86 @@ extension LaunchTests {
 
 
 extension LaunchTests {
+    @MainActor private func openLargeMusicFixture() -> XCUIApplication {
+        let app = XCUIApplication()
+        app.launchEnvironment["ARRIFY_UI_TESTING"] = "1"
+        app.launchEnvironment["ARRIFY_UI_LARGE_LISTS"] = "1"
+        app.launchEnvironment["ARRIFY_UI_PERSONAL_PLAYLIST"] = "1"
+        app.launchEnvironment["ARRIFY_UI_ROW_PLAYBACK"] = "1"
+        app.launch()
+        XCTAssertTrue(app.textFields["username"].waitForExistence(timeout: 30))
+        app.textFields["username"].tap(); app.textFields["username"].typeText("listener")
+        app.secureTextFields["password"].tap(); app.secureTextFields["password"].typeText("fixture")
+        app.buttons["signIn"].tap()
+        XCTAssertTrue(app.buttons["Library"].firstMatch.waitForExistence(timeout: 20))
+        return app
+    }
+    @MainActor func testLargePlaylistKeepsOccurrencesAndPositionAfterImportAndPlayerDismissal() {
+        executionTimeAllowance = 600
+        let app = openLargeMusicFixture()
+        app.buttons["Library"].firstMatch.tap()
+        let playlist = app.buttons["libraryPersonal-1"]
+        for _ in 0..<12 {
+            if playlist.exists && playlist.isHittable { break }
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.7,dy: 0.7)).press(forDuration: 0.05,thenDragTo:app.coordinate(withNormalizedOffset:CGVector(dx:0.7,dy:0.3)))
+        }
+        XCTAssertTrue(playlist.isHittable); playlist.tap()
+        XCTAssertTrue(app.buttons["playCollection"].waitForExistence(timeout: 15))
+        let list = app.collectionViews.firstMatch
+        let last = app.buttons["songRow-180"]
+        for _ in 0..<55 {
+            if last.exists && last.isHittable { break }
+            list.swipeUp(velocity: .fast)
+        }
+        XCTAssertTrue(last.isHittable, "A revision change during a large repeated-song playlist must not restart pagination")
+        let before = last.frame.minY
+        let deadline = Date().timeIntervalSince1970 + 31
+        let elapsed = XCTNSPredicateExpectation(predicate:NSPredicate { _,_ in Date().timeIntervalSince1970 >= deadline },object:nil)
+        let expand = app.buttons["expandPlayer"]
+        XCTAssertTrue(expand.waitForExistence(timeout: 10)); expand.coordinate(withNormalizedOffset:CGVector(dx:0.95,dy:0.85)).tap()
+        XCTAssertTrue(app.buttons["Close player"].waitForExistence(timeout: 10))
+        XCTAssertEqual(XCTWaiter.wait(for:[elapsed], timeout:35), .completed)
+        app.buttons["Close player"].tap()
+        XCTAssertTrue(last.isHittable, "Returning after thirty seconds must retain the large playlist window")
+        XCTAssertEqual(last.frame.minY,before,accuracy:3)
+    }
+    @MainActor func testBrowseCategoryLoadsFurtherPagesOnlyWhenScrolledIntoView() {
+        executionTimeAllowance = 600
+        let app = openLargeMusicFixture()
+        app.buttons["Library"].firstMatch.tap()
+        app.buttons["Browse"].firstMatch.tap()
+        for _ in 0..<8 {
+            if app.staticTexts["Pop"].firstMatch.exists && app.staticTexts["Pop"].firstMatch.isHittable { break }
+            app.swipeUp()
+        }
+        app.staticTexts["Pop"].firstMatch.tap()
+        let first = app.buttons["songRow-1"], last = app.buttons["songRow-60"]
+        XCTAssertTrue(first.waitForExistence(timeout: 15))
+        XCTAssertFalse(last.exists, "An offscreen footer must not drain every category page")
+        XCTAssertFalse(app.buttons["Load more"].exists)
+        for _ in 0..<30 {
+            if last.exists && last.isHittable { break }
+            app.collectionViews.firstMatch.swipeUp(velocity: .fast)
+        }
+        XCTAssertTrue(last.isHittable)
+        XCTAssertFalse(app.buttons["Retry"].exists)
+    }
+    @MainActor func testLargeQueueLoadsEveryOccurrenceAtVisiblePageBoundaries() {
+        executionTimeAllowance = 600
+        let app = openLargeMusicFixture()
+        let expand = app.buttons["expandPlayer"]
+        XCTAssertTrue(expand.waitForExistence(timeout: 15)); expand.coordinate(withNormalizedOffset:CGVector(dx:0.95,dy:0.85)).tap()
+        XCTAssertTrue(app.buttons["upNext"].waitForExistence(timeout: 10)); app.buttons["upNext"].tap()
+        let first = app.buttons["queueEntry-0"], last = app.buttons["queueEntry-249"]
+        XCTAssertTrue(first.waitForExistence(timeout: 15))
+        XCTAssertFalse(last.exists, "Opening the queue must not drain its remaining pages")
+        for _ in 0..<60 {
+            if last.exists && last.isHittable { break }
+            app.collectionViews.firstMatch.swipeUp(velocity: .fast)
+        }
+        XCTAssertTrue(last.isHittable, "Repeated songs must retain distinct queue occurrences across pages")
+        XCTAssertFalse(app.buttons["Retry"].exists)
+    }
     @MainActor func testTakeoverFooterClearsAllDestinations() {
         let app = XCUIApplication()
         app.launchEnvironment["ARRIFY_UI_TESTING"] = "1"

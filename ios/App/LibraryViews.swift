@@ -901,6 +901,7 @@ struct DetailScreen: View {
                 if !browser.loading && browser.total == 0 && browser.error == nil { Text("No local songs yet.").foregroundStyle(.secondary) }
             }
         }.scrollContentBackground(.hidden).background(Color.black)
+        .accessibilityIdentifier("libraryDetailScroll")
         .navigationTitle(item.name).navigationBarTitleDisplayMode(.inline)
         .task { if browser.updated == nil { await browser.load(around: model.playback.isCurrentSource(item.source) ? model.playback.state?.currentTrackId : nil) }; await browser.refreshPopularity() }.refreshable { await browser.load() }
     }
