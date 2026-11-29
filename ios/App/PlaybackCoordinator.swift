@@ -982,6 +982,7 @@ import Network
         if desiredKey != key {
             desiredKey = key; aheadTask?.cancel(); aheadTask = nil; aheadCompletedRevision = nil
             cache.prioritizePlaybackStartup()
+            if player.status == .failed || player.currentItem?.status == .unknown { resetPlayerEngine() }
             player.pause(); player.removeAllItems(); queuedTracks = [:]; loadedKey = nil; busy = true
             position = max(0, state.positionSeconds); duration = 0
             let preparationToken = preparationGeneration
@@ -1127,7 +1128,10 @@ import Network
                     guard self.recoveryGeneration == token, self.loadedKey == key, self.ownsOutput, !Task.isCancelled else { return }
                     if !url.isFileURL { retryURL = url }
                     PlaybackDiagnostics.event("recovery-item-install attempt=\(attempt + 1) cached=\(url.isFileURL)")
-                    if self.player.status == .failed { self.resetPlayerEngine() }
+                    // An engine still opening its first item can retain that
+                    // stalled load after the item is replaced. Give recovery
+                    // a fresh engine as well as a fresh authorized item.
+                    if self.player.status == .failed || self.player.currentItem?.status == .unknown { self.resetPlayerEngine() }
                     let replacement = AVPlayerItem(url: url)
                     self.player.removeAllItems(); self.queuedTracks = [ObjectIdentifier(replacement): id]
                     self.player.insert(replacement, after: nil)

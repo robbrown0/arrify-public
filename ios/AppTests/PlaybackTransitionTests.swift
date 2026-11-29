@@ -1149,6 +1149,7 @@ final class MusicStartupRecoveryTests: XCTestCase {
             if player.isPlaying, !player.recovering, player.player.currentTime().seconds > 0.05 { break }
             try await Task.sleep(for: .milliseconds(20))
         }
+        if !player.isPlaying { try await printStartupDiagnostics(player) }
         XCTAssertTrue(player.isPlaying, "A stalled first item must recover without manual Retry")
         XCTAssertFalse(player.playbackFailed)
         XCTAssertFalse(player.busy)
@@ -1202,6 +1203,7 @@ final class MusicStartupRecoveryTests: XCTestCase {
         for _ in 0..<250 where !player.isPlaying || player.state?.currentTrackId != 2 { try await Task.sleep(for: .milliseconds(20)) }
         await transport.releaseMedia()
         try await Task.sleep(for: .milliseconds(200))
+        if !player.isPlaying { try await printStartupDiagnostics(player) }
         XCTAssertTrue(player.isPlaying)
         XCTAssertFalse(player.recovering)
         XCTAssertFalse(player.playbackFailed)
@@ -1240,6 +1242,12 @@ final class MusicStartupRecoveryTests: XCTestCase {
         XCTAssertEqual(player.state?.currentTrackId, 1)
         let nextRequests = await transport.nextRequests
         XCTAssertEqual(nextRequests, 0)
+    }
+
+    @MainActor private func printStartupDiagnostics(_ player: PlaybackCoordinator) async throws {
+        let file = try await PlaybackDiagnostics.writer.export()
+        let events = try String(contentsOf: file, encoding: .utf8).split(separator: "\n").suffix(35).joined(separator: "\n")
+        print("Startup fixture state: engine=\(player.player.status.rawValue) item=\(player.player.currentItem?.status.rawValue ?? -1) time=\(player.player.timeControlStatus.rawValue) recovering=\(player.recovering) busy=\(player.busy)\n\(events)")
     }
 }
 
