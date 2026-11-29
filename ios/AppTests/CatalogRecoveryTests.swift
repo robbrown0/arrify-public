@@ -407,6 +407,10 @@ final class ArtworkScrollingTests: XCTestCase {
         let limited = await store.image("/api/v1/artwork/2")
         XCTAssertNil(limited); XCTAssertTrue(store.shouldRetry("/api/v1/artwork/2"))
         XCTAssertGreaterThan(store.retryDelay("/api/v1/artwork/2", attempt: 1), 55, "Visible retries must honor Retry-After")
+        let calls = await transport.started.count
+        _ = await store.image("/api/v1/artwork/2")
+        let afterRevisit = await transport.started.count
+        XCTAssertEqual(afterRevisit, calls, "A newly visible copy must also honor the server's cooldown")
         store.clear(); XCTAssertFalse(store.shouldRetry("/api/v1/artwork/2"))
     }
 }

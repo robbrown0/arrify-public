@@ -400,6 +400,7 @@ nonisolated enum ArtworkDecoder {
         guard !Task.isCancelled else { return nil }
         let key = "\(pixels):\(path)"
         if let image = cachedImage(path, pixels: pixels) { return image }
+        if let until = retryNotBefore[path], until > Date() { retryablePaths.insert(path); return nil }
         let reader = UUID(), token = generation
         if var current = pending[key] {
             current.readers.insert(reader); pending[key] = current
