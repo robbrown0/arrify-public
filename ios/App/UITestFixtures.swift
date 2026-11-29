@@ -170,13 +170,16 @@ actor UITestTransport: HTTPTransport {
             let offset = anchor.map { max(0, $0 - 26) } ?? Int(parameter("offset")) ?? 0
             let detail = path.hasSuffix("/library/detail")
             let artist = parameter("artist")
+            let longAlbums = kind == "albums" && ProcessInfo.processInfo.environment["ARRIFY_UI_ALBUM_LONG_SCROLL"] == "1"
+            let catalogTotal = longAlbums ? 600 : 120
             let failureKey = kind + ":" + artist + ":" + String(offset)
             if !detail && artist.isEmpty && (offset == 0 || offset == 50), !catalogFailures.contains(failureKey) {
                 catalogFailures.insert(failureKey)
                 return HTTPResult(status: 429, data: Data(#"{"error":{"code":"rate_limited","message":"Retry shortly."}}"#.utf8))
             }
-            if !detail, artist.isEmpty, offset == 100, anchor == nil {
-                // A background import lands while the third page is requested.
+            if !detail, artist.isEmpty, offset == (longAlbums ? 500 : 100), anchor == nil {
+                // A background import lands after ten album pages (or at the
+                // third page in the shorter shared catalog fixture).
                 // Returning page one here used to discard the user's position.
                 return HTTPResult(status:409, data:Data(#"{"error":{"code":"catalog_changed","message":"Restart paging from the first page."}}"#.utf8))
             }
@@ -189,11 +192,11 @@ actor UITestTransport: HTTPTransport {
                 let row: [String: Any] = ["id": id, "title": "Album song \(id)", "artist": "Fixture artist", "album": "Album \(id)"]
                 return HTTPResult(status: 200, data: try JSONSerialization.data(withJSONObject: ["item": entry(id, kind: kind), "items": [row], "total": 1, "offset": 0, "revision": "paging", "next_offset": NSNull()]))
             }
-            let ids = artist.isEmpty ? Array((offset + 1)...min(120, offset + 50)) : [Int(artist) ?? 1]
+            let ids = artist.isEmpty ? Array((offset + 1)...min(catalogTotal, offset + 50)) : [Int(artist) ?? 1]
             let items: [[String: Any]] = ids.map { id in
                 kind == "tracks" ? ["id": id, "title": String(format: "Catalog Song %03d", id), "artist": "Fixture artist", "album": "Album"] : entry(id, kind: kind)
             }
-            let total = artist.isEmpty ? 120 : 1
+            let total = artist.isEmpty ? catalogTotal : 1
             return HTTPResult(status: 200, data: try JSONSerialization.data(withJSONObject: ["items": items, "total": total, "offset": offset, "revision": "paging", "next_offset": offset + items.count < total ? offset + items.count as Any : NSNull()]))
         }
         if ProcessInfo.processInfo.environment["ARRIFY_UI_LONG_LIST"] == "1" {

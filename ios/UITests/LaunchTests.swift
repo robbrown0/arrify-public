@@ -371,6 +371,7 @@ final class LaunchTests: XCTestCase {
         app.launchArguments = ["-albumGrid", "YES", "-librarySort-albums", sort]
         app.launchEnvironment["ARRIFY_UI_TESTING"] = "1"
         app.launchEnvironment["ARRIFY_UI_CATALOG_PAGING"] = "1"
+        app.launchEnvironment["ARRIFY_UI_ALBUM_LONG_SCROLL"] = "1"
         app.launch()
         XCTAssertTrue(app.textFields["username"].waitForExistence(timeout: 30))
         app.textFields["username"].tap(); app.textFields["username"].typeText("listener")
@@ -400,22 +401,24 @@ final class LaunchTests: XCTestCase {
         XCTAssertTrue(album(50).isHittable, "Appending albums must not return the cover grid to its beginning")
         XCTAssertEqual(album(50).frame.minY, before, accuracy: 3, "A page retry must keep the same album at the same position")
         XCTAssertFalse(album(1).isHittable, "The first album must stay offscreen after a page append")
-        for _ in 0..<50 {
-            if album(120).isHittable { break }
+        // Traverse twelve real-sized pages. The import/revision change lands
+        // after album500, matching the reported reset far into the library.
+        for _ in 0..<150 {
+            if album(600).isHittable { break }
             scroll.swipeUp(velocity: .fast)
             XCTAssertFalse(album(1).isHittable, "Further pages and a catalog revision change must not reset the grid")
         }
-        XCTAssertTrue(album(120).isHittable)
-        let end = album(120).frame.minY
-        album(120).tap()
-        XCTAssertTrue(app.staticTexts["Album song 120"].waitForExistence(timeout: 10))
-        app.navigationBars["Catalog Album 120"].buttons["BackButton"].tap()
-        XCTAssertTrue(album(120).isHittable)
-        XCTAssertEqual(album(120).frame.minY, end, accuracy: 3, "Returning from album details must retain the loaded grid position")
+        XCTAssertTrue(album(600).isHittable, "Both sort orders must reach album600 without resetting after ten pages")
+        let end = album(600).frame.minY
+        album(600).tap()
+        XCTAssertTrue(app.staticTexts["Album song 600"].waitForExistence(timeout: 10))
+        app.navigationBars["Catalog Album 600"].buttons["BackButton"].tap()
+        XCTAssertTrue(album(600).isHittable)
+        XCTAssertEqual(album(600).frame.minY, end, accuracy: 3, "Returning from album details must retain the loaded grid position")
         XCUIDevice.shared.press(.home); app.activate()
-        XCTAssertTrue(album(120).waitForExistence(timeout: 15))
-        XCTAssertTrue(album(120).isHittable)
-        XCTAssertEqual(album(120).frame.minY, end, accuracy: 3, "Returning to the app must retain the album grid position")
+        XCTAssertTrue(album(600).waitForExistence(timeout: 15))
+        XCTAssertTrue(album(600).isHittable)
+        XCTAssertEqual(album(600).frame.minY, end, accuracy: 3, "Returning to the app must retain the album grid position")
         let shot = XCTAttachment(screenshot: app.screenshot())
         shot.name = "Album grid \(sort) retains its position after paging and details"; shot.lifetime = .keepAlways; add(shot)
     }
