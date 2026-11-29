@@ -211,7 +211,7 @@ final class CatalogScrollTests: XCTestCase {
     @MainActor func testImportsDuringDeepScrollingKeepExistingRowsAndResumeAfterTheirLastID() async throws {
         for kind in ["tracks", "albums", "artists"] {
             let transport = ChangingCatalogTransport()
-            let browser = try await browser(transport, kind: kind)
+            let browser = try await self.browser(transport, kind: kind)
             browser.sort = "recent"; browser.artist = kind == "tracks" ? nil : "selected-artist"
             browser.likedOnly = kind == "tracks"
             await browser.load(query: "selection"); await browser.load(query: "selection", more: true)
@@ -234,7 +234,7 @@ final class CatalogScrollTests: XCTestCase {
     }
     @MainActor func testRemovedResumeAnchorKeepsTheLoadedAlbumsAndRetryBoundary() async throws {
         let transport = ChangingCatalogTransport()
-        let browser = try await browser(transport, kind: "albums")
+        let browser = try await self.browser(transport, kind: "albums")
         await browser.load(); await browser.load(more: true)
         let before = browser.entries
         await transport.change(removeAnchor: true)
@@ -247,7 +247,7 @@ final class CatalogScrollTests: XCTestCase {
     }
     @MainActor func testLateRebaseCannotRestoreRowsAfterTheSearchChanges() async throws {
         let transport = ChangingCatalogTransport()
-        let browser = try await browser(transport, kind: "albums")
+        let browser = try await self.browser(transport, kind: "albums")
         await browser.load(); await browser.load(more: true)
         await transport.change(holdRebase: true)
         let old = Task { await browser.load(more: true) }
@@ -353,7 +353,7 @@ final class ArtworkScrollingTests: XCTestCase {
         return ArtworkStore(api: api, disk: ArtworkDiskCache(root: root), retryWait: { _ in })
     }
     @MainActor func testRapidScrollingBoundsTransfersAndDiscardsOffscreenRequestsBeforeTheyStart() async throws {
-        let transport = ScrollingArtworkTransport(), store = try await store(transport)
+        let transport = ScrollingArtworkTransport(), store = try await self.store(transport)
         let tasks = (1...12).map { id in Task { await store.image("/api/v1/artwork/\(id)") } }
         defer { tasks.forEach { $0.cancel() } }
         for _ in 0..<200 {
@@ -377,7 +377,7 @@ final class ArtworkScrollingTests: XCTestCase {
         for task in tasks.prefix(10) { let result = await task.value; XCTAssertNil(result) }
     }
     @MainActor func testCancellingOneVisibleCopyKeepsTheSharedCoverRequestForTheOther() async throws {
-        let transport = ScrollingArtworkTransport(), store = try await store(transport)
+        let transport = ScrollingArtworkTransport(), store = try await self.store(transport)
         let path = "/api/v1/artwork/1"
         let first = Task { await store.image(path) }
         let second = Task { await store.image(path) }
@@ -396,7 +396,7 @@ final class ArtworkScrollingTests: XCTestCase {
         XCTAssertTrue(cached === retained)
     }
     @MainActor func testTransientHttpFailureRemainsRecoverableButMissingCoverDoesNotRetry() async throws {
-        let transport = ScrollingArtworkTransport(), store = try await store(transport)
+        let transport = ScrollingArtworkTransport(), store = try await self.store(transport)
         await transport.respond(503)
         let temporary = await store.image("/api/v1/artwork/1")
         XCTAssertNil(temporary); XCTAssertTrue(store.shouldRetry("/api/v1/artwork/1"))
