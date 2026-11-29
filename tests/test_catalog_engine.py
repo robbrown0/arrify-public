@@ -13,6 +13,27 @@ from app.errors import CatalogError
 
 
 class CatalogEngineTests(unittest.TestCase):
+    def test_slow_sidecar_version_lookup_cannot_hold_the_http_artwork_caller(self):
+        from app.artwork_reads import ArtworkReads
+        import time
+        catalog = self.catalog(); catalog.scan()
+        track = catalog.db.execute('SELECT id FROM tracks').fetchone()[0]
+        reader = ArtworkReads(workers=1, capacity=2, timeout=0.025)
+        catalog._artwork_reads = {'local': reader}
+        gate = threading.Event()
+        original = catalog.artwork_version
+        def slow_version(track_id):
+            gate.wait(1)
+            return original(track_id)
+        try:
+            with patch.object(catalog, 'artwork_version', side_effect=slow_version):
+                started = time.monotonic()
+                self.assertEqual(catalog.bounded_artwork(track)[2], 'deferred')
+                self.assertLess(time.monotonic() - started, 0.3,
+                                'Sidecar directory/stat reads belong inside the bounded worker too')
+        finally:
+            gate.set(); reader.queue.join()
+
     def test_disc_directories_keep_album_and_artist_with_disc_order(self):
         for folder, number in [('CD 01', '1'), ('cd02', '2'),
                                ('Digital Media 01', '1'), ('12 Vinyl 02', '2'),
