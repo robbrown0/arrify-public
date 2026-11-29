@@ -328,7 +328,7 @@ struct UpNextView: View {
         guard !editing else { return }; editing = true
         defer { editing = false }
         await playback.send(action, index: index, from: from, to: to, revision: revision)
-        await load()
+        await load(preservingPages: true)
     }
 }
 

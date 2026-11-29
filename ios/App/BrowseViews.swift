@@ -106,6 +106,7 @@ struct BrowseCategoryView: View {
     @State private var generation = UUID()
     @State private var viewport = CGRect.zero
     @State private var failedMore = false
+    @State private var loadedFilters: BrowseFilters?
     init(model: AppModel, title: String, initial: BrowseFilters) { self.model = model; self.title = title; _filters = State(initialValue: initial) }
     var body: some View {
         List {
@@ -135,7 +136,10 @@ struct BrowseCategoryView: View {
             if let error { Text(error).foregroundStyle(.orange); Button("Retry") { Task { await load(more: failedMore) } }.disabled(loading) }
             if loading { ProgressView() }
         }.onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { viewport = $0 }
-            .navigationTitle(title).task(id: filters) { await load() }.refreshable { await load() }
+            .navigationTitle(title).task(id: filters) {
+                if loadedFilters == filters, page != nil { return }
+                await load()
+            }.refreshable { await load() }
     }
     private func play(track: Int? = nil, shuffle: Bool = false) { let source = filters.source; Task { await model.playback.send("play", source: source, trackId: track, shuffle: shuffle) } }
     private func load(more: Bool = false) async {
@@ -152,7 +156,7 @@ struct BrowseCategoryView: View {
                 if let tracks = result.tracks { let seen = Set((previous.tracks ?? []).map(\.id)); result.tracks = (previous.tracks ?? []) + tracks.filter { !seen.contains($0.id) } }
                 if let items = result.items { let seen = Set((previous.items ?? []).map(\.id)); result.items = (previous.items ?? []) + items.filter { !seen.contains($0.id) } }
             }
-            page = result; error = nil; failedMore = false
+            page = result; error = nil; failedMore = false; loadedFilters = filters
         } catch where RequestCancellation.matches(error) || Task.isCancelled {} catch { if generation == token { failedMore = more; self.error = error.localizedDescription } }
     }
 }
