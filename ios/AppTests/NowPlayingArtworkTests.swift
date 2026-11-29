@@ -222,12 +222,15 @@ private actor RestoredOwnerTransport: HTTPTransport {
     private var artworkData: Data?
     private var artworkOffline = false
     private var referenceCovers = false
+    private var trackArtwork: String?
+    private(set) var artworkVersions: [String?] = []
     private var deferredArtworkResponses = 0
     private(set) var logoRequests = 0
     private(set) var brandingRequests = 0
     func setArtwork(_ data: Data) { artworkData = data }
     func setArtworkOffline(_ value: Bool) { artworkOffline = value }
     func setReferenceCovers() { referenceCovers = true }
+    func setTrackArtwork(_ path: String) { trackArtwork = path }
     func deferArtwork(_ count: Int) { deferredArtworkResponses = count }
     private func brandValue() -> [String: String] {
         let revision = String(SHA256.hash(data: artworkData ?? Data()).map { String(format: "%02x", $0) }.joined().prefix(20))
@@ -282,18 +285,22 @@ private actor RestoredOwnerTransport: HTTPTransport {
             return HTTPResult(status: 200, data: Data(#"{"track":{"id":2,"title":"Next song","artist":"Test artist","album":"Test album"}}"#.utf8))
         }
         if path.hasSuffix("/tracks/1") {
-            return HTTPResult(status: 200, data: Data(#"{"track":{"id":1,"title":"Test song","artist":"Test artist","album":"Test album"}}"#.utf8))
+            var track: [String: Any] = ["id":1, "title":"Test song", "artist":"Test artist", "album":"Test album"]
+            if let trackArtwork { track["artwork"] = trackArtwork }
+            return HTTPResult(status: 200, data: try JSONSerialization.data(withJSONObject: ["track":track]))
         }
         let coverPath = path.hasPrefix("/api/v1/artwork/") || path.hasPrefix("/api/v1/artist-artwork/") || path.hasPrefix("/api/v1/audiobooks/cover/")
+        let query = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems
+        let artworkVersion = query?.first { $0.name == "v" }?.value
+        if coverPath { artworkVersions.append(artworkVersion) }
         if coverPath, deferredArtworkResponses > 0 {
             artworkRequests += 1
             deferredArtworkResponses -= 1
             return HTTPResult(status: 204, data: Data())
         }
-        if referenceCovers, path.hasPrefix("/api/v1/artwork/") {
+        if referenceCovers, path.hasPrefix("/api/v1/artwork/"), artworkVersion == nil {
             artworkRequests += 1
             if artworkOffline { throw URLError(.notConnectedToInternet) }
-            let query = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems
             guard query?.contains(.init(name:"placeholder", value:"reference")) == true else { throw APIError.invalidResponse }
             return HTTPResult(status: 200, data: try JSONSerialization.data(withJSONObject: ["branding":brandValue()]))
         }
@@ -1132,6 +1139,51 @@ extension NowPlayingArtworkTests {
 
 
 extension NowPlayingArtworkTests {
+    @MainActor func testPlayerHonorsCatalogCoverVersionAfterCachedMissingLogoAndRefresh() async throws {
+        let transport = RestoredOwnerTransport()
+        await transport.setReferenceCovers()
+        let opaque = try XCTUnwrap(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="))
+        await transport.setArtwork(opaque)
+        let api = APIClient(transport: transport, store: UITestStore())
+        try await api.login(endpoint: "https://fixture.invalid", username: UUID().uuidString, password: "fixture", deviceName: "Test")
+        let audio = TestAudioSession()
+        let coordinator = PlaybackCoordinator(api: api, audioSession: audio)
+        defer { coordinator.stop() }
+        let previousDefault = await coordinator.artworkStore.image("/api/v1/artwork/1", pixels: 2048)
+        XCTAssertEqual(cornerAlpha(previousDefault), 255)
+        // The server has since found a real cover. Its version must bypass the
+        // still-valid missing-cover reference saved by the preceding build.
+        await transport.setArtwork(try transparentCover())
+        await transport.setTrackArtwork("/api/v1/artwork/1?v=confirmed-first")
+        await transport.setOwner("other-device")
+        await coordinator.reconcile()
+        for _ in 0..<200 where cornerAlpha(coordinator.artwork) != 0 { try await Task.sleep(for: .milliseconds(25)) }
+        XCTAssertEqual(cornerAlpha(coordinator.artwork), 0)
+        XCTAssertFalse(coordinator.artwork === previousDefault)
+        let first = coordinator.artwork
+        let state = coordinator.state
+        await transport.setArtwork(try transparentCover(color: .yellow))
+        await transport.setTrackArtwork("/api/v1/artwork/1?v=confirmed-second")
+        coordinator.track = try await api.track(1)
+        coordinator.refreshArtwork()
+        for _ in 0..<200 where coordinator.artwork === first { try await Task.sleep(for: .milliseconds(25)) }
+        let updated = try XCTUnwrap(coordinator.artwork)
+        XCTAssertFalse(updated === first)
+        await transport.setArtworkOffline(true)
+        coordinator.refreshArtwork()
+        for _ in 0..<5 { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertTrue(coordinator.artwork === updated, "Refreshing the current version must reuse its saved real cover offline")
+        let versions = await transport.artworkVersions
+        XCTAssertEqual(versions, [nil, "confirmed-first", "confirmed-second"])
+        let commands = await transport.commands
+        XCTAssertTrue(commands.isEmpty)
+        XCTAssertEqual(audio.activationAttempts, 0)
+        XCTAssertEqual(coordinator.state?.playId, state?.playId)
+        XCTAssertEqual(coordinator.state?.seekIntent, state?.seekIntent)
+        XCTAssertNil(coordinator.player.currentItem)
+        await coordinator.artworkStore.clearPersistentCache()
+    }
+
     @MainActor func testPlayerArtworkUsesPersistentFullSizeCoverWithoutNetwork() async throws {
         let transport = RestoredOwnerTransport()
         let api = APIClient(transport: transport, store: UITestStore())

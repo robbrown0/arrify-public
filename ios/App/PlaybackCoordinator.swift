@@ -178,11 +178,12 @@ import Network
     /// Replace visible/system artwork without touching the player or queue.
     func refreshArtwork() {
         guard let id = state?.currentTrackId else { return }
+        let path = track.flatMap { $0.id == id ? $0.artwork : nil } ?? "/api/v1/artwork/\(id)"
         let generation = sessionGeneration
         artworkTask?.cancel()
         artworkTask = Task { [weak self] in
             guard let self else { return }
-            let decoded = await self.artworkStore.image("/api/v1/artwork/\(id)", pixels: 2048)
+            let decoded = await self.artworkStore.image(path, pixels: 2048)
             guard !Task.isCancelled, self.sessionGeneration == generation, self.state?.currentTrackId == id else { return }
             self.artwork = decoded; self.artworkRevision += 1
             self.systemArtwork = decoded.map { NowPlayingArtwork.make(image: $0) }
@@ -930,17 +931,7 @@ import Network
                     // Never label the previous song’s cover with the new title while its image loads.
                     self.artwork = nil; self.receiverArtwork = nil; self.systemArtwork = nil
                     self.artworkRevision += 1
-                    self.artworkTask = Task { [weak self] in
-                        guard let self else { return }
-                        let decoded = await self.artworkStore.image("/api/v1/artwork/\(id)", pixels: 2048)
-                        guard !Task.isCancelled, self.state?.currentTrackId == id else { return }
-                        self.artwork = decoded
-                        self.artworkRevision += 1
-                        self.systemArtwork = self.artwork.map { NowPlayingArtwork.make(image: $0) }
-                        self.receiverArtwork = self.artwork?.jpegData(compressionQuality: 0.9)
-                        self.updateReceiverMetadata()
-                        self.publishNowPlaying()
-                    }
+                    self.refreshArtwork()
                 }
                 }
             }
@@ -1322,15 +1313,7 @@ import Network
         state = after
         track = cachedMetadata[id]
         artwork = nil; receiverArtwork = nil; systemArtwork = nil
-        artworkTask?.cancel()
-        artworkTask = Task { [weak self] in
-            guard let self else { return }
-            let decoded = await self.artworkStore.image("/api/v1/artwork/\(id)", pixels: 2048)
-            guard !Task.isCancelled, self.state?.currentTrackId == id else { return }
-            self.artwork = decoded; self.artworkRevision += 1
-            self.systemArtwork = decoded.map { NowPlayingArtwork.make(image: $0) }
-            self.publishNowPlaying()
-        }
+        refreshArtwork()
         let key = "\(id):\(after.ownerEpoch):\(after.playId)"
         endedRetryAfter = nil
         desiredKey = key; loadedKey = key; completedKey = nil; seekIntent = after.seekIntent
@@ -1486,10 +1469,12 @@ import Network
                     self.artworkPrefetchTask = Task { [artworkStore = self.artworkStore] in
                         for item in manifest.items.prefix(4) {
                             guard !Task.isCancelled else { return }
-                            _ = await artworkStore.image("/api/v1/artwork/\(item.trackId)", pixels: 2048)
-                            if let metadata = try? await self.api.track(item.trackId), !Task.isCancelled {
+                            let metadata = (try? await self.api.track(item.trackId)) ?? item.track
+                            guard !Task.isCancelled else { return }
+                            if let metadata {
                                 self.cachedMetadata[item.trackId] = metadata
                             }
+                            _ = await artworkStore.image(metadata?.artwork ?? "/api/v1/artwork/\(item.trackId)", pixels: 2048)
                         }
                     }
                     // Download current first. Do not open duplicate remote players for future songs.
