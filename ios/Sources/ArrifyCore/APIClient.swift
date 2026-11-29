@@ -413,16 +413,17 @@ public actor APIClient {
         return value
     }
     public func artworkResource(path: String) async throws -> ArtworkResource? {
-        guard var components = URLComponents(string: path), components.scheme == nil, components.host == nil else { return nil }
-        guard components.path.hasPrefix("/api/v1/artwork/") else {
-            guard let data = try await artwork(path: path) else { return nil }
-            return .image(data)
+        guard var components = URLComponents(string: path), components.scheme == nil, components.host == nil,
+              ["/api/v1/artwork/", "/api/v1/artist-artwork/", "/api/v1/stations/artwork/", "/api/v1/audiobooks/cover/", "/api/v1/branding/icon"].contains(where: components.path.hasPrefix) else { return nil }
+        let music = components.path.hasPrefix("/api/v1/artwork/")
+        if music {
+            components.queryItems = (components.queryItems ?? []).filter { $0.name != "placeholder" }
+                + [.init(name: "placeholder", value: "reference")]
         }
-        components.queryItems = (components.queryItems ?? []).filter { $0.name != "placeholder" }
-            + [.init(name: "placeholder", value: "reference")]
         let response = try await authorizedResponse(components.string!)
+        if response.status == 204 { return .deferred }
         guard response.status == 200, response.data.count <= 10 * 1024 * 1024 else { return nil }
-        if let reference = try? Self.decode(response, as: ArtworkBrandingReference.self) {
+        if music, let reference = try? Self.decode(response, as: ArtworkBrandingReference.self) {
             guard reference.branding.valid else { throw APIError.invalidResponse }
             return .branding(reference.branding)
         }

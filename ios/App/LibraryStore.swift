@@ -226,9 +226,11 @@ nonisolated enum ArtworkDecoder {
     }
 }
 
-@MainActor final class ArtworkStore {
+@MainActor final class ArtworkStore: ObservableObject {
+    @Published private(set) var placeholderImage: UIImage?
     private let api: APIClient
     private let disk: ArtworkDiskCache
+    private let retryWait: @MainActor (Double) async throws -> Void
     private let cache = NSCache<NSString, UIImage>()
     private var pending: [String: Task<UIImage?, Never>] = [:]
     private var logoDownloads: [String: Task<Data?, Never>] = [:]
@@ -236,7 +238,7 @@ nonisolated enum ArtworkDecoder {
     private var fallbackPaths: [String: Date] = [:]
     private var branding: ServerBranding?
     private var generation = UUID()
-    init(api: APIClient, disk: ArtworkDiskCache = ArtworkDiskCache()) { self.api = api; self.disk = disk; cache.totalCostLimit = 24 * 1024 * 1024; cache.countLimit = 160 }
+    init(api: APIClient, disk: ArtworkDiskCache = ArtworkDiskCache(), retryWait: @escaping @MainActor (Double) async throws -> Void = ReadRecovery.wait) { self.api = api; self.disk = disk; self.retryWait = retryWait; cache.totalCostLimit = 24 * 1024 * 1024; cache.countLimit = 160 }
     private func logoData(_ path: String, scope: String?, token: UUID) async -> Data? {
         if let pending = logoDownloads[path] { return await pending.value }
         // Coalesce the file transfer across list/player sizes as well as songs.
@@ -274,8 +276,10 @@ nonisolated enum ArtworkDecoder {
             }
         }
         guard token == generation, let branding else { return (nil, false) }
-        let image = await self.image(branding.iconUrl, pixels: 192)
-        return (token == generation ? image : nil, previous != nil && previous != branding.revision)
+        let image = await self.image(branding.iconUrl, pixels: 384)
+        guard token == generation else { return (nil, false) }
+        if let image, placeholderImage !== image { placeholderImage = image }
+        return (image, previous != nil && previous != branding.revision)
     }
     func cachedImage(_ path: String, pixels: Int = 384) -> UIImage? {
         if let date = fallbackPaths[path] {
@@ -297,7 +301,7 @@ nonisolated enum ArtworkDecoder {
             return token == generation ? image : nil
         }
         let token = generation
-        let task = Task<UIImage?, Never> { [api, disk, weak self] in
+        let task = Task<UIImage?, Never> { [api, disk, retryWait, weak self] in
             let scope = await api.artworkCacheScope()
             if let scope { await self?.restoreBranding(scope: scope, token: token) }
             let isLogo = URLComponents(string: path)?.path == "/api/v1/branding/icon"
@@ -315,9 +319,28 @@ nonisolated enum ArtworkDecoder {
                 if let image = await Task.detached(priority: .utility, operation: { ArtworkDecoder.image(data, pixels: pixels) }).value { return image }
             }
             let requestedBranding = self?.branding
-            guard let resource = try? await api.artworkResource(path: path) else { return nil as UIImage? }
+            var resource: ArtworkResource?
+            for attempt in 0..<3 {
+                guard token == self?.generation, !Task.isCancelled else { return nil }
+                var delay = [0.4, 1.2, 0][attempt]
+                do {
+                    guard let value = try await api.artworkResource(path: path) else { return nil }
+                    if case .deferred = value { resource = nil }
+                    else { resource = value }
+                }
+                catch {
+                    guard let retry = ReadRecovery.delay(error, attempt: attempt) else { return nil }
+                    delay = max(delay, retry)
+                }
+                if resource != nil { break }
+                guard attempt < 2 else { return nil }
+                PlaybackDiagnostics.event("artwork-read-retry attempt=\(attempt + 1)")
+                do { try await retryWait(delay) } catch { return nil }
+            }
+            guard let resource else { return nil }
             let data: Data
             switch resource {
+            case .deferred: return nil
             case .branding(let value):
                 guard let self, token == self.generation else { return nil }
                 self.fallbackPaths[path] = Date()
@@ -355,7 +378,7 @@ nonisolated enum ArtworkDecoder {
         return image
     }
     func clearPersistentCache() async { clear(); await disk.clear() }
-    func clear() { generation = UUID(); pending.values.forEach { $0.cancel() }; pending.removeAll(); logoDownloads.values.forEach { $0.cancel() }; logoDownloads.removeAll(); cachedAt.removeAll(); cache.removeAllObjects(); fallbackPaths.removeAll(); branding = nil }
+    func clear() { generation = UUID(); pending.values.forEach { $0.cancel() }; pending.removeAll(); logoDownloads.values.forEach { $0.cancel() }; logoDownloads.removeAll(); cachedAt.removeAll(); cache.removeAllObjects(); fallbackPaths.removeAll(); branding = nil; placeholderImage = nil }
 }
 
 /// Only requested thumbnails are retained. Library membership always comes from the server.

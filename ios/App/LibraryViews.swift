@@ -5,7 +5,7 @@ import ArrifyCore
 struct RemoteCover: View {
     let path: String?
     let title: String
-    let artwork: ArtworkStore
+    @ObservedObject var artwork: ArtworkStore
     var channel = false
     var placeholderSymbol = "music.note"
     @State private var image: UIImage?
@@ -22,7 +22,9 @@ struct RemoteCover: View {
                     }
                 } else { Image(uiImage: image).resizable().scaledToFit() }
             }
-            else {
+            else if let logo = artwork.placeholderImage {
+                Image(uiImage: logo).resizable().scaledToFit()
+            } else {
                 VStack(spacing: 12) {
                     Image(systemName: placeholderSymbol).font(.title).foregroundStyle(.green)
                     Text(title).font(.headline).multilineTextAlignment(.center).lineLimit(3).padding(.horizontal, 12)

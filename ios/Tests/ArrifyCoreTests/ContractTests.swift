@@ -5,6 +5,21 @@ import FoundationNetworking
 #endif
 
 final class ContractTests: XCTestCase {
+    func testDeferredCoversAreRetryableAcrossMusicArtistsAndAudiobooks() async throws {
+        let transport = BrandingContractTransport()
+        let client = APIClient(transport: transport, store: MemoryStore())
+        try await client.login(endpoint: "https://example.com", username: "test", password: "test", deviceName: "test")
+        let paths = ["/api/v1/artwork/1", "/api/v1/artist-artwork/artist", "/api/v1/audiobooks/cover/book"]
+        await transport.setArtworkStatus(204)
+        for path in paths {
+            guard case .deferred? = try await client.artworkResource(path: path) else { return XCTFail("Expected a retryable response for \(path)") }
+        }
+        await transport.setArtworkStatus(404)
+        for path in paths {
+            let result = try await client.artworkResource(path: path)
+            XCTAssertNil(result, "A missing endpoint must not create an endless retry")
+        }
+    }
     func testArtworkReferencesPreserveVersionAndOnlyAcceptTheVersionedServerLogo() async throws {
         let transport = BrandingContractTransport()
         let client = APIClient(transport: transport, store: MemoryStore())
@@ -112,13 +127,18 @@ private actor BrandingContractTransport: HTTPTransport {
     private let revision = "0123456789abcdef0123"
     private var iconPath = "/api/v1/branding/icon?v=0123456789abcdef0123"
     private var legacyImage = false
+    private var artworkStatus = 200
     private(set) var lastQuery: [URLQueryItem]?
     func setIconPath(_ value: String) { iconPath = value }
     func useImageResponse() { legacyImage = true }
+    func setArtworkStatus(_ value: Int) { artworkStatus = value }
     func send(_ request: URLRequest) async throws -> HTTPResult {
         let path = request.url!.path
         let value = ["revision":revision, "icon_url":iconPath]
         if path == "/api/v1/branding" { return HTTPResult(status:200, data:try JSONSerialization.data(withJSONObject:value)) }
+        if artworkStatus != 200, path.contains("artwork/") || path.hasPrefix("/api/v1/audiobooks/cover/") {
+            return HTTPResult(status:artworkStatus, data:Data())
+        }
         if path.hasPrefix("/api/v1/artwork/") {
             lastQuery = URLComponents(url:request.url!, resolvingAgainstBaseURL:false)?.queryItems
             let data: Data
