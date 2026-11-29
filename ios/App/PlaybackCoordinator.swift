@@ -1318,7 +1318,11 @@ import Network
     /// files from the last authorized window qualify; unknown songs never do.
     private func advanceCachedSuccessor(automatic: Bool = true) -> Bool {
         let started = ProcessInfo.processInfo.systemUptime
-        guard cachedTransitions.count < 3, !cachedReconcileRequired, !busy, !recovering, let before = state,
+        // A queued successor cannot repair an engine still opening its first
+        // item. Use normal authorized preparation so that selection gets a
+        // fresh engine; keep the immediate path for healthy buffered playback.
+        guard player.status == .readyToPlay, player.currentItem?.status == .readyToPlay,
+              cachedTransitions.count < 3, !cachedReconcileRequired, !busy, !recovering, let before = state,
               permission.allowsPlayback(ownsOutput: ownsOutput, serverPlaying: before.playing, mediaReady: true),
               ownsOutput, profile == loadedProfile, let id = before.upcomingTrackIds?.first,
               let media = mediaWindow[id], let file = cache.file(for: media),
