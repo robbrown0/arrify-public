@@ -1115,24 +1115,29 @@ import Network
                               let alternate = try await self.api.alternateMediaURL(retryURL) {
                         url = alternate
                     } else {
+                        PlaybackDiagnostics.event("recovery-manifest-start attempt=\(attempt + 1)")
                         let manifest = try await self.api.manifest(deviceId: self.deviceId, epoch: epoch, profile: self.loadedProfile, retry: true)
                         guard manifest.ownerEpoch == epoch,
                               let media = manifest.items.first(where: { $0.trackId == id && $0.state == "ready" }) else { throw PlaybackFailure() }
                         guard self.recoveryGeneration == token, !Task.isCancelled else { return }
+                        PlaybackDiagnostics.event("recovery-manifest-ready")
                         self.remember(manifest)
                         url = try await self.api.mediaURL(media)
                     }
                     guard self.recoveryGeneration == token, self.loadedKey == key, self.ownsOutput, !Task.isCancelled else { return }
                     if !url.isFileURL { retryURL = url }
+                    PlaybackDiagnostics.event("recovery-item-install attempt=\(attempt + 1) cached=\(url.isFileURL)")
                     if self.player.status == .failed { self.resetPlayerEngine() }
                     let replacement = AVPlayerItem(url: url)
                     self.player.removeAllItems(); self.queuedTracks = [ObjectIdentifier(replacement): id]
                     self.player.insert(replacement, after: nil)
+                    let itemStarted = ProcessInfo.processInfo.systemUptime
                     do { try await self.readyAndSeek(replacement, position: resumePosition) }
                     catch {
                         if url.isFileURL { self.cache.invalidate(id) }
                         throw error
                     }
+                    PlaybackDiagnostics.event("recovery-item-ready ms=\(Int((ProcessInfo.processInfo.systemUptime - itemStarted) * 1000))")
                     guard self.recoveryGeneration == token, !Task.isCancelled,
                           self.permission.allowsPlayback(ownsOutput: self.ownsOutput, serverPlaying: self.state?.playing == true, mediaReady: true) else { return }
                     try await self.audioSession.activate()
@@ -1163,7 +1168,7 @@ import Network
                     if let failedURL = (self.player.currentItem?.asset as? AVURLAsset)?.url, failedURL.isFileURL {
                         self.cache.invalidate(id, matching: failedURL)
                     }
-                    PlaybackDiagnostics.event("recovery-attempt-failed attempt=\(attempt + 1)")
+                    PlaybackDiagnostics.event("recovery-attempt-failed attempt=\(attempt + 1) code=\((error as NSError).code)")
                     do { try await Task.sleep(for: .seconds(1)) } catch { return }
                 }
             }
@@ -1174,11 +1179,15 @@ import Network
         let deadline = ProcessInfo.processInfo.systemUptime + 8
         while item.status == .unknown {
             try Task.checkCancellation()
-            guard player.currentItem === item, ProcessInfo.processInfo.systemUptime < deadline else { throw PlaybackFailure() }
+            guard player.currentItem === item else { throw CancellationError() }
+            guard ProcessInfo.processInfo.systemUptime < deadline else {
+                PlaybackDiagnostics.event("item-readiness-timeout code=\((item.error as NSError?)?.code ?? 0)")
+                throw PlaybackFailure()
+            }
             try await Task.sleep(for: .milliseconds(50))
         }
         guard item.status == .readyToPlay else {
-            PlaybackDiagnostics.record("item-not-ready code=\((item.error as NSError?)?.code ?? 0)")
+            PlaybackDiagnostics.event("item-not-ready code=\((item.error as NSError?)?.code ?? 0)")
             throw PlaybackFailure()
         }
         // A newly installed item already at zero needs no frame-accurate seek.
@@ -1194,7 +1203,12 @@ import Network
         }
         while completion.finished == nil {
             try Task.checkCancellation()
-            guard player.currentItem === item, ProcessInfo.processInfo.systemUptime < deadline else { item.cancelPendingSeeks(); throw PlaybackFailure() }
+            guard player.currentItem === item else { item.cancelPendingSeeks(); throw CancellationError() }
+            guard ProcessInfo.processInfo.systemUptime < deadline else {
+                item.cancelPendingSeeks()
+                PlaybackDiagnostics.event("item-seek-timeout")
+                throw PlaybackFailure()
+            }
             try await Task.sleep(for: .milliseconds(50))
         }
         guard completion.finished == true else { throw PlaybackFailure() }
@@ -1245,7 +1259,22 @@ import Network
                     preparationSeeking = true
                     seekIntent = state?.seekIntent ?? -1
                     let itemStarted = ProcessInfo.processInfo.systemUptime
-                    try await readyAndSeek(current, position: state?.positionSeconds ?? 0)
+                    do { try await readyAndSeek(current, position: state?.positionSeconds ?? 0) }
+                    catch {
+                        guard !Task.isCancelled, !RequestCancellation.matches(error),
+                              preparationGeneration == preparationToken, desiredKey == key,
+                              player.currentItem === current else { throw error }
+                        // The control command already authorized this song. A
+                        // failed first media open should use the same bounded
+                        // recovery as a later stall, without replaying the command.
+                        preparationSeeking = false; busy = false
+                        recoverServerRoute()
+                        if recovering {
+                            PlaybackDiagnostics.event("preparation-recovering cached=\(url.isFileURL)")
+                            return
+                        }
+                        throw error
+                    }
                     PlaybackDiagnostics.event("preparation-item-ready ms=\(Int((ProcessInfo.processInfo.systemUptime-itemStarted)*1000)) cached=\(url.isFileURL)")
                     guard !Task.isCancelled, desiredKey == key else { return }
                     preparationSeeking = false; busy = false; playbackFailed = false; resumeCheckpoint = nil; resetProgressClock()
@@ -1260,7 +1289,11 @@ import Network
             }
             throw PlaybackFailure()
         } catch where RequestCancellation.matches(error) || Task.isCancelled {} catch {
-            if desiredKey == key { preparationSeeking = false; busy = false; playbackFailed = true; finishNavigation(); message = "This song could not be prepared. Tap Retry or choose another song." }
+            if desiredKey == key, preparationGeneration == preparationToken {
+                preparationSeeking = false; busy = false; playbackFailed = true; finishNavigation()
+                message = "This song could not be prepared. Tap Retry or choose another song."
+                PlaybackDiagnostics.event("preparation-failed code=\((error as NSError).code)")
+            }
         }
     }
     private func waitForPreparedPlayback(key: String, token: UUID, started: TimeInterval) async throws {

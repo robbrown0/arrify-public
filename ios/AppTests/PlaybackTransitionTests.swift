@@ -1145,7 +1145,10 @@ final class MusicStartupRecoveryTests: XCTestCase {
         defer { player.stop(); server.stop() }
         let first = try XCTUnwrap(player.player.currentItem)
         let playID = player.state?.playId
-        for _ in 0..<750 where !player.isPlaying { try await Task.sleep(for: .milliseconds(20)) }
+        for _ in 0..<750 {
+            if player.isPlaying, !player.recovering, player.player.currentTime().seconds > 0.05 { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
         XCTAssertTrue(player.isPlaying, "A stalled first item must recover without manual Retry")
         XCTAssertFalse(player.playbackFailed)
         XCTAssertFalse(player.busy)
@@ -1157,6 +1160,8 @@ final class MusicStartupRecoveryTests: XCTestCase {
         XCTAssertEqual(player.state?.playId, playID)
         let nextRequests = await transport.nextRequests
         XCTAssertEqual(nextRequests, 0)
+        let resumeRequests = await transport.resumeRequests
+        XCTAssertEqual(resumeRequests, 1, "Media recovery must not replay the accepted control command")
     }
 
     @MainActor func testPauseDuringInitialReadinessWaitCannotAutoplayOnTimeout() async throws {
@@ -1276,6 +1281,7 @@ actor CallResumeTransitionTransport: HTTPTransport {
     private let fallback = UITestTransport()
     private(set) var capabilityRequests = 0
     private(set) var nextRequests = 0
+    private(set) var resumeRequests = 0
     private var holdMetadata = false
     private var pendingMetadata: CheckedContinuation<Void, Never>?
     private(set) var metadataWaiting = false
@@ -1354,6 +1360,7 @@ actor CallResumeTransitionTransport: HTTPTransport {
             if request.httpMethod == "POST", let body = request.httpBody,
                let value = try JSONSerialization.jsonObject(with: body) as? [String: Any] {
                 let action = value["action"] as? String
+                if action == "resume" { resumeRequests += 1 }
                 if action == "next" {
                     nextRequests += 1
                     if let id = value["transition_id"] as? String {
