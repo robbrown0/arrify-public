@@ -104,6 +104,9 @@ struct BrowseCategoryView: View {
     @State private var loading = false
     @State private var error: String?
     @State private var generation = UUID()
+    @State private var viewport = CGRect.zero
+    @State private var failedMore = false
+    @State private var loadedFilters: BrowseFilters?
     init(model: AppModel, title: String, initial: BrowseFilters) { self.model = model; self.title = title; _filters = State(initialValue: initial) }
     var body: some View {
         List {
@@ -113,7 +116,6 @@ struct BrowseCategoryView: View {
             Picker("Content type", selection: $filters.kind) {
                 Text("Essentials").tag("hits"); Text("Songs").tag("songs"); Text("Albums").tag("albums"); Text("Artists").tag("artists")
             }.pickerStyle(.segmented)
-            if let error { Text(error).foregroundStyle(.orange); Button("Retry") { Task { await load() } } }
             if let page {
                 Text("\(page.total) \(filters.kind == "albums" ? "albums" : filters.kind == "artists" ? "artists" : "songs")").font(.subheadline).foregroundStyle(.secondary)
                 if filters.kind == "hits" { Text("Up to 200 familiar recordings, selected using curated appearances and available listen counts. This is not a historical chart.").font(.footnote).foregroundStyle(.secondary) }
@@ -125,10 +127,19 @@ struct BrowseCategoryView: View {
                         HStack { RemoteCover(path: item.artwork, title: "", artwork: model.artwork).frame(width: 54, height: 54); VStack(alignment: .leading) { Text(item.name); Text(item.artist ?? "").font(.subheadline).foregroundStyle(.secondary) } }
                     } }
                 } else { ContentUnavailableView("No matching music yet", systemImage: "music.note", description: Text(page.indexing ? "Your library is still being organized. Refresh shortly." : "Try Songs or another category.")) }
-                if page.nextOffset < page.total { Button("Load more") { Task { await load(more: true) } }.disabled(loading) }
+                if error == nil, page.nextOffset < page.total {
+                    AutomaticCatalogPage(offset: page.nextOffset, loading: loading, viewport: viewport) {
+                        await load(more: true)
+                    }.id(page.nextOffset)
+                }
             }
+            if let error { Text(error).foregroundStyle(.orange); Button("Retry") { Task { await load(more: failedMore) } }.disabled(loading) }
             if loading { ProgressView() }
-        }.navigationTitle(title).task(id: filters) { await load() }.refreshable { await load() }
+        }.onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { viewport = $0 }
+            .navigationTitle(title).task(id: filters) {
+                if loadedFilters == filters, page != nil { return }
+                await load()
+            }.refreshable { await load() }
     }
     private func play(track: Int? = nil, shuffle: Bool = false) { let source = filters.source; Task { await model.playback.send("play", source: source, trackId: track, shuffle: shuffle) } }
     private func load(more: Bool = false) async {
@@ -138,11 +149,15 @@ struct BrowseCategoryView: View {
         if !more { page = nil }
         defer { if generation == token { loading = false } }
         do {
-            var result = try await model.api.browsePage(filters, offset: previous?.nextOffset ?? 0)
+            var result = try await ReadRecovery.load(wait: ReadRecovery.wait, valid: { generation == token }) { try await model.api.browsePage(filters, offset: previous?.nextOffset ?? 0) }
             guard generation == token, !Task.isCancelled else { return }
-            if let previous { if let tracks = result.tracks { result.tracks = (previous.tracks ?? []) + tracks }; if let items = result.items { result.items = (previous.items ?? []) + items } }
-            page = result; error = nil
-        } catch where RequestCancellation.matches(error) {} catch { if generation == token { self.error = error.localizedDescription } }
+            if let previous {
+                guard result.nextOffset > previous.nextOffset || result.nextOffset >= result.total else { throw APIError.invalidResponse }
+                if let tracks = result.tracks { let seen = Set((previous.tracks ?? []).map(\.id)); result.tracks = (previous.tracks ?? []) + tracks.filter { !seen.contains($0.id) } }
+                if let items = result.items { let seen = Set((previous.items ?? []).map(\.id)); result.items = (previous.items ?? []) + items.filter { !seen.contains($0.id) } }
+            }
+            page = result; error = nil; failedMore = false; loadedFilters = filters
+        } catch where RequestCancellation.matches(error) || Task.isCancelled {} catch { if generation == token { failedMore = more; self.error = error.localizedDescription } }
     }
 }
 

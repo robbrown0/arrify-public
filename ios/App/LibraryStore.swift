@@ -167,36 +167,83 @@ import CryptoKit
             let offset = more ? nextOffset ?? 0 : previous ? previousOffset ?? 0 : 0
             let rev = more || previous ? revision : nil
             if let source {
-                let page = try await ReadRecovery.load(wait:retryWait, valid:{ self.generation == token }) { try await self.api.detail(source, offset:offset, revision:rev, around:around) }
+                let page: LibraryDetail
+                var overlap = 0
+                do {
+                    page = try await ReadRecovery.load(wait:retryWait, valid:{ self.generation == token }) { try await self.api.detail(source, offset:offset, revision:rev, around:around) }
+                } catch APIError.rejected(_, let code, _) where code == "catalog_changed" && more {
+                    // Playlist rows are occurrences, not unique songs. Check an
+                    // overlapping window at the same boundary in the fresh
+                    // revision so repeated songs keep their original positions.
+                    guard token == generation else { throw CancellationError() }
+                    let head = try await ReadRecovery.load(wait:retryWait, valid:{ self.generation == token }) { try await self.api.detail(source) }
+                    overlap = min(25, tracks.count)
+                    let boundary = max(0, offset - overlap)
+                    if boundary == 0 { page = head }
+                    else {
+                        page = try await ReadRecovery.load(wait:retryWait, valid:{ self.generation == token }) { try await self.api.detail(source, offset:boundary, revision:head.revision) }
+                    }
+                    guard overlap > 0, Array(page.items.prefix(overlap)).map(\.id) == Array(tracks.suffix(overlap)).map(\.id) else {
+                        throw APIError.rejected(status:409, code:code, message:"This list changed. Pull down to refresh.")
+                    }
+                    PlaybackDiagnostics.event("catalog-page-resumed kind=detail")
+                }
                 guard token == generation, !Task.isCancelled else { return }
-                tracks = more ? tracks + page.items : previous ? Array(page.items.prefix(max(0, startOffset - (page.offset ?? offset)))) + tracks : page.items
+                let values = Array(page.items.dropFirst(overlap))
+                tracks = more ? tracks + values : previous ? Array(values.prefix(max(0, startOffset - (page.offset ?? offset)))) + tracks : values
                 if !more { startOffset = page.offset ?? offset; previousOffset = page.previousOffset }
                 popularityPending = page.popularityPending ?? false
                 item = page.item; total = page.total; revision = page.revision
                 if !previous { nextOffset = page.nextOffset }
             } else if kind == "tracks" {
                 let sort = sort, liked = likedOnly
-                let page = try await ReadRecovery.load(wait:retryWait, valid:{ self.generation == token }) { try await self.api.catalog(query:query, offset:offset, revision:rev, sort:sort, liked:liked, around:around, letter:letter) }
+                let page: CatalogPage
+                var resumeAfter: Int?
+                do {
+                    page = try await ReadRecovery.load(wait:retryWait, valid:{ self.generation == token }) { try await self.api.catalog(query:query, offset:offset, revision:rev, sort:sort, liked:liked, around:around, letter:letter) }
+                } catch APIError.rejected(_, let code, _) where code == "catalog_changed" && more {
+                    guard token == generation, let anchor = tracks.last?.id else { throw CancellationError() }
+                    page = try await ReadRecovery.load(wait:retryWait, valid:{ self.generation == token }) { try await self.api.catalog(query:query, sort:sort, liked:liked, around:anchor) }
+                    guard page.items.contains(where: { $0.id == anchor }) else { throw APIError.rejected(status:409, code:code, message:"Your library changed. Pull down to refresh.") }
+                    resumeAfter = anchor
+                    PlaybackDiagnostics.event("catalog-page-resumed kind=tracks")
+                }
                 guard token == generation, !Task.isCancelled else { return }
-                tracks = more ? tracks + page.items : previous ? Array(page.items.prefix(max(0, startOffset - (page.offset ?? offset)))) + tracks : page.items
+                let seen = Set(tracks.map(\.id))
+                let tail = resumeAfter.flatMap { anchor in page.items.firstIndex(where: { $0.id == anchor }).map { Array(page.items.dropFirst($0 + 1)) } } ?? page.items
+                let values = more ? tail.filter { !seen.contains($0.id) } : tail
+                tracks = more ? tracks + values : previous ? Array(values.prefix(max(0, startOffset - (page.offset ?? offset)))) + tracks : values
                 if !more { startOffset = page.offset ?? offset; previousOffset = page.previousOffset }
                 popularityPending = page.popularityPending ?? false
                 total = page.total ?? tracks.count; revision = page.revision
                 if !previous { nextOffset = page.nextOffset }
             } else {
                 let sort = sort, artist = artist
-                let page = try await ReadRecovery.load(wait:retryWait, valid:{ self.generation == token }) { try await self.api.entities(kind:self.kind, query:query, offset:offset, revision:rev, sort:sort, artist:artist, letter:letter) }
+                let page: EntityPage
+                var resumeAfter: String?
+                do {
+                    page = try await ReadRecovery.load(wait:retryWait, valid:{ self.generation == token }) { try await self.api.entities(kind:self.kind, query:query, offset:offset, revision:rev, sort:sort, artist:artist, letter:letter) }
+                } catch APIError.rejected(_, let code, _) where code == "catalog_changed" && more {
+                    // Imports can change the revision while someone is reading
+                    // page ten. Rebase the next page around its last stable ID;
+                    // keep every existing row and its scroll identity intact.
+                    guard token == generation, let anchor = entries.last?.id else { throw CancellationError() }
+                    page = try await ReadRecovery.load(wait:retryWait, valid:{ self.generation == token }) { try await self.api.entities(kind:self.kind, query:query, sort:sort, artist:artist, around:anchor) }
+                    guard page.items.contains(where: { $0.id == anchor }) else { throw APIError.rejected(status:409, code:code, message:"Your library changed. Pull down to refresh.") }
+                    resumeAfter = anchor
+                    PlaybackDiagnostics.event("catalog-page-resumed kind=\(self.kind)")
+                }
                 guard token == generation, !Task.isCancelled else { return }
-                entries = more ? entries + page.items : previous ? Array(page.items.prefix(max(0, startOffset - (page.offset ?? offset)))) + entries : page.items
+                let seen = Set(entries.map(\.identity))
+                let tail = resumeAfter.flatMap { anchor in page.items.firstIndex(where: { $0.id == anchor }).map { Array(page.items.dropFirst($0 + 1)) } } ?? page.items
+                let values = more ? tail.filter { !seen.contains($0.identity) } : tail
+                entries = more ? entries + values : previous ? Array(values.prefix(max(0, startOffset - (page.offset ?? offset)))) + entries : values
                 if !more { startOffset = page.offset ?? offset; previousOffset = page.previousOffset }
                 total = page.total; revision = page.revision
                 if !previous { nextOffset = page.nextOffset }
             }
             error = nil; failedRequest = nil; updated = Date(); needsRecovery = false
-        } catch where RequestCancellation.matches(error) || Task.isCancelled {} catch APIError.rejected(_, let code, _) where code == "catalog_changed" && (more || previous) {
-            guard generation == token else { return }
-            await load(query: query)
-        } catch {
+        } catch where RequestCancellation.matches(error) || Task.isCancelled {} catch {
             if generation == token {
                 failedRequest = (query, more, previous, around, letter)
                 needsRecovery = ReadRecovery.delay(error, attempt:0) != nil
@@ -205,6 +252,26 @@ import CryptoKit
                 PlaybackDiagnostics.event("catalog-read-deferred reason=\(ReadRecovery.reason(error))")
             }
         }
+    }
+}
+
+/// Refresh a queue's already loaded extent as one revision before publishing.
+/// A next-page failure never replaces a long queue with its first hundred rows.
+@MainActor enum QueueWindow {
+    static func load(api: APIClient, offset: Int, revision: Int?, retaining count: Int,
+                     wait: @MainActor (Double) async throws -> Void = ReadRecovery.wait,
+                     valid: @MainActor () -> Bool) async throws -> (page: QueuePage, items: [QueueEntry]) {
+        var page = try await ReadRecovery.load(wait: wait, valid: valid) { try await api.queue(offset: offset, revision: offset == 0 ? nil : revision) }
+        guard valid(), !Task.isCancelled else { throw CancellationError() }
+        var items = page.items
+        while offset == 0, items.count < count, let next = page.nextOffset {
+            let expected = page.revision
+            let value = try await ReadRecovery.load(wait: wait, valid: valid) { try await api.queue(offset: next, revision: expected) }
+            guard valid(), !Task.isCancelled else { throw CancellationError() }
+            guard value.revision == expected, value.nextOffset == nil || value.nextOffset! > next else { throw APIError.invalidResponse }
+            items += value.items; page = value
+        }
+        return (page, items)
     }
 }
 
@@ -226,13 +293,50 @@ nonisolated enum ArtworkDecoder {
     }
 }
 
+/// URLSession's per-host limit does not bound multiplexed HTTP/2 requests.
+/// Reserve capacity before starting a transfer, and discard offscreen waiters.
+@MainActor final class ArtworkReadQueue {
+    private var active = 0
+    private var waiting: [(UUID, CheckedContinuation<Void, any Error>)] = []
+    func acquire() async throws {
+        try Task.checkCancellation()
+        if active < 2 { active += 1; return }
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+                if Task.isCancelled { continuation.resume(throwing: CancellationError()) }
+                else { waiting.append((id, continuation)) }
+            }
+        } onCancel: {
+            Task { @MainActor in self.cancel(id) }
+        }
+        if Task.isCancelled { release(); throw CancellationError() }
+    }
+    func release() {
+        if waiting.isEmpty { active -= 1 }
+        else { waiting.removeFirst().1.resume() }
+    }
+    private func cancel(_ id: UUID) {
+        guard let index = waiting.firstIndex(where: { $0.0 == id }) else { return }
+        waiting.remove(at: index).1.resume(throwing: CancellationError())
+    }
+}
+
 @MainActor final class ArtworkStore: ObservableObject {
     @Published private(set) var placeholderImage: UIImage?
     private let api: APIClient
     private let disk: ArtworkDiskCache
     private let retryWait: @MainActor (Double) async throws -> Void
     private let cache = NSCache<NSString, UIImage>()
-    private var pending: [String: Task<UIImage?, Never>] = [:]
+    private struct Pending: Sendable {
+        let id = UUID()
+        let task: Task<UIImage?, Never>
+        var readers: Set<UUID>
+    }
+    private var pending: [String: Pending] = [:]
+    private let reads = ArtworkReadQueue()
+    private var retryablePaths: Set<String> = []
+    private var retryNotBefore: [String: Date] = [:]
     private var logoDownloads: [String: Task<Data?, Never>] = [:]
     private var cachedAt: [String: Date] = [:]
     private var fallbackPaths: [String: Date] = [:]
@@ -293,15 +397,17 @@ nonisolated enum ArtworkDecoder {
         return cache.object(forKey: path as NSString)
     }
     func image(_ path: String, pixels: Int = 384) async -> UIImage? {
+        guard !Task.isCancelled else { return nil }
         let key = "\(pixels):\(path)"
         if let image = cachedImage(path, pixels: pixels) { return image }
-        if let task = pending[key] {
-            let token = generation
-            let image = await task.value
-            return token == generation ? image : nil
+        if let until = retryNotBefore[path], until > Date() { retryablePaths.insert(path); return nil }
+        let reader = UUID(), token = generation
+        if var current = pending[key] {
+            current.readers.insert(reader); pending[key] = current
+            return await result(current, reader: reader, key: key, path: path, token: token)
         }
-        let token = generation
         let task = Task<UIImage?, Never> { [api, disk, retryWait, weak self] in
+            guard token == self?.generation, !Task.isCancelled else { return nil }
             let scope = await api.artworkCacheScope()
             if let scope { await self?.restoreBranding(scope: scope, token: token) }
             let isLogo = URLComponents(string: path)?.path == "/api/v1/branding/icon"
@@ -319,17 +425,23 @@ nonisolated enum ArtworkDecoder {
                 if let image = await Task.detached(priority: .utility, operation: { ArtworkDecoder.image(data, pixels: pixels) }).value { return image }
             }
             let requestedBranding = self?.branding
+            guard token == self?.generation, !Task.isCancelled else { return nil }
             var resource: ArtworkResource?
+            self?.retryablePaths.remove(path)
             for attempt in 0..<3 {
                 guard token == self?.generation, !Task.isCancelled else { return nil }
                 var delay = [0.4, 1.2, 0][attempt]
                 do {
-                    guard let value = try await api.artworkResource(path: path) else { return nil }
-                    if case .deferred = value { resource = nil }
+                    guard let self else { return nil }
+                    guard let value = try await self.readResource(path) else { self.retryablePaths.remove(path); return nil }
+                    if case .deferred = value { resource = nil; self.retryablePaths.insert(path) }
                     else { resource = value }
                 }
                 catch {
+                    guard token == self?.generation, !Task.isCancelled else { return nil }
+                    if case APIError.retryDeferred(let until) = error { self?.retryablePaths.insert(path); self?.retryNotBefore[path] = until }
                     guard let retry = ReadRecovery.delay(error, attempt: attempt) else { return nil }
+                    self?.retryablePaths.insert(path)
                     delay = max(delay, retry)
                 }
                 if resource != nil { break }
@@ -337,7 +449,9 @@ nonisolated enum ArtworkDecoder {
                 PlaybackDiagnostics.event("artwork-read-retry attempt=\(attempt + 1)")
                 do { try await retryWait(delay) } catch { return nil }
             }
-            guard let resource else { return nil }
+            guard token == self?.generation, !Task.isCancelled, let resource else { return nil }
+            self?.retryablePaths.remove(path)
+            self?.retryNotBefore[path] = nil
             let data: Data
             switch resource {
             case .deferred: return nil
@@ -370,15 +484,39 @@ nonisolated enum ArtworkDecoder {
             }
             return image
         }
-        pending[key] = task
-        let image = await task.value
-        guard token == generation else { return nil }
-        pending[key] = nil
+        let current = Pending(task: task, readers: [reader])
+        pending[key] = current
+        return await result(current, reader: reader, key: key, path: path, token: token)
+    }
+    private func readResource(_ path: String) async throws -> ArtworkResource? {
+        try await reads.acquire()
+        defer { reads.release() }
+        try Task.checkCancellation()
+        return try await api.artworkResource(path: path)
+    }
+    func shouldRetry(_ path: String) -> Bool { retryablePaths.contains(path) }
+    func retryDelay(_ path: String, attempt: Int) -> Double {
+        max(retryNotBefore[path]?.timeIntervalSinceNow ?? 0, min(30, pow(2, Double(min(attempt + 1, 5)))))
+    }
+    private func releaseReader(_ key: String, id: UUID, reader: UUID) {
+        guard var current = pending[key], current.id == id else { return }
+        current.readers.remove(reader)
+        if current.readers.isEmpty { current.task.cancel(); pending[key] = nil }
+        else { pending[key] = current }
+    }
+    private func result(_ current: Pending, reader: UUID, key: String, path: String, token: UUID) async -> UIImage? {
+        let image = await withTaskCancellationHandler {
+            await current.task.value
+        } onCancel: {
+            Task { @MainActor in self.releaseReader(key, id: current.id, reader: reader) }
+        }
+        defer { releaseReader(key, id: current.id, reader: reader) }
+        guard token == generation, !Task.isCancelled else { return nil }
         if let image, fallbackPaths[path] == nil { cachedAt[key] = Date(); cache.setObject(image, forKey: key as NSString, cost: Int(image.size.width * image.size.height * 4)) }
         return image
     }
     func clearPersistentCache() async { clear(); await disk.clear() }
-    func clear() { generation = UUID(); pending.values.forEach { $0.cancel() }; pending.removeAll(); logoDownloads.values.forEach { $0.cancel() }; logoDownloads.removeAll(); cachedAt.removeAll(); cache.removeAllObjects(); fallbackPaths.removeAll(); branding = nil; placeholderImage = nil }
+    func clear() { generation = UUID(); pending.values.forEach { $0.task.cancel() }; pending.removeAll(); logoDownloads.values.forEach { $0.cancel() }; logoDownloads.removeAll(); cachedAt.removeAll(); cache.removeAllObjects(); fallbackPaths.removeAll(); retryablePaths.removeAll(); retryNotBefore.removeAll(); branding = nil; placeholderImage = nil }
 }
 
 /// Only requested thumbnails are retained. Library membership always comes from the server.

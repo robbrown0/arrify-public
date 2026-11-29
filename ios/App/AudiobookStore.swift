@@ -23,16 +23,17 @@ import CryptoKit
     private var account = UUID()
     private var scope = ""
     private var failedMore = false
+    private var failedPreservingPages = false
     private var progressOverrides: [String:AudiobookProgress] = [:]
     private let wait: @MainActor (Double) async throws -> Void
     var requestKey: String { query + "\u{0}" + filter + "\u{0}" + library + "\u{0}" + sort + "\u{0}" + author + "\u{0}" + series }
     init(api: APIClient, wait: @escaping @MainActor (Double) async throws -> Void = ReadRecovery.wait) { self.api = api; self.wait = wait }
     func clear() {
         generation = UUID(); account = UUID(); query = ""; filter = "all"; library = ""; sort = "title"; author = ""; series = ""; scope = ""
-        items = []; libraries = []; next = nil; loading = false; hasLoaded = false; needsRecovery = false; message = nil; failedMore = false
+        items = []; libraries = []; next = nil; loading = false; hasLoaded = false; needsRecovery = false; message = nil; failedMore = false; failedPreservingPages = false
         progressOverrides = [:]
     }
-    func load(more: Bool = false) async {
+    func load(more: Bool = false, preservingPages: Bool = false) async {
         guard filter != "downloads" else { return }
         let key = requestKey, owner = account
         // Geometry can report a boundary repeatedly before/after a task starts.
@@ -47,6 +48,7 @@ import CryptoKit
             if !more && (hasLoaded || message != nil) { return }
         }
         if scope != key { items = []; next = nil; hasLoaded = false; scope = key; needsRecovery = false; failedMore = false }
+        let keepWindow = preservingPages && hasLoaded && !more
         let token = UUID(); generation = token
         let query = query, filter = filter, library = library, sort = sort, author = author, series = series, page = more ? next ?? 0 : 0
         loading = true
@@ -67,8 +69,15 @@ import CryptoKit
                     if let index = items.firstIndex(where:{ $0.id == book.id }) { items[index] = book }
                     else { items.append(book) }
                 }
+            } else if keepWindow {
+                // A foreground metadata check updates known books in place.
+                // It must not truncate a shelf that has already loaded pages.
+                let updates = Dictionary(incoming.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
+                items = items.map { updates[$0.id] ?? presentation($0) }.filter { $0.readingState.matches(filter) }
             } else { items = incoming }
-            libraries = value.libraries; next = value.nextPage; hasLoaded = true; needsRecovery = false; failedMore = false; message = nil
+            libraries = value.libraries
+            if !keepWindow { next = value.nextPage }
+            hasLoaded = true; needsRecovery = false; failedMore = false; failedPreservingPages = false; message = nil
         } catch where RequestCancellation.matches(error) || Task.isCancelled {
             #if DEBUG
             if ProcessInfo.processInfo.environment["ARRIFY_UI_TESTING"] == "1" { print("UI bookshelf cancelled page=\(page) reason=\(ReadRecovery.reason(error)) task=\(Task.isCancelled)") }
@@ -76,6 +85,7 @@ import CryptoKit
         } catch {
             guard generation == token, owner == account, key == requestKey else { return }
             failedMore = more
+            failedPreservingPages = keepWindow
             needsRecovery = ReadRecovery.delay(error, attempt:0) != nil
             if case APIError.retryDeferred = error { needsRecovery = true }
             message = needsRecovery ? "Reconnecting to your bookshelf…" : "Your bookshelf couldn’t be updated."
@@ -92,7 +102,7 @@ import CryptoKit
         guard next == expectedPage, !loading, !failedNextPage, scope == requestKey else { return }
         await load(more:true)
     }
-    func retry() async { await load(more:failedMore) }
+    func retry() async { await load(more:failedMore, preservingPages:failedPreservingPages) }
     func presentation(_ book: Audiobook) -> Audiobook {
         var value = book
         if let progress = progressOverrides[book.id], (progress.lastUpdate ?? 0) >= (book.progress?.lastUpdate ?? 0) { value.progress = progress }

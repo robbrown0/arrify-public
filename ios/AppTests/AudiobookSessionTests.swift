@@ -57,6 +57,25 @@ final class AudiobookSessionTests: XCTestCase {
         XCTAssertNil(shelf.next)
         let pages = await transport.pages; XCTAssertEqual(pages,[0,1,2])
     }
+    @MainActor func testForegroundBookshelfRefreshAndItsRetryKeepAllLoadedPages() async throws {
+        let transport = BookPageTransport(), shelf = try await pagingShelf(transport)
+        await shelf.load(); await shelf.loadNextPage(1); await shelf.loadNextPage(2)
+        let before = shelf.items.map(\.id)
+        XCTAssertEqual(before, ["one", "two", "three", "four"])
+        await shelf.load(preservingPages: true)
+        XCTAssertEqual(shelf.items.map(\.id), before)
+        XCTAssertNil(shelf.next, "Returning to the app must not restore the first-page cursor")
+        await transport.failFirstPage()
+        await shelf.load(preservingPages: true)
+        XCTAssertTrue(shelf.needsRecovery)
+        await shelf.retry()
+        XCTAssertEqual(shelf.items.map(\.id), before)
+        XCTAssertNil(shelf.next)
+        // Explicit refresh still adopts a fresh first page when requested.
+        await shelf.load()
+        XCTAssertEqual(shelf.items.map(\.id), ["one", "two"])
+        XCTAssertEqual(shelf.next, 1)
+    }
     @MainActor func testBookPageFailureKeepsLoadedRowsAndRetryUsesTheFailedPage() async throws {
         let transport = BookPageTransport(), shelf = try await pagingShelf(transport)
         await shelf.load(); await transport.failSecondPage()
@@ -444,12 +463,13 @@ final class AudiobookSessionTests: XCTestCase {
 
 private actor BookPageTransport: HTTPTransport {
     private let fallback = UITestTransport()
-    private var hold = false, failures = 0
+    private var hold = false, failures = 0, failurePage = 1
     private var continuation: CheckedContinuation<Void,Never>?
     private(set) var waiting = false
     private(set) var pages: [Int] = []
     func holdSecondPage() { hold = true }
-    func failSecondPage() { failures = 4 }
+    func failSecondPage() { failures = 4; failurePage = 1 }
+    func failFirstPage() { failures = 4; failurePage = 0 }
     func release() { hold = false; continuation?.resume(); continuation = nil }
     func send(_ request: URLRequest) async throws -> HTTPResult {
         guard request.url?.path == "/api/v1/audiobooks/library" else { return try await fallback.send(request) }
@@ -458,7 +478,7 @@ private actor BookPageTransport: HTTPTransport {
         let query = values.first { $0.name == "q" }?.value ?? ""
         pages.append(page)
         if page == 1 && hold { waiting = true; await withCheckedContinuation { continuation = $0 } }
-        if page == 1 && failures > 0 { failures -= 1; throw URLError(.timedOut) }
+        if page == failurePage && failures > 0 { failures -= 1; throw URLError(.timedOut) }
         let ids = !query.isEmpty ? ["new-one","new-two"] : page == 0 ? ["one","two"] : page == 1 ? ["two","three"] : ["four"]
         let books = ids.map { ["id":$0,"library_id":"books","title":$0,"author":"Writer","narrator":"Reader","series":"","description":"","cover":"","duration":120] as [String:Any] }
         return HTTPResult(status:200,data:try JSONSerialization.data(withJSONObject:["items":books,"libraries":[["id":"books","name":"Books"]],"library_id":"books","total":4,"next_page":page < 2 ? page+1 as Any : NSNull()]))

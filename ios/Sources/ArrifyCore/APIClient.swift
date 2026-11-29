@@ -382,13 +382,14 @@ public actor APIClient {
         return try await call("/api/v1/browse/request", method: "POST", body: Self.encoder().encode(Request(genre: genre, entry: entry)))
     }
     public func library() async throws -> LibraryOverview { try await call("/api/v1/native/library") }
-    public func entities(kind: String, query: String, offset: Int = 0, revision: String? = nil, sort: String = "title", artist: String? = nil, letter: String? = nil) async throws -> EntityPage {
+    public func entities(kind: String, query: String, offset: Int = 0, revision: String? = nil, sort: String = "title", artist: String? = nil, letter: String? = nil, around: String? = nil) async throws -> EntityPage {
         guard ["albums", "artists"].contains(kind) else { throw APIError.invalidResponse }
         var c = URLComponents(); c.path = "/api/v1/native/catalog"
         c.queryItems = [.init(name: "kind", value: kind), .init(name: "q", value: query), .init(name: "limit", value: "50"), .init(name: "offset", value: String(offset))]
         c.queryItems?.append(.init(name: "sort", value: sort))
         if let artist { c.queryItems?.append(.init(name: "artist", value: artist)) }
         if let letter { c.queryItems?.append(.init(name: "letter", value: letter)) }
+        if let around { c.queryItems?.append(.init(name: "around", value: around)) }
         if let revision { c.queryItems?.append(.init(name: "revision", value: revision)) }
         return try await call(c.string!)
     }
@@ -422,6 +423,12 @@ public actor APIClient {
         }
         let response = try await authorizedResponse(components.string!)
         if response.status == 204 { return .deferred }
+        if response.status == 429 {
+            throw APIError.retryDeferred(until: Date().addingTimeInterval(min(3600, max(1, response.retryAfterSeconds ?? 1))))
+        }
+        if [500, 502, 503, 504].contains(response.status) {
+            throw APIError.rejected(status: response.status, code: "artwork_unavailable", message: "Artwork is temporarily unavailable.")
+        }
         guard response.status == 200, response.data.count <= 10 * 1024 * 1024 else { return nil }
         if music, let reference = try? Self.decode(response, as: ArtworkBrandingReference.self) {
             guard reference.branding.valid else { throw APIError.invalidResponse }

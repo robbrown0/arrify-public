@@ -138,16 +138,47 @@ actor UITestTransport: HTTPTransport {
         }
         let query = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
         func parameter(_ name: String) -> String { query.first { $0.name == name }?.value ?? "" }
+        if ProcessInfo.processInfo.environment["ARRIFY_UI_LARGE_LISTS"] == "1" {
+            if path.hasSuffix("/library/detail"), parameter("kind") == "playlists" {
+                let offset = Int(parameter("offset")) ?? 0
+                if offset == 100, !catalogFailures.contains("large-playlist-revision") {
+                    catalogFailures.insert("large-playlist-revision")
+                    return HTTPResult(status:409, data:Data(#"{"error":{"code":"catalog_changed","message":"This list changed."}}"#.utf8))
+                }
+                let rows = (offset..<min(180, offset+50)).map { position -> [String:Any] in
+                    let id = position == 179 ? 180 : position % 12 + 1
+                    return ["id":id, "title":position == 179 ? "Final playlist song" : "Repeated song \(id)", "artist":"Fixture artist", "album":"Album"]
+                }
+                let item: [String:Any] = ["id":"1", "kind":"playlists", "name":"Rain", "subtitle":"", "section":"personal", "track_count":180]
+                return HTTPResult(status:200, data:try JSONSerialization.data(withJSONObject:["item":item,"items":rows,"total":180,"offset":offset,"revision":catalogFailures.contains("large-playlist-revision") ? "after" : "before","next_offset":offset+rows.count < 180 ? offset+rows.count as Any : NSNull()]))
+            }
+            if path.hasSuffix("/playback/queue") {
+                let offset = Int(parameter("offset")) ?? 0
+                let rows = (offset..<min(250, offset+100)).map { position in ["index":position,"track":["id":position % 12 + 1,"title":"Queue occurrence \(position+1)","artist":"Fixture artist","album":"Album"]] as [String:Any] }
+                return HTTPResult(status:200, data:try JSONSerialization.data(withJSONObject:["items":rows,"revision":1,"total":250,"next_offset":offset+rows.count < 250 ? offset+rows.count as Any : NSNull()]))
+            }
+            if path == "/api/v1/browse", parameter("page") == "1" {
+                let offset = Int(parameter("offset")) ?? 0
+                let rows = (offset..<min(60, offset+20)).map { position in ["id":position+1,"title":String(format:"Browse song %03d",position+1),"artist":"Fixture artist","album":"Album"] as [String:Any] }
+                return HTTPResult(status:200, data:try JSONSerialization.data(withJSONObject:["name":"Pop","total":60,"next_offset":offset+rows.count,"indexing":false,"genre_counts":[],"tracks":rows]))
+            }
+        }
         if ProcessInfo.processInfo.environment["ARRIFY_UI_CATALOG_PAGING"] == "1",
            path.hasSuffix("/catalog") || path.hasSuffix("/library/detail") {
             let kind = parameter("kind").isEmpty ? "tracks" : parameter("kind")
-            let offset = Int(parameter("offset")) ?? 0
+            let anchor = Int(parameter("around"))
+            let offset = anchor.map { max(0, $0 - 26) } ?? Int(parameter("offset")) ?? 0
             let detail = path.hasSuffix("/library/detail")
             let artist = parameter("artist")
             let failureKey = kind + ":" + artist + ":" + String(offset)
             if !detail && artist.isEmpty && (offset == 0 || offset == 50), !catalogFailures.contains(failureKey) {
                 catalogFailures.insert(failureKey)
                 return HTTPResult(status: 429, data: Data(#"{"error":{"code":"rate_limited","message":"Retry shortly."}}"#.utf8))
+            }
+            if !detail, artist.isEmpty, offset == 100, anchor == nil {
+                // A background import lands while the third page is requested.
+                // Returning page one here used to discard the user's position.
+                return HTTPResult(status:409, data:Data(#"{"error":{"code":"catalog_changed","message":"Restart paging from the first page."}}"#.utf8))
             }
             func entry(_ id: Int, kind: String) -> [String: Any] {
                 ["id": String(id), "kind": kind, "name": String(format: "Catalog %@ %03d", kind == "artists" ? "Artist" : "Album", id),
