@@ -366,7 +366,9 @@ final class LaunchTests: XCTestCase {
     @MainActor func testAlbumGridKeepsPositionWhenTitlePagesAppendAndRetry() { checkAlbumGridPosition(sort: "title") }
     @MainActor func testAlbumGridKeepsPositionWhenRecentPagesAppendAndRetry() { checkAlbumGridPosition(sort: "recent") }
     @MainActor private func checkAlbumGridPosition(sort: String) {
-        executionTimeAllowance = 600
+        // This covers twelve pages plus details/foregrounding. A hosted phone
+        // can legitimately take nearly ten minutes for the same600 assertions.
+        executionTimeAllowance = 900
         let app = XCUIApplication()
         app.launchArguments = ["-albumGrid", "YES", "-librarySort-albums", sort]
         app.launchEnvironment["ARRIFY_UI_TESTING"] = "1"
@@ -382,7 +384,8 @@ final class LaunchTests: XCTestCase {
         let retry = app.buttons["Retry"]
         XCTAssertTrue(retry.waitForExistence(timeout: 10)); retry.tap()
         func album(_ id: Int) -> XCUIElement { app.buttons["catalogEntry-albums:\(id)"] }
-        XCTAssertTrue(album(1).waitForExistence(timeout: 10))
+        let first = album(1), last = album(600)
+        XCTAssertTrue(first.waitForExistence(timeout: 10))
         let nativeGrid = app.scrollViews["albumGridScroll"]
         let scroll = nativeGrid.exists ? nativeGrid : app.collectionViews.firstMatch
         func retryVisible() -> Bool { retry.exists && !retry.frame.isEmpty && scroll.frame.contains(retry.frame) }
@@ -400,13 +403,13 @@ final class LaunchTests: XCTestCase {
         XCTAssertTrue(album(51).waitForExistence(timeout: 15))
         XCTAssertTrue(album(50).isHittable, "Appending albums must not return the cover grid to its beginning")
         XCTAssertEqual(album(50).frame.minY, before, accuracy: 3, "A page retry must keep the same album at the same position")
-        XCTAssertFalse(album(1).isHittable, "The first album must stay offscreen after a page append")
+        XCTAssertFalse(first.exists && first.isHittable, "The first album must stay offscreen after a page append")
         // Traverse twelve real-sized pages. The import/revision change lands
         // after album500, matching the reported reset far into the library.
         for _ in 0..<150 {
-            if album(600).isHittable { break }
+            if last.exists && last.isHittable { break }
             scroll.swipeUp(velocity: .fast)
-            XCTAssertFalse(album(1).isHittable, "Further pages and a catalog revision change must not reset the grid")
+            XCTAssertFalse(first.exists && first.isHittable, "Further pages and a catalog revision change must not reset the grid")
         }
         XCTAssertTrue(album(600).isHittable, "Both sort orders must reach album600 without resetting after ten pages")
         let end = album(600).frame.minY
