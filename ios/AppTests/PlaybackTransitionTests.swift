@@ -1,6 +1,7 @@
 import XCTest
 import UIKit
 import ArrifyCore
+import Network
 @preconcurrency import AVFoundation
 @preconcurrency import MediaPlayer
 @testable import Arrify
@@ -1090,6 +1091,184 @@ final class PlaybackTransitionTests: XCTestCase {
         XCTAssertNil(player.cache.file(for: media))
     }
 
+}
+
+final class MusicStartupRecoveryTests: XCTestCase {
+    override func setUp() { super.setUp(); executionTimeAllowance = 60 }
+
+    @MainActor private func startup() async throws -> (PlaybackCoordinator, CallResumeTransitionTransport, SilentMediaConnection) {
+        let server = try SilentMediaConnection()
+        for _ in 0..<200 where server.port == nil { try await Task.sleep(for: .milliseconds(10)) }
+        let port = try XCTUnwrap(server.port)
+        let transport = CallResumeTransitionTransport()
+        let api = APIClient(transport: transport, store: UITestStore())
+        try await api.login(endpoint: "https://fixture.invalid", username: "fixture", password: "fixture", deviceName: "Test")
+        let bytes = UITestAudiobookAudio.data(seconds: 180)
+        await transport.setSize(bytes.count)
+        let cache = AudioCache(download: { url in
+            let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
+            try bytes.write(to: file)
+            return (file, HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        })
+        var first = true
+        let player = PlaybackCoordinator(api: api, audioSession: UITestAudioSession(), cache: cache, makePlayerItem: { url in
+            // A real accepted HTTP request with no response keeps AVPlayer's
+            // first item unknown, matching the reported readiness timeout.
+            if first {
+                first = false
+                return AVPlayerItem(url: URL(string: "http://127.0.0.1:\(port)/first.wav")!)
+            }
+            return AVPlayerItem(url: url)
+        })
+        await transport.setOwner(player.deviceId)
+        let manifest = try await api.manifest(deviceId: player.deviceId, epoch: 1, profile: "original")
+        await cache.fill(manifest, api: api)
+        await player.send("resume")
+        for _ in 0..<200 where server.requests == 0 { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertGreaterThan(server.requests, 0, "The fixture must exercise an actual pending media request")
+        XCTAssertEqual(player.player.currentItem?.status, .unknown)
+        return (player, transport, server)
+    }
+
+    @MainActor private func waitForRecovery(_ player: PlaybackCoordinator, transport: CallResumeTransitionTransport) async throws {
+        for _ in 0..<650 {
+            if await transport.mediaWaiting { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let waiting = await transport.mediaWaiting
+        XCTAssertTrue(waiting, "An initial readiness timeout must begin recovery without a Retry tap")
+        XCTAssertTrue(player.recovering)
+    }
+
+    @MainActor func testInitialReadinessTimeoutRecoversSameSongWithoutRetryOrQueueAdvance() async throws {
+        let (player, transport, server) = try await startup()
+        defer { player.stop(); server.stop() }
+        let first = try XCTUnwrap(player.player.currentItem)
+        let playID = player.state?.playId
+        for _ in 0..<750 where !player.isPlaying { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertTrue(player.isPlaying, "A stalled first item must recover without manual Retry")
+        XCTAssertFalse(player.playbackFailed)
+        XCTAssertFalse(player.busy)
+        XCTAssertFalse(player.recovering)
+        XCTAssertNil(player.message)
+        XCTAssertFalse(player.player.currentItem === first)
+        XCTAssertGreaterThan(player.player.currentTime().seconds, 0.05, "A Playing flag alone does not prove recovery")
+        XCTAssertEqual(player.state?.currentTrackId, 1)
+        XCTAssertEqual(player.state?.playId, playID)
+        let nextRequests = await transport.nextRequests
+        XCTAssertEqual(nextRequests, 0)
+    }
+
+    @MainActor func testPauseDuringInitialReadinessWaitCannotAutoplayOnTimeout() async throws {
+        let (player, transport, server) = try await startup()
+        defer { player.stop(); server.stop() }
+        await player.send("pause")
+        try await Task.sleep(for: .seconds(9))
+        XCTAssertFalse(player.recovering)
+        XCTAssertFalse(player.showsPauseControl)
+        XCTAssertEqual(player.player.rate, 0)
+        let waiting = await transport.mediaWaiting
+        XCTAssertFalse(waiting)
+    }
+
+    @MainActor func testPauseCancelsAutomaticStartupRecoveryAndIgnoresLateManifest() async throws {
+        let (player, transport, server) = try await startup()
+        defer { player.stop(); server.stop() }
+        player.cache.invalidate(1)
+        await transport.delayMedia()
+        try await waitForRecovery(player, transport: transport)
+        await player.send("pause")
+        await transport.releaseMedia()
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertFalse(player.recovering)
+        XCTAssertFalse(player.showsPauseControl)
+        XCTAssertEqual(player.player.rate, 0)
+        XCTAssertEqual(player.state?.currentTrackId, 1)
+    }
+
+    @MainActor func testNewSelectionSupersedesAutomaticStartupRecovery() async throws {
+        let (player, transport, server) = try await startup()
+        defer { player.stop(); server.stop() }
+        player.cache.invalidate(1)
+        await transport.delayMedia()
+        try await waitForRecovery(player, transport: transport)
+        await transport.allowTransitionsImmediately()
+        await player.send("next")
+        for _ in 0..<250 where !player.isPlaying || player.state?.currentTrackId != 2 { try await Task.sleep(for: .milliseconds(20)) }
+        await transport.releaseMedia()
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertTrue(player.isPlaying)
+        XCTAssertFalse(player.recovering)
+        XCTAssertFalse(player.playbackFailed)
+        XCTAssertEqual(player.state?.currentTrackId, 2)
+        let nextRequests = await transport.nextRequests
+        XCTAssertEqual(nextRequests, 1, "Only the explicit Next tap may advance the queue")
+    }
+
+    @MainActor func testOtherDeviceOwnershipCancelsAutomaticStartupRecovery() async throws {
+        let (player, transport, server) = try await startup()
+        defer { player.stop(); server.stop() }
+        player.cache.invalidate(1)
+        await transport.delayMedia()
+        try await waitForRecovery(player, transport: transport)
+        await transport.setOwner("other-device")
+        await player.reconcile(report: false)
+        await transport.releaseMedia()
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertFalse(player.ownsOutput)
+        XCTAssertFalse(player.recovering)
+        XCTAssertTrue(player.player.items().isEmpty)
+        XCTAssertEqual(player.player.rate, 0)
+    }
+
+    @MainActor func testPermanentStartupFailureStopsAfterBoundedRecovery() async throws {
+        let (player, transport, server) = try await startup()
+        defer { player.stop(); server.stop() }
+        player.cache.invalidate(1)
+        await transport.failMedia(true)
+        for _ in 0..<750 where !player.playbackFailed || player.busy { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertTrue(player.playbackFailed)
+        XCTAssertFalse(player.recovering)
+        XCTAssertFalse(player.showsPauseControl)
+        XCTAssertEqual(player.player.rate, 0)
+        XCTAssertEqual(player.message, "Waiting for playback to reconnect. Tap Retry to try now.")
+        XCTAssertEqual(player.state?.currentTrackId, 1)
+        let nextRequests = await transport.nextRequests
+        XCTAssertEqual(nextRequests, 0)
+    }
+}
+
+private final class SilentMediaConnection: @unchecked Sendable {
+    private let listener: NWListener
+    private let queue = DispatchQueue(label: "music-startup-stall-test")
+    private let lock = NSLock()
+    private var connections: [NWConnection] = []
+    private var readyPort: UInt16?
+    private var count = 0
+    var port: UInt16? { lock.withLock { readyPort } }
+    var requests: Int { lock.withLock { count } }
+    init() throws {
+        listener = try NWListener(using: .tcp, on: .any)
+        listener.stateUpdateHandler = { [weak self] state in
+            guard let self, case .ready = state else { return }
+            self.lock.withLock { self.readyPort = self.listener.port?.rawValue }
+        }
+        listener.newConnectionHandler = { [weak self] connection in
+            guard let self else { connection.cancel(); return }
+            self.lock.withLock { self.connections.append(connection) }
+            connection.start(queue: self.queue)
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] data, _, _, _ in
+                guard let self, let data, !data.isEmpty else { return }
+                self.lock.withLock { self.count += 1 }
+            }
+        }
+        listener.start(queue: queue)
+    }
+    func stop() {
+        listener.cancel()
+        let all = lock.withLock { connections }
+        all.forEach { $0.cancel() }
+    }
 }
 
 actor CallResumeTransitionTransport: HTTPTransport {

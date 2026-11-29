@@ -19,6 +19,10 @@ on:
         description: Playback app regressions plus Home and saved-song recovery UI checks
         type: boolean
         default: false
+      music_startup_only:
+        description: Initial media readiness timeout, automatic recovery, and cancellation checks
+        type: boolean
+        default: false
       navigation_refresh_only:
         description: Targeted chart refresh, music destination, and catalog paging checks
         type: boolean
@@ -58,7 +62,7 @@ jobs:
       fail-fast: false
       matrix:
         device: ${{ fromJSON((inputs.ipad_only || inputs.volume_alignment_only) && '["iPad"]' || '["iPhone","iPad"]') }}
-        suite: ${{ fromJSON((inputs.album_grid_only || inputs.book_ui_only || inputs.book_shelf_recovery_only) && '["ui"]' || (inputs.book_controls_only || inputs.book_paging_only || inputs.volume_alignment_only || inputs.navigation_refresh_only || inputs.read_recovery_only || inputs.audiobooks_only) && '["targeted"]' || '["app","ui"]') }}
+        suite: ${{ fromJSON((inputs.album_grid_only || inputs.book_ui_only || inputs.book_shelf_recovery_only) && '["ui"]' || (inputs.music_startup_only || inputs.book_controls_only || inputs.book_paging_only || inputs.volume_alignment_only || inputs.navigation_refresh_only || inputs.read_recovery_only || inputs.audiobooks_only) && '["targeted"]' || '["app","ui"]') }}
     runs-on: macos-26
     timeout-minutes: 60
     env:
@@ -80,10 +84,10 @@ jobs:
         working-directory: ios
         run: swift test
       - name: Build for physical devices without signing
-        if: matrix.suite != 'ui' && !inputs.book_controls_only && (matrix.device == 'iPhone' || inputs.ipad_only || inputs.volume_alignment_only)
+        if: matrix.suite != 'ui' && !inputs.music_startup_only && !inputs.book_controls_only && (matrix.device == 'iPhone' || inputs.ipad_only || inputs.volume_alignment_only)
         run: xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -configuration Release -destination 'generic/platform=iOS' -derivedDataPath build/device CODE_SIGNING_ALLOWED=NO build
       - name: Verify archive capability preservation
-        if: matrix.suite != 'ui' && !inputs.book_controls_only && (matrix.device == 'iPhone' || inputs.ipad_only || inputs.volume_alignment_only)
+        if: matrix.suite != 'ui' && !inputs.music_startup_only && !inputs.book_controls_only && (matrix.device == 'iPhone' || inputs.ipad_only || inputs.volume_alignment_only)
         run: bash ios/tools/prepare_entitlements.sh build/device/Build/Products/Release-iphoneos/Arrify.app ios/App/Arrify.entitlements
       - name: Qualify playback app regressions
         if: matrix.suite == 'app'
@@ -99,6 +103,7 @@ jobs:
           VOLUME_ONLY: ${{ inputs.volume_alignment_only }}
           NAVIGATION_ONLY: ${{ inputs.navigation_refresh_only }}
           RECOVERY_ONLY: ${{ inputs.read_recovery_only }}
+          MUSIC_STARTUP_ONLY: ${{ inputs.music_startup_only }}
           AUDIOBOOKS_ONLY: ${{ inputs.audiobooks_only }}
           BOOK_PAGING_ONLY: ${{ inputs.book_paging_only }}
           BOOK_RECOVERY_ONLY: ${{ inputs.book_shelf_recovery_only }}
@@ -108,6 +113,9 @@ jobs:
         run: |
           DEVICE=$(xcrun simctl list devices available -j | python3 -c 'import json,os,sys; d=json.load(sys.stdin); print(next(x["udid"] for group in d["devices"].values() for x in group if x["name"].startswith(os.environ["DEVICE_FAMILY"])))')
           ONLY_TESTS=(-only-testing:ArrifyUITests)
+          if [ "$MUSIC_STARTUP_ONLY" = "true" ]; then
+            ONLY_TESTS=(-only-testing:ArrifyAppTests/MusicStartupRecoveryTests)
+          fi
           if [ "$ALBUM_GRID_ONLY" = "true" ]; then
             ONLY_TESTS=(-only-testing:ArrifyUITests/LaunchTests/testAlbumGridKeepsPositionWhenTitlePagesAppendAndRetry -only-testing:ArrifyUITests/LaunchTests/testAlbumGridKeepsPositionWhenRecentPagesAppendAndRetry)
           fi
