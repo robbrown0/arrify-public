@@ -175,6 +175,23 @@ import Network
     private var endedInFlight = false
     private var sessionGeneration = UUID()
 
+    /// Replace visible/system artwork without touching the player or queue.
+    func refreshArtwork() {
+        guard let id = state?.currentTrackId else { return }
+        let generation = sessionGeneration
+        artworkTask?.cancel()
+        artworkTask = Task { [weak self] in
+            guard let self else { return }
+            let decoded = await self.artworkStore.image("/api/v1/artwork/\(id)", pixels: 2048)
+            guard !Task.isCancelled, self.sessionGeneration == generation, self.state?.currentTrackId == id else { return }
+            self.artwork = decoded; self.artworkRevision += 1
+            self.systemArtwork = decoded.map { NowPlayingArtwork.make(image: $0) }
+            self.receiverArtwork = decoded?.jpegData(compressionQuality: 0.9)
+            self.updateReceiverMetadata()
+            self.publishNowPlaying()
+        }
+    }
+
     init(api: APIClient, audioSession: any PlaybackAudioSession = SystemPlaybackAudioSession(), cache: AudioCache? = nil, backgroundTasks: any PlaybackBackgroundTasks = SystemPlaybackBackgroundTasks(), makePlayerItem: @escaping (URL) -> AVPlayerItem = { AVPlayerItem(url: $0) }) {
         self.makePlayerItem = makePlayerItem
         self.backgroundTasks = backgroundTasks

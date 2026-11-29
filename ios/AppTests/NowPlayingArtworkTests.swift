@@ -219,6 +219,18 @@ private struct ArtworkRequest: @unchecked Sendable {
 private actor RestoredOwnerTransport: HTTPTransport {
     private(set) var lockScreenRequests = 0
     private(set) var artworkRequests = 0
+    private var artworkData: Data?
+    private var artworkOffline = false
+    private var referenceCovers = false
+    private(set) var logoRequests = 0
+    private(set) var brandingRequests = 0
+    func setArtwork(_ data: Data) { artworkData = data }
+    func setArtworkOffline(_ value: Bool) { artworkOffline = value }
+    func setReferenceCovers() { referenceCovers = true }
+    private func brandValue() -> [String: String] {
+        let revision = String(SHA256.hash(data: artworkData ?? Data()).map { String(format: "%02x", $0) }.joined().prefix(20))
+        return ["revision":revision, "icon_url":"/api/v1/branding/icon?v=" + revision]
+    }
     private var owner = ""
     private var ownerActive: Bool?
     func setOwnerActive(_ value: Bool) { ownerActive = value }
@@ -270,6 +282,13 @@ private actor RestoredOwnerTransport: HTTPTransport {
         if path.hasSuffix("/tracks/1") {
             return HTTPResult(status: 200, data: Data(#"{"track":{"id":1,"title":"Test song","artist":"Test artist","album":"Test album"}}"#.utf8))
         }
+        if referenceCovers, path.hasPrefix("/api/v1/artwork/") {
+            artworkRequests += 1
+            if artworkOffline { throw URLError(.notConnectedToInternet) }
+            let query = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems
+            guard query?.contains(.init(name:"placeholder", value:"reference")) == true else { throw APIError.invalidResponse }
+            return HTTPResult(status: 200, data: try JSONSerialization.data(withJSONObject: ["branding":brandValue()]))
+        }
         if path.hasSuffix("/artwork/2"), delayCover {
             waitingForCover = true
             await withCheckedContinuation { coverContinuation = $0 }
@@ -277,8 +296,20 @@ private actor RestoredOwnerTransport: HTTPTransport {
         }
         if path.hasSuffix("/artwork/1") {
             artworkRequests += 1
+            if artworkOffline { throw URLError(.notConnectedToInternet) }
+            if let artworkData { return HTTPResult(status: 200, data: artworkData) }
             // Opaque one-pixel PNG; no network or account data enters the test.
             return HTTPResult(status: 200, data: Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=")!)
+        }
+        if path.hasSuffix("/branding/icon"), let artworkData {
+            logoRequests += 1
+            if artworkOffline { throw URLError(.notConnectedToInternet) }
+            return HTTPResult(status: 200, data: artworkData)
+        }
+        if path == "/api/v1/branding", artworkData != nil {
+            brandingRequests += 1
+            if artworkOffline { throw URLError(.notConnectedToInternet) }
+            return HTTPResult(status: 200, data: try JSONSerialization.data(withJSONObject: brandValue()))
         }
         return try await fallback.send(request)
     }
@@ -636,6 +667,112 @@ extension NowPlayingArtworkTests {
 
 
 extension NowPlayingArtworkTests {
+    @MainActor private func transparentCover(color: UIColor = .green) throws -> Data {
+        let format = UIGraphicsImageRendererFormat(); format.scale = 1; format.opaque = false
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 64, height: 64), format: format).image { context in
+            color.setFill(); context.fill(CGRect(x: 16, y: 16, width: 32, height: 32))
+        }
+        return try XCTUnwrap(image.pngData())
+    }
+    private func cornerAlpha(_ image: UIImage?) -> UInt8? {
+        guard let source = image?.cgImage else { return nil }
+        var pixels = [UInt8](repeating: 255, count: 64 * 64 * 4)
+        let rendered = pixels.withUnsafeMutableBytes { bytes -> Bool in
+            guard let context = CGContext(data: bytes.baseAddress, width: 64, height: 64, bitsPerComponent: 8,
+                                          bytesPerRow: 64 * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+            context.clear(CGRect(x: 0, y: 0, width: 64, height: 64))
+            context.draw(source, in: CGRect(x: 0, y: 0, width: 64, height: 64))
+            return true
+        }
+        return rendered ? pixels[3] : nil
+    }
+    @MainActor func testTransparentArtworkSurvivesDiskCacheAndOfflineRelaunch() async throws {
+        let transport = RestoredOwnerTransport()
+        await transport.setArtwork(try transparentCover())
+        let api = APIClient(transport: transport, store: UITestStore())
+        try await api.login(endpoint: "https://fixture.invalid", username: "fixture", password: "fixture", deviceName: "Test")
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = ArtworkStore(api: api, disk: ArtworkDiskCache(root: root))
+        let first = await store.image("/api/v1/artwork/1", pixels: 2048)
+        XCTAssertEqual(cornerAlpha(first), 0)
+        await transport.setArtworkOffline(true)
+        let relaunched = ArtworkStore(api: api, disk: ArtworkDiskCache(root: root))
+        let restored = await relaunched.image("/api/v1/artwork/1", pixels: 2048)
+        XCTAssertEqual(cornerAlpha(restored), 0, "A saved transparent cover must not return as an opaque JPEG")
+        XCTAssertEqual(restored?.size, CGSize(width: 64, height: 64))
+        let requests = await transport.artworkRequests
+        XCTAssertEqual(requests, 1, "The transparent disk cover must remain reusable offline")
+    }
+    @MainActor func testMissingCoversShareOneLogoDownloadAndFollowBrandChangesOffline() async throws {
+        let transport = RestoredOwnerTransport()
+        await transport.setReferenceCovers()
+        await transport.setArtwork(try transparentCover())
+        let api = APIClient(transport: transport, store: UITestStore())
+        try await api.login(endpoint: "https://fixture.invalid", username: "fixture", password: "fixture", deviceName: "Test")
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = ArtworkStore(api: api, disk: ArtworkDiskCache(root: root))
+        async let first = store.image("/api/v1/artwork/1", pixels: 2048)
+        async let second = store.image("/api/v1/artwork/2", pixels: 2048)
+        async let third = store.image("/api/v1/artwork/3", pixels: 2048)
+        async let small = store.image("/api/v1/artwork/4", pixels: 96)
+        let images = await [first, second, third, small]
+        XCTAssertTrue(images[0] === images[1] && images[1] === images[2], "Missing covers must reference one in-memory logo")
+        XCTAssertEqual(cornerAlpha(images[0]), 0)
+        _ = await store.refreshBranding()
+        let firstDownloads = await transport.logoRequests
+        XCTAssertEqual(firstDownloads, 1, "Other songs and foreground checks must not download the unchanged logo again")
+        await transport.setArtwork(try transparentCover(color: .yellow))
+        let refreshed = await store.refreshBranding()
+        XCTAssertTrue(refreshed.changed)
+        let updated = await store.image("/api/v1/artwork/1", pixels: 2048)
+        XCTAssertFalse(images[0] === updated)
+        let secondDownloads = await transport.logoRequests
+        XCTAssertEqual(secondDownloads, 2, "A new server logo is downloaded once")
+        let coverRequests = await transport.artworkRequests
+        XCTAssertEqual(coverRequests, 4, "A branding change reuses saved references without refetching every song")
+        for file in try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) {
+            if try Data(contentsOf: file).starts(with: [137, 80, 78, 71]) {
+                try FileManager.default.setAttributes([.creationDate: Date().addingTimeInterval(-90000)], ofItemAtPath: file.path)
+            }
+        }
+        await transport.setArtworkOffline(true)
+        let relaunched = ArtworkStore(api: api, disk: ArtworkDiskCache(root: root))
+        let restored = await relaunched.image("/api/v1/artwork/1", pixels: 2048)
+        let other = await relaunched.image("/api/v1/artwork/2", pixels: 2048)
+        XCTAssertEqual(cornerAlpha(restored), 0)
+        XCTAssertTrue(restored === other, "Saved missing-cover references must share the same logo offline after relaunch")
+        let finalDownloads = await transport.logoRequests
+        let finalCoverRequests = await transport.artworkRequests
+        XCTAssertEqual(finalDownloads, 2)
+        XCTAssertEqual(finalCoverRequests, 4)
+    }
+    @MainActor func testBrandingRefreshUpdatesVisibleCoverWithoutPlaybackCommand() async throws {
+        let transport = RestoredOwnerTransport()
+        await transport.setReferenceCovers()
+        let opaque = try XCTUnwrap(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="))
+        await transport.setArtwork(opaque)
+        let api = APIClient(transport: transport, store: UITestStore())
+        try await api.login(endpoint: "https://fixture.invalid", username: UUID().uuidString, password: "fixture", deviceName: "Test")
+        let model = AppModel(api: api); model.signedIn = true
+        defer { model.playback.stop() }
+        await model.refreshBranding()
+        await model.playback.reconcile()
+        for _ in 0..<100 where model.playback.artwork == nil { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertEqual(cornerAlpha(model.playback.artwork), 255)
+        let state = model.playback.state
+        await transport.setArtwork(try transparentCover())
+        await model.refreshBranding()
+        for _ in 0..<100 where cornerAlpha(model.playback.artwork) != 0 { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertEqual(cornerAlpha(model.playback.artwork), 0)
+        XCTAssertEqual(model.playback.state?.currentTrackId, state?.currentTrackId)
+        XCTAssertEqual(model.playback.state?.playId, state?.playId)
+        XCTAssertEqual(model.playback.state?.seekIntent, state?.seekIntent)
+        let commands = await transport.commands
+        XCTAssertEqual(commands, [], "Replacing a logo must not send play, pause, next or seek")
+    }
     @MainActor func testArtworkRevisitsAndConcurrentViewsReuseOneRequest() async throws {
         let transport = RestoredOwnerTransport()
         let api = APIClient(transport: transport, store: UITestStore())

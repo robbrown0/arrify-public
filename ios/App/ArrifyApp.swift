@@ -114,9 +114,12 @@ import AVKit
         } catch { self.error = error.localizedDescription }
     }
     func refreshBranding() async {
-        let data = try? await api.artwork(path: "/api/v1/branding/icon")
-        guard signedIn else { return }
-        brandIcon = data.flatMap { ArtworkDecoder.image($0, pixels: 192) }
+        let scope = await api.artworkCacheScope()
+        let result = await artwork.refreshBranding()
+        guard let icon = result.image, signedIn,
+              scope == (await api.artworkCacheScope()) else { return }
+        brandIcon = icon
+        if result.changed { playback.refreshArtwork() }
     }
     func finishAccountDeletion() async {
         await playback.remoteActivity.stop()
@@ -232,7 +235,12 @@ struct MainView: View {
         }.onChange(of: showPlayer) { PlaybackDiagnostics.record("player-presented=\(showPlayer)") }.onOpenURL { url in if url.scheme == "arrify", url.host == "player" { if model.books.active { model.books.presented = true } else { showPlayer = true } } }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in keyboardVisible = true }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in keyboardVisible = false }
-        .onChange(of: scenePhase) { if scenePhase == .active { Task { await model.books.refresh() } } }
+        .onChange(of: scenePhase) {
+            if scenePhase == .active {
+                Task { await model.books.refresh() }
+                Task { await model.refreshBranding() }
+            }
+        }
         .task { await model.refreshBranding(); await model.favorites.refresh() }
         .task(id: scenePhase == .active && (model.library.needsRecovery || model.favorites.needsRecovery)) {
             guard scenePhase == .active else { return }

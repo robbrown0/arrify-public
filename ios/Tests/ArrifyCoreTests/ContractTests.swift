@@ -5,6 +5,33 @@ import FoundationNetworking
 #endif
 
 final class ContractTests: XCTestCase {
+    func testArtworkReferencesPreserveVersionAndOnlyAcceptTheVersionedServerLogo() async throws {
+        let transport = BrandingContractTransport()
+        let client = APIClient(transport: transport, store: MemoryStore())
+        try await client.login(endpoint: "https://example.com", username: "test", password: "test", deviceName: "test")
+        let metadata = try await client.branding()
+        XCTAssertTrue(metadata.valid)
+        let result = try await client.artworkResource(path: "/api/v1/artwork/1?v=album&placeholder=old")
+        guard case .branding(let value)? = result else { return XCTFail("Expected a shared branding reference") }
+        XCTAssertEqual(value, metadata)
+        let query = await transport.lastQuery
+        XCTAssertEqual(query?.filter { $0.name == "placeholder" }, [.init(name:"placeholder", value:"reference")])
+        XCTAssertTrue(query?.contains(.init(name:"v", value:"album")) == true)
+        for path in ["https://untrusted.invalid/icon.png", "/api/v1/branding/icon", "/api/v1/branding/icon?v=other"] {
+            await transport.setIconPath(path)
+            do { _ = try await client.artworkResource(path: "/api/v1/artwork/1"); XCTFail("Accepted an invalid branding URL") }
+            catch APIError.invalidResponse {} catch { XCTFail("Unexpected error: \(error)") }
+        }
+    }
+    func testArtworkReferencesRemainCompatibleWithImageResponsesFromOlderServers() async throws {
+        let transport = BrandingContractTransport()
+        await transport.useImageResponse()
+        let client = APIClient(transport: transport, store: MemoryStore())
+        try await client.login(endpoint: "https://example.com", username: "test", password: "test", deviceName: "test")
+        let result = try await client.artworkResource(path: "/api/v1/artwork/1")
+        guard case .image(let data)? = result else { return XCTFail("Expected existing image response") }
+        XCTAssertEqual(data, Data("legacy-image".utf8))
+    }
     func testPlaybackContextMatchesIdentityNotDisplayName() throws {
         let decoder = JSONDecoder()
         let context = try decoder.decode(PlaybackContext.self, from: Data(#"{"kind":"playlists","id":"42","name":"Favorites"}"#.utf8))
@@ -78,6 +105,28 @@ final class ContractTests: XCTestCase {
         let saved = try await store.load()
         XCTAssertNotNil(saved)
         XCTAssertNotNil(saved?.refreshAttemptId)
+    }
+}
+private actor BrandingContractTransport: HTTPTransport {
+    private let fallback = FakeTransport()
+    private let revision = "0123456789abcdef0123"
+    private var iconPath = "/api/v1/branding/icon?v=0123456789abcdef0123"
+    private var legacyImage = false
+    private(set) var lastQuery: [URLQueryItem]?
+    func setIconPath(_ value: String) { iconPath = value }
+    func useImageResponse() { legacyImage = true }
+    func send(_ request: URLRequest) async throws -> HTTPResult {
+        let path = request.url!.path
+        let value = ["revision":revision, "icon_url":iconPath]
+        if path == "/api/v1/branding" { return HTTPResult(status:200, data:try JSONSerialization.data(withJSONObject:value)) }
+        if path.hasPrefix("/api/v1/artwork/") {
+            lastQuery = URLComponents(url:request.url!, resolvingAgainstBaseURL:false)?.queryItems
+            let data: Data
+            if legacyImage { data = Data("legacy-image".utf8) }
+            else { data = try JSONSerialization.data(withJSONObject:["branding":value]) }
+            return HTTPResult(status:200, data:data)
+        }
+        return try await fallback.send(request)
     }
 }
 actor MemoryStore: CredentialStore {

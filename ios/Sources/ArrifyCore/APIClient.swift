@@ -407,6 +407,27 @@ public actor APIClient {
         guard response.status == 200, response.data.count <= 10 * 1024 * 1024 else { return nil }
         return response.data
     }
+    public func branding() async throws -> ServerBranding {
+        let value: ServerBranding = try await call("/api/v1/branding")
+        guard value.valid else { throw APIError.invalidResponse }
+        return value
+    }
+    public func artworkResource(path: String) async throws -> ArtworkResource? {
+        guard var components = URLComponents(string: path), components.scheme == nil, components.host == nil else { return nil }
+        guard components.path.hasPrefix("/api/v1/artwork/") else {
+            guard let data = try await artwork(path: path) else { return nil }
+            return .image(data)
+        }
+        components.queryItems = (components.queryItems ?? []).filter { $0.name != "placeholder" }
+            + [.init(name: "placeholder", value: "reference")]
+        let response = try await authorizedResponse(components.string!)
+        guard response.status == 200, response.data.count <= 10 * 1024 * 1024 else { return nil }
+        if let reference = try? Self.decode(response, as: ArtworkBrandingReference.self) {
+            guard reference.branding.valid else { throw APIError.invalidResponse }
+            return .branding(reference.branding)
+        }
+        return .image(response.data)
+    }
     public func queue(offset: Int = 0, revision: Int? = nil) async throws -> QueuePage {
         var path = "/api/v1/native/playback/queue?offset=\(offset)&limit=100"
         if let revision { path += "&revision=\(revision)" }
