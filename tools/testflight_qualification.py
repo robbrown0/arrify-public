@@ -16,6 +16,18 @@ def require(condition, message):
         raise QualificationError(message)
 
 
+def github_api(repo, path):
+    command = ['gh', 'api', f'repos/{repo}/{path}']
+    try:
+        return subprocess.check_output(command, text=True, stderr=subprocess.PIPE)
+    except subprocess.CalledProcessError as error:
+        # Newer gh versions reject raw ANSI log bytes by default. They are
+        # captured for parsing here, never rendered to the user's terminal.
+        if path.endswith('/logs') and '--allow-escape-sequences' in (error.stderr or ''):
+            return subprocess.check_output(command + ['--allow-escape-sequences'], text=True, stderr=subprocess.PIPE)
+        raise
+
+
 def verify(repo, source, native_run, baseline_run, get, logs):
     require(re.fullmatch(r'[0-9a-f]{40}', source), 'Expected a full source SHA')
     tree = get(f'git/commits/{source}')['tree']['sha']
@@ -82,7 +94,7 @@ def main():
     require(re.fullmatch(r'[0-9a-f]{40}', args.source), 'Expected a full source SHA')
     subprocess.run(['git', 'merge-base', '--is-ancestor', args.source, 'origin/main'], check=True)
     def api(path):
-        return subprocess.check_output(['gh', 'api', f'repos/{args.repo}/{path}'], text=True)
+        return github_api(args.repo, path)
     result = verify(args.repo, args.source, args.native_run, args.baseline_run,
                     lambda path: json.loads(api(path)), lambda job: api(f'actions/jobs/{job}/logs'))
     require(subprocess.check_output(['git', 'rev-parse', args.source + '^{tree}'], text=True).strip() == result['tree'], 'Local archive tree differs')
