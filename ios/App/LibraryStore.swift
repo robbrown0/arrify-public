@@ -217,6 +217,13 @@ nonisolated enum ArtworkDecoder {
                  kCGImageSourceCreateThumbnailWithTransform: true] as CFDictionary) else { return nil }
         return UIImage(cgImage: image)
     }
+    static func cacheData(_ image: UIImage) -> Data? {
+        guard let alpha = image.cgImage?.alphaInfo else { return image.pngData() }
+        switch alpha {
+        case .none, .noneSkipFirst, .noneSkipLast: return image.jpegData(compressionQuality: 0.85)
+        default: return image.pngData()
+        }
+    }
 }
 
 @MainActor final class ArtworkStore {
@@ -224,10 +231,54 @@ nonisolated enum ArtworkDecoder {
     private let disk: ArtworkDiskCache
     private let cache = NSCache<NSString, UIImage>()
     private var pending: [String: Task<UIImage?, Never>] = [:]
+    private var logoDownloads: [String: Task<Data?, Never>] = [:]
     private var cachedAt: [String: Date] = [:]
+    private var fallbackPaths: Set<String> = []
+    private var branding: ServerBranding?
     private var generation = UUID()
     init(api: APIClient, disk: ArtworkDiskCache = ArtworkDiskCache()) { self.api = api; self.disk = disk; cache.totalCostLimit = 24 * 1024 * 1024; cache.countLimit = 160 }
+    private func logoData(_ path: String, scope: String?, token: UUID) async -> Data? {
+        if let pending = logoDownloads[path] { return await pending.value }
+        // Coalesce the file transfer across list/player sizes as well as songs.
+        let task = Task<Data?, Never> { [api, disk, weak self] in
+            if let scope, let data = await disk.read(scope: scope, path: path, maximumAge: nil),
+               await Task.detached(priority: .utility, operation: { ArtworkDecoder.image(data, pixels: 2048) != nil }).value { return data }
+            guard let data = try? await api.artwork(path: path),
+                  await Task.detached(priority: .utility, operation: { ArtworkDecoder.image(data, pixels: 2048) != nil }).value else { return nil }
+            if let scope, token == self?.generation, !Task.isCancelled { await disk.write(data, scope: scope, path: path) }
+            return data
+        }
+        logoDownloads[path] = task
+        let data = await task.value
+        guard token == generation else { return nil }
+        logoDownloads[path] = nil
+        return data
+    }
+    private func restoreBranding(scope: String, token: UUID) async {
+        guard branding == nil, let data = await disk.read(scope: scope, path: "/api/v1/branding", maximumAge: nil),
+              let saved = try? JSONDecoder().decode(ServerBranding.self, from: data), saved.valid,
+              branding == nil, token == generation else { return }
+        branding = saved
+    }
+    /// Foreground checks fetch small version metadata. All missing covers use
+    /// one versioned logo file, retained offline until that version changes.
+    func refreshBranding() async -> (image: UIImage?, changed: Bool) {
+        let token = generation
+        let scope = await api.artworkCacheScope()
+        if let scope { await restoreBranding(scope: scope, token: token) }
+        let previous = branding?.revision
+        if let current = try? await api.branding(), token == generation {
+            branding = current
+            if let scope, let data = try? JSONEncoder().encode(current) {
+                await disk.write(data, scope: scope, path: "/api/v1/branding")
+            }
+        }
+        guard token == generation, let branding else { return (nil, false) }
+        let image = await self.image(branding.iconUrl, pixels: 192)
+        return (token == generation ? image : nil, previous != nil && previous != branding.revision)
+    }
     func cachedImage(_ path: String, pixels: Int = 384) -> UIImage? {
+        if fallbackPaths.contains(path), let branding { return cachedImage(branding.iconUrl, pixels: pixels) }
         let path = "\(pixels):\(path)"
         guard let date = cachedAt[path], Date().timeIntervalSince(date) < 86400 else {
             cache.removeObject(forKey: path as NSString); cachedAt[path] = nil; return nil
@@ -245,11 +296,46 @@ nonisolated enum ArtworkDecoder {
         let token = generation
         let task = Task<UIImage?, Never> { [api, disk, weak self] in
             let scope = await api.artworkCacheScope()
-            if let scope, let data = await disk.read(scope: scope, path: path),
-               let image = await Task.detached(priority: .utility, operation: { ArtworkDecoder.image(data, pixels: pixels) }).value { return image }
-            guard let data = try? await api.artwork(path: path) else { return nil as UIImage? }
+            if let scope { await self?.restoreBranding(scope: scope, token: token) }
+            let isLogo = URLComponents(string: path)?.path == "/api/v1/branding/icon"
+            if isLogo {
+                guard let data = await self?.logoData(path, scope: scope, token: token) else { return nil }
+                return await Task.detached(priority: .utility) { ArtworkDecoder.image(data, pixels: pixels) }.value
+            }
+            if let scope, let data = await disk.read(scope: scope, path: path) {
+                if let reference = try? JSONDecoder().decode(ArtworkBrandingReference.self, from: data), reference.branding.valid,
+                   let self, token == self.generation {
+                    self.fallbackPaths.insert(path)
+                    if self.branding == nil { self.branding = reference.branding }
+                    return await self.image(self.branding!.iconUrl, pixels: pixels)
+                }
+                if let image = await Task.detached(priority: .utility, operation: { ArtworkDecoder.image(data, pixels: pixels) }).value { return image }
+            }
+            let requestedBranding = self?.branding
+            guard let resource = try? await api.artworkResource(path: path) else { return nil as UIImage? }
+            let data: Data
+            switch resource {
+            case .branding(let value):
+                guard let self, token == self.generation else { return nil }
+                self.fallbackPaths.insert(path)
+                // A version check may have completed while this song request
+                // was in flight. An older reference must not roll it back.
+                if self.branding == requestedBranding { self.branding = value }
+                let current = self.branding ?? value
+                if let scope {
+                    if let reference = try? JSONEncoder().encode(ArtworkBrandingReference(branding: value)) {
+                        await disk.write(reference, scope: scope, path: path)
+                    }
+                    if let metadata = try? JSONEncoder().encode(current) {
+                        await disk.write(metadata, scope: scope, path: "/api/v1/branding")
+                    }
+                }
+                guard token == self.generation, !Task.isCancelled else { return nil }
+                return await self.image(current.iconUrl, pixels: pixels)
+            case .image(let bytes): data = bytes
+            }
             let image = await Task.detached(priority: .utility) { ArtworkDecoder.image(data, pixels: 2048) }.value
-            if let scope, token == self?.generation, let thumbnail = image?.jpegData(compressionQuality: 0.85), !Task.isCancelled {
+            if let scope, token == self?.generation, let image, let thumbnail = ArtworkDecoder.cacheData(image), !Task.isCancelled {
                 await disk.write(thumbnail, scope: scope, path: path)
             }
             // Keep list thumbnails small in memory while retaining a player-sized disk cover.
@@ -262,11 +348,11 @@ nonisolated enum ArtworkDecoder {
         let image = await task.value
         guard token == generation else { return nil }
         pending[key] = nil
-        if let image { cachedAt[key] = Date(); cache.setObject(image, forKey: key as NSString, cost: Int(image.size.width * image.size.height * 4)) }
+        if let image, !fallbackPaths.contains(path) { cachedAt[key] = Date(); cache.setObject(image, forKey: key as NSString, cost: Int(image.size.width * image.size.height * 4)) }
         return image
     }
     func clearPersistentCache() async { clear(); await disk.clear() }
-    func clear() { generation = UUID(); pending.values.forEach { $0.cancel() }; pending.removeAll(); cachedAt.removeAll(); cache.removeAllObjects() }
+    func clear() { generation = UUID(); pending.values.forEach { $0.cancel() }; pending.removeAll(); logoDownloads.values.forEach { $0.cancel() }; logoDownloads.removeAll(); cachedAt.removeAll(); cache.removeAllObjects(); fallbackPaths.removeAll(); branding = nil }
 }
 
 /// Only requested thumbnails are retained. Library membership always comes from the server.
@@ -275,20 +361,23 @@ actor ArtworkDiskCache {
     private let limit = 100 * 1024 * 1024
     init(root: URL? = nil) {
         if root == nil {
-            // v1 retained only small thumbnails; retire it rather than doubling the disk budget.
-            let legacy = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("ArrifyArtwork-v1", isDirectory: true)
-            try? FileManager.default.removeItem(at: legacy)
+            // v1 retained small thumbnails; v2 flattened alpha into JPEG.
+            // Retire only artwork thumbnails, never downloaded audio or books.
+            for version in [1, 2] {
+                let legacy = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("ArrifyArtwork-v\(version)", isDirectory: true)
+                try? FileManager.default.removeItem(at: legacy)
+            }
         }
-        self.root = root ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("ArrifyArtwork-v2", isDirectory: true)
+        self.root = root ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("ArrifyArtwork-v3", isDirectory: true)
     }
     private func file(scope: String, path: String) -> URL {
         let key = SHA256.hash(data: Data((scope + "\n" + path).utf8)).map { String(format: "%02x", $0) }.joined()
         return root.appendingPathComponent(key)
     }
-    func read(scope: String, path: String) -> Data? {
+    func read(scope: String, path: String, maximumAge: TimeInterval? = 86400) -> Data? {
         let url = file(scope: scope, path: path)
         guard let values = try? url.resourceValues(forKeys: [.creationDateKey]),
-              let created = values.creationDate, Date().timeIntervalSince(created) < 86400,
+              let created = values.creationDate, maximumAge == nil || Date().timeIntervalSince(created) < maximumAge!,
               let data = try? Data(contentsOf: url) else { try? FileManager.default.removeItem(at: url); return nil }
         try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
         return data

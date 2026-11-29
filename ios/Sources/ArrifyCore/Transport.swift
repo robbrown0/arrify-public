@@ -34,7 +34,7 @@ public final class SessionTransport: HTTPTransport, Sendable {
         images = URLSession(configuration: artwork, delegate: RejectRedirects(), delegateQueue: nil)
     }
     static func isArtwork(_ path: String) -> Bool {
-        path.hasPrefix("/api/v1/artwork/") || path.hasPrefix("/api/v1/artist-artwork/") || path.hasPrefix("/api/v1/audiobooks/cover/") || path == "/api/v1/branding/icon"
+        path.hasPrefix("/api/v1/artwork/") || path.hasPrefix("/api/v1/artist-artwork/") || path.hasPrefix("/api/v1/audiobooks/cover/") || path == "/api/v1/branding/icon" || path == "/api/v1/branding"
     }
     public func send(_ request: URLRequest) async throws -> HTTPResult {
         let artwork = Self.isArtwork(request.url?.path ?? "")

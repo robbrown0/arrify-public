@@ -469,7 +469,14 @@ class Handler(BaseHTTPRequestHandler):
                     # placeholder without invalidating the verified API route.
                     return self.send(204,b'','image/png',{'Cache-Control':'private, no-store'})
                 mime='image/png'
-                data=(WEB/'assets/icon-192.png').read_bytes()
+                if q.get('placeholder') == ['reference']:
+                    # Native clients store one server logo and tiny references
+                    # for missing covers, rather than downloading it per song.
+                    return self.json({'branding':self.server.branding.status()})
+                data=self.server.branding.image()
+                # A placeholder follows server branding, rather than becoming
+                # a stale, independently cached album cover.
+                artwork_headers={'Cache-Control':'private, no-store'}
             return self.send(200,data,mime,artwork_headers)
         if re.fullmatch('/api/v1/stream/[0-9]+',path):
             return self.stream(int(path.rsplit('/',1)[1]),q)

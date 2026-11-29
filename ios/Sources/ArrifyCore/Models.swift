@@ -37,6 +37,22 @@ public struct Track: Codable, Identifiable, Equatable, Sendable {
     public var artistId: String?
     public var popularity: SongPopularity?
 }
+public struct ServerBranding: Codable, Equatable, Sendable {
+    public let revision: String
+    public let iconUrl: String
+    public var valid: Bool {
+        revision.count == 20 && revision.allSatisfy { "0123456789abcdef".contains($0) }
+            && iconUrl == "/api/v1/branding/icon?v=" + revision
+    }
+}
+public struct ArtworkBrandingReference: Codable, Sendable {
+    public let branding: ServerBranding
+    public init(branding: ServerBranding) { self.branding = branding }
+}
+public enum ArtworkResource: Sendable {
+    case image(Data)
+    case branding(ServerBranding)
+}
 public struct CatalogPage: Codable, Sendable {
     public var offset: Int?
     public var previousOffset: Int?
