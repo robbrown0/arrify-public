@@ -44,8 +44,8 @@ class CatalogRouteTests(unittest.TestCase):
   source=Path('app/server.py');tree=ast.parse(source.read_text())
   handler=next(n for n in tree.body if isinstance(n,ast.ClassDef) and any(isinstance(m,ast.FunctionDef) and m.name=='get' for m in n.body));method=next(m for m in handler.body if isinstance(m,ast.FunctionDef) and m.name=='get')
   calls=[]
-  from app import native_http
-  scope={'native_http':native_http,'__package__':'app','urlparse':urlparse,'parse_qs':parse_qs,'unquote':unquote,'re':re,'spotify_http':types.SimpleNamespace(get=lambda *a:False),'party_http':types.SimpleNamespace(public_get=lambda *a:False),'acquisition':types.SimpleNamespace(call=lambda path:calls.append(path) or {'items':[]})}
+  from app import native_http,edgewatch
+  scope={'edgewatch':edgewatch,'native_http':native_http,'__package__':'app','urlparse':urlparse,'parse_qs':parse_qs,'unquote':unquote,'re':re,'spotify_http':types.SimpleNamespace(get=lambda *a:False),'party_http':types.SimpleNamespace(public_get=lambda *a:False),'acquisition':types.SimpleNamespace(call=lambda path:calls.append(path) or {'items':[]})}
   exec(compile(ast.Module(body=[method],type_ignores=[]),str(source),'exec'),scope)
   lib=types.SimpleNamespace(detail=lambda kind,key:{'name':'Pink','tracks':[{'title':'Trouble'}]})
   req=types.SimpleNamespace(identity=lambda:{'id':1},json=lambda value:value,server=types.SimpleNamespace(accounts=types.SimpleNamespace(rate_limit=lambda *a:None),library=lib,player=None))
