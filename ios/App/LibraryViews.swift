@@ -290,14 +290,18 @@ struct BrowserScreen: View {
         }
     }
     private var results: some View {
-        FollowingSongList(model: model, browser: browser, query: activeQuery, follows: browser.kind == "tracks" && activeQuery.isEmpty && !likedOnly && activeTrackID != nil, showsReturnControl: false, pagesBackward: true) { suspendFollowing in
+        FollowingSongList(model: model, browser: browser, query: activeQuery, follows: browser.kind == "tracks" && activeQuery.isEmpty && !likedOnly && activeTrackID != nil, showsReturnControl: false, pagesBackward: true, gridLayout: browser.kind == "albums" && albumGrid) { suspendFollowing in
             Section {
                 if let artist {
                     NavigationLink("All songs") {
                         DetailScreen(model: model, entry: LibraryEntry(id: artist, kind: "artists", name: title))
                     }
                 }
-                RefreshStatus(loading: browser.loading, updated: browser.updated, error: browser.error)
+                // The grid's paging status belongs at its boundary. Inserting
+                // a status above already visible covers moves every card.
+                if browser.kind != "albums" || !albumGrid || browser.entries.isEmpty {
+                    RefreshStatus(loading: browser.loading, updated: browser.updated, error: browser.error)
+                }
             }
             if browser.kind == "tracks" {
                 ForEach(trackSections, id: \.id) { section in
@@ -542,6 +546,7 @@ struct FollowingSongList<Content: View>: View {
     var follows: Bool
     var showsReturnControl = true
     var pagesBackward = false
+    var gridLayout = false
     @ViewBuilder let content: (@escaping () -> Void) -> Content
     @State private var following = true
     @State private var jump = 0
@@ -560,34 +565,54 @@ struct FollowingSongList<Content: View>: View {
         }
     }
     private var songList: some View {
-        List {
-            if pagesBackward, browser.previousOffset != nil {
-                ProgressView().frame(maxWidth: .infinity)
-                    .accessibilityLabel(browser.kind == "tracks" ? "Loading previous songs" : "Loading previous items")
-                    .onGeometryChange(for: Bool.self) { geometry in
-                        viewport.height > 0 && viewport.intersects(geometry.frame(in: .global))
-                    } action: { visible in previousVisible = visible; if visible { requestPrevious() } }
-                    .onDisappear { previousVisible = false }
-                    .id("previous-page-\(browser.previousOffset ?? 0)")
-            }
-            content { suspendFollowing() }
-            if let offset = browser.nextOffset, browser.error == nil {
-                ProgressView().frame(maxWidth: .infinity)
-                    .accessibilityLabel("Loading more items")
-                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
-                        nextBoundary.update(offset: offset, frame: frame, currentOffset: browser.nextOffset)
-                        requestNext()
-                    }
-                    .onDisappear { nextBoundary.remove(offset: offset) }
-                    .id("next-page-\(offset)")
-            }
-            if browser.error != nil {
-                Button("Retry") { Task { await browser.retry() } }.disabled(browser.loading)
+        Group {
+            if gridLayout {
+                // A cover grid must own its scroll content. Hosting the whole
+                // LazyVGrid in one List row lets a page append remeasure that
+                // row and return UICollectionView to the row's beginning.
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 20) { listRows }
+                        .padding(24)
+                }
+                .accessibilityIdentifier("albumGridScroll")
+                .modifier(ScrollPullRefresh(title: "Albums", identifier: "albumGridPullRefresh", event: "catalog-pull-refresh") {
+                    await browser.load(query: query)
+                })
+            } else {
+                List { listRows }
             }
         }
         .scrollContentBackground(.hidden).background(Color.black)
         .onScrollPhaseChange { _, phase in
             if phase == .interacting || phase == .tracking { suspendFollowing() }
+        }
+    }
+    @ViewBuilder private var listRows: some View {
+        if pagesBackward, browser.previousOffset != nil {
+            ProgressView().frame(maxWidth: .infinity)
+                .accessibilityLabel(browser.kind == "tracks" ? "Loading previous songs" : "Loading previous items")
+                .onGeometryChange(for: Bool.self) { geometry in
+                    viewport.height > 0 && viewport.intersects(geometry.frame(in: .global))
+                } action: { visible in previousVisible = visible; if visible { requestPrevious() } }
+                .onDisappear { previousVisible = false }
+                .id("previous-page-\(browser.previousOffset ?? 0)")
+        }
+        content { suspendFollowing() }
+        if let offset = browser.nextOffset, browser.error == nil {
+            ProgressView().frame(maxWidth: .infinity)
+                .accessibilityLabel("Loading more items")
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
+                    nextBoundary.update(offset: offset, frame: frame, currentOffset: browser.nextOffset)
+                    requestNext()
+                }
+                .onDisappear { nextBoundary.remove(offset: offset) }
+                .id("next-page-\(offset)")
+        }
+        if browser.error != nil {
+            if gridLayout, !browser.entries.isEmpty {
+                RefreshStatus(loading: browser.loading, updated: browser.updated, error: browser.error)
+            }
+            Button("Retry") { Task { await browser.retry() } }.disabled(browser.loading)
         }
     }
     private var pagedList: some View {
@@ -1013,8 +1038,11 @@ struct SearchScreen: View {
     }
 }
 
-/// Home shows account-scoped listening history and playlists.
-private struct HomePullRefresh: ViewModifier {
+/// Pull to refresh for standalone scroll views, using the native scroll phases.
+private struct ScrollPullRefresh: ViewModifier {
+    var title = "Home"
+    var identifier = "homePullRefresh"
+    var event = "home-pull-refresh"
     let action: @MainActor () async -> Void
     @State private var gesture = PullRefreshGesture()
     @State private var refreshTask: Task<Void, Never>?
@@ -1037,7 +1065,7 @@ private struct HomePullRefresh: ViewModifier {
                 }
                 guard gesture.phaseChanged(to:phase) else { return }
                 let token = UUID(); generation = token
-                PlaybackDiagnostics.event("home-pull-refresh")
+                PlaybackDiagnostics.event(event)
                 refreshTask = Task { @MainActor in
                     await action()
                     guard generation == token, !Task.isCancelled else { return }
@@ -1047,7 +1075,7 @@ private struct HomePullRefresh: ViewModifier {
             .overlay(alignment: .top) {
                 if gesture.isRefreshing {
                     ProgressView().tint(.green).padding(.top, 8)
-                        .accessibilityLabel("Refreshing Home").accessibilityIdentifier("homePullRefresh").allowsHitTesting(false)
+                        .accessibilityLabel("Refreshing " + title).accessibilityIdentifier(identifier).allowsHitTesting(false)
                 } else if gesture.isArmed {
                     Image(systemName:"arrow.down").foregroundStyle(.green).padding(.top,8)
                         .accessibilityLabel("Release to refresh").allowsHitTesting(false)
@@ -1098,7 +1126,7 @@ struct HomeScreen: View {
                 .background(Color.black).navigationTitle("").navigationBarTitleDisplayMode(.inline)
                 .task { await model.library.refresh() }
                 .onChange(of: scenePhase) { if scenePhase == .active { model.library.scheduleRefresh() } }
-                .modifier(HomePullRefresh { await model.refreshHome() })
+                .modifier(ScrollPullRefresh { await model.refreshHome() })
         }
     }
     private func recentSongs(_ tracks: [Track]) -> some View {

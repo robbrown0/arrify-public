@@ -412,6 +412,10 @@ final class LaunchTests: XCTestCase {
         app.navigationBars["Catalog Album 120"].buttons["BackButton"].tap()
         XCTAssertTrue(album(120).isHittable)
         XCTAssertEqual(album(120).frame.minY, end, accuracy: 3, "Returning from album details must retain the loaded grid position")
+        XCUIDevice.shared.press(.home); app.activate()
+        XCTAssertTrue(album(120).waitForExistence(timeout: 15))
+        XCTAssertTrue(album(120).isHittable)
+        XCTAssertEqual(album(120).frame.minY, end, accuracy: 3, "Returning to the app must retain the album grid position")
         let shot = XCTAttachment(screenshot: app.screenshot())
         shot.name = "Album grid \(sort) retains its position after paging and details"; shot.lifetime = .keepAlways; add(shot)
     }
@@ -460,7 +464,8 @@ final class LaunchTests: XCTestCase {
                 XCTAssertTrue(first.waitForExistence(timeout: 5), "Back must return to the catalog without reopening a detail")
             }
         }
-        let list = app.collectionViews.firstMatch
+        let albumGrid = app.scrollViews["albumGridScroll"]
+        let list = section == "Albums" && albumGrid.exists ? albumGrid : app.collectionViews.firstMatch
         let retry = app.buttons["Retry"]
         func retryFullyVisible() -> Bool {
             guard retry.exists else { return false }
