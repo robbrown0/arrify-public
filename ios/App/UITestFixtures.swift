@@ -47,8 +47,18 @@ actor UITestTransport: HTTPTransport {
     private var recoveryFailures: [String: Int] = [:]
     private var bookshelfReads = 0
     private var bookPageFailed = false
+    private var seriesCoverReads: [Int:Int] = [:]
     func send(_ request: URLRequest) async throws -> HTTPResult {
         let path = request.url!.path
+        if path.hasPrefix("/api/v1/audiobooks/cover/"), ProcessInfo.processInfo.environment["ARRIFY_UI_SERIES_ARTWORK"] == "1" {
+            let number = Int(path.split(separator:"-").last ?? "") ?? 2
+            seriesCoverReads[number,default:0] += 1
+            let count = seriesCoverReads[number,default:0]
+            if number == 1 && count <= 3 { return HTTPResult(status:200,data:Data("truncated image".utf8)) }
+            let missingReads = ProcessInfo.processInfo.environment["ARRIFY_UI_SERIES_ARTWORK_REFRESH"] == "1" ? 2 : 1
+            if [3,4].contains(number), count <= missingReads { return HTTPResult(status:404,data:Data()) }
+            return HTTPResult(status:200,data:UITestSeriesCovers.image(number))
+        }
         if path.hasSuffix("/audiobooks/library") {
             print("UI bookshelf request \(request.url!.query ?? "") reads=\(bookshelfReads) page-failed=\(bookPageFailed) paging-failure=\(ProcessInfo.processInfo.environment["ARRIFY_UI_BOOK_PAGE_FAILURE"] ?? "unset") recovery=\(ProcessInfo.processInfo.environment["ARRIFY_UI_SHELF_RECOVERY"] ?? "unset")")
         }
@@ -76,6 +86,17 @@ actor UITestTransport: HTTPTransport {
             let result: [String:Any]
             if path.hasSuffix("/status") { result = ["enabled":true,"preferences":bookPreferences] }
             else if path.hasSuffix("/library") {
+                let scope = URLComponents(url:request.url!,resolvingAgainstBaseURL:false)?.queryItems?.first { $0.name == "series" }?.value
+                if ProcessInfo.processInfo.environment["ARRIFY_UI_SERIES_ARTWORK"] == "1", scope == "series-one" {
+                    let items: [[String:Any]] = (1...4).map { number in
+                        var item = book
+                        item["id"] = "series-art-\(number)"; item["title"] = "Series story \(number)"
+                        item["cover"] = "/api/v1/audiobooks/cover/series-art-\(number)"
+                        item["series_entries"] = [["id":"series-one","name":"Stories","sequence":String(number)]]
+                        return item
+                    }
+                    return HTTPResult(status:200,data:try JSONSerialization.data(withJSONObject:["libraries":[["id":"books","name":"Books"]],"library_id":"books","items":items,"total":4,"next_page":NSNull()]))
+                }
                 if ProcessInfo.processInfo.environment["ARRIFY_UI_BOOK_PAGING"] == "1" {
                     let values = URLComponents(url:request.url!,resolvingAgainstBaseURL:false)?.queryItems ?? []
                     let page = Int(values.first { $0.name == "page" }?.value ?? "0") ?? 0
@@ -313,6 +334,19 @@ actor UITestTransport: HTTPTransport {
             ? value.replacingOccurrences(of: "Just Like a Pill", with: "A Very Long Song Title That Wraps Onto Two Lines in the Expanded Player During Keyboard Restoration")
             : value
         return HTTPResult(status: 200, data: Data(response.utf8))
+    }
+}
+enum UITestSeriesCovers {
+    // Distinct solid covers let UI tests inspect the actual rendered pixels,
+    // rather than a test-only accessibility claim that an image loaded.
+    nonisolated static func image(_ number: Int) -> Data {
+        let values = [
+            "iVBORw0KGgoAAAANSUhEUgAAAFAAAABQCAIAAAABc2X6AAAAdklEQVR4nO3PQQ0AIBDAMKTg/40wJCCDZNdkAtZ19xnV+n4ADAwMDAwMPCbgesD1gOsB1wOuB1wPuB5wPeB6wPWA6wHXA64HXA+4HnA94HrA9YDrAdcDrgdcD7gecD3gesD1gOsB1wOuB1wPuB5wPeB6wPWA6z0x7SaVjdSRIgAAAABJRU5ErkJggg==",
+            "iVBORw0KGgoAAAANSUhEUgAAAFAAAABQCAIAAAABc2X6AAAAdklEQVR4nO3PAQkAIBDAQKPYP441LGEMYX+wALu1zx3V+n4ADAwMDAwMPCbgesD1gOsB1wOuB1wPuB5wPeB6wPWA6wHXA64HXA+4HnA94HrA9YDrAdcDrgdcD7gecD3gesD1gOsB1wOuB1wPuB5wPeB6wPWA6z0MwpezzUVeuAAAAABJRU5ErkJggg==",
+            "iVBORw0KGgoAAAANSUhEUgAAAFAAAABQCAIAAAABc2X6AAAAdUlEQVR4nO3PQQ0AIBDAMERgHLu8kEGyazIB67pnj2p9PwAGBgYGBgYeE3A94HrA9YDrAdcDrgdcD7gecD3gesD1gOsB1wOuB1wPuB5wPeB6wPWA6wHXA64HXA+4HnA94HrA9YDrAdcDrgdcD7gecD3gesD1Hst1iVnTUsfQAAAAAElFTkSuQmCC",
+            "iVBORw0KGgoAAAANSUhEUgAAAFAAAABQCAIAAAABc2X6AAAAdklEQVR4nO3PAQkAIBDAQDMZwv49LGEMYX+wALt19h3V+n4ADAwMDAwMPCbgesD1gOsB1wOuB1wPuB5wPeB6wPWA6wHXA64HXA+4HnA94HrA9YDrAdcDrgdcD7gecD3gesD1gOsB1wOuB1wPuB5wPeB6wPWA6z3nzaz/rsrHpAAAAABJRU5ErkJggg=="
+        ]
+        return Data(base64Encoded:values[min(4,max(1,number))-1])!
     }
 }
 @MainActor enum UITestAudiobookAudio {

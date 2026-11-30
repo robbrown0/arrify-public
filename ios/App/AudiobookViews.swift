@@ -8,6 +8,7 @@ struct AudiobookShelf: View {
     @State private var section = "books"
     @State private var loadedTaskKey: String?
     @State private var viewport = CGRect.zero
+    @State private var coverRefresh = UUID()
     @AppStorage("audiobookListLayout") private var listLayout = true
     @AppStorage("audiobookSort") private var savedSort = "title"
     @Bindable private var shelf: AudiobookShelfStore
@@ -69,6 +70,7 @@ struct AudiobookShelf: View {
                 if section == "books" && showsEmpty { emptyShelf }
                 if section == "books" && !downloaded { AudiobookShelfNextPage(shelf:shelf) }
             }.padding(24).environment(\.audiobookScrollViewport,viewport)
+                .environment(\.audiobookCoverRefresh,coverRefresh)
         }.accessibilityIdentifier("audiobookShelfScroll").background(Color.black).navigationTitle("Audiobooks")
             .onGeometryChange(for:CGRect.self) { $0.frame(in:.global) } action: { viewport = $0 }
             .searchable(text:$shelf.query, prompt:section == "books" ? "Books, authors, narrators" : "Search " + section)
@@ -91,7 +93,7 @@ struct AudiobookShelf: View {
                 } catch {}
             }
             .onChange(of:scenePhase) { if scenePhase == .background { loadedTaskKey = nil } }
-            .refreshable { await shelf.load() }
+            .refreshable { await shelf.load(); coverRefresh = UUID() }
             .task(id:recoveryKey) {
                 if scenePhase == .active && shelf.filter != "downloads" && shelf.needsRecovery { await shelf.reconnect() }
             }
@@ -149,10 +151,34 @@ struct AudiobookShelf: View {
 }
 
 private struct AudiobookScrollViewportKey: EnvironmentKey { static let defaultValue = CGRect.zero }
+private struct AudiobookCoverRefreshKey: EnvironmentKey { static let defaultValue: UUID? = nil }
 private extension EnvironmentValues {
     var audiobookScrollViewport: CGRect {
         get { self[AudiobookScrollViewportKey.self] }
         set { self[AudiobookScrollViewportKey.self] = newValue }
+    }
+    var audiobookCoverRefresh: UUID? {
+        get { self[AudiobookCoverRefreshKey.self] }
+        set { self[AudiobookCoverRefreshKey.self] = newValue }
+    }
+}
+
+/// Lazy rows can stay mounted beyond the viewport. Only visible, foreground
+/// rows own cover reads; returning or refreshing retries an unavailable cover.
+private struct AudiobookRowCover: View {
+    let book: Audiobook
+    let artwork: ArtworkStore
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.audiobookScrollViewport) private var viewport
+    @Environment(\.audiobookCoverRefresh) private var refresh
+    @State private var visible = false
+    var body: some View {
+        RemoteCover(path:book.cover, title:book.title, artwork:artwork, placeholderSymbol:"book.closed",
+                    active:visible && scenePhase == .active, refresh:refresh)
+            .onGeometryChange(for:Bool.self) { geometry in
+                !viewport.isEmpty && viewport.intersects(geometry.frame(in:.global))
+            } action: { visible = $0 }
+            .onDisappear { visible = false }
     }
 }
 
@@ -745,7 +771,7 @@ private struct AudiobookShelfRow: View {
         HStack(spacing:8) {
         NavigationLink { AudiobookDetail(model:model, initial:book) } label: {
             HStack(alignment:.center, spacing:16) {
-                RemoteCover(path:book.cover, title:book.title, artwork:model.artwork, placeholderSymbol:"book.closed").frame(width:76,height:76).clipShape(RoundedRectangle(cornerRadius:10))
+                AudiobookRowCover(book:book, artwork:model.artwork).frame(width:76,height:76).clipShape(RoundedRectangle(cornerRadius:10))
                 VStack(alignment:.leading, spacing:5) {
                     Text(book.title).font(.headline).foregroundStyle(.primary).lineLimit(2)
                     Text(book.author).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
@@ -826,6 +852,7 @@ private struct AudiobookScopedShelf: View {
     let name: String
     @State private var shelf: AudiobookShelfStore
     @State private var viewport = CGRect.zero
+    @State private var coverRefresh = UUID()
     init(model: AppModel, name: String, library: String, author: String = "", series: String = "") {
         self.model = model; self.name = name
         let store = AudiobookShelfStore(api:model.api); store.library = library; store.author = author; store.series = series
@@ -846,7 +873,10 @@ private struct AudiobookScopedShelf: View {
                 if shelf.hasLoaded && shelf.items.isEmpty && shelf.next == nil && !shelf.loading && shelf.message == nil { ContentUnavailableView("No books yet", systemImage:"books.vertical", description:Text("Available books in this library will appear here.")) }
                 AudiobookShelfNextPage(shelf:shelf)
             }.padding(24).environment(\.audiobookScrollViewport,viewport)
-        }.onGeometryChange(for:CGRect.self) { $0.frame(in:.global) } action: { viewport = $0 }
-            .navigationTitle(name).task { if !shelf.hasLoaded { await shelf.load() } }.refreshable { await shelf.load() }
+                .environment(\.audiobookCoverRefresh,coverRefresh)
+        }.accessibilityIdentifier("audiobookScopedShelfScroll")
+            .onGeometryChange(for:CGRect.self) { $0.frame(in:.global) } action: { viewport = $0 }
+            .navigationTitle(name).task { if !shelf.hasLoaded { await shelf.load() } }
+            .refreshable { await shelf.load(); coverRefresh = UUID() }
     }
 }

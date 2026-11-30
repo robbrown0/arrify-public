@@ -1,4 +1,5 @@
 import XCTest
+import UIKit
 final class LaunchTests: XCTestCase {
     override func setUpWithError() throws {
         continueAfterFailure = false
@@ -56,6 +57,80 @@ final class LaunchTests: XCTestCase {
         let series = XCTAttachment(screenshot:app.screenshot()); series.name = "Audiobook numbered series"; series.lifetime = .keepAlways; add(series)
         app.buttons["audiobook-book-one"].tap()
         XCTAssertTrue(app.staticTexts["Published 2024"].waitForExistence(timeout:10))
+    }
+    @MainActor func testAudiobookSeriesCoversRecoverUnreadableImagesAndForegroundFailures() {
+        let app = openArtworkSeries()
+        let rows = (1...4).map { app.buttons["audiobook-series-art-\($0)"] }
+        XCTAssertTrue(rows[3].waitForExistence(timeout:15))
+        waitForCover(rows[1],number:2)
+        waitForCover(rows[0],number:1)
+        XCTAssertFalse(hasCover(rows[2],number:3),"The fixture's first missing response must leave a placeholder")
+        XCTAssertFalse(hasCover(rows[3],number:4))
+        let before = XCTAttachment(screenshot:app.screenshot()); before.name = "Series covers before foreground recovery"; before.lifetime = .keepAlways; add(before)
+        XCUIDevice.shared.press(.home); app.activate()
+        waitForCover(rows[2],number:3); waitForCover(rows[3],number:4)
+        for number in 1...4 { XCTAssertTrue(hasCover(rows[number-1],number:number),"Every visible series row must render its own real cover") }
+        let after = XCTAttachment(screenshot:app.screenshot()); after.name = "Four recovered series covers"; after.lifetime = .keepAlways; add(after)
+        XCTAssertTrue(app.staticTexts["Book 4 · Stories"].exists)
+        XCTAssertFalse(app.buttons["audiobookPlayPause"].exists,"Artwork recovery must not start playback")
+    }
+    @MainActor func testAudiobookSeriesCoversRetryOnDetailReturnAndPullRefresh() {
+        let app = openArtworkSeries(refresh:true)
+        let third = app.buttons["audiobook-series-art-3"], fourth = app.buttons["audiobook-series-art-4"]
+        XCTAssertTrue(fourth.waitForExistence(timeout:15))
+        waitForCover(app.buttons["audiobook-series-art-2"],number:2)
+        XCTAssertFalse(hasCover(third,number:3)); XCTAssertFalse(hasCover(fourth,number:4))
+        app.buttons["audiobook-series-art-2"].tap()
+        XCTAssertTrue(app.buttons["listenAudiobook"].waitForExistence(timeout:10))
+        app.navigationBars.buttons.element(boundBy:0).tap()
+        XCTAssertTrue(fourth.waitForExistence(timeout:10))
+        // A second missing read on return is deliberate. Refresh must recheck
+        // cover state even when the shelf returns the same book IDs and paths.
+        let scroll = app.scrollViews["audiobookScopedShelfScroll"]
+        XCTAssertTrue(scroll.waitForExistence(timeout:10))
+        let start = scroll.coordinate(withNormalizedOffset:CGVector(dx:0.5,dy:0.2))
+        let end = scroll.coordinate(withNormalizedOffset:CGVector(dx:0.5,dy:0.85))
+        start.press(forDuration:0.1,thenDragTo:end)
+        waitForCover(third,number:3); waitForCover(fourth,number:4)
+        let image = XCTAttachment(screenshot:app.screenshot()); image.name = "Series covers after details and refresh"; image.lifetime = .keepAlways; add(image)
+    }
+    @MainActor private func openArtworkSeries(refresh: Bool = false) -> XCUIApplication {
+        let app = XCUIApplication()
+        app.launchEnvironment["ARRIFY_UI_TESTING"] = "1"; app.launchEnvironment["ARRIFY_UI_AUDIOBOOKS"] = "1"
+        app.launchEnvironment["ARRIFY_UI_SERIES_ARTWORK"] = "1"
+        if refresh { app.launchEnvironment["ARRIFY_UI_SERIES_ARTWORK_REFRESH"] = "1" }
+        app.launch()
+        XCTAssertTrue(app.textFields["username"].waitForExistence(timeout:30))
+        app.textFields["username"].tap(); app.textFields["username"].typeText("listener")
+        app.secureTextFields["password"].tap(); app.secureTextFields["password"].typeText("fixture"); app.buttons["signIn"].tap()
+        XCTAssertTrue(app.buttons["Library"].firstMatch.waitForExistence(timeout:20)); app.buttons["Library"].firstMatch.tap()
+        XCTAssertTrue(app.buttons["Audiobooks"].firstMatch.waitForExistence(timeout:20)); app.buttons["Audiobooks"].firstMatch.tap()
+        let sections = app.segmentedControls["audiobookBrowseSections"]
+        XCTAssertTrue(sections.waitForExistence(timeout:20)); sections.buttons["Series"].tap()
+        XCTAssertTrue(app.buttons["Stories"].firstMatch.waitForExistence(timeout:15)); app.buttons["Stories"].firstMatch.tap()
+        return app
+    }
+    @MainActor private func waitForCover(_ row: XCUIElement, number: Int) {
+        let rendered = XCTNSPredicateExpectation(predicate:NSPredicate { _,_ in self.hasCover(row,number:number) },object:nil)
+        XCTAssertEqual(XCTWaiter.wait(for:[rendered],timeout:25),.completed,"The actual row screenshot must contain cover \(number)'s pixels")
+    }
+    @MainActor private func hasCover(_ row: XCUIElement, number: Int) -> Bool {
+        guard row.exists, row.isHittable, let image = row.screenshot().image.cgImage else { return false }
+        let width = image.width, height = image.height
+        guard width > 0, height > 0 else { return false }
+        var pixels = [UInt8](repeating:0,count:width*height*4)
+        let drawn = pixels.withUnsafeMutableBytes { bytes -> Bool in
+            guard let context = CGContext(data:bytes.baseAddress,width:width,height:height,bitsPerComponent:8,bytesPerRow:width*4,space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+            context.draw(image,in:CGRect(x:0,y:0,width:width,height:height)); return true
+        }
+        guard drawn else { return false }
+        let colors = [(240,32,180),(32,210,235),(250,145,20),(70,50,235)]
+        let target = colors[number-1]
+        var matches = 0
+        for pixel in stride(from:0,to:pixels.count,by:4) {
+            if abs(Int(pixels[pixel])-target.0) < 12 && abs(Int(pixels[pixel+1])-target.1) < 12 && abs(Int(pixels[pixel+2])-target.2) < 12 { matches += 1 }
+        }
+        return matches > 500
     }
     @MainActor func testAudiobookShelfPlayerAndOptionalSettings() {
         let app = XCUIApplication()

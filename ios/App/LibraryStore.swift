@@ -427,6 +427,7 @@ nonisolated enum ArtworkDecoder {
             let requestedBranding = self?.branding
             guard token == self?.generation, !Task.isCancelled else { return nil }
             var resource: ArtworkResource?
+            var decodedImage: UIImage?
             self?.retryablePaths.remove(path)
             for attempt in 0..<3 {
                 guard token == self?.generation, !Task.isCancelled else { return nil }
@@ -434,6 +435,13 @@ nonisolated enum ArtworkDecoder {
                 do {
                     guard let self else { return nil }
                     guard let value = try await self.readResource(path) else { self.retryablePaths.remove(path); return nil }
+                    if case .image(let bytes) = value {
+                        // A successful HTTP response can still be truncated or
+                        // contain an error page. It must remain recoverable and
+                        // must never enter either artwork cache as a real cover.
+                        guard let decoded = await Task.detached(priority: .utility, operation: { ArtworkDecoder.image(bytes, pixels: 2048) }).value else { throw APIError.invalidResponse }
+                        decodedImage = decoded
+                    }
                     if case .deferred = value { resource = nil; self.retryablePaths.insert(path) }
                     else { resource = value }
                 }
@@ -474,7 +482,7 @@ nonisolated enum ArtworkDecoder {
                 return await self.image(current.iconUrl, pixels: pixels)
             case .image(let bytes): self?.fallbackPaths[path] = nil; data = bytes
             }
-            let image = await Task.detached(priority: .utility) { ArtworkDecoder.image(data, pixels: 2048) }.value
+            let image = decodedImage
             if let scope, token == self?.generation, let image, let thumbnail = ArtworkDecoder.cacheData(image), !Task.isCancelled {
                 await disk.write(thumbnail, scope: scope, path: path)
             }
