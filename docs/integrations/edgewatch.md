@@ -42,7 +42,17 @@ Example response (illustrative):
     "last_seen_at": 1795973997.0,
     "expires_at": 1795974017.0,
     "cover_url": "/api/v1/integrations/edgewatch/artwork/1/music/123",
-    "cover_requires_auth": true
+    "cover_requires_auth": true,
+    "client_ip": "203.0.113.25",
+    "client_ip_source": "forwarded_for",
+    "encoding": "FLAC",
+    "encoding_source": "source_metadata",
+    "bitrate_kbps": 932,
+    "bitrate_source": "source_metadata",
+    "bandwidth_bps": 800000,
+    "bandwidth_bytes": 1000000,
+    "bandwidth_window_seconds": 10,
+    "bandwidth_scope": "arrify_audio_egress"
   }],
   "summary": {"sessions": 1, "playing": 1}
 }
@@ -60,6 +70,59 @@ Example response (illustrative):
 8. Cache successful artwork per `(source, media_id, cover_url)` for up to five minutes within Edgewatch, and clear the corresponding displayed cover on a media change. Cover requests can return 404 after playback changes; refresh the snapshot. A 204 means temporarily unavailable cover; use a placeholder and retry on a later poll. Music without its own art may return Arrify's branding image. An image failure must not hide the playback card.
 
 Authentication failures are 401, unknown/no-longer-current covers are 404, the shared integration request limit is 120 requests/minute (429), and an unconfigured integration is 503. JSON is not cacheable. The response deliberately excludes stream URLs, playback grants, filesystem paths, account tokens, listening history, and queues.
+
+## Playback IP, encoding, bitrate and Arrify bandwidth
+
+These are additive fields on every session in schema version 1. The endpoint,
+authentication token and existing fields are unchanged. Older clients may ignore
+the additional fields. New clients should also handle these fields being absent
+when connecting to an older Arrify server.
+
+| Field | Meaning |
+| --- | --- |
+| `client_ip` | IPv4/IPv6 address of the device submitting authenticated playback reports, or `null` until observed. This is the reporting device, which may control an AirPlay/Sonos receiver. |
+| `client_ip_source` | `forwarded_for` when resolved through explicitly trusted proxies; otherwise `socket_peer`. `null` when unknown. |
+| `encoding` | Current audio encoding, such as `FLAC`, `MP3`, `AAC`, `ALAC`, `PCM`, `Opus` or `Vorbis`; otherwise `null`. Reflects the playback rendition, not just the source filename. |
+| `encoding_source` | `source_metadata`, `catalog_mime`, `transcode_profile`, `provider_metadata`, or `null`. Ambiguous containers such as MP4/M4A or WAV without codec metadata remain unknown. |
+| `bitrate_kbps` | Encoded bitrate of the current media/rendition in decimal kilobits per second, or `null`. It is not a network transfer rate. Available for fresh playing and paused sessions. |
+| `bitrate_source` | `source_metadata` for cached original-file bitrate, `transcode_target` for Arrify AAC/MP3 (192 kbps nominal), `pcm_format` for stereo 44.1 kHz/16-bit PCM (1411.2 kbps), `file_average` for original music or an audiobook part's bytes/duration estimate, or `null`. |
+| `bandwidth_bps` | Actual Arrify audio response body bytes successfully written for this user, converted to **bits per second**, averaged over the last ten completed one-second buckets. `0` is a valid measured idle/buffered rate; `null` means unavailable. |
+| `bandwidth_bytes` | Total audio response body bytes in that same measurement window, or `null`. |
+| `bandwidth_window_seconds` | `10` when Arrify audio measurement is supported; otherwise `null`. |
+| `bandwidth_scope` | `arrify_audio_egress` for local music/channels and Arrify audiobook delivery; otherwise `null`. |
+
+Bandwidth includes original and transcoded music, byte-range responses, read-ahead,
+retries and audiobook audio/downloads for that user across devices. It excludes
+artwork, API traffic, HTTP/TLS overhead, inbound traffic, unrelated applications,
+and audio delivered directly by Apple Music or Spotify. It measures Arrify's
+writes to its client/proxy socket, not delivery acknowledgments at a remote device.
+A buffered player can be playing at 932 kbps while its current network usage is
+zero, or fetch ahead much faster than 932 kbps. Do not replace a measured zero with
+the media bitrate. The window can lag by up to one second; bytes from transfers
+completed between polls remain included until they age out. Metrics do not depend
+on polling frequency and are not cumulative since login.
+
+The first 10–11 seconds after server startup have `null` bandwidth while the
+measurement window fills. IP observations are memory-only, expire after 60 seconds,
+and are fenced by playback owner and epoch/revision. They appear after the next
+accepted playback report and are never taken from an Edgewatch poll or another
+user's request. Existing playback expiry rules still apply. Missing source metadata falls back to original file size / confirmed playback
+duration (including container overhead); missing size/duration, unconfirmed new-track renditions, live FLAC transcodes, and external-provider
+bitrates are `null`; the API does not guess or run media probes during polling.
+
+For Edgewatch, show `client_ip` alongside the device and `encoding` as “Encoding”; show `bitrate_kbps` as
+“Track bitrate” and `bandwidth_bps / 1000000` as “Arrify bandwidth (Mbps, 10s avg)”.
+Use an unavailable placeholder for null/missing values. Keep the existing
+five-second backend polling, session replacement, expiry and token handling.
+
+### Trusted proxy configuration (Arrify operator)
+
+`ARRIFY_TRUSTED_PROXIES` is a comma-separated list of exact proxy addresses/CIDRs;
+it defaults to empty. Forwarded headers from other peers are ignored. Only include
+proxies that replace or append the real connecting client's address. Arrify walks
+`X-Forwarded-For` right to left past trusted hops and selects the first untrusted
+address; invalid or oversized chains fall back to the TCP peer. This setting is
+used only for playback telemetry, never to authorize setup or account access.
 
 ## Provisioning and rotation (Arrify operator)
 

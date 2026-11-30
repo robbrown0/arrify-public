@@ -71,8 +71,9 @@ def connected_users(accounts,library,actor,now=None,streams=None):
 
 class ActiveStreams:
     """Bounded by HTTP admission; transient counters contain no credentials."""
-    def __init__(self,now=time.time):
+    def __init__(self,now=time.time,telemetry=None):
         import threading
+        self.telemetry=telemetry
         self.lock=threading.Lock();self.items={};self.sequence=0;self.started=0;self.completed=0;self.now=now
     def open(self,uid,tid,profile):
         with self.lock:
@@ -82,6 +83,10 @@ class ActiveStreams:
     def sending(self,key):
         with self.lock:
             if key in self.items:self.items[key]['phase']='sending'
+    def transferred(self,key,count):
+        with self.lock:
+            item=self.items.get(key)
+            if item is not None and self.telemetry is not None:self.telemetry.sent(item['user_id'],count)
     def close(self,key):
         with self.lock:
             if self.items.pop(key,None) is not None:self.completed+=1

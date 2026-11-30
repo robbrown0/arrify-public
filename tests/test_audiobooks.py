@@ -567,3 +567,17 @@ class AudiobookHTTPTests(unittest.TestCase):
         self.assertEqual(code, 409)
         self.assertEqual(json.loads(body)['error']['code'], 'audiobook_conflict')
         self.assertEqual(self.books.remote_progress(1, 'book-one')['currentTime'], 90)
+
+    def test_http_reports_arrify_book_ip_and_counts_audio_not_head_or_cover(self):
+        from app.playback_network import PlaybackNetwork
+        tick=[100.0];network=PlaybackNetwork(clock=lambda:tick[0])
+        self.server.playback_network=network;self.server.active_streams.telemetry=network
+        result=self.play();state=self.books.read('state',1)
+        code,_,_=self.call('/api/v1/audiobooks/progress','POST',dict(lease=state['lease'],device_id=self.device,seq=1,position=12,playing=True))
+        self.assertEqual(code,200)
+        self.assertEqual(network.client(1,'audiobookshelf',self.device,state['revision'])[0],'127.0.0.1')
+        tick[0]=110.5;url=result['book']['parts'][0]['url']
+        self.assertEqual(self.call(url,headers={'Range':'bytes=0-1'},authenticated=False)[0],206)
+        self.assertEqual(self.call(url,method='HEAD',authenticated=False)[0],200)
+        tick[0]=111
+        self.assertEqual(network.bandwidth(1),(2,1.6))
