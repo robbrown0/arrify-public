@@ -172,13 +172,15 @@ private struct AudiobookRowCover: View {
     @Environment(\.audiobookScrollViewport) private var viewport
     @Environment(\.audiobookCoverRefresh) private var refresh
     @State private var visible = false
+    @State private var mounted = false
     var body: some View {
         RemoteCover(path:book.cover, title:book.title, artwork:artwork, placeholderSymbol:"book.closed",
-                    active:visible && scenePhase == .active, refresh:refresh)
+                    active:mounted && visible && scenePhase == .active, refresh:refresh)
             .onGeometryChange(for:Bool.self) { geometry in
                 !viewport.isEmpty && viewport.intersects(geometry.frame(in:.global))
             } action: { visible = $0 }
-            .onDisappear { visible = false }
+            .onAppear { mounted = true }
+            .onDisappear { mounted = false }
     }
 }
 

@@ -50,7 +50,8 @@ actor UITestTransport: HTTPTransport {
     private var seriesCoverReads: [Int:Int] = [:]
     func send(_ request: URLRequest) async throws -> HTTPResult {
         let path = request.url!.path
-        if path.hasPrefix("/api/v1/audiobooks/cover/"), ProcessInfo.processInfo.environment["ARRIFY_UI_SERIES_ARTWORK"] == "1" {
+        if path.hasPrefix("/api/v1/audiobooks/cover/") {
+            guard ProcessInfo.processInfo.environment["ARRIFY_UI_SERIES_ARTWORK"] == "1" else { return HTTPResult(status:200,data:UITestSeriesCovers.image(2)) }
             let number = Int(path.split(separator:"-").last ?? "") ?? 2
             seriesCoverReads[number,default:0] += 1
             let count = seriesCoverReads[number,default:0]
