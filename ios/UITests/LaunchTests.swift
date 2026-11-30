@@ -101,7 +101,9 @@ final class LaunchTests: XCTestCase {
         if refresh { app.launchEnvironment["ARRIFY_UI_SERIES_ARTWORK_REFRESH"] = "1" }
         app.launch()
         XCTAssertTrue(app.textFields["username"].waitForExistence(timeout:30))
-        app.textFields["username"].tap(); app.textFields["username"].typeText("listener")
+        // The real artwork cache survives app relaunch. Each recovery case
+        // needs its own account scope so an earlier case cannot supply its art.
+        app.textFields["username"].tap(); app.textFields["username"].typeText("artwork-" + String(UUID().uuidString.prefix(8)))
         app.secureTextFields["password"].tap(); app.secureTextFields["password"].typeText("fixture"); app.buttons["signIn"].tap()
         XCTAssertTrue(app.buttons["Library"].firstMatch.waitForExistence(timeout:20)); app.buttons["Library"].firstMatch.tap()
         XCTAssertTrue(app.buttons["Audiobooks"].firstMatch.waitForExistence(timeout:20)); app.buttons["Audiobooks"].firstMatch.tap()
