@@ -415,6 +415,102 @@ final class ArtworkScrollingTests: XCTestCase {
     }
 }
 
+final class AudiobookArtworkTests: XCTestCase {
+    @MainActor private func fixture(_ transport: BookArtworkTransport) async throws -> (ArtworkStore, ArtworkDiskCache, String) {
+        let api = APIClient(transport:transport,store:UITestStore())
+        try await api.login(endpoint:"https://fixture.invalid",username:UUID().uuidString,password:"fixture",deviceName:"Test")
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at:root) }
+        let disk = ArtworkDiskCache(root:root)
+        let scope = await api.artworkCacheScope()
+        return (ArtworkStore(api:api,disk:disk,retryWait:{ _ in }),disk,try XCTUnwrap(scope))
+    }
+    @MainActor func testUnreadableSuccessfulBookCoverRemainsRetryableAndNeverPoisonsDiskCache() async throws {
+        let transport = BookArtworkTransport()
+        await transport.corrupt(3)
+        let (store,disk,scope) = try await fixture(transport)
+        let path = "/api/v1/audiobooks/cover/book-one"
+        let unavailable = await store.image(path)
+        XCTAssertNil(unavailable)
+        XCTAssertTrue(store.shouldRetry(path),"HTTP 200 with invalid image bytes must remain recoverable")
+        XCTAssertNil(store.cachedImage(path))
+        let saved = await disk.read(scope:scope,path:path)
+        XCTAssertNil(saved,"Neither unreadable bytes nor a branding placeholder may be saved as this book's cover")
+        let attempts = await transport.requests
+        XCTAssertEqual(attempts,3,"The short read-recovery budget remains bounded")
+        let recovered = await store.image(path)
+        XCTAssertNotNil(recovered); XCTAssertFalse(store.shouldRetry(path))
+        XCTAssertTrue(store.cachedImage(path) === recovered)
+        let real = await disk.read(scope:scope,path:path)
+        XCTAssertNotNil(real)
+        let cached = await store.image(path)
+        XCTAssertTrue(cached === recovered)
+        let count = await transport.requests
+        XCTAssertEqual(count,4,"A recovered row must reuse the real image")
+    }
+    @MainActor func testTruncatedBookCoverRecoversWithinInitialReadBudget() async throws {
+        let transport = BookArtworkTransport()
+        await transport.corrupt(2)
+        let (store,_,_) = try await fixture(transport)
+        let path = "/api/v1/audiobooks/cover/book-one"
+        let image = await store.image(path)
+        XCTAssertNotNil(image); XCTAssertFalse(store.shouldRetry(path))
+        let requests = await transport.requests
+        XCTAssertEqual(requests,3)
+    }
+    @MainActor func testMissingCoverDoesNotCreateANegativeCacheThatBlocksTheNextVisibleRead() async throws {
+        let transport = BookArtworkTransport()
+        await transport.respond(404)
+        let (store,disk,scope) = try await fixture(transport)
+        let path = "/api/v1/audiobooks/cover/book-one"
+        let missing = await store.image(path)
+        XCTAssertNil(missing); XCTAssertFalse(store.shouldRetry(path),"Missing images must not continuously poll")
+        let saved = await disk.read(scope:scope,path:path)
+        XCTAssertNil(saved)
+        await transport.respond(200)
+        let recovered = await store.image(path)
+        XCTAssertNotNil(recovered)
+        let requests = await transport.requests
+        XCTAssertEqual(requests,2,"Foreground, refresh or visibility can recheck a previously unavailable cover")
+    }
+    @MainActor func testVisibleBookCopiesShareOneReadAndLeavingOneRowDoesNotCancelTheOther() async throws {
+        let transport = ScrollingArtworkTransport()
+        let api = APIClient(transport:transport,store:UITestStore())
+        try await api.login(endpoint:"https://fixture.invalid",username:UUID().uuidString,password:"fixture",deviceName:"Test")
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at:root) }
+        let store = ArtworkStore(api:api,disk:ArtworkDiskCache(root:root))
+        let path = "/api/v1/audiobooks/cover/book-one"
+        let first = Task { await store.image(path) }, second = Task { await store.image(path) }
+        defer { first.cancel(); second.cancel() }
+        for _ in 0..<200 {
+            if await transport.started.contains(path) { break }
+            try await Task.sleep(for:.milliseconds(5))
+        }
+        first.cancel(); try await Task.sleep(for:.milliseconds(20))
+        await transport.release(path)
+        let removed = await first.value, retained = await second.value
+        XCTAssertNil(removed); XCTAssertNotNil(retained)
+        let started = await transport.started, cancelled = await transport.cancelled
+        XCTAssertEqual(started,[path]); XCTAssertTrue(cancelled.isEmpty)
+        XCTAssertTrue(store.cachedImage(path) === retained)
+    }
+}
+
+private actor BookArtworkTransport: HTTPTransport {
+    private let fallback = UITestTransport()
+    private var corruptReads = 0, status = 200
+    private(set) var requests = 0
+    func corrupt(_ count: Int) { corruptReads = count }
+    func respond(_ status: Int) { self.status = status }
+    func send(_ request: URLRequest) async throws -> HTTPResult {
+        guard request.url?.path.hasPrefix("/api/v1/audiobooks/cover/") == true else { return try await fallback.send(request) }
+        requests += 1
+        if corruptReads > 0 { corruptReads -= 1; return HTTPResult(status:200,data:Data("truncated image".utf8)) }
+        return HTTPResult(status:status,data:status == 200 ? UITestSeriesCovers.image(1) : Data())
+    }
+}
+
 private actor ScrollingArtworkTransport: HTTPTransport {
     private let fallback = UITestTransport()
     private var pending: [String: CheckedContinuation<HTTPResult, any Error>] = [:]
@@ -435,7 +531,7 @@ private actor ScrollingArtworkTransport: HTTPTransport {
     }
     func send(_ request: URLRequest) async throws -> HTTPResult {
         let path = request.url!.path
-        guard path.hasPrefix("/api/v1/artwork/") else { return try await fallback.send(request) }
+        guard path.hasPrefix("/api/v1/artwork/") || path.hasPrefix("/api/v1/audiobooks/cover/") else { return try await fallback.send(request) }
         try Task.checkCancellation()
         started.append(path); active += 1; maximum = max(maximum, active)
         defer { active -= 1 }

@@ -2,12 +2,20 @@ import SwiftUI
 import UIKit
 import ArrifyCore
 
+private struct RemoteCoverRequest: Equatable {
+    let path: String?
+    let active: Bool
+    let refresh: UUID?
+}
+
 struct RemoteCover: View {
     let path: String?
     let title: String
     @ObservedObject var artwork: ArtworkStore
     var channel = false
     var placeholderSymbol = "music.note"
+    var active = true
+    var refresh: UUID?
     @State private var image: UIImage?
     @State private var loadedPath: String?
     var body: some View {
@@ -31,8 +39,9 @@ struct RemoteCover: View {
                 }
             }
         }.aspectRatio(1, contentMode: .fit)
-        .task(id: path) {
+        .task(id: RemoteCoverRequest(path:path, active:active, refresh:refresh)) {
             guard let path else { image = nil; loadedPath = nil; return }
+            guard active else { return }
             if let cached = artwork.cachedImage(path) { image = cached; loadedPath = path; return }
             var retry = 0
             repeat {
