@@ -1,5 +1,9 @@
 """Stable channel presentation, independent of airplay refresh/file ordering."""
 
+import json
+import re
+from pathlib import Path
+
 CHANNELS = (
     ('sirius-80son8', '80s-on-8'),
     ('sirius-thebridge', 'the-bridge'),
@@ -36,13 +40,42 @@ class PersonalStations:
     def __init__(self, accounts):
         self.accounts = accounts
 
+    def configured_defaults(self):
+        """Optional instance-local station-defaults.json, never another user's list.
+
+        Format: {"version":1,"revision":1,"items":[{"slug":"...","name":"..."}]}.
+        Advance revision when changing defaults to fence stale station edits.
+        Saved personal lists retain their own ordering and revision.
+        """
+        try:
+            with (self.accounts.directory / 'station-defaults.json').open('rb') as file:
+                payload = file.read(32769)
+            if len(payload) > 32768: return None
+            value = json.loads(payload)
+            if not isinstance(value, dict) or type(value.get('version')) is not int or value['version'] != 1: return None
+            revision = value.get('revision')
+            if type(revision) is not int or not 1 <= revision < 2**53: return None
+            rows = value.get('items')
+            if not isinstance(rows, list) or len(rows) > 60: return None
+            items = []; seen = set()
+            for row in rows:
+                if not isinstance(row, dict): return None
+                slug, name = row.get('slug'), row.get('name')
+                if not isinstance(slug, str) or not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,99}', slug) or slug in seen: return None
+                if not isinstance(name, str) or not 1 <= len(name.strip()) <= 160: return None
+                items.append({'slug':slug, 'name':name.strip(), 'hidden':False}); seen.add(slug)
+            return {'items':items, 'revision':revision}
+        except (OSError, ValueError):
+            return None
+
     def get(self, uid, collections):
         with self.accounts.lock:
             row = self.accounts.db.execute('SELECT items,revision FROM station_preferences WHERE user_id=?', (uid,)).fetchone()
         if row:
-            import json
             items = json.loads(row['items']);revision = row['revision']
         else:
+            configured = self.configured_defaults()
+            if configured is not None: return configured
             by_slug = {x['slug']: x for x in collections if x.get('section') == 'channels'}
             items = [{'slug': slug, 'name': by_slug[slug]['name'], 'hidden': False}
                      for slug, _ in CHANNELS if slug in by_slug]
@@ -57,7 +90,6 @@ class PersonalStations:
             if item.get('hidden'):continue
             channels.append(dict(available.get(item['slug'], {'slug':item['slug'],'name':item['name'],
                 'section':'channels','tracks':0,'artwork':None,'artworks':[],'preparing':True})))
-            from pathlib import Path
             logo=Path('/spectrum-channel/artwork')/(item['slug']+'.webp')
             if logo.is_file():
                 channels[-1].update(channel_logo=True,artwork='/api/v1/stations/artwork/'+item['slug'],artworks=['/api/v1/stations/artwork/'+item['slug']])
@@ -66,7 +98,6 @@ class PersonalStations:
         return others[:position] + channels + others[position:]
 
     def update(self, uid, data, collections, request_station):
-        import json
         action=data.get('action');slug=data.get('slug');expected=data.get('revision')
         if action not in ('add','hide','move','remove') or not isinstance(slug,str) or len(slug)>100:
             raise ValueError('Choose a station action.')
