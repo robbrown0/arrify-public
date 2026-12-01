@@ -433,7 +433,7 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
     func play(_ value: Audiobook, restart: Bool = false, useRemote: Bool = false, previousLease: String? = nil, startingAt: Double? = nil) {
         guard !unreadBooks.contains(value.id) else { return }
         let earlierPlace = book?.id == value.id ? recoveryCheckpoint : nil
-        pause(); active = false; book = value
+        pause(); systemSession.clear(); active = false; book = value
         automaticDownloadCandidate = automaticDownloads && downloads.records[value.id] == nil ? value.id : nil
         let saved = pending[value.id]?.dirty == true ? pending[value.id]?.checkpoint.position : value.progress?.currentTime
         let chapterStart = startingAt.map { min(value.duration,max(0,$0)) }

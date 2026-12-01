@@ -30,6 +30,8 @@ class RemoteMedia:
             raise NativeError(503, 'push_unavailable', 'Remote updates are unavailable.')
         with self.a.lock:
             family = self.live.local_presence.family(uid, access)
+            try: self.a.rate_limit(('remote-media-create',family),12,60)
+            except ValueError: raise NativeError(429,'rate_limited','Retry shortly.') from None
             status = self.live.listening.state(uid)['listening']
             if (data['owner_device_id'], data['owner_epoch']) != (status['owner'], status['epoch']) or type(data['owner_epoch']) is not int:
                 raise NativeError(409, 'playback_changed', 'Playback moved.')
@@ -78,7 +80,7 @@ class RemoteMedia:
             if action == 'challenge':
                 return self.live.local_presence.challenge(row['user_id'], row['family'], row['owner'], row['epoch'], data['purpose'])
             purpose = data.get('command', 'status')
-            if purpose not in ('status', 'play', 'pause', 'resume', 'previous', 'next') or (action == 'control' and purpose not in ('pause','resume','previous','next')):
+            if purpose not in ('status', 'pause', 'resume', 'previous', 'next') or (action == 'control' and purpose not in ('pause','resume','previous','next')):
                 raise NativeError(400, 'invalid_command', 'Unsupported remote control.')
             if not self.live.local_presence.consume(row['user_id'], row['family'], row['owner'], row['epoch'], purpose, data['nonce'], data['proof']):
                 raise NativeError(403, 'local_network_required', 'Both devices must be on the same local network.')
@@ -131,12 +133,17 @@ class RemoteMedia:
             if not ended and previous and previous[0]==fingerprint and now-previous[1]<45: continue
             payload={'aps':{'timestamp':now,'event':'end' if ended else 'update','attributes':attributes}}
             if len(json.dumps(payload,ensure_ascii=False).encode())>3900: attributes['artwork']=None
+            with self.a.lock:
+                if not self.a.db.execute('SELECT 1 FROM remote_media_sessions WHERE id=?',(row['id'],)).fetchone(): continue
             code, reason = self.live.sender.send(row['token'],payload,row['id'],push_type='nowplaying')
             if code==200 or code==410 or (code==400 and reason in ('BadDeviceToken','DeviceTokenNotForTopic')):
                 if ended or code!=200:
                     with self.a.lock: self.a.db.execute('DELETE FROM remote_media_sessions WHERE id=?',(row['id'],))
                     self.sent.pop(row['id'],None)
-                else: self.sent[row['id']]=(fingerprint,now)
+                else:
+                    with self.a.lock:
+                        if self.a.db.execute('SELECT 1 FROM remote_media_sessions WHERE id=?',(row['id'],)).fetchone():
+                            self.sent[row['id']]=(fingerprint,now)
             else:
                 self.live.retry_after=now+30
                 return

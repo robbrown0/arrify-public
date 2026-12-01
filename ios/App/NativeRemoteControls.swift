@@ -25,9 +25,11 @@ import AVFoundation
         updating=true; defer { updating=false }
         let token=generation
         if let id, let session {
-            let next=try await RemoteMediaClient(id:id).read()
-            guard generation==token, !Task.isCancelled else { return }
-            try await session.update(next)
+            do {
+                let next=try await RemoteMediaClient(id:id).read()
+                guard generation==token, !Task.isCancelled else { return }
+                try await session.update(next)
+            } catch { await stop(); throw error }
         } else {
             let id=UUID().uuidString
             let (nonce,proof)=try await LocalPeerVerification.proof(api:api,owner:owner,epoch:state.ownerEpoch,purpose:"status")

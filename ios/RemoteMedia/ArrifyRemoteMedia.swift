@@ -58,7 +58,8 @@ struct ArrifyRemoteMedia: RemoteMediaSessionExtension {
     func refresh(command: String? = nil, token: String? = nil) async throws {
         let epoch=UUID(); generation=epoch
         do {
-            let next=try await RemoteMediaClient(id:id).read(command:command,token:token)
+            let registration=token ?? (command == nil ? pushToken?.map { String(format:"%02x",$0) }.joined() : nil)
+            let next=try await RemoteMediaClient(id:id).read(command:command,token:registration)
             guard !Task.isCancelled, epoch==generation else { return }
             state=next; verified=true
             expiryTask?.cancel()

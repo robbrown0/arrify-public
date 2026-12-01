@@ -122,7 +122,7 @@ import ArrifyCore
             do {
                 try await native.update(state:state)
                 active=native.active; error=nil
-            } catch { self.error="Remote controls couldn’t reconnect. Open Arrify on the same network to retry." }
+            } catch { active=native.active; self.error="Remote controls couldn’t reconnect. Open Arrify on the same network to retry." }
             return
         }
         guard let activity else {
