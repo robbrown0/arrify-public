@@ -1,0 +1,23 @@
+name: Now Playing SDK qualification
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  sdk:
+    runs-on: xcode-27
+    timeout-minutes: 15
+    steps:
+      - name: Inspect installed SDK contracts
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          mkdir evidence
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          cp "$SDK/System/Library/Frameworks/NowPlaying.framework/Modules/NowPlaying.swiftmodule/arm64e-apple-ios.swiftinterface" evidence/NowPlaying.swiftinterface
+          xcrun simctl list devices available -j > evidence/devices.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nowplaying-sdk
+          path: evidence
