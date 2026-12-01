@@ -248,7 +248,8 @@ final class LaunchTests: XCTestCase {
         XCTAssertTrue(embeddedBack?.isHittable == true); embeddedBack?.tap()
         app.buttons["Close audiobook player"].tap()
         app.buttons["detailBookActions"].tap()
-        let unread = app.buttons["markAudiobookUnread"]
+        // Native menus on iOS 27 expose labels but omit these SwiftUI action identifiers.
+        let unread = app.buttons["Mark as unread"]
         XCTAssertTrue(unread.waitForExistence(timeout:10)); unread.tap()
         let listen = app.buttons["listenAudiobook"]
         let reset = XCTNSPredicateExpectation(predicate:NSPredicate { _,_ in listen.exists && listen.label.contains("Listen now") },object:nil)
@@ -289,8 +290,8 @@ final class LaunchTests: XCTestCase {
         app.buttons["Book details"].tap()
         XCTAssertTrue(app.buttons["listenAudiobook"].waitForExistence(timeout:10))
         app.buttons["detailBookActions"].tap()
-        XCTAssertTrue(app.buttons["markAudiobookFinished"].waitForExistence(timeout:5))
-        app.buttons["markAudiobookUnread"].tap()
+        XCTAssertTrue(app.buttons["Mark as finished"].waitForExistence(timeout:5))
+        app.buttons["Mark as unread"].tap()
         let reset = XCTNSPredicateExpectation(predicate:NSPredicate(format:"label CONTAINS %@","Listen now"),object:app.buttons["listenAudiobook"])
         XCTAssertEqual(XCTWaiter.wait(for:[reset],timeout:15),.completed)
         app.navigationBars["Audiobook"].buttons.element(boundBy:0).tap()
@@ -302,7 +303,7 @@ final class LaunchTests: XCTestCase {
         app.buttons["audiobookFilter-all"].tap()
         XCTAssertTrue(row.waitForExistence(timeout:10))
         XCTAssertFalse(card.exists,"Unread must leave Continue listening too")
-        app.buttons["shelfBookActions-book-one"].tap(); app.buttons["markAudiobookFinished"].tap()
+        app.buttons["shelfBookActions-book-one"].tap(); app.buttons["Mark as finished"].tap()
         app.buttons["audiobookFilter-finished"].tap()
         XCTAssertTrue(row.waitForExistence(timeout:10))
         XCTAssertTrue(row.staticTexts["Finished"].exists)
