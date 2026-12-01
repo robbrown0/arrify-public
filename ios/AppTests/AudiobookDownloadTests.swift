@@ -120,6 +120,66 @@ final class AudiobookDownloadTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(downloads.records[record.book.id]?.lastPosition),books.position,accuracy:0.01)
         XCTAssertGreaterThan(books.position,20.25,"The recovered place must remain durable")
     }
+    @MainActor func testLocalPauseRecoversWhileProgressSynchronizationNeverReturns() async throws {
+        let transport = DownloadContractTransport(fail:false,longAudio:true)
+        let api = APIClient(transport:transport,store:UITestStore())
+        try await api.login(endpoint:"https://book-download.invalid",username:"fixture",password:"fixture",deviceName:"Test")
+        let downloads = AudiobookDownloads(api:api,configuration:Self.configuration)
+        await downloads.download("book-one")
+        for _ in 0..<300 where !downloads.complete("book-one") { try await Task.sleep(for:.milliseconds(20)) }
+        let record = try XCTUnwrap(downloads.records["book-one"])
+        let music = PlaybackCoordinator(api:api,audioSession:UITestAudioSession()), player = AVPlayer()
+        let books = AudiobookStore(api:api,music:music,audioSession:DownloadPlaybackAudio(),downloads:downloads,player:player)
+        defer { books.clear(); music.stop() }
+        await books.restore(); await transport.blockProgress()
+        books.play(record.book,startingAt:20)
+        for _ in 0..<500 where books.position < 21.25 { try await Task.sleep(for:.milliseconds(20)) }
+        XCTAssertGreaterThan(books.position,21.25)
+        // Let the ten-second maintenance pass join the held progress request.
+        // A watchdog in that same task can no longer inspect the local engine.
+        try await Task.sleep(for:.seconds(11))
+        let blocked = await transport.progressReadWaiting
+        XCTAssertTrue(blocked)
+        player.pause() // Simulate the ready/no-error pause seen in the phone log.
+        let stopped = player.currentTime().seconds
+        XCTAssertEqual(player.currentItem?.status,.readyToPlay); XCTAssertNil(player.currentItem?.error)
+        for _ in 0..<250 where books.position < stopped+1.25 { try await Task.sleep(for:.milliseconds(20)) }
+        XCTAssertGreaterThan(books.position,stopped+1.25,"Local recovery must run while server progress synchronization never returns")
+        XCTAssertTrue(books.playing,books.message ?? "Local playback remained paused")
+        XCTAssertTrue(downloads.complete(record.book.id))
+        XCTAssertEqual(downloads.records[record.book.id]?.transferId,record.transferId)
+        let stillBlocked = await transport.progressReadWaiting, begins = await transport.beginRequests
+        XCTAssertTrue(stillBlocked); XCTAssertEqual(begins,0,"A local repair must not wait for another server session")
+        await transport.releaseProgress()
+        books.pause()
+    }
+    @MainActor func testWallClockRecoveryHonorsPauseAndMusicHandoff() async throws {
+        for switchToMusic in [false,true] {
+            let transport = DownloadContractTransport(fail:false,longAudio:true)
+            let api = APIClient(transport:transport,store:UITestStore())
+            try await api.login(endpoint:"https://book-download.invalid",username:"fixture",password:"fixture",deviceName:"Test")
+            let downloads = AudiobookDownloads(api:api,configuration:Self.configuration)
+            await downloads.download("book-one")
+            for _ in 0..<300 where !downloads.complete("book-one") { try await Task.sleep(for:.milliseconds(20)) }
+            let book = try XCTUnwrap(downloads.records["book-one"]?.book)
+            let music = PlaybackCoordinator(api:api,audioSession:UITestAudioSession()), player = AVPlayer()
+            let audio = DownloadPlaybackAudio()
+            let books = AudiobookStore(api:api,music:music,audioSession:audio,downloads:downloads,player:player)
+            defer { books.clear(); music.stop() }
+            await books.restore(); await transport.setOffline(true)
+            books.play(book,startingAt:20)
+            for _ in 0..<500 where books.position < 21.25 { try await Task.sleep(for:.milliseconds(20)) }
+            XCTAssertGreaterThan(books.position,21.25)
+            player.pause()
+            if switchToMusic { books.stopForMusic() } else { books.pause() }
+            let stopped = books.position, activations = audio.activations
+            try await Task.sleep(for:.seconds(3))
+            XCTAssertFalse(books.playing); XCTAssertFalse(books.preparing); XCTAssertFalse(books.showsPauseControl)
+            XCTAssertEqual(books.position,stopped,accuracy:0.01)
+            XCTAssertEqual(audio.activations,activations,"A requested Pause or music handoff must cancel local recovery")
+            XCTAssertTrue(downloads.complete(book.id))
+        }
+    }
     @MainActor func testDownloadedResumeAdvancesWhileOwnershipReadNeverReturns() async throws {
         for rebuilding in [false,true] {
             let transport = DownloadContractTransport(fail:false,longAudio:true)
@@ -562,6 +622,7 @@ private actor DownloadContractTransport: HTTPTransport {
     private var blocked = false
     private var waiter: CheckedContinuation<Void,Never>?
     func blockProgress() { blocked = true }
+    var progressReadWaiting: Bool { waiter != nil }
     func releaseProgress() { blocked = false; waiter?.resume(); waiter = nil }
     let fail: Bool
     let empty: Bool
