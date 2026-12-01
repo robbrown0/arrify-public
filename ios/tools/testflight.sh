@@ -68,10 +68,14 @@ python3 - <<'PYREMOTE'
 import os,pathlib,plistlib
 root=pathlib.Path(os.environ['SIGNING_DIR'])
 group='VW3VH2HPTV.com.robnets.arrify.remote-controls'
+private='VW3VH2HPTV.com.robnets.arrify'
 for name in ('app-entitlements','remote-entitlements'):
     signed=plistlib.loads((root/(name+'.plist')).read_bytes())
     assert group in signed.get('keychain-access-groups',[]), 'Missing shared control grant capability'
 remote=plistlib.loads((root/'remote-entitlements.plist').read_bytes())
+app=plistlib.loads((root/'app-entitlements.plist').read_bytes())
+assert app.get('keychain-access-groups',[None])[0]==private, 'Preserve the existing private account Keychain as the app default'
+assert private not in remote.get('keychain-access-groups',[]), 'The remote extension must not access account credentials'
 assert remote.get('application-identifier')=='VW3VH2HPTV.com.robnets.arrify.remotemedia'
 profile=plistlib.loads((root/'remote-profile.plist').read_bytes())['Entitlements']
 assert profile.get('application-identifier')==remote['application-identifier']
