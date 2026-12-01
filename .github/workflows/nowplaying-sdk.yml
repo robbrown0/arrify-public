@@ -1,5 +1,8 @@
 name: Now Playing SDK qualification
 on:
+  push:
+    branches: [feat/lock-screen-controls-20261201]
+    paths: [.github/workflows/nowplaying-sdk.yml]
   workflow_dispatch:
 permissions:
   contents: read
