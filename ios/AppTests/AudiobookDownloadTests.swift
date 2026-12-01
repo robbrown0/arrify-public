@@ -121,36 +121,42 @@ final class AudiobookDownloadTests: XCTestCase {
         XCTAssertGreaterThan(books.position,20.25,"The recovered place must remain durable")
     }
     @MainActor func testDownloadedResumeAdvancesWhileOwnershipReadNeverReturns() async throws {
-        let transport = DownloadContractTransport(fail:false,longAudio:true)
-        let api = APIClient(transport:transport,store:UITestStore())
-        try await api.login(endpoint:"https://book-download.invalid",username:"fixture",password:"fixture",deviceName:"Test")
-        let downloads = AudiobookDownloads(api:api,configuration:Self.configuration)
-        await downloads.download("book-one")
-        for _ in 0..<300 where !downloads.complete("book-one") { try await Task.sleep(for:.milliseconds(20)) }
-        let record = try XCTUnwrap(downloads.records["book-one"])
-        let music = PlaybackCoordinator(api:api,audioSession:UITestAudioSession())
-        let books = AudiobookStore(api:api,music:music,audioSession:DownloadPlaybackAudio(),downloads:downloads)
-        defer { books.clear(); music.stop() }
-        await books.restore(); books.play(record.book,startingAt:20)
-        for _ in 0..<500 where books.manifest == nil || books.position < 20.25 { try await Task.sleep(for:.milliseconds(20)) }
-        XCTAssertNotNil(books.manifest)
-        books.pause(); let paused = books.position, lease = books.manifest?.lease
-        let begins = await transport.beginRequests
-        await transport.holdStateRead()
-        books.resume()
-        for _ in 0..<500 where books.position < paused+0.25 { try await Task.sleep(for:.milliseconds(20)) }
-        let blocked = await transport.stateReadWaiting
-        XCTAssertTrue(blocked,"Keep the server response suspended even when cancellation is requested")
-        XCTAssertGreaterThan(books.position,paused+0.25,"A completed download must resume without waiting for server ownership")
-        XCTAssertTrue(books.playing,books.message ?? "Downloaded playback did not resume")
-        XCTAssertFalse(books.preparing)
-        XCTAssertEqual(books.manifest?.lease,lease)
-        XCTAssertTrue(downloads.complete(record.book.id))
-        let finalBegins = await transport.beginRequests
-        XCTAssertEqual(finalBegins,begins,"Resuming local audio must retain the accepted session")
-        // Release after the assertions: a network dependency cannot pass this test.
-        await transport.releaseStateRead()
-        books.pause()
+        for rebuilding in [false,true] {
+            let transport = DownloadContractTransport(fail:false,longAudio:true)
+            let api = APIClient(transport:transport,store:UITestStore())
+            try await api.login(endpoint:"https://book-download.invalid",username:"fixture",password:"fixture",deviceName:"Test")
+            let downloads = AudiobookDownloads(api:api,configuration:Self.configuration)
+            await downloads.download("book-one")
+            for _ in 0..<300 where !downloads.complete("book-one") { try await Task.sleep(for:.milliseconds(20)) }
+            let record = try XCTUnwrap(downloads.records["book-one"])
+            let music = PlaybackCoordinator(api:api,audioSession:UITestAudioSession())
+            let player: AVPlayer = rebuilding ? StalledBookPlayer() : AVPlayer()
+            let books = AudiobookStore(api:api,music:music,audioSession:DownloadPlaybackAudio(),downloads:downloads,player:player)
+            defer { books.clear(); music.stop() }
+            await books.restore(); books.play(record.book,startingAt:20)
+            for _ in 0..<500 where books.preparing || books.manifest == nil { try await Task.sleep(for:.milliseconds(20)) }
+            XCTAssertNotNil(books.manifest)
+            if rebuilding { books.checkPlaybackProgress(now:Date().addingTimeInterval(9)) }
+            for _ in 0..<500 where books.position < 20.25 { try await Task.sleep(for:.milliseconds(20)) }
+            XCTAssertGreaterThan(books.position,20.25)
+            books.pause(); let paused = books.position, lease = books.manifest?.lease
+            let begins = await transport.beginRequests
+            await transport.holdStateRead()
+            books.resume()
+            for _ in 0..<500 where books.position < paused+0.25 { try await Task.sleep(for:.milliseconds(20)) }
+            let blocked = await transport.stateReadWaiting
+            XCTAssertTrue(blocked,"Keep the server response suspended even when cancellation is requested")
+            XCTAssertGreaterThan(books.position,paused+0.25,"A completed download must resume without waiting for server ownership; rebuilding=\(rebuilding)")
+            XCTAssertTrue(books.playing,books.message ?? "Downloaded playback did not resume")
+            XCTAssertFalse(books.preparing)
+            XCTAssertEqual(books.manifest?.lease,lease)
+            XCTAssertTrue(downloads.complete(record.book.id))
+            let finalBegins = await transport.beginRequests
+            XCTAssertEqual(finalBegins,begins,"Resuming local audio must retain the accepted session")
+            // Release after the assertions: a network dependency cannot pass this test.
+            await transport.releaseStateRead()
+            books.pause()
+        }
     }
     @MainActor func testPauseOrMusicSelectionCancelsDownloadedResumeWaitingForOwnership() async throws {
         for switchToMusic in [false,true] {
