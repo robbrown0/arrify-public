@@ -120,6 +120,217 @@ final class AudiobookDownloadTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(downloads.records[record.book.id]?.lastPosition),books.position,accuracy:0.01)
         XCTAssertGreaterThan(books.position,20.25,"The recovered place must remain durable")
     }
+    @MainActor func testLocalPauseRecoversWhileProgressSynchronizationNeverReturns() async throws {
+        let transport = DownloadContractTransport(fail:false,longAudio:true)
+        let api = APIClient(transport:transport,store:UITestStore())
+        try await api.login(endpoint:"https://book-download.invalid",username:"fixture",password:"fixture",deviceName:"Test")
+        let downloads = AudiobookDownloads(api:api,configuration:Self.configuration)
+        await downloads.download("book-one")
+        for _ in 0..<300 where !downloads.complete("book-one") { try await Task.sleep(for:.milliseconds(20)) }
+        let record = try XCTUnwrap(downloads.records["book-one"])
+        let music = PlaybackCoordinator(api:api,audioSession:UITestAudioSession()), player = AVPlayer()
+        let books = AudiobookStore(api:api,music:music,audioSession:DownloadPlaybackAudio(),downloads:downloads,player:player)
+        defer { books.clear(); music.stop() }
+        await books.restore(); await transport.blockProgress()
+        books.play(record.book,startingAt:20)
+        for _ in 0..<500 where books.position < 21.25 { try await Task.sleep(for:.milliseconds(20)) }
+        XCTAssertGreaterThan(books.position,21.25)
+        // Let the ten-second maintenance pass join the held progress request.
+        // A watchdog in that same task can no longer inspect the local engine.
+        try await Task.sleep(for:.seconds(11))
+        let blocked = await transport.progressReadWaiting
+        XCTAssertTrue(blocked)
+        player.pause() // Simulate the ready/no-error pause seen in the phone log.
+        let stopped = player.currentTime().seconds
+        XCTAssertEqual(player.currentItem?.status,.readyToPlay); XCTAssertNil(player.currentItem?.error)
+        for _ in 0..<250 where books.position < stopped+1.25 { try await Task.sleep(for:.milliseconds(20)) }
+        XCTAssertGreaterThan(books.position,stopped+1.25,"Local recovery must run while server progress synchronization never returns")
+        XCTAssertTrue(books.playing,books.message ?? "Local playback remained paused")
+        XCTAssertTrue(downloads.complete(record.book.id))
+        XCTAssertEqual(downloads.records[record.book.id]?.transferId,record.transferId)
+        let stillBlocked = await transport.progressReadWaiting, begins = await transport.beginRequests
+        XCTAssertTrue(stillBlocked); XCTAssertEqual(begins,0,"A local repair must not wait for another server session")
+        await transport.releaseProgress()
+        books.pause()
+    }
+    @MainActor func testWallClockRecoveryHonorsPauseAndMusicHandoff() async throws {
+        for switchToMusic in [false,true] {
+            let transport = DownloadContractTransport(fail:false,longAudio:true)
+            let api = APIClient(transport:transport,store:UITestStore())
+            try await api.login(endpoint:"https://book-download.invalid",username:"fixture",password:"fixture",deviceName:"Test")
+            let downloads = AudiobookDownloads(api:api,configuration:Self.configuration)
+            await downloads.download("book-one")
+            for _ in 0..<300 where !downloads.complete("book-one") { try await Task.sleep(for:.milliseconds(20)) }
+            let book = try XCTUnwrap(downloads.records["book-one"]?.book)
+            let music = PlaybackCoordinator(api:api,audioSession:UITestAudioSession()), player = AVPlayer()
+            let audio = DownloadPlaybackAudio()
+            let books = AudiobookStore(api:api,music:music,audioSession:audio,downloads:downloads,player:player)
+            defer { books.clear(); music.stop() }
+            await books.restore(); await transport.setOffline(true)
+            books.play(book,startingAt:20)
+            for _ in 0..<500 where books.position < 21.25 { try await Task.sleep(for:.milliseconds(20)) }
+            XCTAssertGreaterThan(books.position,21.25)
+            player.pause()
+            if switchToMusic { books.stopForMusic() } else { books.pause() }
+            let stopped = books.position, activations = audio.activations
+            try await Task.sleep(for:.seconds(3))
+            XCTAssertFalse(books.playing); XCTAssertFalse(books.preparing); XCTAssertFalse(books.showsPauseControl)
+            XCTAssertEqual(books.position,stopped,accuracy:0.01)
+            XCTAssertEqual(audio.activations,activations,"A requested Pause or music handoff must cancel local recovery")
+            XCTAssertTrue(downloads.complete(book.id))
+        }
+    }
+    @MainActor func testDownloadedResumeAdvancesWhileOwnershipReadNeverReturns() async throws {
+        for rebuilding in [false,true] {
+            let transport = DownloadContractTransport(fail:false,longAudio:true)
+            let api = APIClient(transport:transport,store:UITestStore())
+            try await api.login(endpoint:"https://book-download.invalid",username:"fixture",password:"fixture",deviceName:"Test")
+            let downloads = AudiobookDownloads(api:api,configuration:Self.configuration)
+            await downloads.download("book-one")
+            for _ in 0..<300 where !downloads.complete("book-one") { try await Task.sleep(for:.milliseconds(20)) }
+            let record = try XCTUnwrap(downloads.records["book-one"])
+            let music = PlaybackCoordinator(api:api,audioSession:UITestAudioSession())
+            let player: AVPlayer = rebuilding ? StalledBookPlayer() : AVPlayer()
+            let books = AudiobookStore(api:api,music:music,audioSession:DownloadPlaybackAudio(),downloads:downloads,player:player)
+            defer { books.clear(); music.stop() }
+            await books.restore(); books.play(record.book,startingAt:20)
+            for _ in 0..<500 where books.preparing || books.manifest == nil { try await Task.sleep(for:.milliseconds(20)) }
+            XCTAssertNotNil(books.manifest)
+            if rebuilding { books.checkPlaybackProgress(now:Date().addingTimeInterval(9)) }
+            for _ in 0..<500 where books.position < 20.25 { try await Task.sleep(for:.milliseconds(20)) }
+            XCTAssertGreaterThan(books.position,20.25)
+            books.pause(); let paused = books.position, lease = books.manifest?.lease
+            let begins = await transport.beginRequests
+            await transport.holdStateRead()
+            books.resume()
+            for _ in 0..<500 where books.position < paused+0.25 { try await Task.sleep(for:.milliseconds(20)) }
+            let blocked = await transport.stateReadWaiting
+            XCTAssertTrue(blocked,"Keep the server response suspended even when cancellation is requested")
+            XCTAssertGreaterThan(books.position,paused+0.25,"A completed download must resume without waiting for server ownership; rebuilding=\(rebuilding)")
+            XCTAssertTrue(books.playing,books.message ?? "Downloaded playback did not resume")
+            XCTAssertFalse(books.preparing)
+            XCTAssertEqual(books.manifest?.lease,lease)
+            XCTAssertTrue(downloads.complete(record.book.id))
+            let finalBegins = await transport.beginRequests
+            XCTAssertEqual(finalBegins,begins,"Resuming local audio must retain the accepted session")
+            // Release after the assertions: a network dependency cannot pass this test.
+            await transport.releaseStateRead()
+            books.pause()
+        }
+    }
+    @MainActor func testPauseOrMusicSelectionCancelsDownloadedResumeWaitingForOwnership() async throws {
+        for switchToMusic in [false,true] {
+            let transport = DownloadContractTransport(fail:false,longAudio:true)
+            let api = APIClient(transport:transport,store:UITestStore())
+            try await api.login(endpoint:"https://book-download.invalid",username:"fixture",password:"fixture",deviceName:"Test")
+            let downloads = AudiobookDownloads(api:api,configuration:Self.configuration)
+            await downloads.download("book-one")
+            for _ in 0..<300 where !downloads.complete("book-one") { try await Task.sleep(for:.milliseconds(20)) }
+            let record = try XCTUnwrap(downloads.records["book-one"])
+            let music = PlaybackCoordinator(api:api,audioSession:UITestAudioSession())
+            let audio = DownloadPlaybackAudio()
+            let books = AudiobookStore(api:api,music:music,audioSession:audio,downloads:downloads)
+            await books.restore(); books.play(record.book,startingAt:20)
+            for _ in 0..<500 where books.manifest == nil || books.position < 20.25 { try await Task.sleep(for:.milliseconds(20)) }
+            XCTAssertNotNil(books.manifest)
+            books.pause(); await transport.holdStateRead(); books.resume()
+            for _ in 0..<100 { if await transport.stateReadWaiting { break }; try await Task.sleep(for:.milliseconds(10)) }
+            let waiting = await transport.stateReadWaiting; XCTAssertTrue(waiting)
+            if switchToMusic { books.stopForMusic() } else { books.pause() }
+            let paused = books.position, activations = audio.activations
+            // Wait beyond the local-read deadline, then deliver the old response.
+            try await Task.sleep(for:.milliseconds(1200))
+            await transport.releaseStateRead()
+            try await Task.sleep(for:.milliseconds(150))
+            XCTAssertFalse(books.showsPauseControl); XCTAssertFalse(books.playing); XCTAssertFalse(books.preparing)
+            XCTAssertEqual(books.position,paused,accuracy:0.01)
+            XCTAssertEqual(audio.activations,activations,"A cancelled resume must not reactivate audio")
+            XCTAssertTrue(downloads.complete(record.book.id))
+            books.clear(); music.stop()
+        }
+    }
+    @MainActor func testDownloadedResumeStillHonorsImmediateAccessDenial() async throws {
+        for status in [401,403,409] {
+            let transport = DownloadContractTransport(fail:false,longAudio:true)
+            let api = APIClient(transport:transport,store:UITestStore())
+            try await api.login(endpoint:"https://book-download.invalid",username:"fixture",password:"fixture",deviceName:"Test")
+            let downloads = AudiobookDownloads(api:api,configuration:Self.configuration)
+            await downloads.download("book-one")
+            for _ in 0..<300 where !downloads.complete("book-one") { try await Task.sleep(for:.milliseconds(20)) }
+            let record = try XCTUnwrap(downloads.records["book-one"])
+            let music = PlaybackCoordinator(api:api,audioSession:UITestAudioSession())
+            let audio = DownloadPlaybackAudio()
+            let books = AudiobookStore(api:api,music:music,audioSession:audio,downloads:downloads)
+            defer { books.clear(); music.stop() }
+            await books.restore(); books.play(record.book,startingAt:20)
+            for _ in 0..<500 where books.manifest == nil || books.position < 20.25 { try await Task.sleep(for:.milliseconds(20)) }
+            XCTAssertNotNil(books.manifest)
+            books.pause(); let paused = books.position, activations = audio.activations
+            await transport.denyStateRead(status:status)
+            books.resume()
+            for _ in 0..<500 where books.preparing { try await Task.sleep(for:.milliseconds(20)) }
+            XCTAssertFalse(books.showsPauseControl); XCTAssertFalse(books.playing)
+            XCTAssertEqual(books.position,paused,accuracy:0.01)
+            XCTAssertEqual(audio.activations,activations)
+            XCTAssertNotNil(books.message)
+            XCTAssertTrue(downloads.complete(record.book.id))
+        }
+    }
+    @MainActor func testDownloadedAACSurvivesColdOfflineStartAndReconnectWithoutReplacingAudio() async throws {
+        _ = try BookAudioProtocol.aacAudio.get()
+        let transport = DownloadContractTransport(fail:false,aacAudio:true)
+        let credentials = UITestStore()
+        let firstAPI = APIClient(transport:transport,store:credentials)
+        try await firstAPI.login(endpoint:"https://book-download.invalid",username:"fixture",password:"fixture",deviceName:"Test")
+        let firstDownload = AudiobookDownloads(api:firstAPI,configuration:Self.configuration)
+        await firstDownload.download("book-one")
+        for _ in 0..<300 where !firstDownload.complete("book-one") { try await Task.sleep(for:.milliseconds(20)) }
+        XCTAssertTrue(firstDownload.complete("book-one"))
+        await transport.setOffline(true)
+        // Recreate the credential client, disk download store and player, as a
+        // force-quit/relaunch in airplane mode would. No server response is usable.
+        let api = APIClient(transport:transport,store:credentials)
+        let endpoint = try await api.restore(); XCTAssertNotNil(endpoint)
+        let downloads = AudiobookDownloads(api:api,configuration:Self.configuration)
+        await downloads.configure()
+        let record = try XCTUnwrap(downloads.records["book-one"])
+        let file = try XCTUnwrap(downloads.file(record.book,part:try XCTUnwrap(record.book.parts?.first)))
+        let audio = try AVAudioFile(forReading:file)
+        XCTAssertEqual(audio.fileFormat.sampleRate,24000)
+        XCTAssertEqual(audio.fileFormat.channelCount,1)
+        XCTAssertEqual(audio.fileFormat.streamDescription.pointee.mFormatID,kAudioFormatMPEG4AAC)
+        let music = PlaybackCoordinator(api:api,audioSession:UITestAudioSession())
+        let books = AudiobookStore(api:api,music:music,audioSession:DownloadPlaybackAudio(),downloads:downloads)
+        defer { books.clear(); firstDownload.clear(); music.stop() }
+        await books.restore(); books.play(record.book,startingAt:20)
+        for _ in 0..<500 where books.position < 21.25 { try await Task.sleep(for:.milliseconds(20)) }
+        XCTAssertGreaterThan(books.position,21.25,"A fully downloaded 24-kHz AAC book must sustain playback from a cold offline launch")
+        XCTAssertTrue(books.playing); XCTAssertTrue(books.offline); XCTAssertNil(books.message)
+        books.pause(); let paused = books.position
+        books.resume()
+        for _ in 0..<500 where books.position < paused+1.25 { try await Task.sleep(for:.milliseconds(20)) }
+        XCTAssertGreaterThan(books.position,paused+1.25,"Offline resume must advance beyond a decoded fragment")
+        let beforeReconnect = books.position
+        await transport.setOffline(false)
+        await books.networkAvailable()
+        XCTAssertNotNil(books.manifest); XCTAssertFalse(books.offline)
+        XCTAssertGreaterThanOrEqual(books.position,beforeReconnect-0.01,"Reconnecting must retain the local cursor")
+        for _ in 0..<500 where books.position < beforeReconnect+1.25 { try await Task.sleep(for:.milliseconds(20)) }
+        XCTAssertGreaterThan(books.position,beforeReconnect+1.25,"Acquiring a server session must leave local AAC advancing")
+        XCTAssertEqual(downloads.records[record.book.id]?.transferId,record.transferId)
+        XCTAssertTrue(FileManager.default.fileExists(atPath:file.path))
+        books.pause(); let reconnectedPause = books.position
+        books.resume()
+        for _ in 0..<500 where books.position < reconnectedPause+1.25 { try await Task.sleep(for:.milliseconds(20)) }
+        XCTAssertGreaterThan(books.position,reconnectedPause+1.25,"Play after reconnecting must sustain more than one decoded fragment")
+        XCTAssertTrue(books.playing); XCTAssertNil(books.message)
+        books.pause(); let onlinePause = books.position
+        await transport.setOffline(true)
+        books.resume()
+        for _ in 0..<500 where books.position < onlinePause+1.25 { try await Task.sleep(for:.milliseconds(20)) }
+        XCTAssertGreaterThan(books.position,onlinePause+1.25,"Losing service after acquiring a lease must not disable downloaded audio")
+        XCTAssertTrue(books.playing); XCTAssertTrue(downloads.complete(record.book.id))
+    }
     @MainActor func testPauseCancelsLocalRecoveryWaitingForAudioActivation() async throws {
         let transport = DownloadContractTransport(fail:false,longAudio:true)
         let api = APIClient(transport:transport,store:UITestStore())
@@ -137,6 +348,9 @@ final class AudiobookDownloadTests: XCTestCase {
         books.checkPlaybackProgress(now:Date().addingTimeInterval(9))
         for _ in 0..<500 where !audio.waiting { try await Task.sleep(for:.milliseconds(20)) }
         XCTAssertTrue(audio.waiting,"Exercise a suspended recovery, not a completed retry")
+        XCTAssertTrue(books.preparing,"Opening includes system audio activation")
+        try await Task.sleep(for:.seconds(2))
+        XCTAssertTrue(books.preparing,"A pending activation must not be mistaken for a stalled local decoder")
         books.pause(); let paused = books.position
         audio.release()
         try await Task.sleep(for:.milliseconds(150))
@@ -377,6 +591,13 @@ private actor DownloadContractTransport: HTTPTransport {
     private(set) var downloadRequests = 0
     private(set) var beginRequests = 0
     private(set) var stateRequests = 0
+    private var blockedState = false
+    private var deniedState: Int?
+    private var stateWaiter: CheckedContinuation<Void,Never>?
+    var stateReadWaiting: Bool { stateWaiter != nil }
+    func holdStateRead() { blockedState = true }
+    func releaseStateRead() { blockedState = false; stateWaiter?.resume(); stateWaiter = nil }
+    func denyStateRead(status: Int) { deniedState = status }
     private var offline = false
     private(set) var acceptedOfflinePositions: [Double] = []
     func setOffline(_ value: Bool) { offline = value }
@@ -404,16 +625,22 @@ private actor DownloadContractTransport: HTTPTransport {
     private var blocked = false
     private var waiter: CheckedContinuation<Void,Never>?
     func blockProgress() { blocked = true }
+    var progressReadWaiting: Bool { waiter != nil }
     func releaseProgress() { blocked = false; waiter?.resume(); waiter = nil }
     let fail: Bool
     let empty: Bool
     let holdTransfer: Bool
     let longAudio: Bool
+    let aacAudio: Bool
     let session = UUID().uuidString.lowercased()
-    init(fail: Bool, empty: Bool = false, holdTransfer: Bool = false, longAudio: Bool = false) { self.fail = fail; self.empty = empty; self.holdTransfer = holdTransfer; self.longAudio = longAudio }
+    init(fail: Bool, empty: Bool = false, holdTransfer: Bool = false, longAudio: Bool = false, aacAudio: Bool = false) { self.fail = fail; self.empty = empty; self.holdTransfer = holdTransfer; self.longAudio = longAudio; self.aacAudio = aacAudio }
     func send(_ request: URLRequest) async throws -> HTTPResult {
         let path = request.url!.path
-        if path.hasSuffix("/audiobooks/state") { stateRequests += 1 }
+        if path.hasSuffix("/audiobooks/state") {
+            stateRequests += 1
+            if let deniedState { return HTTPResult(status:deniedState,data:Data(#"{"error":{"code":"forbidden","message":"Access denied."}}"#.utf8)) }
+            if blockedState { await withCheckedContinuation { stateWaiter = $0 } }
+        }
         if offline { throw URLError(.notConnectedToInternet) }
         if path.hasSuffix("/offline-progress"), let data = request.httpBody,
            let value = try JSONSerialization.jsonObject(with:data) as? [String:Any], let position = value["position"] as? Double { acceptedOfflinePositions.append(position) }
@@ -431,11 +658,11 @@ private actor DownloadContractTransport: HTTPTransport {
                 await withCheckedContinuation { playWaiter = $0; playWaiting = true; playObserver?.resume(); playObserver = nil }
                 playWaiting = false
             }
-            let lease = String(repeating:fail ? "b" : empty ? "c" : holdTransfer ? "d" : longAudio ? "e" : "a", count:43)
-            let duration = longAudio ? 120 : 1
-            let bytes = longAudio ? BookAudioProtocol.longAudio.count : BookAudioProtocol.audio.count
+            let lease = String(repeating:fail ? "b" : empty ? "c" : holdTransfer ? "d" : aacAudio ? "f" : longAudio ? "e" : "a", count:43)
+            let duration = longAudio || aacAudio ? 120 : 1
+            let bytes = aacAudio ? try BookAudioProtocol.aacAudio.get().count : longAudio ? BookAudioProtocol.longAudio.count : BookAudioProtocol.audio.count
             let book: [String:Any] = ["id":"book-one","library_id":"books","title":"Downloaded story","author":"Author","narrator":"Reader","series":"","description":"","cover":"/api/v1/audiobooks/cover/book-one","source_revision":"fixture","audio_revision":"fixture-audio","duration":duration,
-                "parts":[["index":0,"start":0,"duration":duration,"size_bytes":bytes,"mime":"audio/wav","url":"/api/v1/audiobooks/stream/"+lease+"/0"]],"chapters":[["title":"Chapter","start":0,"end":duration]],"progress":["currentTime":remotePosition,"lastUpdate":remoteStamp,"isFinished":false]]
+                "parts":[["index":0,"start":0,"duration":duration,"size_bytes":bytes,"mime":aacAudio ? "audio/mp4" : "audio/wav","url":"/api/v1/audiobooks/stream/"+lease+"/0"]],"chapters":[["title":"Chapter","start":0,"end":duration]],"progress":["currentTime":remotePosition,"lastUpdate":remoteStamp,"isFinished":false]]
             if path.contains("/book/"), holdBookRead {
                 holdBookRead = false
                 await withCheckedContinuation { bookReadWaiter = $0; bookReadWaiting = true; bookReadObserver?.resume(); bookReadObserver = nil }
@@ -444,6 +671,9 @@ private actor DownloadContractTransport: HTTPTransport {
             object = path.contains("/book/") ? book : ["book":book,"position":remotePosition,"lease":lease,"revision":0,"preferences":["visible":true,"continuous":false,"speed":1,"back_seconds":30,"forward_seconds":30]]
         } else if path.hasSuffix("/audiobooks/status") {
             object = ["enabled":true,"preferences":["visible":true,"continuous":false,"speed":1,"back_seconds":30,"forward_seconds":30]]
+        } else if path.hasSuffix("/audiobooks/state") {
+            object = ["active":true,"book_id":"book-one","lease":String(repeating:aacAudio ? "f" : longAudio ? "e" : "a",count:43),"position":remotePosition,
+                "preferences":["visible":true,"continuous":false,"speed":1,"back_seconds":30,"forward_seconds":30],"queue":[]]
         } else if path.hasSuffix("/offline-progress") || path.hasSuffix("/audiobooks/progress") { object = ["saved":true,"pending":false,"active":true,"remote_stamp":remoteStamp] }
         else if !path.contains("/audiobooks/") { return try await base.send(request) }
         else { object = ["ok":true] }
@@ -456,6 +686,20 @@ private actor DownloadContractTransport: HTTPTransport {
 private final class BookAudioProtocol: URLProtocol, @unchecked Sendable {
     static let audio = makeAudio(seconds:1)
     static let longAudio = makeAudio(seconds:120)
+    static let aacAudio = Result { try makeAACAudio() }
+    private static func makeAACAudio() throws -> Data {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString+".m4a")
+        defer { try? FileManager.default.removeItem(at:file) }
+        let format = AVAudioFormat(standardFormatWithSampleRate:24000,channels:1)!
+        let buffer = AVAudioPCMBuffer(pcmFormat:format,frameCapacity:24000)!
+        buffer.frameLength = 24000
+        buffer.floatChannelData![0].initialize(repeating:0,count:24000)
+        var writer: AVAudioFile? = try AVAudioFile(forWriting:file,settings:[AVFormatIDKey:kAudioFormatMPEG4AAC,
+            AVSampleRateKey:24000,AVNumberOfChannelsKey:1,AVEncoderBitRateKey:48000])
+        for _ in 0..<120 { try writer?.write(from:buffer) }
+        writer = nil // Finalize the MPEG-4 container before the download reads it.
+        return try Data(contentsOf:file)
+    }
     private static func makeAudio(seconds: Int) -> Data {
         var data = Data()
         func text(_ value: String) { data.append(contentsOf:value.utf8) }
@@ -470,8 +714,9 @@ private final class BookAudioProtocol: URLProtocol, @unchecked Sendable {
     override func startLoading() {
         guard let url = request.url else { return }
         let failed = url.path.contains(String(repeating:"b",count:43))
-        let bytes = failed || url.path.contains(String(repeating:"c",count:43)) ? Data() : url.path.contains(String(repeating:"e",count:43)) ? Self.longAudio : Self.audio
-        let response = HTTPURLResponse(url:url,statusCode:failed ? 503 : 200,httpVersion:"HTTP/1.1",headerFields:["Content-Type":"audio/wav","Content-Length":String(bytes.count)])!
+        let aac = url.path.contains(String(repeating:"f",count:43))
+        let bytes = failed || url.path.contains(String(repeating:"c",count:43)) ? Data() : aac ? (try? Self.aacAudio.get()) ?? Data() : url.path.contains(String(repeating:"e",count:43)) ? Self.longAudio : Self.audio
+        let response = HTTPURLResponse(url:url,statusCode:failed ? 503 : 200,httpVersion:"HTTP/1.1",headerFields:["Content-Type":aac ? "audio/mp4" : "audio/wav","Content-Length":String(bytes.count)])!
         client?.urlProtocol(self,didReceive:response,cacheStoragePolicy:.notAllowed)
         if url.path.contains(String(repeating:"d",count:43)) {
             client?.urlProtocol(self,didLoad:Data(bytes.prefix(bytes.count/2))); return
