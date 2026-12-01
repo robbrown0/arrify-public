@@ -20,7 +20,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: 799313fa4581ab0b9ad2561854dbb44195a2a5f3
+          ref: 4995dbb66ed7198c0a409b97b523b3414d0ed4b7
           fetch-depth: 0
       - name: Record tools and choose an iOS 26 simulator
         run: |
