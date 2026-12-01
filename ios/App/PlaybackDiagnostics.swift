@@ -1,7 +1,8 @@
 import SwiftUI
 import UIKit
+import CryptoKit
 
-/// Only fixed event names and numeric/boolean measurements belong in this log.
+/// Only fixed event names, measurements and bounded local file checksums belong in this log.
 /// No titles, track IDs, endpoints, credentials, or notification userInfo are recorded.
 @MainActor enum PlaybackDiagnostics {
     nonisolated static let writer = DiagnosticWriter(directory: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("PlaybackDiagnostics"))
@@ -13,13 +14,69 @@ import UIKit
     }
 }
 
-/// All mutable state and disk I/O are confined to queue, independently of the UI.
+/// Never interpolate NSError descriptions, arbitrary domains, URLs or userInfo.
+enum PlaybackFailureDiagnostic {
+    static func domain(_ value: String) -> String {
+        switch value {
+        case "AVFoundationErrorDomain": "avfoundation"
+        case "NSOSStatusErrorDomain": "osstatus"
+        case "CoreMediaErrorDomain": "coremedia"
+        case "NSCocoaErrorDomain": "cocoa"
+        case "NSURLErrorDomain": "network"
+        case "": "none"
+        default: "other"
+        }
+    }
+    static func fields(_ error: NSError) -> String {
+        var result = "code=\(error.code) domain=\(domain(error.domain))"
+        var next = error.userInfo[NSUnderlyingErrorKey] as? NSError
+        // Bound malformed or cyclic chains and keep the full line below the log limit.
+        for depth in 1...3 {
+            guard let error = next else { break }
+            result += " underlying\(depth)=\(domain(error.domain)):\(error.code)"
+            next = error.userInfo[NSUnderlyingErrorKey] as? NSError
+        }
+        return result
+    }
+}
+
+enum LocalMediaFingerprint {
+    static func fields(_ url: URL, maxBytes: UInt64 = 256 * 1024 * 1024,
+                       cancelled: () -> Bool = { false }) -> String? {
+        guard url.isFileURL else { return "result=nonlocal" }
+        do {
+            let file = try FileHandle(forReadingFrom:url)
+            defer { try? file.close() }
+            let size = try file.seekToEnd()
+            guard size <= maxBytes else { return "result=size-limit bytes=\(size)" }
+            try file.seek(toOffset:0)
+            var hash = SHA256(), bytes: UInt64 = 0
+            while true {
+                guard !cancelled() else { return nil }
+                let data = try file.read(upToCount:256 * 1024) ?? Data()
+                if data.isEmpty { break }
+                bytes += UInt64(data.count)
+                guard bytes <= maxBytes else { return "result=size-limit bytes=\(bytes)" }
+                hash.update(data:data)
+            }
+            guard bytes == size else { return "result=changed bytes=\(bytes)" }
+            let digest = hash.finalize().map { String(format:"%02x",$0) }.joined()
+            return "result=ready bytes=\(bytes) sha256=\(digest)"
+        } catch { return "result=unreadable" }
+    }
+}
+
+/// File hashing and log I/O use separate serial queues, independently of the UI.
+/// pendingLock also protects the bounded fingerprint ledger and cancellation epoch.
 final class DiagnosticWriter: @unchecked Sendable {
     private let queue = DispatchQueue(label: "arrify.diagnostics", qos: .utility)
+    private let mediaQueue = DispatchQueue(label: "arrify.diagnostics.media", qos: .utility)
     private let directory: URL
     private let limit: Int
     private let pendingLock = NSLock()
     private var pendingWrites = 0
+    private var fingerprintGeneration = 0
+    private var fingerprintedFiles: Set<URL> = []
     private var timer: DispatchSourceTimer?
     private var pendingSince: TimeInterval?
     private var generation = 0
@@ -34,6 +91,23 @@ final class DiagnosticWriter: @unchecked Sendable {
         queue.async {
             self.append(event)
             self.pendingLock.withLock { self.pendingWrites -= 1 }
+        }
+    }
+    func recordLocalMediaFailure(_ url: URL, part: Int, expectedBytes: Int64?) {
+        guard url.isFileURL else { return }
+        let ticket: Int? = pendingLock.withLock {
+            guard fingerprintedFiles.count < 8, fingerprintedFiles.insert(url).inserted else { return nil }
+            return fingerprintGeneration
+        }
+        guard let ticket else { return }
+        mediaQueue.async {
+            let current: @Sendable () -> Bool = { self.pendingLock.withLock { self.fingerprintGeneration == ticket } }
+            guard current(), let fields = LocalMediaFingerprint.fields(url, cancelled:{ !current() }) else { return }
+            let event = "audiobook-local-file part=\(part) expected=\(expectedBytes ?? -1) \(fields)"
+            self.queue.async {
+                guard current() else { return }
+                self.append(event)
+            }
         }
     }
     private func append(_ event: String) {
@@ -102,6 +176,7 @@ final class DiagnosticWriter: @unchecked Sendable {
     }
     func clear() async {
         await withCheckedContinuation { continuation in
+            pendingLock.withLock { fingerprintGeneration += 1; fingerprintedFiles.removeAll() }
             queue.async { try? FileManager.default.removeItem(at: self.directory); continuation.resume() }
         }
     }
@@ -119,7 +194,7 @@ struct PlaybackDiagnosticsView: View {
                     PlaybackDiagnostics.configure(active: phase == .active)
                     PlaybackDiagnostics.record("recording-enabled")
                 }
-            Text("Basic command, recovery and responsiveness events are always retained locally. Enable detailed recording for playback ticks and UI events. After a problem, prepare and share the report. Logs stay on this device and contain timing and UI events, not song titles, audio, passwords, or server addresses. Up to 256 KB of recent events are kept; the export uses up to another 256 KB.")
+            Text("Basic command, recovery and responsiveness events are always retained locally. Enable detailed recording for playback ticks and UI events. Failed downloaded audio can include a file checksum and numeric playback errors. After a problem, prepare and share the report. Logs stay on this device and contain no song titles, audio, passwords, or server addresses. Up to 256 KB of recent events are kept; the export uses up to another 256 KB.")
                 .font(.footnote)
             Button("Prepare diagnostic report") {
                 Task { do { exportURL = try await PlaybackDiagnostics.writer.export(); error = nil } catch { self.error = "Could not prepare diagnostics. Please try again." } }
