@@ -1,8 +1,5 @@
 name: Now Playing SDK qualification
 on:
-  push:
-    branches: [feat/lock-screen-controls-20261201]
-    paths: [.github/workflows/nowplaying-sdk.yml]
   workflow_dispatch:
 permissions:
   contents: read
@@ -10,6 +7,8 @@ jobs:
   sdk:
     runs-on: xcode-27
     timeout-minutes: 30
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - name: Inspect installed SDK contracts

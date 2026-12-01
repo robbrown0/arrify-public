@@ -116,6 +116,10 @@ import ArrifyCore
             : "Open Arrify to start remote Lock Screen controls."
 
         if #available(iOS 27.0, *) {
+            if !active {
+                guard Date().timeIntervalSince(lastAttempt) >= 15 else { return }
+                lastAttempt = Date()
+            }
             let native: NativeRemoteControls
             if let existing = nativeControls as? NativeRemoteControls { native=existing }
             else { native=NativeRemoteControls(api:api); nativeControls=native }
