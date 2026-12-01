@@ -348,6 +348,9 @@ final class AudiobookDownloadTests: XCTestCase {
         books.checkPlaybackProgress(now:Date().addingTimeInterval(9))
         for _ in 0..<500 where !audio.waiting { try await Task.sleep(for:.milliseconds(20)) }
         XCTAssertTrue(audio.waiting,"Exercise a suspended recovery, not a completed retry")
+        XCTAssertTrue(books.preparing,"Opening includes system audio activation")
+        try await Task.sleep(for:.seconds(2))
+        XCTAssertTrue(books.preparing,"A pending activation must not be mistaken for a stalled local decoder")
         books.pause(); let paused = books.position
         audio.release()
         try await Task.sleep(for:.milliseconds(150))

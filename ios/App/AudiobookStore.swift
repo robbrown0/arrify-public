@@ -162,6 +162,7 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
     private var accountGeneration = UUID()
     private var operation: Task<Void, Never>?
     private var heartbeat: Task<Void, Never>?
+    private var maintenance: Task<Void, Never>?
     private var pending: [String: Pending] = [:]
     private var journal: URL?
     private var preferencesFile: URL?
@@ -352,7 +353,7 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
             guard ticket == accountGeneration else { return }
             enabled = !downloads.records.isEmpty
             // Optional provider reads never gate music startup or an offline launch.
-            await refresh(); startHeartbeat()
+            startHeartbeat(); await refresh()
         } catch { message = "Your device could not open saved audiobook progress." }
     }
     private func persist() {
@@ -384,12 +385,24 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
     private func startHeartbeat() {
         guard heartbeat == nil else { return }
         heartbeat = Task { [weak self] in
+            var nextMaintenance = Date().addingTimeInterval(10)
             while !Task.isCancelled {
-                do { try await Task.sleep(for:.seconds(10)) } catch { return }
+                do { try await Task.sleep(for:.seconds(1)) } catch { return }
                 guard let self else { return }
-                if self.active { self.save(); self.checkPlaybackProgress() }
-                await self.synchronize()
-                if self.active && self.offline { await self.connectLocalPlayback(token:self.generation, account:self.accountGeneration) }
+                self.checkPlaybackProgress()
+                guard Date() >= nextMaintenance, self.maintenance == nil else { continue }
+                nextMaintenance = Date().addingTimeInterval(10)
+                if self.active { self.save() }
+                let account = self.accountGeneration
+                // Local progress observation must keep running when a server
+                // request is slow, even if the media-time observer has stopped.
+                self.maintenance = Task { [weak self] in
+                    guard let self else { return }
+                    defer { if account == self.accountGeneration { self.maintenance = nil } }
+                    await self.synchronize()
+                    guard account == self.accountGeneration, !Task.isCancelled else { return }
+                    if self.active && self.offline { await self.connectLocalPlayback(token:self.generation, account:account) }
+                }
             }
         }
     }
@@ -564,16 +577,17 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
             player.seek(to:CMTime(seconds:local, preferredTimescale:600), toleranceBefore:.zero, toleranceAfter:.zero) { done in continuation.resume(returning:done) }
         }
         guard seeked, token == generation, !Task.isCancelled else { throw CancellationError() }
-        preparing = false; position = target; lastAudioPosition = target; lastAudioProgress = Date(); progressConfirmed = false
+        position = target; lastAudioPosition = target; lastAudioProgress = Date(); progressConfirmed = false
         if wantsPlayback, !interrupted {
             try await audioSession.activate()
             guard token == generation, wantsPlayback, !interrupted else { return }
+            preparing = false
             // Readiness and a completed seek do not guarantee buffered audio.
             // Let AVFoundation wait for enough data instead of playing a fragment
             // and immediately stalling without a playback-stalled notification.
             player.rate = Float(preferences.speed)
             playing = player.timeControlStatus == .playing
-        }
+        } else { preparing = false }
         publish(); save()
         recordPlayerState()
         PlaybackDiagnostics.event("audiobook-audio-ready source=\(currentURL?.isFileURL == true ? "local" : "server")")
@@ -600,6 +614,7 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
     private func resume(rebuildingPlayer: Bool) {
         guard active, let book, !unreadBooks.contains(book.id) else { return }; message = nil
         if conflict { presented = true; return }
+        if rebuildingPlayer, let current = currentAudioPosition() { position = current }
         let localAvailable = AudiobookTimeline.part(book.parts ?? [],at:position)
             .flatMap({ localMedia?(book,$0) ?? downloads.file(book,part:$0) }) != nil
         let localRecovery = rebuildingPlayer && wantsPlayback && currentURL?.isFileURL == true
@@ -719,13 +734,19 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
     }
     func checkPlaybackProgress(now: Date = Date()) {
         guard active, wantsPlayback, !preparing, !interrupted, !finishing else { return }
-        recordPlayerState()
-        guard player.status == .failed || player.currentItem?.status == .failed || now.timeIntervalSince(lastAudioProgress) > 8 else { return }
+        // Sample the live item clock; periodic media-time notices can stop along
+        // with the decoder. Sampling may also finish a requested sleep timer.
+        receivePlaybackTime(player.currentTime().seconds)
+        guard active, wantsPlayback, !preparing, !interrupted, !finishing else { return }
+        let quiet = now.timeIntervalSince(lastAudioProgress)
+        let localPause = currentURL?.isFileURL == true && player.currentItem?.status == .readyToPlay
+            && player.timeControlStatus == .paused && quiet > 1
+        guard player.status == .failed || player.currentItem?.status == .failed || localPause || quiet > 8 else { return }
         guard recoveryAttempts < 3 else {
             PlaybackDiagnostics.event("audiobook-recovery-exhausted local=\(currentURL?.isFileURL == true) part=\(part?.index ?? -1) position=\(position)")
             pause(); message = "Playback is paused. Your place is saved. Tap Play to try again."; return
         }
-        recoveryAttempts += 1; PlaybackDiagnostics.event("audiobook-recovery attempt=\(recoveryAttempts)")
+        recoveryAttempts += 1; PlaybackDiagnostics.event("audiobook-recovery attempt=\(recoveryAttempts) reason=\(localPause ? "unexpected-local-pause" : "no-progress")")
         resume(rebuildingPlayer:true)
     }
     private func save(finished: Bool = false) {
@@ -1045,6 +1066,7 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
     }
     func clear() {
         pause(); shelf.clear(); accountGeneration = UUID(); syncGate.reset(); heartbeat?.cancel(); heartbeat = nil
+        maintenance?.cancel(); maintenance = nil
         audioSession.invalidate()
         active = false; presented = false; book = nil; manifest = nil; part = nil; enabled = false
         systemArtwork = nil; receiverArtwork = nil
