@@ -301,7 +301,7 @@
 		};
 		"172025B6C58CB0C20F31ADBF" = {
 			"isa" = "PBXFileReference";
-			"explicitFileType" = "wrapper.app-extension";
+			"explicitFileType" = "wrapper.extensionkit-extension";
 			"path" = "ArrifyRemoteMedia.appex";
 			"sourceTree" = "BUILT_PRODUCTS_DIR";
 		};
@@ -556,7 +556,7 @@
 		"A172CEDCAE47474B615C54D5" = {
 			"isa" = "PBXNativeTarget";
 			"buildConfigurationList" = "06CB67C35A91E16DBD17B949";
-			"buildPhases" = ( "878A52FC5FF6A57D50B7B870", "E2AA269EB967A8853A258BFA", "41D311A605520FC7B8B9A980", "6105FBB0CA6322F1D3A595D2" );
+			"buildPhases" = ( "878A52FC5FF6A57D50B7B870", "E2AA269EB967A8853A258BFA", "41D311A605520FC7B8B9A980", "6105FBB0CA6322F1D3A595D2", "0C552D3FF740D465D5D175BF" );
 			"buildRules" = (  );
 			"dependencies" = ( "A4C2D386AB0259F33DCDC427", "F76CBC167D5B68BDC0376A94" );
 			"name" = "Arrify";
@@ -681,7 +681,7 @@
 		"6105FBB0CA6322F1D3A595D2" = {
 			"isa" = "PBXCopyFilesBuildPhase";
 			"buildActionMask" = 2147483647;
-			"files" = ( "78CD5B5332915C53FC098E25", "77150BE83421F5D43590B608" );
+			"files" = ( "78CD5B5332915C53FC098E25" );
 			"runOnlyForDeploymentPostprocessing" = 0;
 			"dstPath" = "";
 			"dstSubfolderSpec" = 13;
@@ -795,7 +795,7 @@
 			"packageProductDependencies" = ( "8498D74F331026052C079E5B" );
 			"productName" = "ArrifyRemoteMedia";
 			"productReference" = "172025B6C58CB0C20F31ADBF";
-			"productType" = "com.apple.product-type.app-extension";
+			"productType" = "com.apple.product-type.extensionkit-extension";
 		};
 		"E73C0469E1928499B9BE1AC7" = {
 			"isa" = "PBXContainerItemProxy";
@@ -815,6 +815,15 @@
 			"settings" = {
 				"ATTRIBUTES" = ( "RemoveHeadersOnCopy" );
 			};
+		};
+		"0C552D3FF740D465D5D175BF" = {
+			"isa" = "PBXCopyFilesBuildPhase";
+			"buildActionMask" = 2147483647;
+			"files" = ( "77150BE83421F5D43590B608" );
+			"runOnlyForDeploymentPostprocessing" = 0;
+			"dstPath" = "$(EXTENSIONS_FOLDER_PATH)";
+			"dstSubfolderSpec" = 16;
+			"name" = "Embed ExtensionKit Extensions";
 		};
 		"1241936D4DD3AAD68FE7BFBD" = {
 			"isa" = "PBXContainerItemProxy";

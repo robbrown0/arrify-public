@@ -62,8 +62,8 @@ assert profile.get('aps-environment') == 'production', 'Provisioning profile is 
 assert app.get('application-identifier') == 'VW3VH2HPTV.com.robnets.arrify', 'Unexpected signed app identifier'
 print('Verified production push entitlement in the signed app and provisioning profile.')
 PYVERIFY
-codesign --display --entitlements - --xml "$VERIFY_DIR/Payload/Arrify.app/PlugIns/ArrifyRemoteMedia.appex" 2>/dev/null > "$SIGNING_DIR/remote-entitlements.plist"
-security cms -D -i "$VERIFY_DIR/Payload/Arrify.app/PlugIns/ArrifyRemoteMedia.appex/embedded.mobileprovision" > "$SIGNING_DIR/remote-profile.plist"
+codesign --display --entitlements - --xml "$VERIFY_DIR/Payload/Arrify.app/Extensions/ArrifyRemoteMedia.appex" 2>/dev/null > "$SIGNING_DIR/remote-entitlements.plist"
+security cms -D -i "$VERIFY_DIR/Payload/Arrify.app/Extensions/ArrifyRemoteMedia.appex/embedded.mobileprovision" > "$SIGNING_DIR/remote-profile.plist"
 python3 - <<'PYREMOTE'
 import os,pathlib,plistlib
 root=pathlib.Path(os.environ['SIGNING_DIR'])
