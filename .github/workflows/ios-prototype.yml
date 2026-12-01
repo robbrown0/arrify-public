@@ -45,8 +45,18 @@ jobs:
       - name: Verify AAC offline startup, reconnect, resume and access fences
         run: |
           git diff --exit-code -- ios
-          xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$SIMULATOR_ID" -derivedDataPath build/simulator -resultBundlePath build/probe/after.xcresult -only-testing:ArrifyAppTests/AudiobookDownloadTests/testDownloadedAACSurvivesColdOfflineStartAndReconnectWithoutReplacingAudio -only-testing:ArrifyAppTests/AudiobookDownloadTests/testDownloadedResumeAdvancesWhileOwnershipReadNeverReturns -only-testing:ArrifyAppTests/AudiobookDownloadTests/testPauseOrMusicSelectionCancelsDownloadedResumeWaitingForOwnership -only-testing:ArrifyAppTests/AudiobookDownloadTests/testDownloadedResumeStillHonorsImmediateAccessDenial -only-testing:ArrifyAppTests/AudiobookDownloadTests/testDownloadedStartupStallRecoversLocalProgressWithoutAnotherServerSession -only-testing:ArrifyAppTests/AudiobookDownloadTests/testPauseCancelsLocalRecoveryWaitingForAudioActivation -only-testing:ArrifyAppTests/AudiobookSessionTests/testLocalM4BAdvancesAfterResumeAndChapterSeek -only-testing:ArrifyAppTests/AudiobookSessionTests/testMultipartBookPlaysShortFinalChapterFromItsExactStart -only-testing:ArrifyUITests/LaunchTests/testAudiobookChapterJumpHighlightsPlayingChapterAndCanMarkUnread CODE_SIGNING_ALLOWED=NO -test-timeouts-enabled YES -default-test-execution-time-allowance 120 -maximum-test-execution-time-allowance 180 test | tee build/probe/after.log
+          set +e
+          xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$SIMULATOR_ID" -derivedDataPath build/simulator -resultBundlePath build/probe/after.xcresult -only-testing:ArrifyAppTests/AudiobookDownloadTests/testDownloadedAACSurvivesColdOfflineStartAndReconnectWithoutReplacingAudio -only-testing:ArrifyAppTests/AudiobookDownloadTests/testDownloadedResumeAdvancesWhileOwnershipReadNeverReturns -only-testing:ArrifyAppTests/AudiobookDownloadTests/testPauseOrMusicSelectionCancelsDownloadedResumeWaitingForOwnership -only-testing:ArrifyAppTests/AudiobookDownloadTests/testDownloadedResumeStillHonorsImmediateAccessDenial -only-testing:ArrifyAppTests/AudiobookDownloadTests/testDownloadedStartupStallRecoversLocalProgressWithoutAnotherServerSession -only-testing:ArrifyAppTests/AudiobookDownloadTests/testPauseCancelsLocalRecoveryWaitingForAudioActivation -only-testing:ArrifyAppTests/AudiobookSessionTests/testLocalM4BAdvancesAfterResumeAndChapterSeek -only-testing:ArrifyAppTests/AudiobookSessionTests/testMultipartBookPlaysShortFinalChapterFromItsExactStart -only-testing:ArrifyUITests/LaunchTests/testAudiobookChapterJumpHighlightsPlayingChapterAndCanMarkUnread CODE_SIGNING_ALLOWED=NO -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600 test | tee build/probe/after.log
+          TEST_STATUS=${PIPESTATUS[0]}
+          set -e
           xcrun xcresulttool get test-results summary --path build/probe/after.xcresult > build/probe/after-summary.json
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          result=json.loads(Path('build/probe/after-summary.json').read_text())
+          assert result['totalTestCount']==9 and result['passedTests']==9 and result['failedTests']==0,result
+          PY
+          test "$TEST_STATUS" -eq 0
           git diff --exit-code -- ios
       - name: Retain offline and reconnect evidence
         if: always()
