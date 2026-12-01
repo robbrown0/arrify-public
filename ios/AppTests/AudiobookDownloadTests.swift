@@ -190,29 +190,31 @@ final class AudiobookDownloadTests: XCTestCase {
         }
     }
     @MainActor func testDownloadedResumeStillHonorsImmediateAccessDenial() async throws {
-        let transport = DownloadContractTransport(fail:false,longAudio:true)
-        let api = APIClient(transport:transport,store:UITestStore())
-        try await api.login(endpoint:"https://book-download.invalid",username:"fixture",password:"fixture",deviceName:"Test")
-        let downloads = AudiobookDownloads(api:api,configuration:Self.configuration)
-        await downloads.download("book-one")
-        for _ in 0..<300 where !downloads.complete("book-one") { try await Task.sleep(for:.milliseconds(20)) }
-        let record = try XCTUnwrap(downloads.records["book-one"])
-        let music = PlaybackCoordinator(api:api,audioSession:UITestAudioSession())
-        let audio = DownloadPlaybackAudio()
-        let books = AudiobookStore(api:api,music:music,audioSession:audio,downloads:downloads)
-        defer { books.clear(); music.stop() }
-        await books.restore(); books.play(record.book,startingAt:20)
-        for _ in 0..<500 where books.manifest == nil || books.position < 20.25 { try await Task.sleep(for:.milliseconds(20)) }
-        XCTAssertNotNil(books.manifest)
-        books.pause(); let paused = books.position, activations = audio.activations
-        await transport.denyStateRead()
-        books.resume()
-        for _ in 0..<500 where books.preparing { try await Task.sleep(for:.milliseconds(20)) }
-        XCTAssertFalse(books.showsPauseControl); XCTAssertFalse(books.playing)
-        XCTAssertEqual(books.position,paused,accuracy:0.01)
-        XCTAssertEqual(audio.activations,activations)
-        XCTAssertNotNil(books.message)
-        XCTAssertTrue(downloads.complete(record.book.id))
+        for status in [401,403,409] {
+            let transport = DownloadContractTransport(fail:false,longAudio:true)
+            let api = APIClient(transport:transport,store:UITestStore())
+            try await api.login(endpoint:"https://book-download.invalid",username:"fixture",password:"fixture",deviceName:"Test")
+            let downloads = AudiobookDownloads(api:api,configuration:Self.configuration)
+            await downloads.download("book-one")
+            for _ in 0..<300 where !downloads.complete("book-one") { try await Task.sleep(for:.milliseconds(20)) }
+            let record = try XCTUnwrap(downloads.records["book-one"])
+            let music = PlaybackCoordinator(api:api,audioSession:UITestAudioSession())
+            let audio = DownloadPlaybackAudio()
+            let books = AudiobookStore(api:api,music:music,audioSession:audio,downloads:downloads)
+            defer { books.clear(); music.stop() }
+            await books.restore(); books.play(record.book,startingAt:20)
+            for _ in 0..<500 where books.manifest == nil || books.position < 20.25 { try await Task.sleep(for:.milliseconds(20)) }
+            XCTAssertNotNil(books.manifest)
+            books.pause(); let paused = books.position, activations = audio.activations
+            await transport.denyStateRead(status:status)
+            books.resume()
+            for _ in 0..<500 where books.preparing { try await Task.sleep(for:.milliseconds(20)) }
+            XCTAssertFalse(books.showsPauseControl); XCTAssertFalse(books.playing)
+            XCTAssertEqual(books.position,paused,accuracy:0.01)
+            XCTAssertEqual(audio.activations,activations)
+            XCTAssertNotNil(books.message)
+            XCTAssertTrue(downloads.complete(record.book.id))
+        }
     }
     @MainActor func testDownloadedAACSurvivesColdOfflineStartAndReconnectWithoutReplacingAudio() async throws {
         _ = try BookAudioProtocol.aacAudio.get()
@@ -527,12 +529,12 @@ private actor DownloadContractTransport: HTTPTransport {
     private(set) var beginRequests = 0
     private(set) var stateRequests = 0
     private var blockedState = false
-    private var deniedState = false
+    private var deniedState: Int?
     private var stateWaiter: CheckedContinuation<Void,Never>?
     var stateReadWaiting: Bool { stateWaiter != nil }
     func holdStateRead() { blockedState = true }
     func releaseStateRead() { blockedState = false; stateWaiter?.resume(); stateWaiter = nil }
-    func denyStateRead() { deniedState = true }
+    func denyStateRead(status: Int) { deniedState = status }
     private var offline = false
     private(set) var acceptedOfflinePositions: [Double] = []
     func setOffline(_ value: Bool) { offline = value }
@@ -572,7 +574,7 @@ private actor DownloadContractTransport: HTTPTransport {
         let path = request.url!.path
         if path.hasSuffix("/audiobooks/state") {
             stateRequests += 1
-            if deniedState { return HTTPResult(status:403,data:Data(#"{"error":{"code":"forbidden","message":"Access denied."}}"#.utf8)) }
+            if let deniedState { return HTTPResult(status:deniedState,data:Data(#"{"error":{"code":"forbidden","message":"Access denied."}}"#.utf8)) }
             if blockedState { await withCheckedContinuation { stateWaiter = $0 } }
         }
         if offline { throw URLError(.notConnectedToInternet) }

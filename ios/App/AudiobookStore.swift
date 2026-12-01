@@ -628,9 +628,10 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
                         if !state.active || state.lease != manifest.lease { self.play(book); return }
                     } catch where RequestCancellation.matches(error) || Task.isCancelled { throw CancellationError() }
                     catch {
-                        if case APIError.rejected(let status, _, _) = error, [401,403,409].contains(status) { throw error }
+                        let issue = AudiobookPlaybackIssue.classify(error)
+                        if issue == .authentication || issue.isConflict { throw error }
                         guard localAvailable || self.player.currentItem?.status == .readyToPlay else { throw error }
-                        PlaybackDiagnostics.event("audiobook-state-read-deferred reason=\(AudiobookPlaybackIssue.classify(error).category) local=\(localAvailable)")
+                        PlaybackDiagnostics.event("audiobook-state-read-deferred reason=\(issue.category) local=\(localAvailable)")
                     }
                 }
                 guard ticket == self.generation, !Task.isCancelled else { return }
