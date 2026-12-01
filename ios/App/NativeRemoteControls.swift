@@ -47,7 +47,10 @@ import AVFoundation
                 if !AVAudioSession.sharedInstance().isOtherAudioPlaying {
                     try await created.requestToBecomeSystemPrimary()
                 }
-            } catch { await client.end(); throw error }
+            } catch {
+                if self.id==id { let old=session; session=nil; self.id=nil; try? await old?.end() }
+                await client.end(); throw error
+            }
         }
         lastSignature=signature; lastUpdate=Date()
     }

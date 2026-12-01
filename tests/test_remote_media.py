@@ -5,12 +5,12 @@ import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock
-from tests.test_live_activity import LiveActivityTests
+from tests import test_live_activity
 from app.native_auth import NativeError
 
 
 class RemoteMediaTests(unittest.TestCase):
-    setUp = LiveActivityTests.setUp
+    setUp = test_live_activity.LiveActivityTests.setUp
 
     def bind(self):
         self.state['listening'].update(epoch=3,revision=7,duration=200,play_id=4,seek_intent=0)

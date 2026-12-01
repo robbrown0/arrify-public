@@ -1,6 +1,7 @@
 import XCTest
 import ArrifyCore
 @preconcurrency import AVFoundation
+@preconcurrency import MediaPlayer
 @testable import Arrify
 
 final class AudiobookSessionTests: XCTestCase {
@@ -25,6 +26,13 @@ final class AudiobookSessionTests: XCTestCase {
         for _ in 0..<500 where books.position < 20.25 { try await Task.sleep(for:.milliseconds(20)) }
         XCTAssertGreaterThan(books.position,20.25,"AAC in a local M4B must advance beyond its initial decoded fragment")
         XCTAssertTrue(books.playing,books.message ?? "Local AAC did not start")
+        XCTAssertEqual(books.systemSession.info?[MPMediaItemPropertyTitle] as? String,book.title)
+        XCTAssertTrue(books.systemSession.commands.playCommand.isEnabled)
+        XCTAssertTrue(books.systemSession.commands.skipForwardCommand.isEnabled)
+        XCTAssertFalse(books.systemSession.commands.nextTrackCommand.isEnabled)
+        XCTAssertFalse(books.systemSession.commands === music.systemSession.commands)
+        await music.reconcile(report:false)
+        XCTAssertEqual(books.systemSession.info?[MPMediaItemPropertyTitle] as? String,book.title)
         books.pause(); let paused = books.position
         books.resume()
         for _ in 0..<500 where books.position < paused+0.25 { try await Task.sleep(for:.milliseconds(20)) }

@@ -73,9 +73,9 @@ struct ArrifyRemoteMedia: RemoteMediaSessionExtension {
     }
     func observeToken() {
         tokenTask=Task { [weak self] in
-            guard let self else { return }
-            for await token in self.pushTokenUpdates {
-                if Task.isCancelled { return }
+            guard let updates=self?.pushTokenUpdates else { return }
+            for await token in updates {
+                guard let self, !Task.isCancelled else { return }
                 try? await self.refresh(token:token.map { String(format:"%02x",$0) }.joined())
             }
         }

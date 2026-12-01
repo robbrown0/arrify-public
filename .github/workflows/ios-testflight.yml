@@ -30,10 +30,10 @@ jobs:
           - { device: iPad, suite: ui, shard: '1' }
           - { device: iPhone, suite: app, shard: all }
           - { device: iPad, suite: app, shard: all }
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 60
     env:
-      DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
+      DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - name: Warm the selected simulator
@@ -89,10 +89,10 @@ jobs:
     needs: qualify
     if: github.ref == 'refs/heads/main'
     environment: testflight
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 30
     env:
-      DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
+      DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - name: Sign and upload TestFlight build

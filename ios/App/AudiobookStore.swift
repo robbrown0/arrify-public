@@ -210,7 +210,7 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
     private(set) var position = 0.0
     private(set) var playing = false
     private(set) var preparing = false
-    lazy var systemSession: PlayerSystemSession = {
+    @ObservationIgnored lazy var systemSession: PlayerSystemSession = {
         let value=PlayerSystemSession(player:player)
         let commands=value.commands
         func register(_ command: MPRemoteCommand, _ action: String) {

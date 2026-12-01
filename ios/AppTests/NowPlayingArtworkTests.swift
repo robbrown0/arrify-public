@@ -130,7 +130,7 @@ final class NowPlayingArtworkTests: XCTestCase {
         try await api.login(endpoint: "https://fixture.invalid", username: "fixture", password: "fixture", deviceName: "Test")
         let coordinator = PlaybackCoordinator(api: api)
         await transport.setOwner(coordinator.deviceId)
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        coordinator.systemSession.clear()
         await coordinator.reconcile()
         // Ownership restoration must not autoplay; artwork decoding/disk I/O is
         // asynchronous and is not a two-second performance contract on CI.
@@ -143,7 +143,7 @@ final class NowPlayingArtworkTests: XCTestCase {
         XCTAssertNotNil(coordinator.artwork)
         XCTAssertNil(coordinator.player.currentItem)
         XCTAssertFalse(coordinator.isPlaying)
-        XCTAssertNil(MPNowPlayingInfoCenter.default().nowPlayingInfo)
+        XCTAssertNil(coordinator.systemSession.info)
         coordinator.stop()
     }
     @MainActor func testExplicitPlayRecoversFromMissingInterruptionEnd() async throws {

@@ -44,7 +44,7 @@ import Network
     private var offlinePausePending = false
     private var cachedSyncAfter = 0.0
     private var cachedConfirmedRevision: Int?
-    lazy var systemSession = PlayerSystemSession(player:player)
+    @ObservationIgnored lazy var systemSession = PlayerSystemSession(player:player)
     private var nowPlayingGate = NowPlayingUpdateGate()
     private var artworkRevision = 0
     private var receiverMetadataKey: String?

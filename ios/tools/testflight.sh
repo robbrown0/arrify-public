@@ -62,6 +62,22 @@ assert profile.get('aps-environment') == 'production', 'Provisioning profile is 
 assert app.get('application-identifier') == 'VW3VH2HPTV.com.robnets.arrify', 'Unexpected signed app identifier'
 print('Verified production push entitlement in the signed app and provisioning profile.')
 PYVERIFY
+codesign --display --entitlements - --xml "$VERIFY_DIR/Payload/Arrify.app/PlugIns/ArrifyRemoteMedia.appex" 2>/dev/null > "$SIGNING_DIR/remote-entitlements.plist"
+security cms -D -i "$VERIFY_DIR/Payload/Arrify.app/PlugIns/ArrifyRemoteMedia.appex/embedded.mobileprovision" > "$SIGNING_DIR/remote-profile.plist"
+python3 - <<'PYREMOTE'
+import os,pathlib,plistlib
+root=pathlib.Path(os.environ['SIGNING_DIR'])
+group='VW3VH2HPTV.com.robnets.arrify.remote-controls'
+for name in ('app-entitlements','remote-entitlements'):
+    signed=plistlib.loads((root/(name+'.plist')).read_bytes())
+    assert group in signed.get('keychain-access-groups',[]), 'Missing shared control grant capability'
+remote=plistlib.loads((root/'remote-entitlements.plist').read_bytes())
+assert remote.get('application-identifier')=='VW3VH2HPTV.com.robnets.arrify.remotemedia'
+profile=plistlib.loads((root/'remote-profile.plist').read_bytes())['Entitlements']
+assert profile.get('application-identifier')==remote['application-identifier']
+assert group in profile.get('keychain-access-groups',[]) or 'VW3VH2HPTV.*' in profile.get('keychain-access-groups',[])
+print('Verified signed remote extension and shared scoped-grant capability.')
+PYREMOTE
 cp "$SIGNING_DIR/AuthKey.p8" "$SIGNING_DIR/AuthKey_${ASC_KEY_ID}.p8"
 export API_PRIVATE_KEYS_DIR="$SIGNING_DIR"
 xcrun altool --upload-app --type ios --file "$IPA_PATH" --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID"
