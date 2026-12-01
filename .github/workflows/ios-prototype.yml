@@ -1,4 +1,4 @@
-name: Downloaded AAC offline and reconnect diagnostic
+name: Anomaly local pause recovery diagnostic
 on:
   workflow_dispatch:
 permissions:
@@ -20,7 +20,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: 2fc2d4e37d4ed301b5dfc77b77343c3c5b6ec57f
+          ref: 3913a2ea8927d2e5587dbbc2a6b258ff4ad99c9c
           fetch-depth: 0
       - name: Record tools and choose an iOS 26 simulator
         run: |
@@ -42,11 +42,29 @@ jobs:
         if: matrix.device == 'iPhone'
         working-directory: ios
         run: swift test
-      - name: Verify AAC offline startup, reconnect, resume and access fences
+      - name: Require the previous player to stall behind a held progress response
+        run: |
+          cp ios/App/AudiobookStore.swift "$RUNNER_TEMP/fixed-audiobook-store.swift"
+          git show 2fc2d4e37d4ed301b5dfc77b77343c3c5b6ec57f:ios/App/AudiobookStore.swift > ios/App/AudiobookStore.swift
+          set +e
+          xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$SIMULATOR_ID" -derivedDataPath build/simulator -resultBundlePath build/probe/before.xcresult -only-testing:ArrifyAppTests/AudiobookDownloadTests/testLocalPauseRecoversWhileProgressSynchronizationNeverReturns CODE_SIGNING_ALLOWED=NO -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600 test | tee build/probe/before.log
+          BEFORE_STATUS=${PIPESTATUS[0]}
+          set -e
+          cp "$RUNNER_TEMP/fixed-audiobook-store.swift" ios/App/AudiobookStore.swift
+          test "$BEFORE_STATUS" -eq 65
+          xcrun xcresulttool get test-results summary --path build/probe/before.xcresult > build/probe/before-summary.json
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          result=json.loads(Path('build/probe/before-summary.json').read_text())
+          assert result['totalTestCount']==1 and result['failedTests']==1,result
+          assert 'Local recovery must run while server progress synchronization never returns' in Path('build/probe/before.log').read_text()
+          PY
+      - name: Verify local pause recovery, offline AAC, cancellation and access fences
         run: |
           git diff --exit-code -- ios
           set +e
-          xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$SIMULATOR_ID" -derivedDataPath build/simulator -resultBundlePath build/probe/after.xcresult -only-testing:ArrifyAppTests/AudiobookDownloadTests/testDownloadedAACSurvivesColdOfflineStartAndReconnectWithoutReplacingAudio -only-testing:ArrifyAppTests/AudiobookDownloadTests/testDownloadedResumeAdvancesWhileOwnershipReadNeverReturns -only-testing:ArrifyAppTests/AudiobookDownloadTests/testPauseOrMusicSelectionCancelsDownloadedResumeWaitingForOwnership -only-testing:ArrifyAppTests/AudiobookDownloadTests/testDownloadedResumeStillHonorsImmediateAccessDenial -only-testing:ArrifyAppTests/AudiobookDownloadTests/testDownloadedStartupStallRecoversLocalProgressWithoutAnotherServerSession -only-testing:ArrifyAppTests/AudiobookDownloadTests/testPauseCancelsLocalRecoveryWaitingForAudioActivation -only-testing:ArrifyAppTests/AudiobookSessionTests/testLocalM4BAdvancesAfterResumeAndChapterSeek -only-testing:ArrifyAppTests/AudiobookSessionTests/testMultipartBookPlaysShortFinalChapterFromItsExactStart -only-testing:ArrifyUITests/LaunchTests/testAudiobookChapterJumpHighlightsPlayingChapterAndCanMarkUnread CODE_SIGNING_ALLOWED=NO -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600 test | tee build/probe/after.log
+          xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$SIMULATOR_ID" -derivedDataPath build/simulator -resultBundlePath build/probe/after.xcresult -only-testing:ArrifyAppTests/AudiobookDownloadTests/testDownloadedAACSurvivesColdOfflineStartAndReconnectWithoutReplacingAudio -only-testing:ArrifyAppTests/AudiobookDownloadTests/testDownloadedResumeAdvancesWhileOwnershipReadNeverReturns -only-testing:ArrifyAppTests/AudiobookDownloadTests/testPauseOrMusicSelectionCancelsDownloadedResumeWaitingForOwnership -only-testing:ArrifyAppTests/AudiobookDownloadTests/testDownloadedResumeStillHonorsImmediateAccessDenial -only-testing:ArrifyAppTests/AudiobookDownloadTests/testDownloadedStartupStallRecoversLocalProgressWithoutAnotherServerSession -only-testing:ArrifyAppTests/AudiobookDownloadTests/testPauseCancelsLocalRecoveryWaitingForAudioActivation -only-testing:ArrifyAppTests/AudiobookSessionTests/testLocalM4BAdvancesAfterResumeAndChapterSeek -only-testing:ArrifyAppTests/AudiobookSessionTests/testMultipartBookPlaysShortFinalChapterFromItsExactStart -only-testing:ArrifyAppTests/AudiobookDownloadTests/testLocalPauseRecoversWhileProgressSynchronizationNeverReturns -only-testing:ArrifyAppTests/AudiobookDownloadTests/testWallClockRecoveryHonorsPauseAndMusicHandoff CODE_SIGNING_ALLOWED=NO -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600 test | tee build/probe/after.log
           TEST_STATUS=${PIPESTATUS[0]}
           set -e
           xcrun xcresulttool get test-results summary --path build/probe/after.xcresult > build/probe/after-summary.json
@@ -54,7 +72,7 @@ jobs:
           import json
           from pathlib import Path
           result=json.loads(Path('build/probe/after-summary.json').read_text())
-          assert result['totalTestCount']==9 and result['passedTests']==9 and result['failedTests']==0,result
+          assert result['totalTestCount']==10 and result['passedTests']==10 and result['failedTests']==0,result
           PY
           test "$TEST_STATUS" -eq 0
           git diff --exit-code -- ios
