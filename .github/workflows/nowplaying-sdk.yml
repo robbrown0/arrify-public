@@ -19,7 +19,7 @@ jobs:
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
           cp "$SDK/System/Library/Frameworks/NowPlaying.framework/Modules/NowPlaying.swiftmodule/arm64e-apple-ios.swiftinterface" evidence/NowPlaying.swiftinterface
           xcrun simctl list devices available -j > evidence/devices.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
           name: nowplaying-sdk
