@@ -214,6 +214,54 @@ final class AudiobookDownloadTests: XCTestCase {
         XCTAssertNotNil(books.message)
         XCTAssertTrue(downloads.complete(record.book.id))
     }
+    @MainActor func testDownloadedAACSurvivesColdOfflineStartAndReconnectWithoutReplacingAudio() async throws {
+        _ = try BookAudioProtocol.aacAudio.get()
+        let transport = DownloadContractTransport(fail:false,aacAudio:true)
+        let credentials = UITestStore()
+        let firstAPI = APIClient(transport:transport,store:credentials)
+        try await firstAPI.login(endpoint:"https://book-download.invalid",username:"fixture",password:"fixture",deviceName:"Test")
+        let firstDownload = AudiobookDownloads(api:firstAPI,configuration:Self.configuration)
+        await firstDownload.download("book-one")
+        for _ in 0..<300 where !firstDownload.complete("book-one") { try await Task.sleep(for:.milliseconds(20)) }
+        XCTAssertTrue(firstDownload.complete("book-one"))
+        await transport.setOffline(true)
+        // Recreate the credential client, disk download store and player, as a
+        // force-quit/relaunch in airplane mode would. No server response is usable.
+        let api = APIClient(transport:transport,store:credentials)
+        let endpoint = try await api.restore(); XCTAssertNotNil(endpoint)
+        let downloads = AudiobookDownloads(api:api,configuration:Self.configuration)
+        await downloads.configure()
+        let record = try XCTUnwrap(downloads.records["book-one"])
+        let file = try XCTUnwrap(downloads.file(record.book,part:try XCTUnwrap(record.book.parts?.first)))
+        let audio = try AVAudioFile(forReading:file)
+        XCTAssertEqual(audio.fileFormat.sampleRate,24000)
+        XCTAssertEqual(audio.fileFormat.channelCount,1)
+        XCTAssertEqual(audio.fileFormat.streamDescription.pointee.mFormatID,kAudioFormatMPEG4AAC)
+        let music = PlaybackCoordinator(api:api,audioSession:UITestAudioSession())
+        let books = AudiobookStore(api:api,music:music,audioSession:DownloadPlaybackAudio(),downloads:downloads)
+        defer { books.clear(); firstDownload.clear(); music.stop() }
+        await books.restore(); books.play(record.book,startingAt:20)
+        for _ in 0..<500 where books.position < 21.25 { try await Task.sleep(for:.milliseconds(20)) }
+        XCTAssertGreaterThan(books.position,21.25,"A fully downloaded 24-kHz AAC book must sustain playback from a cold offline launch")
+        XCTAssertTrue(books.playing); XCTAssertTrue(books.offline); XCTAssertNil(books.message)
+        books.pause(); let paused = books.position
+        books.resume()
+        for _ in 0..<500 where books.position < paused+1.25 { try await Task.sleep(for:.milliseconds(20)) }
+        XCTAssertGreaterThan(books.position,paused+1.25,"Offline resume must advance beyond a decoded fragment")
+        let beforeReconnect = books.position
+        await transport.setOffline(false)
+        await books.networkAvailable()
+        XCTAssertNotNil(books.manifest); XCTAssertFalse(books.offline)
+        XCTAssertGreaterThanOrEqual(books.position,beforeReconnect-0.01,"Reconnecting must retain the local cursor")
+        XCTAssertEqual(downloads.records[record.book.id]?.transferId,record.transferId)
+        XCTAssertTrue(FileManager.default.fileExists(atPath:file.path))
+        books.pause(); let onlinePause = books.position
+        await transport.setOffline(true)
+        books.resume()
+        for _ in 0..<500 where books.position < onlinePause+1.25 { try await Task.sleep(for:.milliseconds(20)) }
+        XCTAssertGreaterThan(books.position,onlinePause+1.25,"Losing service after acquiring a lease must not disable downloaded audio")
+        XCTAssertTrue(books.playing); XCTAssertTrue(downloads.complete(record.book.id))
+    }
     @MainActor func testPauseCancelsLocalRecoveryWaitingForAudioActivation() async throws {
         let transport = DownloadContractTransport(fail:false,longAudio:true)
         let api = APIClient(transport:transport,store:UITestStore())
@@ -510,8 +558,9 @@ private actor DownloadContractTransport: HTTPTransport {
     let empty: Bool
     let holdTransfer: Bool
     let longAudio: Bool
+    let aacAudio: Bool
     let session = UUID().uuidString.lowercased()
-    init(fail: Bool, empty: Bool = false, holdTransfer: Bool = false, longAudio: Bool = false) { self.fail = fail; self.empty = empty; self.holdTransfer = holdTransfer; self.longAudio = longAudio }
+    init(fail: Bool, empty: Bool = false, holdTransfer: Bool = false, longAudio: Bool = false, aacAudio: Bool = false) { self.fail = fail; self.empty = empty; self.holdTransfer = holdTransfer; self.longAudio = longAudio; self.aacAudio = aacAudio }
     func send(_ request: URLRequest) async throws -> HTTPResult {
         let path = request.url!.path
         if path.hasSuffix("/audiobooks/state") {
@@ -536,11 +585,11 @@ private actor DownloadContractTransport: HTTPTransport {
                 await withCheckedContinuation { playWaiter = $0; playWaiting = true; playObserver?.resume(); playObserver = nil }
                 playWaiting = false
             }
-            let lease = String(repeating:fail ? "b" : empty ? "c" : holdTransfer ? "d" : longAudio ? "e" : "a", count:43)
-            let duration = longAudio ? 120 : 1
-            let bytes = longAudio ? BookAudioProtocol.longAudio.count : BookAudioProtocol.audio.count
+            let lease = String(repeating:fail ? "b" : empty ? "c" : holdTransfer ? "d" : aacAudio ? "f" : longAudio ? "e" : "a", count:43)
+            let duration = longAudio || aacAudio ? 120 : 1
+            let bytes = aacAudio ? try BookAudioProtocol.aacAudio.get().count : longAudio ? BookAudioProtocol.longAudio.count : BookAudioProtocol.audio.count
             let book: [String:Any] = ["id":"book-one","library_id":"books","title":"Downloaded story","author":"Author","narrator":"Reader","series":"","description":"","cover":"/api/v1/audiobooks/cover/book-one","source_revision":"fixture","audio_revision":"fixture-audio","duration":duration,
-                "parts":[["index":0,"start":0,"duration":duration,"size_bytes":bytes,"mime":"audio/wav","url":"/api/v1/audiobooks/stream/"+lease+"/0"]],"chapters":[["title":"Chapter","start":0,"end":duration]],"progress":["currentTime":remotePosition,"lastUpdate":remoteStamp,"isFinished":false]]
+                "parts":[["index":0,"start":0,"duration":duration,"size_bytes":bytes,"mime":aacAudio ? "audio/mp4" : "audio/wav","url":"/api/v1/audiobooks/stream/"+lease+"/0"]],"chapters":[["title":"Chapter","start":0,"end":duration]],"progress":["currentTime":remotePosition,"lastUpdate":remoteStamp,"isFinished":false]]
             if path.contains("/book/"), holdBookRead {
                 holdBookRead = false
                 await withCheckedContinuation { bookReadWaiter = $0; bookReadWaiting = true; bookReadObserver?.resume(); bookReadObserver = nil }
@@ -550,7 +599,7 @@ private actor DownloadContractTransport: HTTPTransport {
         } else if path.hasSuffix("/audiobooks/status") {
             object = ["enabled":true,"preferences":["visible":true,"continuous":false,"speed":1,"back_seconds":30,"forward_seconds":30]]
         } else if path.hasSuffix("/audiobooks/state") {
-            object = ["active":true,"book_id":"book-one","lease":String(repeating:longAudio ? "e" : "a",count:43),"position":remotePosition,
+            object = ["active":true,"book_id":"book-one","lease":String(repeating:aacAudio ? "f" : longAudio ? "e" : "a",count:43),"position":remotePosition,
                 "preferences":["visible":true,"continuous":false,"speed":1,"back_seconds":30,"forward_seconds":30],"queue":[]]
         } else if path.hasSuffix("/offline-progress") || path.hasSuffix("/audiobooks/progress") { object = ["saved":true,"pending":false,"active":true,"remote_stamp":remoteStamp] }
         else if !path.contains("/audiobooks/") { return try await base.send(request) }
@@ -564,6 +613,20 @@ private actor DownloadContractTransport: HTTPTransport {
 private final class BookAudioProtocol: URLProtocol, @unchecked Sendable {
     static let audio = makeAudio(seconds:1)
     static let longAudio = makeAudio(seconds:120)
+    static let aacAudio = Result { try makeAACAudio() }
+    private static func makeAACAudio() throws -> Data {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString+".m4a")
+        defer { try? FileManager.default.removeItem(at:file) }
+        let format = AVAudioFormat(standardFormatWithSampleRate:24000,channels:1)!
+        let buffer = AVAudioPCMBuffer(pcmFormat:format,frameCapacity:24000)!
+        buffer.frameLength = 24000
+        buffer.floatChannelData![0].initialize(repeating:0,count:24000)
+        var writer: AVAudioFile? = try AVAudioFile(forWriting:file,settings:[AVFormatIDKey:kAudioFormatMPEG4AAC,
+            AVSampleRateKey:24000,AVNumberOfChannelsKey:1,AVEncoderBitRateKey:48000])
+        for _ in 0..<120 { try writer?.write(from:buffer) }
+        writer = nil // Finalize the MPEG-4 container before the download reads it.
+        return try Data(contentsOf:file)
+    }
     private static func makeAudio(seconds: Int) -> Data {
         var data = Data()
         func text(_ value: String) { data.append(contentsOf:value.utf8) }
@@ -578,8 +641,9 @@ private final class BookAudioProtocol: URLProtocol, @unchecked Sendable {
     override func startLoading() {
         guard let url = request.url else { return }
         let failed = url.path.contains(String(repeating:"b",count:43))
-        let bytes = failed || url.path.contains(String(repeating:"c",count:43)) ? Data() : url.path.contains(String(repeating:"e",count:43)) ? Self.longAudio : Self.audio
-        let response = HTTPURLResponse(url:url,statusCode:failed ? 503 : 200,httpVersion:"HTTP/1.1",headerFields:["Content-Type":"audio/wav","Content-Length":String(bytes.count)])!
+        let aac = url.path.contains(String(repeating:"f",count:43))
+        let bytes = failed || url.path.contains(String(repeating:"c",count:43)) ? Data() : aac ? (try? Self.aacAudio.get()) ?? Data() : url.path.contains(String(repeating:"e",count:43)) ? Self.longAudio : Self.audio
+        let response = HTTPURLResponse(url:url,statusCode:failed ? 503 : 200,httpVersion:"HTTP/1.1",headerFields:["Content-Type":aac ? "audio/mp4" : "audio/wav","Content-Length":String(bytes.count)])!
         client?.urlProtocol(self,didReceive:response,cacheStoragePolicy:.notAllowed)
         if url.path.contains(String(repeating:"d",count:43)) {
             client?.urlProtocol(self,didLoad:Data(bytes.prefix(bytes.count/2))); return
