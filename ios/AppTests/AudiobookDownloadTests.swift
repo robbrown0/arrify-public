@@ -253,8 +253,15 @@ final class AudiobookDownloadTests: XCTestCase {
         await books.networkAvailable()
         XCTAssertNotNil(books.manifest); XCTAssertFalse(books.offline)
         XCTAssertGreaterThanOrEqual(books.position,beforeReconnect-0.01,"Reconnecting must retain the local cursor")
+        for _ in 0..<500 where books.position < beforeReconnect+1.25 { try await Task.sleep(for:.milliseconds(20)) }
+        XCTAssertGreaterThan(books.position,beforeReconnect+1.25,"Acquiring a server session must leave local AAC advancing")
         XCTAssertEqual(downloads.records[record.book.id]?.transferId,record.transferId)
         XCTAssertTrue(FileManager.default.fileExists(atPath:file.path))
+        books.pause(); let reconnectedPause = books.position
+        books.resume()
+        for _ in 0..<500 where books.position < reconnectedPause+1.25 { try await Task.sleep(for:.milliseconds(20)) }
+        XCTAssertGreaterThan(books.position,reconnectedPause+1.25,"Play after reconnecting must sustain more than one decoded fragment")
+        XCTAssertTrue(books.playing); XCTAssertNil(books.message)
         books.pause(); let onlinePause = books.position
         await transport.setOffline(true)
         books.resume()
