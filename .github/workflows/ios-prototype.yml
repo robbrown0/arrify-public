@@ -1,4 +1,4 @@
-name: Anomaly offline resume diagnostic
+name: Downloaded AAC offline and reconnect diagnostic
 on:
   workflow_dispatch:
 permissions:
@@ -20,7 +20,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: fed50545277236989e46e8ca73086a3f9796c6f2
+          ref: 799313fa4581ab0b9ad2561854dbb44195a2a5f3
           fetch-depth: 0
       - name: Record tools and choose an iOS 26 simulator
         run: |
@@ -42,33 +42,13 @@ jobs:
         if: matrix.device == 'iPhone'
         working-directory: ios
         run: swift test
-      - name: Require the unchanged player to fail the blocked-read regression
-        run: |
-          cp ios/App/AudiobookStore.swift "$RUNNER_TEMP/fixed-audiobook-store.swift"
-          git show ce7017e44e18a9f96134802af8259c8fc75f1f28:ios/App/AudiobookStore.swift > ios/App/AudiobookStore.swift
-          set +e
-          xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$SIMULATOR_ID" -derivedDataPath build/simulator -resultBundlePath build/probe/before.xcresult -only-testing:ArrifyAppTests/AudiobookDownloadTests/testDownloadedResumeAdvancesWhileOwnershipReadNeverReturns CODE_SIGNING_ALLOWED=NO -test-timeouts-enabled YES -default-test-execution-time-allowance 120 -maximum-test-execution-time-allowance 180 test | tee build/probe/before.log
-          BEFORE_STATUS=${PIPESTATUS[0]}
-          set -e
-          cp "$RUNNER_TEMP/fixed-audiobook-store.swift" ios/App/AudiobookStore.swift
-          test "$BEFORE_STATUS" -eq 65
-          xcrun xcresulttool get test-results summary --path build/probe/before.xcresult > build/probe/before-summary.json
-          python3 - <<'PY'
-          import json
-          from pathlib import Path
-          result=json.loads(Path('build/probe/before-summary.json').read_text())
-          assert result['failedTests']==1 and result['totalTestCount']==1,result
-          log=Path('build/probe/before.log').read_text()
-          assert 'A completed download must resume without waiting for server ownership' in log
-          print('Confirmed: unchanged player hangs while the ownership response is held.')
-          PY
-      - name: Verify fixed local resume and its cancellation and access fences
+      - name: Verify AAC offline startup, reconnect, resume and access fences
         run: |
           git diff --exit-code -- ios
-          xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$SIMULATOR_ID" -derivedDataPath build/simulator -resultBundlePath build/probe/after.xcresult -only-testing:ArrifyAppTests/AudiobookDownloadTests/testDownloadedResumeAdvancesWhileOwnershipReadNeverReturns -only-testing:ArrifyAppTests/AudiobookDownloadTests/testPauseOrMusicSelectionCancelsDownloadedResumeWaitingForOwnership -only-testing:ArrifyAppTests/AudiobookDownloadTests/testDownloadedResumeStillHonorsImmediateAccessDenial -only-testing:ArrifyAppTests/AudiobookDownloadTests/testDownloadedStartupStallRecoversLocalProgressWithoutAnotherServerSession -only-testing:ArrifyAppTests/AudiobookDownloadTests/testPauseCancelsLocalRecoveryWaitingForAudioActivation -only-testing:ArrifyAppTests/AudiobookSessionTests/testLocalM4BAdvancesAfterResumeAndChapterSeek -only-testing:ArrifyAppTests/AudiobookSessionTests/testMultipartBookPlaysShortFinalChapterFromItsExactStart CODE_SIGNING_ALLOWED=NO -test-timeouts-enabled YES -default-test-execution-time-allowance 120 -maximum-test-execution-time-allowance 180 test | tee build/probe/after.log
+          xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$SIMULATOR_ID" -derivedDataPath build/simulator -resultBundlePath build/probe/after.xcresult -only-testing:ArrifyAppTests/AudiobookDownloadTests/testDownloadedAACSurvivesColdOfflineStartAndReconnectWithoutReplacingAudio -only-testing:ArrifyAppTests/AudiobookDownloadTests/testDownloadedResumeAdvancesWhileOwnershipReadNeverReturns -only-testing:ArrifyAppTests/AudiobookDownloadTests/testPauseOrMusicSelectionCancelsDownloadedResumeWaitingForOwnership -only-testing:ArrifyAppTests/AudiobookDownloadTests/testDownloadedResumeStillHonorsImmediateAccessDenial -only-testing:ArrifyAppTests/AudiobookDownloadTests/testDownloadedStartupStallRecoversLocalProgressWithoutAnotherServerSession -only-testing:ArrifyAppTests/AudiobookDownloadTests/testPauseCancelsLocalRecoveryWaitingForAudioActivation -only-testing:ArrifyAppTests/AudiobookSessionTests/testLocalM4BAdvancesAfterResumeAndChapterSeek -only-testing:ArrifyAppTests/AudiobookSessionTests/testMultipartBookPlaysShortFinalChapterFromItsExactStart -only-testing:ArrifyUITests/LaunchTests/testAudiobookChapterJumpHighlightsPlayingChapterAndCanMarkUnread CODE_SIGNING_ALLOWED=NO -test-timeouts-enabled YES -default-test-execution-time-allowance 120 -maximum-test-execution-time-allowance 180 test | tee build/probe/after.log
           xcrun xcresulttool get test-results summary --path build/probe/after.xcresult > build/probe/after-summary.json
           git diff --exit-code -- ios
-      - name: Retain exact before and after evidence
+      - name: Retain offline and reconnect evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
