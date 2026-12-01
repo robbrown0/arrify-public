@@ -288,11 +288,15 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
                              (AVPlayerItem.newErrorLogEntryNotification,"error-log")] {
             notifications.append(NotificationCenter.default.addObserver(forName:name, object:nil, queue:.main) { @Sendable [weak self] note in
                 let identity = (note.object as? AVPlayerItem).map(ObjectIdentifier.init)
-                let failure = (note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? NSError)?.code
+                let failure = (note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? NSError).map(PlaybackFailureDiagnostic.fields)
                 MainActor.assumeIsolated {
                     guard let self, self.active, identity == self.player.currentItem.map(ObjectIdentifier.init) else { return }
-                    let code = failure ?? self.player.currentItem?.errorLog()?.events.last?.errorStatusCode ?? 0
-                    PlaybackDiagnostics.event("audiobook-item-event kind=\(kind) code=\(code)")
+                    let entry = self.player.currentItem?.errorLog()?.events.last
+                    let fields = failure ?? "code=\(entry?.errorStatusCode ?? 0) domain=\(PlaybackFailureDiagnostic.domain(entry?.errorDomain ?? ""))"
+                    PlaybackDiagnostics.event("audiobook-item-event kind=\(kind) \(fields)")
+                    if kind == "failed-to-end", let url = self.currentURL, let part = self.part {
+                        PlaybackDiagnostics.writer.recordLocalMediaFailure(url, part:part.index, expectedBytes:part.sizeBytes)
+                    }
                     self.recordPlayerState()
                 }
             })
@@ -495,7 +499,7 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
                 self.install(result.book, manifest:result, position:startPosition, offline:false)
                 stage = "stream-open"
                 try await self.open(at:startPosition, token:ticket)
-                PlaybackDiagnostics.event("audiobook-start-ready source=server ms=\(Int(Date().timeIntervalSince(started)*1000))")
+                PlaybackDiagnostics.event("audiobook-start-ready source=\(self.currentURL?.isFileURL == true ? "local" : "server") ms=\(Int(Date().timeIntervalSince(started)*1000))")
                 await self.refreshQueue()
             } catch where RequestCancellation.matches(error) || Task.isCancelled {} catch {
                 guard ticket == self.generation, account == self.accountGeneration else { return }
@@ -535,7 +539,7 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
             pending[value.id] = Pending(checkpoint:checkpoint, lease:manifest?.lease, playing:true, dirty:false)
         }
         persist(); systemControls()
-        PlaybackDiagnostics.event(offline ? "audiobook-open-offline" : "audiobook-open-stream")
+        PlaybackDiagnostics.event(offline ? "audiobook-open-offline" : "audiobook-open-session")
     }
     private func open(at target: Double, token: UUID) async throws {
         guard let book, let selected = AudiobookTimeline.part(book.parts ?? [], at:target) else { throw APIError.invalidEndpoint }

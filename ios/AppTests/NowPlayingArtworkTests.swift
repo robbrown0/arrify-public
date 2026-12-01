@@ -1042,6 +1042,57 @@ private actor CancelledNavigationTransport: HTTPTransport {
 }
 
 final class PlaybackDiagnosticsTests: XCTestCase {
+    func testNestedPlaybackErrorsExcludeDescriptionsURLsAndUnknownDomains() {
+        let secret = "private-account-token"
+        var error = NSError(domain:"https://fixture.invalid/\(secret)",code:5,
+                            userInfo:[NSLocalizedDescriptionKey:secret, NSURLErrorKey:URL(string:"https://fixture.invalid/\(secret)")!])
+        for code in stride(from:-12913,through:-12910,by:1) {
+            error = NSError(domain:"NSOSStatusErrorDomain",code:code,userInfo:[NSUnderlyingErrorKey:error,NSLocalizedDescriptionKey:secret])
+        }
+        error = NSError(domain:"AVFoundationErrorDomain",code:-11800,userInfo:[NSUnderlyingErrorKey:error])
+        let fields = PlaybackFailureDiagnostic.fields(error)
+        XCTAssertEqual(fields,"code=-11800 domain=avfoundation underlying1=osstatus:-12910 underlying2=osstatus:-12911 underlying3=osstatus:-12912")
+        XCTAssertFalse(fields.contains(secret))
+        XCTAssertEqual(PlaybackFailureDiagnostic.fields(NSError(domain:secret,code:9)),"code=9 domain=other")
+    }
+
+    func testLocalFingerprintIsBoundedCancellableAndExcludesPaths() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at:directory,withIntermediateDirectories:true)
+        defer { try? FileManager.default.removeItem(at:directory) }
+        let url = directory.appendingPathComponent("private-account-token.m4b")
+        try Data("abc".utf8).write(to:url)
+        XCTAssertEqual(LocalMediaFingerprint.fields(url),"result=ready bytes=3 sha256=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        XCTAssertEqual(LocalMediaFingerprint.fields(url,maxBytes:2),"result=size-limit bytes=3")
+        XCTAssertNil(LocalMediaFingerprint.fields(url,cancelled:{ true }))
+        XCTAssertEqual(LocalMediaFingerprint.fields(URL(string:"https://fixture.invalid/private-account-token")!),"result=nonlocal")
+        try FileManager.default.removeItem(at:url)
+        XCTAssertEqual(LocalMediaFingerprint.fields(url),"result=unreadable")
+    }
+
+    func testFailedLocalFileChecksumIsRecordedOnceWithoutAudioOrPath() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at:directory,withIntermediateDirectories:true)
+        defer { try? FileManager.default.removeItem(at:directory) }
+        let url = directory.appendingPathComponent("private-account-token.m4b")
+        let data = Data(repeating:0x61,count:524305)
+        try data.write(to:url)
+        let writer = DiagnosticWriter(directory:directory.appendingPathComponent("logs"))
+        for _ in 0..<10 { writer.recordLocalMediaFailure(url,part:4,expectedBytes:Int64(data.count)) }
+        var report = ""
+        for _ in 0..<100 {
+            let export = try await writer.export()
+            report = try String(contentsOf:export,encoding:.utf8)
+            if report.contains("audiobook-local-file") { break }
+            try await Task.sleep(for:.milliseconds(20))
+        }
+        XCTAssertEqual(report.components(separatedBy:"audiobook-local-file").count-1,1)
+        XCTAssertTrue(report.contains("part=4 expected=524305 result=ready bytes=524305 sha256=\(SHA256.hash(data:data).map { String(format:"%02x",$0) }.joined())"))
+        XCTAssertFalse(report.contains("private-account-token"))
+        XCTAssertLessThan(report.utf8.count,400)
+        await writer.clear()
+    }
+
     func testLogSurvivesWriterRecreationAndRotates() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let writer = DiagnosticWriter(directory: directory, limit: 1024)
