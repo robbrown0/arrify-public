@@ -1,0 +1,36 @@
+import Foundation
+import Security
+
+/// Only a revocable, owner-scoped grant crosses the process boundary. Never an
+/// account access/refresh token. The grant is not placed in session attributes/APNs.
+struct RemoteMediaAccess: Codable, Sendable {
+    let id: String
+    let endpoint: String
+    let grant: String
+    let expires: Double
+    let scope: String
+}
+enum RemoteMediaVault {
+    private static let service = "com.robnets.arrify.remote-controls"
+    private static func query(_ id: String) -> [String: Any] {
+        [kSecClass as String:kSecClassGenericPassword, kSecAttrService as String:service,
+         kSecAttrAccessGroup as String:"VW3VH2HPTV.com.robnets.arrify.remote-controls", kSecAttrAccount as String:id]
+    }
+    static func save(_ value: RemoteMediaAccess) throws {
+        let values: [String:Any] = [kSecValueData as String:try JSONEncoder().encode(value),
+            kSecAttrAccessible as String:kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly]
+        let status = SecItemUpdate(query(value.id) as CFDictionary, values as CFDictionary)
+        if status == errSecItemNotFound {
+            guard SecItemAdd(query(value.id).merging(values) { _, new in new } as CFDictionary,nil) == errSecSuccess else { throw URLError(.userAuthenticationRequired) }
+        } else if status != errSecSuccess { throw URLError(.userAuthenticationRequired) }
+    }
+    static func load(_ id: String) throws -> RemoteMediaAccess {
+        var q=query(id); q[kSecReturnData as String]=true; q[kSecMatchLimit as String]=kSecMatchLimitOne
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(q as CFDictionary,&result)==errSecSuccess, let data=result as? Data else { throw URLError(.userAuthenticationRequired) }
+        let value=try JSONDecoder().decode(RemoteMediaAccess.self,from:data)
+        guard value.id==id, value.expires>Date().timeIntervalSince1970 else { throw URLError(.userAuthenticationRequired) }
+        return value
+    }
+    static func remove(_ id: String) { SecItemDelete(query(id) as CFDictionary) }
+}

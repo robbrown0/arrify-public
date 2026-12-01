@@ -210,6 +210,30 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
     private(set) var position = 0.0
     private(set) var playing = false
     private(set) var preparing = false
+    lazy var systemSession: PlayerSystemSession = {
+        let value=PlayerSystemSession(player:player)
+        let commands=value.commands
+        func register(_ command: MPRemoteCommand, _ action: String) {
+            command.addTarget { @Sendable [weak self] _ in
+                Task { @MainActor in _ = self?.remote(action,position:nil) }
+                return .success
+            }
+        }
+        register(commands.playCommand,"resume"); register(commands.pauseCommand,"pause")
+        register(commands.togglePlayPauseCommand,"toggle")
+        register(commands.skipBackwardCommand,"back"); register(commands.skipForwardCommand,"forward")
+        commands.changePlaybackPositionCommand.addTarget { @Sendable [weak self] event in
+            guard let event=event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
+            let position=event.positionTime
+            Task { @MainActor in _ = self?.remote("seek",position:position) }; return .success
+        }
+        commands.changePlaybackRateCommand.addTarget { @Sendable [weak self] event in
+            guard let event=event as? MPChangePlaybackRateCommandEvent else { return .commandFailed }
+            let rate=Double(event.playbackRate)
+            Task { @MainActor in _ = self?.remote("rate",position:rate) }; return .success
+        }
+        return value
+    }()
     private(set) var active = false
     private(set) var offline = false
     private(set) var conflict = false
@@ -1014,7 +1038,7 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
             active = false; wantsPlayback = false; playing = false; preparing = false; manifest = nil
             player.pause(); player.replaceCurrentItem(with:nil); currentURL = nil; position = reset.position; book = fresh; conflict = false; recovery = nil; recoveryBook = nil; recoveryCheckpoint = nil
             part = nil; systemArtwork = nil; receiverArtwork = nil; audioSession.invalidate()
-            if music?.state?.playing != true { MPNowPlayingInfoCenter.default().nowPlayingInfo = nil }
+            systemSession.clear()
         }
         automaticDownloadCandidate = automaticDownloadCandidate == value.id ? nil : automaticDownloadCandidate
         persist(); if book?.id == value.id { message = nil }
@@ -1031,7 +1055,7 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
         let account = accountGeneration, token = generation
         if active, book?.id == id, currentURL?.isFileURL == true {
             if !wantsPlayback {
-                pause(); active = false; manifest = nil; player.replaceCurrentItem(with:nil)
+                pause(); systemSession.clear(); active = false; manifest = nil; player.replaceCurrentItem(with:nil)
             } else {
                 await synchronize(force:true, bookID:id)
                 await connectLocalPlayback(token:token, account:account)
@@ -1059,7 +1083,7 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
         await downloads.remove(id)
     }
     func stopForMusic() {
-        pause(); active = false; presented = false; book = nil; manifest = nil
+        pause(); systemSession.clear(); active = false; presented = false; book = nil; manifest = nil
         systemArtwork = nil; receiverArtwork = nil
         conflict = false; recovery = nil; recoveryBook = nil; recoveryCheckpoint = nil; message = nil
         player.replaceCurrentItem(with:nil); audioSession.invalidate()
@@ -1068,6 +1092,7 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
         pause(); shelf.clear(); accountGeneration = UUID(); syncGate.reset(); heartbeat?.cancel(); heartbeat = nil
         maintenance?.cancel(); maintenance = nil
         audioSession.invalidate()
+        systemSession.clear()
         active = false; presented = false; book = nil; manifest = nil; part = nil; enabled = false
         systemArtwork = nil; receiverArtwork = nil
         canonicalLoaded = false
@@ -1195,7 +1220,9 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
         }; return true
     }
     private func systemControls() {
-        let commands = MPRemoteCommandCenter.shared()
+        let commands = systemSession.commands
+        commands.playCommand.isEnabled=true; commands.pauseCommand.isEnabled=true
+        commands.togglePlayPauseCommand.isEnabled=true; commands.changePlaybackPositionCommand.isEnabled=true
         commands.skipBackwardCommand.preferredIntervals = [NSNumber(value:preferences.backSeconds)]
         commands.skipForwardCommand.preferredIntervals = [NSNumber(value:preferences.forwardSeconds)]
         commands.skipBackwardCommand.isEnabled = true; commands.skipForwardCommand.isEnabled = true
@@ -1213,6 +1240,6 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
             MPNowPlayingInfoPropertyDefaultPlaybackRate:preferences.speed, MPNowPlayingInfoPropertyMediaType:MPNowPlayingInfoMediaType.audio.rawValue,
             MPNowPlayingInfoPropertyIsLiveStream:false]
         if let systemArtwork { info[MPMediaItemPropertyArtwork] = systemArtwork }
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        systemSession.publish(info, playing:playing)
     }
 }

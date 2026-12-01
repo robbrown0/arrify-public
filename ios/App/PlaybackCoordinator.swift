@@ -44,6 +44,7 @@ import Network
     private var offlinePausePending = false
     private var cachedSyncAfter = 0.0
     private var cachedConfirmedRevision: Int?
+    lazy var systemSession = PlayerSystemSession(player:player)
     private var nowPlayingGate = NowPlayingUpdateGate()
     private var artworkRevision = 0
     private var receiverMetadataKey: String?
@@ -468,6 +469,7 @@ import Network
     var externalControl: ((String, Double?) -> Bool)?
     private var externalOutput = false
     func suspendForAudiobook() {
+        systemSession.clear()
         externalOutput = true; permission.userPause(); player.pause()
         cancelPreparation(); cancelRecovery(); activationTask?.cancel(); activationTask = nil
         if busy || preparationSeeking { desiredKey = nil; loadedKey = nil; busy = false; preparationSeeking = false }
@@ -531,7 +533,7 @@ import Network
         artworkTask?.cancel(); artworkTask = nil; artwork = nil; receiverArtwork = nil; systemArtwork = nil
         endedRetryAfter = nil
         loadedKey = nil; completedKey = nil; desiredKey = nil; state = nil; track = nil; position = 0; duration = 0; busy = false
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        systemSession.clear()
         nowPlayingGate = NowPlayingUpdateGate()
         activationTask?.cancel(); activationTask = nil; metadataTask?.cancel(); metadataTask = nil; metadataRequestedId = nil
         finishNavigation(); routeSettlingUntil = 0; progressVerifiedKey = nil
@@ -663,7 +665,7 @@ import Network
               source: LibrarySource? = nil, trackId: Int? = nil, shuffle: Bool? = nil, mode: String? = nil, index: Int? = nil, from: Int? = nil, to: Int? = nil, revision: Int? = nil) async {
         if !automatic, ["play", "resume", "next", "previous", "takeover", "seek"].contains(action) {
             onExplicitMusic?(); externalOutput = false
-            let commands = MPRemoteCommandCenter.shared()
+            let commands = systemSession.commands
             commands.nextTrackCommand.isEnabled = true; commands.previousTrackCommand.isEnabled = true
             commands.skipBackwardCommand.isEnabled = false; commands.skipForwardCommand.isEnabled = false
             commands.changePlaybackRateCommand.isEnabled = false
@@ -955,7 +957,7 @@ import Network
             aheadTask?.cancel(); aheadTask = nil
             cancelPreparation(); prepareTask = nil; player.pause(); player.removeAllItems(); queuedTracks = [:]
             loadedKey = nil; desiredKey = nil; busy = false
-            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            systemSession.clear()
             nowPlayingGate = NowPlayingUpdateGate()
             return
         }
@@ -1602,10 +1604,10 @@ import Network
             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0]
         if let duration = displayTimeline.duration { info[MPMediaItemPropertyPlaybackDuration] = duration }
         if let systemArtwork { info[MPMediaItemPropertyArtwork] = systemArtwork }
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        systemSession.publish(info, playing:isPlaying)
     }
     private func configureSystemControls() {
-        let commands = MPRemoteCommandCenter.shared()
+        let commands = systemSession.commands
         commands.playCommand.addTarget { @Sendable [weak self] _ in Task { @MainActor in await self?.systemCommand("resume") }; return .success }
         commands.pauseCommand.addTarget { @Sendable [weak self] _ in Task { @MainActor in await self?.systemCommand("pause") }; return .success }
         commands.togglePlayPauseCommand.addTarget { @Sendable [weak self] _ in

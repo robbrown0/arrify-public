@@ -41,6 +41,7 @@ import ArrifyCore
     private var thumbnail: String?
     private var thumbnailTask: Task<Void, Never>?
     var error: String?
+    private var nativeControls: AnyObject?
     private var activity: Activity<PlaybackActivityAttributes>?
     private var tokenTask: Task<Void, Never>?
     private var generation = UUID()
@@ -48,6 +49,7 @@ import ArrifyCore
     func start(state: PlaybackState?, track: Track?, destination: String) async {
         guard wifiAvailable, automatic, UIApplication.shared.applicationState == .active, !starting, let state, let owner = state.ownerDeviceId, let track, track.id == state.currentTrackId else { return }
         guard dismissedOwner != "\(owner):\(state.ownerEpoch)" else { return }
+        if #available(iOS 27.0, *) { return }
         starting = true
         defer { starting = false }
         let requestedGeneration = generation
@@ -113,6 +115,16 @@ import ArrifyCore
             ? "Preparing remote Lock Screen controls…"
             : "Open Arrify to start remote Lock Screen controls."
 
+        if #available(iOS 27.0, *) {
+            let native: NativeRemoteControls
+            if let existing = nativeControls as? NativeRemoteControls { native=existing }
+            else { native=NativeRemoteControls(api:api); nativeControls=native }
+            do {
+                try await native.update(state:state)
+                active=native.active; error=nil
+            } catch { self.error="Remote controls couldn’t reconnect. Open Arrify on the same network to retry." }
+            return
+        }
         guard let activity else {
             if UIApplication.shared.applicationState == .active, Date().timeIntervalSince(lastAttempt) >= 15 {
                 lastAttempt = Date()
@@ -150,6 +162,7 @@ import ArrifyCore
     @discardableResult func stop() async -> UUID {
         let nextGeneration = UUID(); generation = nextGeneration; tokenTask?.cancel(); tokenTask = nil
         thumbnailTask?.cancel(); thumbnailTask = nil; thumbnailID = nil; thumbnail = nil
+        if #available(iOS 27.0, *), let native=nativeControls as? NativeRemoteControls { await native.stop() }
         let previous = activity; activity = nil; active = false
         if let previous {
             await previous.end(nil, dismissalPolicy: .immediate)
@@ -158,6 +171,15 @@ import ArrifyCore
         return nextGeneration
     }
     func restoreForSession() async {
+        if #available(iOS 27.0, *) {
+            for old in Activity<PlaybackActivityAttributes>.activities {
+                await old.end(nil,dismissalPolicy:.immediate)
+                try? await api.stopLiveActivity(id:old.id)
+            }
+            let native=NativeRemoteControls(api:api); nativeControls=native
+            await native.discardRestoredSessions()
+            return
+        }
         let scope = try? await api.sessionScope()
         for old in Activity<PlaybackActivityAttributes>.activities {
             if wifiAvailable, automatic, old.activityState != .ended, old.activityState != .dismissed, old.attributes.sessionScope == scope, activity == nil {
