@@ -4,5 +4,10 @@
 <dict>
 	<key>aps-environment</key>
 	<string>development</string>
+	<key>keychain-access-groups</key>
+	<array>
+		<string>$(AppIdentifierPrefix)com.robnets.arrify</string>
+		<string>$(AppIdentifierPrefix)com.robnets.arrify.remote-controls</string>
+	</array>
 </dict>
 </plist>

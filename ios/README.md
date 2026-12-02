@@ -429,3 +429,44 @@ levels, external volume-button changes, or group membership. Before calling the
 reported Sonos issue resolved, compare the actual control and audible response
 on both iPhone and iPad with one Sonos receiver and then a group; repeat after
 Control Center volume changes, route changes, foregrounding and reopening.
+
+### Native remote controls (iOS/iPadOS 27+)
+
+`RemotePlaybackActivity` selects the native Now Playing remote extension on 27+
+and the existing ActivityKit card on older supported systems. Restoring a session
+on 27+ ends old Live Activities before registering native controls. Neither remote
+path creates audio or activates an audio session. A system-primary request is made
+only in the foreground and is skipped while another app is playing audio.
+
+The remote extension uses a seven-hour, revocable control grant in a dedicated
+shared Keychain group. It never receives an account access/refresh token. Grant
+creation, reads, push-token registration and commands require one-use local
+reachability proofs bound to the signed-in family, playback owner and epoch.
+A push is only a wake-up hint: the extension verifies local presence again before
+publishing new state. Without renewed proof the presentation expires after 90
+seconds; each command always obtains its own fresh proof. APNs updates are
+coalesced, with timestamped progress between updates. Push delivery may be delayed.
+Initial remote-session creation requires opening Arrify on the same LAN.
+
+Music and audiobooks use separate retained `MPNowPlayingSession` objects bound to
+their respective players. Metadata and command registration are isolated; system
+buttons delegate to the existing playback/seek methods. The new NowPlaying
+framework is used for remote sessions only, not alongside MediaPlayer for local
+metadata. Controls do not modify caching, queue transitions, recovery or skipping.
+
+Build and distribution use Xcode 27.1 with an iOS 18 app deployment target and an
+iOS 27 remote extension. Distribution verifies the production push entitlement
+and shared Keychain capability in the actual exported app and extension.
+
+Physical-device acceptance (not established by simulator test success):
+- iPhone and iPad on 27+: non-playing device, same account/LAN, one native card;
+  artwork/progress/commands after locking and after app suspension.
+- Older supported iPhone/iPad: only the remote Live Activity; local music and
+  audiobooks still use native system controls.
+- Local downloaded audiobook in airplane mode: lock, pause/resume, configured
+  back/forward intervals, seek, and switch back to music without stale controls.
+- Other apps' audio continues without interruption or route/volume changes.
+- Different accounts, Wi-Fi departure, permission denial, revoked session and
+  owner transfer cannot deliver remote commands. Reconnect through the foreground.
+- APNs token rotation, delayed/lost pushes, session expiry and upgrade from an
+  existing Live Activity leave no duplicate or wrongly authorized controls.

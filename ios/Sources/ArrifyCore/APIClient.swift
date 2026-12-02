@@ -294,6 +294,13 @@ public actor APIClient {
         struct Input: Encodable { let trackId: Int; let liked: Bool }
         return try await call("/api/v1/native/favorites", method: "POST", body: Self.encoder().encode(Input(trackId: id, liked: liked)))
     }
+    public struct RemoteMediaGrant: Decodable, Sendable { public let grant: String; public let expires: Double }
+    public func createRemoteMedia(id: String, owner: String, epoch: Int, nonce: String, proof: String) async throws -> (RemoteMediaGrant, String) {
+        struct Input: Encodable { let id: String; let ownerDeviceId: String; let ownerEpoch: Int; let nonce: String; let proof: String }
+        let grant: RemoteMediaGrant = try await call("/api/v1/native/remote-media", method: "POST", body: Self.encoder().encode(Input(id:id, ownerDeviceId:owner, ownerEpoch:epoch, nonce:nonce, proof:proof)))
+        let endpoint = try await router.selected()
+        return (grant, endpoint.url.absoluteString)
+    }
     public func sessionScope() async throws -> String {
         guard let saved = credential else { throw APIError.signInRequired }
         return saved.serverId + ":" + saved.tokens.sessionId

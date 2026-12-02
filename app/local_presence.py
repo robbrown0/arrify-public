@@ -56,19 +56,22 @@ class LocalPresence:
             self.owners[uid] = dict(owner=owner, epoch=epoch, family=family, service=data['service'], secret=data['secret'], expires=time.monotonic()+35)
             return {'ok': True}
         if action == 'challenge' and set(data) == {'action','owner_device_id','owner_epoch','purpose'}:
-            record = self.owners.get(uid)
-            purpose = data['purpose']
-            if purpose not in ('status', 'pause', 'resume', 'previous', 'next'):
-                raise NativeError(400, 'invalid_request', 'Unsupported local verification purpose.')
-            if not record or (record['owner'], record['epoch']) != (owner, epoch) or record['family'] == family:
-                raise NativeError(403, 'local_network_required', 'The playing device is not available for local verification.')
-            if sum(v['family'] == family for v in self.challenges.values()) >= 8:
-                raise NativeError(429, 'rate_limited', 'Retry shortly.')
-            nonce = secrets.token_hex(32)
-            self.challenges[nonce] = dict(uid=uid, family=family, owner=owner, epoch=epoch, purpose=purpose,
-                secret=record['secret'], expires=time.monotonic()+12)
-            return {'nonce': nonce, 'service': record['service']}
+            return self.challenge(uid, family, owner, epoch, data['purpose'])
         raise NativeError(400, 'invalid_request', 'Invalid local verification action.')
+
+    def challenge(self, uid, family, owner, epoch, purpose):
+        self.prune()
+        record = self.owners.get(uid)
+        if purpose not in ('status', 'pause', 'resume', 'previous', 'next'):
+            raise NativeError(400, 'invalid_request', 'Unsupported local verification purpose.')
+        if not record or (record['owner'], record['epoch']) != (owner, epoch) or record['family'] == family:
+            raise NativeError(403, 'local_network_required', 'The playing device is not available for local verification.')
+        if sum(v['family'] == family for v in self.challenges.values()) >= 8:
+            raise NativeError(429, 'rate_limited', 'Retry shortly.')
+        nonce = secrets.token_hex(32)
+        self.challenges[nonce] = dict(uid=uid, family=family, owner=owner, epoch=epoch, purpose=purpose,
+            secret=record['secret'], expires=time.monotonic()+12)
+        return {'nonce': nonce, 'service': record['service']}
 
     def consume(self, uid, family, owner, epoch, purpose, nonce, proof):
         self.prune()

@@ -15,9 +15,11 @@ import ArrifyCore
     }
     static func proof(api: APIClient, owner: String, epoch: Int, purpose: String) async throws -> (String, String) {
         let challenge = try await api.localChallenge(owner: owner, epoch: epoch, purpose: purpose)
-        let exchange = LocalProofExchange()
-        let response = try await exchange.run(service: challenge.service, nonce: challenge.nonce)
+        let response = try await exchange(service: challenge.service, nonce: challenge.nonce)
         return (challenge.nonce, response)
+    }
+    static func exchange(service: String, nonce: String) async throws -> String {
+        try await LocalProofExchange().run(service: service, nonce: nonce)
     }
     private var listener: NWListener?
     private var ownerKey: String?

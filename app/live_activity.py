@@ -51,7 +51,8 @@ class APNs:
             if not self.key.is_file(): raise ValueError('Missing APNs signing key')
             self.config = config
 
-    def send(self, token, payload, activity):
+    def send(self, token, payload, activity, push_type="liveactivity"):
+        if push_type not in ("liveactivity", "nowplaying"): raise ValueError("Invalid push type")
         now = int(time.time())
         if now - self.issued > 2400:
             message = _b64(json.dumps({'alg': 'ES256', 'kid': self.config['key_id']}).encode()) + b'.' + _b64(json.dumps({'iss': self.config['team_id'], 'iat': now}).encode())
@@ -62,8 +63,8 @@ class APNs:
         options = {'url': 'https://' + host + '/3/device/' + token, 'request': 'POST',
                    'data': json.dumps(payload, separators=(',', ':'), ensure_ascii=False)}
         lines = [key + ' = ' + json.dumps(value, ensure_ascii=False) for key, value in options.items()]
-        for header in ['authorization: bearer ' + self.jwt, 'apns-topic: com.robnets.arrify.push-type.liveactivity',
-                       'apns-push-type: liveactivity', 'apns-priority: 5', 'apns-expiration: ' + str(now + 90),
+        for header in ['authorization: bearer ' + self.jwt, 'apns-topic: com.robnets.arrify.push-type.' + push_type,
+                       'apns-push-type: ' + push_type, 'apns-priority: 5', 'apns-expiration: ' + str(now + 90),
                        'apns-collapse-id: ' + activity, 'content-type: application/json']:
             lines.append('header = ' + json.dumps(header))
         result = subprocess.run(['curl', '--http2', '--silent', '--max-time', '10', '--max-filesize', '4096', '--write-out', '\n%{http_code}', '--config', '-'],
@@ -89,6 +90,8 @@ class LiveActivities:
                 family TEXT NOT NULL REFERENCES native_families(id) ON DELETE CASCADE,
                 activity TEXT NOT NULL, token TEXT NOT NULL UNIQUE, owner TEXT NOT NULL,
                 expires INTEGER NOT NULL, PRIMARY KEY(family,activity))''')
+        from .remote_media import RemoteMedia
+        self.remote_media = RemoteMedia(self)
         if self.enabled and start_worker:
             self.worker = threading.Thread(target=self.background, daemon=True, name='live-activities'); self.worker.start()
 
@@ -160,6 +163,7 @@ class LiveActivities:
                 WHERE f.expires>? AND s.expires>? AND u.approved=1 AND u.frozen=0 AND u.deleted_at=0''', (now, now))]
         active = {(r['family'], r['activity']) for r in rows}
         self.sent = {k: v for k, v in self.sent.items() if k in active}
+        self.remote_media.tick()
         states = {}
         for row in rows:
             uid = row['user_id']; key = (row['family'], row['activity'])

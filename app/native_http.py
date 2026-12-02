@@ -71,7 +71,9 @@ def dispatch(handler, path, data=None):
                         headers['Retry-After'] = '1'
                         raise NativeError(503, 'sign_in_busy', 'Sign-in is busy. Try again.') from None
                     raise NativeError(401, 'invalid_credentials', 'Invalid credentials.') from None
-        elif path in (PREFIX + 'sessions', PREFIX + 'sessions/revoke', PREFIX + 'playback/manifest', PREFIX + 'catalog', PREFIX + 'playback', PREFIX + 'playback/queue', PREFIX + 'library', PREFIX + 'library/detail', PREFIX + 'favorites', PREFIX + 'live-activity', PREFIX + 'local-presence', PREFIX + 'playlists'):
+        elif path == PREFIX + 'remote-media/extension' and data is not None:
+            result = handler.server.live_activities.remote_media.dispatch(handler.headers.get('X-Arrify-Control-Grant', ''), data)
+        elif path in (PREFIX + 'sessions', PREFIX + 'sessions/revoke', PREFIX + 'playback/manifest', PREFIX + 'catalog', PREFIX + 'playback', PREFIX + 'playback/queue', PREFIX + 'library', PREFIX + 'library/detail', PREFIX + 'favorites', PREFIX + 'live-activity', PREFIX + 'remote-media', PREFIX + 'local-presence', PREFIX + 'playlists'):
             token, kind = handler.token()
             if kind != 'native':
                 raise NativeError(401, 'unauthenticated', 'A bearer token is required.')
@@ -81,7 +83,9 @@ def dispatch(handler, path, data=None):
                 raise NativeError(401, 'unauthenticated', 'Sign in again.') from None
             if getattr(handler, 'headers', {}).get('X-Arrify-Foreground') == '1':
                 service.activity(token)
-            if path == PREFIX + 'local-presence':
+            if path == PREFIX + 'remote-media' and data is not None:
+                result = handler.server.live_activities.remote_media.create(user['id'], token, data)
+            elif path == PREFIX + 'local-presence':
                 try:a.rate_limit(('native-presence', user['id']), 120, 60)
                 except ValueError:raise NativeError(429, 'rate_limited', 'Retry shortly.') from None
                 with a.lock:
