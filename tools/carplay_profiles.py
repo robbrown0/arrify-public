@@ -82,12 +82,22 @@ def audit(api, refresh=False, decode=decode_profile, checkpoint=lambda report: N
     bundle = apps[0]['id']
     report = {'bundleID': BUNDLE, 'checkedAt': dt.datetime.now(dt.timezone.utc).isoformat(),
               'profiles': [], 'createdProfiles': [], 'missingTypes': [], 'complete': False}
-    profiles = listing(f'/v1/bundleIds/{bundle}/profiles?limit=200')
+    profiles = listing(f'/v1/bundleIds/{bundle}/profiles?' + urlencode({
+        'limit': 200, 'fields[profiles]': 'profileType,profileState,profileContent,expirationDate'}))
+    report['listedProfiles'] = [{'profileID': p['id'], 'type': p['attributes']['profileType'],
+                                'state': p['attributes']['profileState'],
+                                'contentAvailable': bool(p['attributes'].get('profileContent'))}
+                               for p in profiles if p['attributes']['profileType'] in TYPES]
+    checkpoint(report)
     for kind in TYPES:
         matching = [p for p in profiles if p['attributes']['profileType'] == kind]
         qualified = False
         for p in matching:
-            p = api(f"/v1/profiles/{p['id']}")['data']
+            # The bundle relationship already supplies Profile resources. Prefer
+            # that snapshot; a second detail lookup can race removal or return
+            # 404 for a profile still present in Apple's relationship response.
+            if not p['attributes'].get('profileContent'):
+                p = api(f"/v1/profiles/{p['id']}")['data']
             decoded, digest = decode(p['attributes']['profileContent'])
             value = facts(p, decoded, digest); report['profiles'].append(value)
             qualified = qualified or usable(value)
