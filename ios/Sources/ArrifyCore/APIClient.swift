@@ -515,17 +515,17 @@ public actor APIClient {
     public func audiobookState() async throws -> AudiobookState { try await call("/api/v1/audiobooks/state") }
     public func audiobookRemoteOwner(manifest: AudiobookManifest, deviceId: String, sequence: Int, position: Double,
                                      playing: Bool, rate: Double, backSeconds: Int, forwardSeconds: Int,
-                                     commandId: String? = nil, succeeded: Bool? = nil) async throws -> RemoteAudiobookPoll {
+                                     artwork: String? = nil, commandId: String? = nil, succeeded: Bool? = nil) async throws -> RemoteAudiobookPoll {
         struct Input: Encodable {
             let action: String; let lease: String; let deviceId: String; let bookId: String
             let musicEpoch: Int; let musicIntent: Int; let sequence: Int; let position: Double
-            let playing: Bool; let rate: Double; let backSeconds: Int; let forwardSeconds: Int; let commandId: String?; let succeeded: Bool?
+            let playing: Bool; let rate: Double; let backSeconds: Int; let forwardSeconds: Int; let artwork: String?; let commandId: String?; let succeeded: Bool?
         }
         guard let epoch = manifest.musicEpoch, let intent = manifest.musicIntent else { throw APIError.invalidResponse }
         let body = try Self.encoder().encode(Input(action:commandId == nil ? "poll" : "ack", lease:manifest.lease,
             deviceId:deviceId, bookId:manifest.book.id, musicEpoch:epoch, musicIntent:intent,
             sequence:sequence, position:position, playing:playing, rate:rate, backSeconds:backSeconds,
-            forwardSeconds:forwardSeconds, commandId:commandId, succeeded:succeeded))
+            forwardSeconds:forwardSeconds, artwork:artwork, commandId:commandId, succeeded:succeeded))
         return try await call("/api/v1/audiobooks/remote-owner", method:"POST", body:body)
     }
     public func beginAudiobook(_ id: String, deviceId: String, revision: Int, requestId: String, restart: Bool = false, useRemote: Bool = false, previousLease: String? = nil) async throws -> AudiobookManifest {

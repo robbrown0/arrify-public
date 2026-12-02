@@ -126,6 +126,29 @@ public struct AudiobookReceipt: Decodable, Sendable {
     public let active: Bool?
     public let remoteStamp: Double?
 }
+
+/// A once-delivered instruction for the current online audiobook owner. A lost
+/// result is ambiguous; neither this DTO nor its caller retries a command.
+public struct RemoteAudiobookCommand: Decodable, Sendable {
+    public let id: String
+    public let sessionId: String
+    public let bookId: String
+    public let epoch: Int
+    public let expires: Double
+    public let action: String
+    public let value: Double?
+    public func isCurrent(session: String, book: String, epoch: Int, now: Double) -> Bool {
+        guard sessionId == session, bookId == book, self.epoch == epoch,
+              expires.isFinite, expires > now, expires - now <= 10,
+              ["pause", "resume", "back", "forward", "seek", "rate"].contains(action) else { return false }
+        if action == "seek" { return value?.isFinite == true }
+        if action == "rate" { return value?.isFinite == true && (0.5...3).contains(value!) }
+        return value == nil
+    }
+}
+public struct RemoteAudiobookPoll: Decodable, Sendable {
+    public let command: RemoteAudiobookCommand?
+}
 /// Durable device journal. Sequence numbers order rewinds as well as forward seeks.
 public struct AudiobookCheckpoint: Codable, Sendable {
     public let bookId: String
