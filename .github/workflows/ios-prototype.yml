@@ -76,6 +76,9 @@ jobs:
       DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Verify certificate extraction with real macOS signing tools
+        if: matrix.suite == 'app' && matrix.device == 'iPhone'
+        run: python3 -m unittest discover -s ios/tools -p test_certificate_extraction.py -v
       - name: Warm the selected simulator
         env:
           DEVICE_FAMILY: ${{ matrix.device }}
