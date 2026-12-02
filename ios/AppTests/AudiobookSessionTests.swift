@@ -48,7 +48,17 @@ final class AudiobookSessionTests: XCTestCase {
         let commands=books.systemSession.commands
         NotificationCenter.default.post(name:AVAudioSession.mediaServicesWereResetNotification,object:nil)
         XCTAssertFalse(books.systemSession.session.players.contains { $0 === previousPlayer },"Reset must move system controls to the replacement player")
-        XCTAssertTrue(books.systemSession.commands === commands,"Replacement must retain existing command handlers")
+        XCTAssertFalse(books.systemSession.commands === commands,"Replacement must use a fresh player-bound command center")
+        XCTAssertFalse(commands.playCommand.isEnabled,"Old commands must be retired")
+        XCTAssertTrue(books.systemSession.commands.playCommand.isEnabled)
+        XCTAssertTrue(books.systemSession.commands.pauseCommand.isEnabled)
+        XCTAssertTrue(books.systemSession.commands.changePlaybackPositionCommand.isEnabled)
+        XCTAssertTrue(books.systemSession.commands.changePlaybackRateCommand.isEnabled)
+        XCTAssertTrue(books.systemSession.commands.skipBackwardCommand.isEnabled)
+        XCTAssertTrue(books.systemSession.commands.skipForwardCommand.isEnabled)
+        XCTAssertEqual(books.systemSession.commands.skipBackwardCommand.preferredIntervals,[NSNumber(value:books.preferences.backSeconds)])
+        XCTAssertEqual(books.systemSession.commands.skipForwardCommand.preferredIntervals,[NSNumber(value:books.preferences.forwardSeconds)])
+        XCTAssertFalse(books.systemSession.commands.nextTrackCommand.isEnabled)
         XCTAssertFalse(books.playing,"A reset must not silently resume audio")
         let resetPosition=books.position
         books.resume()

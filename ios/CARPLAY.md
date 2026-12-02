@@ -37,7 +37,8 @@ private API is added.
 ## Related fixes
 
 - Replacing the local audiobook AVPlayer also rebinds its retained system media
-  session. Existing command handlers remain attached; replacement alone cannot
+  session. A fresh session reinstalls the existing command methods and configured
+  intervals, retiring the old command center; replacement alone cannot
   resume audio. Playback/recovery algorithms remain unchanged.
 - Settings separates an Arrify remote-connection failure from the availability of
   Apple's system controls. Retry uses existing authorization and fresh LAN proof.

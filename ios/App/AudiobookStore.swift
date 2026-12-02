@@ -215,12 +215,20 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
     private(set) var position = 0.0
     private(set) var playing = false
     private(set) var preparing = false
+    @ObservationIgnored private var systemCommandGeneration=UUID()
     @ObservationIgnored lazy var systemSession: PlayerSystemSession = {
         let value=PlayerSystemSession(player:player)
-        let commands=value.commands
+        installSystemCommands(value.commands)
+        return value
+    }()
+    private func installSystemCommands(_ commands: MPRemoteCommandCenter) {
+        let ticket=UUID(); systemCommandGeneration=ticket
         func register(_ command: MPRemoteCommand, _ action: String) {
             command.addTarget { @Sendable [weak self] _ in
-                Task { @MainActor in _ = self?.remote(action,position:nil) }
+                Task { @MainActor in
+                    guard let self, self.systemCommandGeneration==ticket else { return }
+                    _ = self.remote(action,position:nil)
+                }
                 return .success
             }
         }
@@ -230,15 +238,21 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
         commands.changePlaybackPositionCommand.addTarget { @Sendable [weak self] event in
             guard let event=event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
             let position=event.positionTime
-            Task { @MainActor in _ = self?.remote("seek",position:position) }; return .success
+            Task { @MainActor in
+                guard let self, self.systemCommandGeneration==ticket else { return }
+                _ = self.remote("seek",position:position)
+            }; return .success
         }
         commands.changePlaybackRateCommand.addTarget { @Sendable [weak self] event in
             guard let event=event as? MPChangePlaybackRateCommandEvent else { return .commandFailed }
             let rate=Double(event.playbackRate)
-            Task { @MainActor in _ = self?.remote("rate",position:rate) }; return .success
+            Task { @MainActor in
+                guard let self, self.systemCommandGeneration==ticket else { return }
+                _ = self.remote("rate",position:rate)
+            }; return .success
         }
-        return value
-    }()
+        systemControls(commands)
+    }
     private(set) var active = false
     private(set) var offline = false
     private(set) var conflict = false
@@ -359,7 +373,8 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
     private func resetPlayer() {
         if let observer { player.removeTimeObserver(observer) }
         player.pause(); player.replaceCurrentItem(with:nil)
-        player = AVPlayer(); systemSession.replacePlayer(player)
+        player = AVPlayer()
+        if systemSession.replacePlayer(player) { installSystemCommands(systemSession.commands) }
         part = nil; currentURL = nil; installTimeObserver()
     }
 
@@ -1357,8 +1372,8 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
         default: return true
         }; return true
     }
-    private func systemControls() {
-        let commands = systemSession.commands
+    private func systemControls(_ center: MPRemoteCommandCenter? = nil) {
+        let commands = center ?? systemSession.commands
         commands.playCommand.isEnabled=true; commands.pauseCommand.isEnabled=true
         commands.togglePlayPauseCommand.isEnabled=true; commands.changePlaybackPositionCommand.isEnabled=true
         commands.skipBackwardCommand.preferredIntervals = [NSNumber(value:preferences.backSeconds)]
