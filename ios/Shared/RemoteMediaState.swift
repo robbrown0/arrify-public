@@ -101,7 +101,15 @@ extension RemoteMediaState: RemoteMediaSessionAttributes {}
                 let challenge: Challenge=try await request(["action":"challenge","purpose":"receipt"])
                 let proof=try await localProof(service:challenge.service,nonce:challenge.nonce)
                 let receipt: Receipt=try await request(["action":"receipt","commandID":accepted.commandID,"nonce":challenge.nonce,"proof":proof])
-                if receipt.status == "succeeded" { confirmed = true; return receipt.state }
+                if receipt.status == "succeeded" {
+                    let state = receipt.state
+                    guard state.id == id, state.owner == expected.owner, state.epoch == expected.epoch,
+                          state.kind == expected.kind, state.sessionID == expected.sessionID,
+                          state.trackID == expected.trackID, state.position.isFinite,
+                          state.duration.isFinite, state.timestamp.isFinite,
+                          state.position >= 0, state.duration >= 0 else { throw URLError(.badServerResponse) }
+                    confirmed = true; return state
+                }
                 if receipt.status != "pending" { throw URLError(.cannotParseResponse) }
             }
             throw URLError(.timedOut)

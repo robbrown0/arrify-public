@@ -154,7 +154,7 @@ import ArrifyCore
             if activity != nil { await stop() }
             let book=bookActivity ?? RemoteBookActivity(api:api); bookActivity=book
             do { try await book.update(discovery); active=book.active; error=nil }
-            catch { await book.stop(); active=false; error="Audiobook controls couldn’t reconnect. Open Arrify on both devices." }
+            catch { await book.stop(); active=false; self.error="Audiobook controls couldn’t reconnect. Open Arrify on both devices." }
             return
         }
         if bookActivity?.active == true { await stop() }
@@ -180,7 +180,7 @@ import ArrifyCore
                 lastLegacyVerification=Date()
             } catch {
                 await activity.update(ActivityContent(state:activity.content.state,staleDate:Date()))
-                error="Remote controls need a fresh local connection. Open Arrify on both devices."; return
+                self.error="Remote controls need a fresh local connection. Open Arrify on both devices."; return
             }
         }
         requestThumbnail(track.id)

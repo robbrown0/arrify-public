@@ -129,6 +129,7 @@ import AVKit
         PlaybackDiagnostics.configure(active: false)
         await PlaybackDiagnostics.writer.clear()
         await PerformanceDiagnostics.archive.clear()
+        await RemoteControlDiagnostics.clear()
         await logout()
         accountDeleted = true
     }

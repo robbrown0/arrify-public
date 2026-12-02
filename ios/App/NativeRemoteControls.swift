@@ -19,12 +19,12 @@ import AVFoundation
     init(api: APIClient) { self.api=api }
     func update(state: PlaybackState, discovery: APIClient.RemoteMediaDiscovery) async throws {
         guard !updating, let owner=state.ownerDeviceId else { return }
+        updating=true; defer { updating=false }
         let key="\(discovery.kind):\(discovery.sessionId)"
         if self.owner != owner || epoch != state.ownerEpoch || contentKey != key { await stop() }
         guard UIApplication.shared.applicationState == .active else { return }
         let signature="\(key):\(state.currentTrackId ?? 0):\(state.playing):\(state.playId):\(state.seekIntent)"
         guard session == nil || signature != lastSignature || Date().timeIntervalSince(lastUpdate)>30 else { return }
-        updating=true; defer { updating=false }
         let token=generation
         if let id, let session {
             do {

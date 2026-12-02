@@ -75,7 +75,7 @@ class LocalPresence:
 
     def consume(self, uid, family, owner, epoch, purpose, nonce, proof):
         self.prune()
-        if not isinstance(nonce, str) or not isinstance(proof, str): return False
+        if not isinstance(nonce, str) or not isinstance(proof, str) or not re.fullmatch('[0-9a-f]{64}',nonce) or not re.fullmatch('[0-9a-f]{64}',proof): return False
         record = self.challenges.get(nonce)
         if not record or (record['uid'],record['family'],record['owner'],record['epoch'],record['purpose']) != (uid,family,owner,epoch,purpose): return False
         # Consume even a failed response, so a challenge cannot be brute-forced/replayed.

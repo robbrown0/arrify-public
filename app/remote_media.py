@@ -149,7 +149,7 @@ class RemoteMedia:
                         value=float(data['position'])
                         if isinstance(data['position'],bool) or not math.isfinite(value): raise ValueError()
                     except (ValueError,TypeError): raise NativeError(400,'invalid_position','Provide a finite value.') from None
-                command_id = self.books.enqueue(row['user_id'],attributes,purpose,value)
+                command_id = self.books.enqueue(row['user_id'],dict(attributes,controllerFamily=row['family'],controlSession=row['id']),purpose,value)
                 return dict(status='pending', commandID=command_id)
             if action == 'control':
                 command = {'action': purpose, 'device_id': self.a.digest('lockscreen:'+row['family']),
