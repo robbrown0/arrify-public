@@ -515,14 +515,15 @@ public actor APIClient {
     public func audiobookState() async throws -> AudiobookState { try await call("/api/v1/audiobooks/state") }
     public func audiobookRemoteOwner(manifest: AudiobookManifest, deviceId: String, sequence: Int, position: Double,
                                      playing: Bool, rate: Double, backSeconds: Int, forwardSeconds: Int,
-                                     artwork: String? = nil, commandId: String? = nil, succeeded: Bool? = nil) async throws -> RemoteAudiobookPoll {
+                                     artwork: String? = nil, commandId: String? = nil, succeeded: Bool? = nil,
+                                     claim: Bool = false) async throws -> RemoteAudiobookPoll {
         struct Input: Encodable {
             let action: String; let lease: String; let deviceId: String; let bookId: String
             let musicEpoch: Int; let musicIntent: Int; let sequence: Int; let position: Double
             let playing: Bool; let rate: Double; let backSeconds: Int; let forwardSeconds: Int; let artwork: String?; let commandId: String?; let succeeded: Bool?
         }
         guard let epoch = manifest.musicEpoch, let intent = manifest.musicIntent else { throw APIError.invalidResponse }
-        let body = try Self.encoder().encode(Input(action:commandId == nil ? "poll" : "ack", lease:manifest.lease,
+        let body = try Self.encoder().encode(Input(action:commandId == nil ? "poll" : claim ? "claim" : "ack", lease:manifest.lease,
             deviceId:deviceId, bookId:manifest.book.id, musicEpoch:epoch, musicIntent:intent,
             sequence:sequence, position:position, playing:playing, rate:rate, backSeconds:backSeconds,
             forwardSeconds:forwardSeconds, artwork:artwork, commandId:commandId, succeeded:succeeded))

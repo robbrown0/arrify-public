@@ -468,13 +468,24 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
                       let command = result.command,
                       command.isCurrent(session:session, book:manifest.book.id, epoch:epoch,
                                         now:Date().timeIntervalSince1970) else { return }
+                self.remoteOwnerSequence += 1
+                // Recheck the originating scoped grant after delivery. Signing
+                // out or revoking it while the command waited cancels execution.
+                _ = try await self.api.audiobookRemoteOwner(manifest:manifest, deviceId:device,
+                    sequence:self.remoteOwnerSequence, position:self.position, playing:self.playing,
+                    rate:self.preferences.speed, backSeconds:self.preferences.backSeconds, forwardSeconds:self.preferences.forwardSeconds,
+                    artwork:self.remoteOwnerArtwork, commandId:command.id, claim:true)
+                guard account == self.accountGeneration, token == self.generation, self.active, !self.offline,
+                      self.manifest?.lease == manifest.lease, self.book?.id == manifest.book.id, !Task.isCancelled,
+                      command.isCurrent(session:session, book:manifest.book.id, epoch:epoch,
+                                        now:Date().timeIntervalSince1970) else { return }
                 // No await between the identity fence and delegating to the same
                 // methods as local Lock Screen controls. Never route to music.
                 let startPosition = self.position
                 let target: Double? = command.action == "back" ? max(0,startPosition-Double(self.preferences.backSeconds))
                     : command.action == "forward" ? min(manifest.book.duration,startPosition+Double(self.preferences.forwardSeconds))
                     : command.value.map { min(manifest.book.duration,max(0,$0)) }
-                let accepted = self.remote(command.action, position:command.value)
+                let accepted = self.remote(command.action, position:command.value, expectedLease:manifest.lease)
                 let appliedGeneration = self.generation
                 let deadline = min(command.expires, Date().timeIntervalSince1970+6)
                 var succeeded = false
@@ -721,8 +732,9 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
         recoveryAttempts = 0
         resume(rebuildingPlayer:rebuild)
     }
-    private func resume(rebuildingPlayer: Bool) {
+    private func resume(rebuildingPlayer: Bool, expectedLease: String? = nil) {
         guard active, let book, !unreadBooks.contains(book.id) else { return }; message = nil
+        if let expectedLease { guard !offline, manifest?.lease == expectedLease else { return } }
         if conflict { presented = true; return }
         if rebuildingPlayer, let current = currentAudioPosition() { position = current }
         let localAvailable = AudiobookTimeline.part(book.parts ?? [],at:position)
@@ -739,7 +751,7 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
                 // Recover the still-requested local output without waiting on a
                 // network read. Explicit resume continues to validate ownership;
                 // observe/progress responses still fence a moved session.
-                if !localRecovery, !self.offline, let manifest = self.manifest {
+                if !localRecovery || expectedLease != nil, !self.offline, let manifest = self.manifest {
                     do {
                         let api = self.api
                         let state: AudiobookState
@@ -750,9 +762,13 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
                             state = try await AudiobookReadDeadline.load { try await api.audiobookState() }
                         } else { state = try await api.audiobookState() }
                         guard ticket == self.generation, !Task.isCancelled else { return }
+                        if let expectedLease, !state.active || state.lease != expectedLease {
+                            throw AudiobookPlaybackIssue.conflict("Audiobook playback moved. Reconnect remote controls.")
+                        }
                         if !state.active || state.lease != manifest.lease { self.play(book); return }
                     } catch where RequestCancellation.matches(error) || Task.isCancelled { throw CancellationError() }
                     catch {
+                        if expectedLease != nil { throw error }
                         let issue = AudiobookPlaybackIssue.classify(error)
                         if issue == .authentication || issue.isConflict { throw error }
                         guard localAvailable || self.player.currentItem?.status == .readyToPlay else { throw error }
@@ -1296,10 +1312,16 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
             } else if account == self.accountGeneration, token == self.generation { self.wantsPlayback = false; self.message = "You’ve finished " + book.title + "."; self.publish() }
         }
     }
-    func remote(_ action: String, position: Double?) -> Bool {
+    func remote(_ action: String, position: Double?, expectedLease: String? = nil) -> Bool {
         guard active else { return false }
+        if let expectedLease { guard !offline, manifest?.lease == expectedLease else { return false } }
         switch action {
-        case "resume": resume()
+        case "resume":
+            if let expectedLease {
+                let rebuild = recoveryAttempts > 0 || player.status == .failed || player.currentItem?.status == .failed
+                recoveryAttempts = 0
+                resume(rebuildingPlayer:rebuild, expectedLease:expectedLease)
+            } else { resume() }
         case "pause": pause()
         case "toggle": toggle()
         case "back": seek(self.position-Double(preferences.backSeconds))

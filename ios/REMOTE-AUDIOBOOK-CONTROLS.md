@@ -16,13 +16,18 @@ session is never represented as the previous music queue.
 The remote extension's scoped grant and fresh one-use LAN proof authorize enqueue
 and each receipt read. The mailbox permits one pending command per account,
 expires commands after eight seconds, and retains at most 16 receipts for up to
-68 seconds. Delivery is at most once. A lost delivery or ACK is an uncertain
+68 seconds. Controller family, account, grant, and anchor revocation are checked again at
+delivery and at a one-shot owner claim immediately before execution. Delivery
+and claim are at most once. A lost delivery, claim response, or ACK is an uncertain
 result, not permission to retry or claim success. All mailbox state is memory-only.
 Restarting the server does not replay commands.
 
 Immediately before execution the owner checks current server audiobook ownership,
 its local account/generation/book/lease, the command's session/epoch, and expiry.
-It delegates to the existing `AudiobookStore.remote` methods. The adapter does not
+It delegates to the existing `AudiobookStore.remote` methods. Scoped remote resume
+also fences the existing resume method's final state read: an ownership change or
+network failure cannot trigger local takeover or offline fallback. Default local
+resume behavior remains unchanged. The adapter does not
 write listening checkpoints, alter queues, seize ownership, change offline
 recovery, or replace playback/skip implementation. Configured back/forward
 intervals are supplied by the owner and executed by the existing methods. Rate

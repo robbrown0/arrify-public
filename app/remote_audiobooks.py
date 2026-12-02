@@ -28,6 +28,7 @@ class RemoteAudiobooks:
         self.owners = {}
         self.commands = {}
         self.waiters = set()
+        self.change = 0
 
     @staticmethod
     def identity(state):
@@ -47,6 +48,18 @@ class RemoteAudiobooks:
     def owns_session(self, uid):
         """A valid book owner must never be presented as its old music queue."""
         return self._state(uid) is not None
+
+    def _controller_valid(self, uid, identity):
+        """Caller holds account.lock; a queued command is still revocable."""
+        if not identity.get('controllerFamily') or not identity.get('controlSession'): return False
+        return self.a.db.execute('''SELECT 1 FROM remote_media_sessions r
+            JOIN native_families f ON f.id=r.family JOIN sessions s ON s.digest=f.anchor
+            JOIN users u ON u.id=f.user_id WHERE r.id=? AND r.family=? AND f.user_id=?
+            AND r.owner=? AND r.epoch=? AND r.kind='audiobook' AND r.session_id=?
+            AND r.expires>? AND f.expires>? AND s.expires>?
+            AND u.approved=1 AND u.frozen=0 AND u.deleted_at=0''',
+            (identity['controlSession'], identity['controllerFamily'], uid, identity['owner'], identity['epoch'],
+             identity['sessionID'], self.now(), self.now(), self.now())).fetchone() is not None
 
     def _owner(self, uid, access, data):
         state = self._state(uid)
@@ -148,9 +161,25 @@ class RemoteAudiobooks:
         common = {'action', 'lease', 'device_id', 'book_id', 'music_epoch', 'music_intent', 'sequence', 'position', 'playing', 'rate', 'back_seconds', 'forward_seconds'}
         action = data.get('action') if isinstance(data, dict) else None
         fields = common | ({'command_id', 'succeeded'} if action == 'ack' else set())
-        if action not in ('poll', 'ack') or set(data) not in (fields, fields | {'artwork'}):
+        if action == 'claim': fields |= {'command_id'}
+        if action not in ('poll', 'ack', 'claim') or set(data) not in (fields, fields | {'artwork'}):
             raise BookError('Invalid audiobook control request.', 400)
         state, family = self._owner(uid, access, data)
+        if action == 'claim':
+            with self.a.lock:
+                current = self._state(uid)
+                if current is None or not self.matches(self.identity(state), self.identity(current)):
+                    raise BookError('Audiobook ownership changed. Reconnect controls.',409)
+                with self.condition:
+                    self._prune()
+                    item = self.commands.get(data['command_id'])
+                    if (not item or item['uid'] != uid or not self.matches(item,self.identity(state)) or
+                            item['status'] != 'pending' or not item['delivered'] or item['claimed'] or
+                            item['expires'] <= self.now() or not self._controller_valid(uid,item)):
+                        raise BookError('Audiobook command authorization expired. Reconnect controls.',409)
+                    self._publish(uid,state,family,data)
+                    item['claimed'] = True
+                    return {'ok':True}
         with self.condition:
             self._prune()
             self._publish(uid, state, family, data)
@@ -158,7 +187,7 @@ class RemoteAudiobooks:
             if action == 'ack':
                 item = self.commands.get(data['command_id'])
                 if (type(data['succeeded']) is not bool or not item or item['uid'] != uid or
-                        not self.matches(item, identity) or not item['delivered']):
+                        not self.matches(item, identity) or not item['delivered'] or not item['claimed']):
                     raise BookError('Audiobook command changed.', 409)
                 if item['status'] == 'pending':
                     item['status'] = 'expired' if item['expires'] <= self.now() else 'succeeded' if data['succeeded'] else 'failed'
@@ -166,22 +195,34 @@ class RemoteAudiobooks:
                 return {'ok': True}
             if uid in self.waiters: raise BookError('Audiobook owner is already connected.', 409)
             self.waiters.add(uid)
-            deadline = time.monotonic() + self.POLL_SECONDS
-            try:
-                while True:
-                    for key, item in self.commands.items():
-                        if (item['uid'] == uid and self.matches(item, identity) and item['status'] == 'pending'
-                                and not item['delivered'] and item['expires'] > self.now()):
-                            # At most once delivery. A lost HTTP response is not
-                            # permission to repeat a seek or a configured skip.
-                            item['delivered'] = True
-                            return {'command': {k: item[k] for k in ('action', 'value', 'expires', 'epoch')} |
-                                    {'id': key, 'session_id': item['sessionID'], 'book_id': item['trackID']}}
+        deadline = time.monotonic() + self.POLL_SECONDS
+        try:
+            while True:
+                # Same account->mailbox lock order as enqueue/receipt. Waiting
+                # never holds account.lock, so revocation and ACKs can proceed.
+                with self.a.lock:
+                    current = self._state(uid)
+                    with self.condition:
+                        version = self.change
+                        if current is None or not self.matches(identity, self.identity(current)):
+                            return {'command': None}
+                        for key, item in self.commands.items():
+                            if (item['uid'] == uid and self.matches(item, identity) and item['status'] == 'pending'
+                                    and not item['delivered'] and item['expires'] > self.now()):
+                                if not self._controller_valid(uid, item):
+                                    item['status'] = 'failed'
+                                    continue
+                                # At most once delivery. A lost HTTP response is
+                                # not permission to repeat a seek or skip.
+                                item['delivered'] = True
+                                return {'command': {k: item[k] for k in ('action', 'value', 'expires', 'epoch')} |
+                                        {'id': key, 'session_id': item['sessionID'], 'book_id': item['trackID']}}
+                with self.condition:
                     remaining = deadline-time.monotonic()
                     if remaining <= 0: return {'command': None}
-                    self.condition.wait(remaining)
-            finally:
-                self.waiters.discard(uid)
+                    if version == self.change: self.condition.wait(remaining)
+        finally:
+            with self.condition: self.waiters.discard(uid)
 
     def enqueue(self, uid, identity, command, value=None):
         current = self.current(uid)
@@ -198,6 +239,9 @@ class RemoteAudiobooks:
             elif not .5 <= value <= 3: raise NativeError(400, 'invalid_rate', 'Choose a supported playback rate.')
         elif value is not None:
             raise NativeError(400, 'invalid_request', 'Unexpected audiobook control value.')
+        with self.a.lock:
+            if not self._controller_valid(uid, identity):
+                raise NativeError(403, 'control_revoked', 'Reconnect audiobook controls.')
         with self.condition:
             self._prune()
             if len(self.commands) >= 4096:
@@ -208,8 +252,10 @@ class RemoteAudiobooks:
             old = [k for k, x in self.commands.items() if x['uid'] == uid]
             for key in old[:-15]: self.commands.pop(key, None)
             key = secrets.token_hex(16)
-            self.commands[key] = dict(identity, uid=uid, action=command, value=value,
-                                      expires=self.now()+self.COMMAND_SECONDS, status='pending', delivered=False)
+            scope = {k: identity[k] for k in ('owner', 'epoch', 'sessionID', 'trackID', 'controllerFamily', 'controlSession')}
+            self.commands[key] = dict(scope, uid=uid, action=command, value=value,
+                                      expires=self.now()+self.COMMAND_SECONDS, status='pending', delivered=False, claimed=False)
+            self.change += 1
             self.condition.notify_all()
             return key
 

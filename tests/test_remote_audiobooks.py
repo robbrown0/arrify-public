@@ -33,6 +33,12 @@ class RemoteAudiobookTests(unittest.TestCase):
         self.adapter = RemoteAudiobooks(self.books, self.presence, now=lambda:self.clock[0])
         self.adapter.POLL_SECONDS = 0
         self.sequence = 0
+        self.service = LiveActivities(self.a,self.listening,self.tmp.name,
+            sender=SimpleNamespace(send=lambda *args,**kwargs:(200,'')),start_worker=False)
+        self.addCleanup(self.service.close)
+        self.adapter.presence = self.service.local_presence
+        self.service.remote_media.books = self.adapter
+        self.grant = None
 
     def body(self, **changes):
         self.sequence += 1
@@ -46,7 +52,16 @@ class RemoteAudiobookTests(unittest.TestCase):
         return self.adapter.dispatch(self.uid, self.owner['access_token'], body)
 
     def identity(self):
-        return {k:self.adapter.current(self.uid)[k] for k in ('owner', 'epoch', 'sessionID', 'trackID')}
+        identity = {k:self.adapter.current(self.uid)[k] for k in ('owner', 'epoch', 'sessionID', 'trackID')}
+        if self.grant is None:
+            with self.a.lock:
+                self.adapter.presence.dispatch(self.uid,self.owner['access_token'],dict(action='publish',
+                    owner_device_id=self.device,owner_epoch=self.manifest['music_epoch'],service='12'*16,secret='ab'*32),
+                    self.listening.state(self.uid)['listening'])
+            self.grant = self.service.remote_media.create(self.uid,self.controller['access_token'],dict(id='remote-book',
+                owner_device_id=self.device,owner_epoch=identity['epoch'],kind='audiobook',
+                session_id=identity['sessionID'],transport='nowplaying',**self.proof('status')))['grant']
+        return dict(identity,controllerFamily=self.controller['session_id'],controlSession='remote-book')
 
     def test_capabilities_require_fresh_online_owner_and_rate_projects_progress(self):
         self.assertIsNone(self.adapter.current(self.uid))
@@ -97,6 +112,7 @@ class RemoteAudiobookTests(unittest.TestCase):
         self.assertEqual(self.adapter.receipt(self.uid, key, identity)['status'], 'pending')
         with self.assertRaises(NativeError): self.adapter.enqueue(self.uid, identity, 'pause')
         self.publish()
+        self.publish(dict(action='claim',command_id=key))
         self.publish(dict(action='ack', command_id=key, succeeded=True, position=80))
         self.assertEqual(self.adapter.receipt(self.uid, key, identity)['status'], 'succeeded')
         self.assertEqual(self.adapter.current(self.uid)['position'],80)
@@ -105,6 +121,7 @@ class RemoteAudiobookTests(unittest.TestCase):
         self.publish(); identity = self.identity()
         key = self.adapter.enqueue(self.uid, identity, 'resume')
         self.publish()
+        self.publish(dict(action='claim',command_id=key))
         self.publish(dict(action='ack', command_id=key, succeeded=False, playing=False))
         self.assertEqual(self.adapter.receipt(self.uid, key, identity)['status'],'failed')
         self.assertIsNone(self.publish()['command'])
@@ -166,7 +183,8 @@ class RemoteAudiobookTests(unittest.TestCase):
         before = copy.deepcopy(self.books.read('state',self.uid))
         music = copy.deepcopy(self.listening.state(self.uid)['listening'])
         self.publish(); key = self.adapter.enqueue(self.uid,self.identity(),'forward')
-        self.publish(); self.publish(dict(action='ack',command_id=key,succeeded=True,position=60))
+        self.publish(); self.publish(dict(action='claim',command_id=key))
+        self.publish(dict(action='ack',command_id=key,succeeded=True,position=60))
         self.assertEqual(self.books.read('state',self.uid),before)
         after = self.listening.state(self.uid)['listening']
         for field in ('owner','epoch','revision','intent','seek_intent','play_id'):
@@ -189,21 +207,9 @@ class RemoteAudiobookTests(unittest.TestCase):
         finally: thread.join(3)
 
     def remote_grant(self):
-        self.service = LiveActivities(self.a,self.listening,self.tmp.name,
-            sender=SimpleNamespace(send=lambda *args,**kwargs:(200,'')),start_worker=False)
-        self.addCleanup(self.service.close)
-        self.adapter.presence = self.service.local_presence
-        self.service.remote_media.books = self.adapter
         self.publish()
-        with self.a.lock:
-            self.adapter.presence.dispatch(self.uid,self.owner['access_token'],dict(action='publish',
-                owner_device_id=self.device,owner_epoch=self.manifest['music_epoch'],service='12'*16,secret='ab'*32),
-                self.listening.state(self.uid)['listening'])
         identity = self.identity()
-        grant = self.service.remote_media.create(self.uid,self.controller['access_token'],dict(id='remote-book',
-            owner_device_id=self.device,owner_epoch=identity['epoch'],kind='audiobook',
-            session_id=identity['sessionID'],transport='nowplaying',**self.proof('status')))['grant']
-        return grant, identity
+        return self.grant, identity
 
     def proof(self, purpose):
         with self.a.lock:
@@ -222,6 +228,7 @@ class RemoteAudiobookTests(unittest.TestCase):
         with self.assertRaises(NativeError):
             remote.dispatch(grant,dict(action='receipt',commandID=result['commandID'],nonce='bad',proof='bad'))
         self.publish()
+        self.publish(dict(action='claim',command_id=result['commandID']))
         self.publish(dict(action='ack',command_id=result['commandID'],succeeded=True,position=40))
         result = remote.dispatch(grant,dict(action='receipt',commandID=result['commandID'],**self.proof('receipt')))
         self.assertEqual(result['status'],'succeeded')
@@ -254,6 +261,28 @@ class RemoteAudiobookTests(unittest.TestCase):
             self.publish(dict(artwork=value))
             self.assertIsNone(self.adapter.current(self.uid)['artwork'])
             self.assertEqual(self.adapter.current(self.uid)['kind'],'audiobook')
+
+    def test_controller_revocation_before_delivery_cancels_pending_command(self):
+        self.publish(); identity = self.identity()
+        key = self.adapter.enqueue(self.uid,identity,'seek',40)
+        self.auth.revoke(self.uid,self.controller['session_id'])
+        self.assertIsNone(self.publish()['command'])
+        self.assertEqual(self.adapter.receipt(self.uid,key,identity)['status'],'failed')
+
+    def test_controller_revocation_after_delivery_prevents_owner_claim(self):
+        self.publish(); identity = self.identity()
+        key = self.adapter.enqueue(self.uid,identity,'resume')
+        self.assertEqual(self.publish()['command']['id'],key)
+        self.auth.revoke(self.uid,self.controller['session_id'])
+        with self.assertRaises(BookError): self.publish(dict(action='claim',command_id=key))
+
+    def test_command_claim_is_once_only_and_required_before_ack(self):
+        self.publish(); identity = self.identity()
+        key = self.adapter.enqueue(self.uid,identity,'pause')
+        self.publish()
+        with self.assertRaises(BookError): self.publish(dict(action='ack',command_id=key,succeeded=True))
+        self.publish(dict(action='claim',command_id=key))
+        with self.assertRaises(BookError): self.publish(dict(action='claim',command_id=key))
 
 
 if __name__ == '__main__': unittest.main()
