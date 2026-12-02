@@ -60,7 +60,10 @@ profile=plistlib.loads((root/'profile.plist').read_bytes())['Entitlements']
 assert app.get('aps-environment') == 'production', 'Distribution app is missing production push entitlement'
 assert profile.get('aps-environment') == 'production', 'Provisioning profile is missing production push entitlement'
 assert app.get('application-identifier') == 'VW3VH2HPTV.com.robnets.arrify', 'Unexpected signed app identifier'
+assert app.get('com.apple.developer.carplay-audio') is True, 'Signed app is missing approved CarPlay Audio entitlement'
+assert profile.get('com.apple.developer.carplay-audio') is True, 'Distribution profile is missing approved CarPlay Audio entitlement'
 print('Verified production push entitlement in the signed app and provisioning profile.')
+print('Verified CarPlay Audio entitlement in the signed app and distribution profile.')
 PYVERIFY
 codesign --display --entitlements - --xml "$VERIFY_DIR/Payload/Arrify.app/Extensions/ArrifyRemoteMedia.appex" 2>/dev/null > "$SIGNING_DIR/remote-entitlements.plist"
 security cms -D -i "$VERIFY_DIR/Payload/Arrify.app/Extensions/ArrifyRemoteMedia.appex/embedded.mobileprovision" > "$SIGNING_DIR/remote-profile.plist"

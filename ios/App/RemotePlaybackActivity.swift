@@ -157,6 +157,7 @@ import ArrifyCore
             else { native=NativeRemoteControls(api:api); nativeControls=native }
             do {
                 try await native.update(state:state,discovery:discovery)
+                guard requestedGeneration==generation, !Task.isCancelled else { return }
                 active=native.active; error=nil
             } catch {
                 guard requestedGeneration==generation, !Task.isCancelled else { return }

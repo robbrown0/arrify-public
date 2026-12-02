@@ -363,8 +363,33 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
         part = nil; currentURL = nil; installTimeObserver()
     }
 
+    private var localRestoreTask: Task<Void,Never>?
+    private var localRestoreReady=false
     func restore() async {
         let ticket = accountGeneration
+        guard await restoreLocalState(), ticket==accountGeneration else { return }
+        // Optional provider reads never gate music startup or an offline launch.
+        startHeartbeat(); await refresh()
+    }
+    /// CarPlay may open before the phone's asynchronous book restoration finishes.
+    /// Share that local initialization so saved progress/skip settings are loaded
+    /// before a selection, without waiting for the optional provider refresh.
+    func restoreLocalState() async -> Bool {
+        let ticket=accountGeneration
+        if !localRestoreReady {
+            let task: Task<Void,Never>
+            if let existing=localRestoreTask { task=existing }
+            else {
+                task=Task { await self.loadLocalState(ticket:ticket) }
+                localRestoreTask=task
+            }
+            await task.value
+            guard ticket==accountGeneration else { return false }
+            localRestoreTask=nil
+        }
+        return localRestoreReady
+    }
+    private func loadLocalState(ticket: UUID) async {
         guard let scope = try? await api.sessionScope() else { return }
         let key = SHA256.hash(data:Data(scope.utf8)).map { String(format:"%02x", $0) }.joined()
         let directory = URL.applicationSupportDirectory.appending(path:"AudiobookProgress")
@@ -382,9 +407,8 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
             await downloads.configure()
             guard ticket == accountGeneration else { return }
             enabled = !downloads.records.isEmpty
-            // Optional provider reads never gate music startup or an offline launch.
-            startHeartbeat(); await refresh()
-        } catch { message = "Your device could not open saved audiobook progress." }
+            localRestoreReady=true
+        } catch { if ticket==accountGeneration { message = "Your device could not open saved audiobook progress." } }
     }
     private func persist() {
         guard let journal else { return }
@@ -1194,6 +1218,7 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
         player.replaceCurrentItem(with:nil); audioSession.invalidate()
     }
     func clear() {
+        localRestoreTask?.cancel(); localRestoreTask=nil; localRestoreReady=false
         remoteOwnerTaskGeneration = UUID(); remoteOwnerTask?.cancel(); remoteOwnerTask = nil; remoteOwnerRetry = .distantPast
         remoteOwnerArtwork = nil
         pause(); shelf.clear(); accountGeneration = UUID(); syncGate.reset(); heartbeat?.cancel(); heartbeat = nil

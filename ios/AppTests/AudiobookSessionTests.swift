@@ -44,6 +44,18 @@ final class AudiobookSessionTests: XCTestCase {
         let begins = await transport.beginRequests
         XCTAssertEqual(begins,1,"Resume and same-edition chapter changes retain the playback lease")
         books.pause()
+        let previousPlayer=try XCTUnwrap(books.systemSession.session.players.first)
+        let commands=books.systemSession.commands
+        NotificationCenter.default.post(name:AVAudioSession.mediaServicesWereResetNotification,object:nil)
+        XCTAssertFalse(books.systemSession.session.players.contains { $0 === previousPlayer },"Reset must move system controls to the replacement player")
+        XCTAssertTrue(books.systemSession.commands === commands,"Replacement must retain existing command handlers")
+        XCTAssertFalse(books.playing,"A reset must not silently resume audio")
+        let resetPosition=books.position
+        books.resume()
+        for _ in 0..<500 where books.position < resetPosition+0.25 { try await Task.sleep(for:.milliseconds(20)) }
+        XCTAssertGreaterThan(books.position,resetPosition+0.25)
+        XCTAssertEqual(books.systemSession.info?[MPMediaItemPropertyTitle] as? String,book.title)
+        books.pause()
     }
     @MainActor private func pagingShelf(_ transport: BookPageTransport) async throws -> AudiobookShelfStore {
         let api = APIClient(transport:transport,store:UITestStore())
