@@ -12,10 +12,10 @@ fullScreenCover/navigationTransition/FocusState keyboard-animation fix
 establishes the cause of Arrify's XCTest timeout. Arrify's player presentation
 has no navigationTransition in the affected path. Its app already declares a
 UILaunchScreen and uses SwiftUI's scene lifecycle. The app deployment target stays
-18.0; its separate native remote-media extension remains availability-gated at27.0.
+18.0; its separate native remote-media extension remains availability-gated at 27.0.
 
 Apple's [27.2 notes](https://developer.apple.com/documentation/ios-ipados-release-notes/ios-ipados-27_2-release-notes)
-state that UIView margins default to zero from27.1; subviews can inherit parent
+state that UIView margins default to zero from 27.1; subviews can inherit parent
 margins through preservesSuperviewLayoutMargins (186294594). They also identify
 a simulator-cloning permissions issue (188407822). Neither documents an Arrify
 animation-idle fault or a reason to alter its playback behavior.
@@ -26,16 +26,33 @@ margins. No speculative native-margin change was made: adopting inherited margin
 here could introduce a second inset beneath SwiftUI's explicit padding. Validate
 native receiver-backed controls on physical hardware before altering that contract.
 
+## Conservative presentation cutover and legacy lease
+
+The user's hardware screenshots identify an iPad Pro 11-inch (2nd generation)
+running 27.0.1 and an iPhone 17 Pro Max running 27.2.1. The app's conservative
+native presentation cutover is 27.2.1, based on the reported working field behavior;
+it is not a claim that Apple's remote-media API was introduced in that patch.
+Earlier versions retain the ActivityKit fallback pending physical-device qualification.
+
+Legacy music Live Activities require fresh same-account LAN verification before
+registration. Foreground verification and successful commands renew a 90-second
+server authorization lease. APNs updates cannot extend the card's stale date beyond
+that lease. Suspension does not itself provide a reliable way for an older ActivityKit
+card to renew LAN proof: absent a successful control or foreground renewal, it goes
+stale and the server attempts to end it. Push delivery is best effort, so visible
+removal timing still belongs to the OS. This limitation must be tested on physical
+hardware; it is not resolved by playing silent audio or borrowing another app's session.
+
 ## Focused changes
 
 - TabletShell imports ArrifyCore for RemoteControlPolicy. Existing duplicate
   ownership-message suppression remains in both tablet and expanded player paths.
-- Below700 points of actual window width, or with accessibility Dynamic Type,
+- Below 700 points of actual window width, or with accessibility Dynamic Type,
   navigation moves from the fixed sidebar into an accessible menu. Search,
   destinations and Create playlist remain available; full-width iPad navigation
   retains its existing sidebar.
 - TabletPlayerLayout reflows the same metadata, transport and output children
-  into rows when less than700 points are proposed or accessibility text is active.
+  into rows when less than 700 points are proposed or accessibility text is active.
   It uses the container proposal, never UIScreen.main. Native control identity is
   retained across layout changes; no volume refresh or volume command is added.
 - Long tablet titles receive two lines. The takeover banner stacks for accessibility
@@ -46,15 +63,15 @@ native receiver-backed controls on physical hardware before altering that contra
 
 `lock-screen-controls-evidence-20261201/ipad-ui-0-b8f1e7c.log` records
 `testLongTitlePlayerDismissalRestoresSearchResponsiveness` on the iPad simulator
-with Xcode27.1. After a player dismissal/search interaction, XCTest reported missing
-animation-complete notifications at112.33,173.36,237.11 and298.46 elapsed seconds.
-Each followed roughly60 seconds waiting for app idle. The test exceeded its
+with Xcode 27.1. After a player dismissal/search interaction, XCTest reported missing
+animation-complete notifications at 112.33, 173.36, 237.11 and 298.46 elapsed seconds.
+Each followed roughly 60 seconds waiting for app idle. The test exceeded its
 300-second allowance; logs continued to query visible controls afterward.
 
-The preceding iPad attempt passed this test in71.400 seconds; the current source's
-iPhone attempt passed in79.371 seconds. The authorized unchanged retry,
-GitHub Actions job143121473820 on pinned run46770669921, passed in64.021 seconds
-at2026-12-02T01:18:52Z. Its log has no corresponding animation-idle timeout line.
+The preceding iPad attempt passed this test in 71.400 seconds; the current source's
+iPhone attempt passed in 79.371 seconds. The authorized unchanged retry,
+GitHub Actions job 143121473820 on pinned run 46770669921, passed in 64.021 seconds
+at 2026-12-02T01:18:52Z. Its log has no corresponding animation-idle timeout line.
 The locally exported screenshot manifest contains other test attachments and no
 LongTitle entry; it cannot establish which animation kept XCTest busy. No device
 hang trace or physical-device reproduction is available in this evidence set.
@@ -64,7 +81,7 @@ time allowances and qualification gates intact.
 
 ## Validation
 
-New app tests host the actual TabletPlayerLayout at1194,600,320 and834 points,
+New app tests host the actual TabletPlayerLayout at 1194, 600, 320 and 834 points,
 checking bounds, reflow, long large text, minimum control heights and preserved
 native child identity. New UI tests use existing remote-owner/long-title fixtures,
 check a single ownership banner without duplicate Retry status, accessibility

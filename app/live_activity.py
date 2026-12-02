@@ -92,6 +92,13 @@ class LiveActivities:
                 family TEXT NOT NULL REFERENCES native_families(id) ON DELETE CASCADE,
                 activity TEXT NOT NULL, token TEXT NOT NULL UNIQUE, owner TEXT NOT NULL,
                 expires INTEGER NOT NULL, PRIMARY KEY(family,activity))''')
+            columns = {row[1] for row in self.a.db.execute('PRAGMA table_info(live_activities)')}
+            for column in ('epoch', 'verified_until'):
+                if column not in columns:
+                    self.a.db.execute(f'ALTER TABLE live_activities ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0')
+            self.a.db.execute('''CREATE TABLE IF NOT EXISTS live_activity_presence(
+                family TEXT PRIMARY KEY REFERENCES native_families(id) ON DELETE CASCADE,
+                owner TEXT NOT NULL, epoch INTEGER NOT NULL, verified_until INTEGER NOT NULL)''')
         from .remote_media import RemoteMedia
         self.remote_media = RemoteMedia(self)
         if self.enabled and start_worker:
@@ -119,21 +126,31 @@ class LiveActivities:
                 status = self.listening.state(uid)['listening']
                 allowed = (self.enabled and data['owner_device_id'] == status['owner'] and type(data['owner_epoch']) is int and data['owner_epoch'] == status.get('epoch')
                     and self.local_presence.consume(uid, family, status['owner'], status.get('epoch'), 'status', data['nonce'], data['proof']))
+                if allowed:
+                    until = int(time.time()) + 90
+                    self.a.db.execute('''INSERT INTO live_activity_presence VALUES(?,?,?,?)
+                        ON CONFLICT(family) DO UPDATE SET owner=excluded.owner,epoch=excluded.epoch,verified_until=excluded.verified_until''',
+                        (family, status['owner'], status['epoch'], until))
+                    self.a.db.execute('''UPDATE live_activities SET verified_until=?
+                        WHERE family=? AND owner=? AND epoch=? AND expires>?''',
+                        (until, family, status['owner'], status['epoch'], int(time.time())))
                 return {'controls_available': bool(allowed)}
             if data['action'] == 'stop':
                 self.a.db.execute('DELETE FROM live_activities WHERE family=? AND activity=?', (family, activity))
                 return {'ok': True}
             if data['action'] == 'control':
-                row = self.a.db.execute('SELECT owner FROM live_activities WHERE family=? AND activity=? AND expires>?', (family, activity, int(time.time()))).fetchone()
+                row = self.a.db.execute('SELECT owner,epoch FROM live_activities WHERE family=? AND activity=? AND expires>?', (family, activity, int(time.time()))).fetchone()
                 state = self.listening.state(uid); status = state['listening']
                 owner, epoch = data.get('owner_device_id'), data.get('owner_epoch')
-                if not row or row[0] != owner or status['owner'] != owner or type(epoch) is not int or status.get('epoch') != epoch:
+                if not row or row[0] != owner or status['owner'] != owner or type(epoch) is not int or row[1] != epoch or status.get('epoch') != epoch:
                     raise NativeError(409, 'playback_changed', 'Playback moved. Open Arrify to refresh.')
                 if not self.local_presence.consume(uid, family, owner, epoch, data.get('command'), data.get('nonce'), data.get('proof')):
                     raise NativeError(403, 'local_network_required', 'Both devices must be reachable on the same local network.')
                 command = data.get('command')
                 if command not in ('pause', 'resume', 'previous', 'next'):
                     raise NativeError(400, 'invalid_request', 'Unsupported Lock Screen control.')
+                self.a.db.execute('UPDATE live_activities SET verified_until=? WHERE family=? AND activity=?',
+                                  (int(time.time()) + 90, family, activity))
                 # The account lock fences ownership and revision through the command.
                 result = self.listening.command(uid, {'action': command, 'device_id': self.a.digest('lockscreen:' + family),
                     'expected_revision': status['revision'], 'transition_id': secrets.token_hex(16)})
@@ -142,24 +159,35 @@ class LiveActivities:
             token, owner = data.get('token', ''), data.get('owner_device_id', '')
             if not isinstance(token, str) or not re.fullmatch(r'[0-9a-f]{64,512}', token):
                 raise NativeError(400, 'invalid_request', 'Invalid activity token.')
-            current = self.listening.state(uid)['listening']['owner']
+            status = self.listening.state(uid)['listening']
+            current = status['owner']
             if not isinstance(owner, str) or not owner or owner != current:
                 raise NativeError(409, 'playback_changed', 'Playback moved. Open the player again.')
-            self.a.db.execute('DELETE FROM live_activities WHERE expires<?', (int(time.time()),))
+            now = int(time.time())
+            verified = self.a.db.execute('''SELECT verified_until FROM live_activity_presence
+                WHERE family=? AND owner=? AND epoch=? AND verified_until>?''',
+                (family, owner, status.get('epoch'), now)).fetchone()
+            if not verified:
+                raise NativeError(403, 'local_network_required', 'Both devices must be reachable on the same local network.')
+            existing = self.a.db.execute('SELECT owner,epoch,token FROM live_activities WHERE family=? AND activity=?', (family, activity)).fetchone()
+            if existing and (existing[0] != owner or existing[1] != status.get('epoch')):
+                raise NativeError(409, 'playback_changed', 'Playback moved. Start a new Live Activity.')
             count = self.a.db.execute('SELECT count(*) FROM live_activities l JOIN native_families f ON f.id=l.family WHERE f.user_id=? AND NOT(l.family=? AND l.activity=?)', (uid, family, activity)).fetchone()[0]
             if count >= 4: raise NativeError(429, 'too_many_activities', 'Stop a Live Activity on another device first.')
             # A push token cannot be reassigned to another signed-in session.
-            old = self.a.db.execute('SELECT family FROM live_activities WHERE token=?', (token,)).fetchone()
-            if old and old[0] != family: raise NativeError(409, 'activity_conflict', 'Start a new Live Activity.')
-            self.a.db.execute('INSERT INTO live_activities VALUES(?,?,?,?,?) ON CONFLICT(family,activity) DO UPDATE SET token=excluded.token,owner=excluded.owner',
-                              (family, activity, token, owner, int(time.time()) + 7 * 3600))
+            old = self.a.db.execute('SELECT family,activity FROM live_activities WHERE token=?', (token,)).fetchone()
+            if old and (old[0] != family or old[1] != activity): raise NativeError(409, 'activity_conflict', 'Start a new Live Activity.')
+            self.a.db.execute('''INSERT INTO live_activities(family,activity,token,owner,expires,epoch,verified_until)
+                VALUES(?,?,?,?,?,?,?) ON CONFLICT(family,activity) DO UPDATE SET token=excluded.token,verified_until=excluded.verified_until''',
+                (family, activity, token, owner, now + 7 * 3600, status['epoch'], verified[0]))
+            if existing and existing[2] != token:
+                self.sent.pop((family, activity), None)
         return {'ok': True}
 
     def tick(self):
         now = int(time.time())
         if now < self.retry_after: return
         with self.a.lock:
-            self.a.db.execute('DELETE FROM live_activities WHERE expires<?', (now,))
             rows = [dict(r) for r in self.a.db.execute('''SELECT l.*,f.user_id FROM live_activities l
                 JOIN native_families f ON f.id=l.family JOIN sessions s ON s.digest=f.anchor JOIN users u ON u.id=f.user_id
                 WHERE f.expires>? AND s.expires>? AND u.approved=1 AND u.frozen=0 AND u.deleted_at=0''', (now, now))]
@@ -171,9 +199,11 @@ class LiveActivities:
             uid = row['user_id']; key = (row['family'], row['activity'])
             if uid not in states: states[uid] = self.listening.state(uid)
             state = states[uid]; status = state['listening']; track = state.get('track') or {}
-            ended = status['owner'] != row['owner'] or not track or now - status.get('seen', 0) > 120
+            ended = (row['expires'] <= now or row['verified_until'] <= now or status['owner'] != row['owner']
+                     or status.get('epoch') != row['epoch'] or not track or now - status.get('seen', 0) > 120)
+            if ended: track = {}
             content = {'title': str(track.get('title') or 'Playback ended')[:200], 'artist': str(track.get('artist') or '')[:200],
-                       'destination': str(status.get('output') or status.get('device_name') or 'Another device')[:100],
+                       'destination': 'Another device' if ended else str(status.get('output') or status.get('device_name') or 'Another device')[:100],
                        'playing': bool(status['playing']) and not ended, 'updatedAt': now}
             content['trackID'] = track.get('id')
             content['artwork'] = self.artwork.get(track.get('id')) if not ended else None
@@ -183,21 +213,25 @@ class LiveActivities:
             fingerprint = json.dumps({k: v for k, v in content.items() if k != 'updatedAt'}, sort_keys=True)
             previous = self.sent.get(key)
             if not ended and previous and previous[0] == fingerprint and now - previous[1] < 60: continue
-            aps = {'timestamp': now, 'event': 'end' if ended else 'update', 'content-state': content, 'stale-date': now + 90}
+            aps = {'timestamp': now, 'event': 'end' if ended else 'update', 'content-state': content, 'stale-date': min(now + 90, row['verified_until'], row['expires'])}
             if ended: aps['dismissal-date'] = now
             with self.a.lock:
-                if not self.a.db.execute('SELECT 1 FROM native_families WHERE id=?', (row['family'],)).fetchone():continue
+                if not self.a.db.execute('SELECT 1 FROM live_activities WHERE family=? AND activity=? AND token=? AND verified_until=?',
+                                         (*key, row['token'], row['verified_until'])).fetchone():continue
             try: code, reason = self.sender.send(row['token'], {'aps': aps}, row['activity'])
             except (OSError, ValueError, subprocess.SubprocessError):
                 self.retry_after = now + 30; return
             invalid_token = code == 410 or (code == 400 and reason in ('BadDeviceToken', 'DeviceTokenNotForTopic'))
             if code == 200 or invalid_token:
                 if ended or invalid_token:
-                    with self.a.lock:self.a.db.execute('DELETE FROM live_activities WHERE family=? AND activity=?', key)
-                    self.sent.pop(key, None)
+                    with self.a.lock:
+                        removed = self.a.db.execute('''DELETE FROM live_activities WHERE family=? AND activity=? AND token=? AND verified_until=?''',
+                                                    (*key, row['token'], row['verified_until'])).rowcount
+                        if removed: self.sent.pop(key, None)
                 else:
                     with self.a.lock:
-                        if self.a.db.execute('SELECT 1 FROM native_families WHERE id=?', (row['family'],)).fetchone():self.sent[key] = (fingerprint, now)
+                        if self.a.db.execute('SELECT 1 FROM live_activities WHERE family=? AND activity=? AND token=?',
+                                             (*key, row['token'])).fetchone():self.sent[key] = (fingerprint, now)
             else:
                 # BadTopic and other provider errors are not invalid device tokens.
                 # Keep subscriptions so correcting configuration can restore updates.
