@@ -58,7 +58,9 @@ class APNs:
             message = _b64(json.dumps({'alg': 'ES256', 'kid': self.config['key_id']}).encode()) + b'.' + _b64(json.dumps({'iss': self.config['team_id'], 'iat': now}).encode())
             signature = subprocess.run(['openssl', 'dgst', '-sha256', '-sign', str(self.key)], input=message, capture_output=True, check=True, timeout=5).stdout
             self.jwt = (message + b'.' + _b64(_raw_signature(signature))).decode(); self.issued = now
-        host = 'api.push.apple.com' if self.config['environment'] == 'production' else 'api.sandbox.push.apple.com'
+        # Now Playing tokens are always production, including development-signed apps.
+        # ActivityKit continues to use its separately provisioned environment.
+        host = 'api.push.apple.com' if push_type == 'nowplaying' or self.config['environment'] == 'production' else 'api.sandbox.push.apple.com'
         # All sensitive arguments go through stdin, never argv or logs.
         options = {'url': 'https://' + host + '/3/device/' + token, 'request': 'POST',
                    'data': json.dumps(payload, separators=(',', ':'), ensure_ascii=False)}

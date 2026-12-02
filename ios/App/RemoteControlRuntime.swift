@@ -5,7 +5,7 @@ import Foundation
 @MainActor enum RemoteControlRuntime {
     static var api: APIClient?
     static func perform(activityID: String, command: String) async {
-        guard ["pause", "resume", "previous", "next"].contains(command),
+        guard ["pause", "resume", "previous", "next", "back", "forward"].contains(command),
               let activity = Activity<PlaybackActivityAttributes>.activities.first(where: { $0.id == activityID }),
               activity.activityState == .active || activity.activityState == .stale else { return }
         do {
@@ -17,6 +17,17 @@ import Foundation
                 api = client
             }
             guard try await client.sessionScope() == activity.attributes.sessionScope else { return }
+            if let remoteID = activity.content.state.remoteSessionID {
+                let access = try RemoteMediaVault.load(remoteID)
+                guard access.scope == activity.attributes.sessionScope else { return }
+                let remote = RemoteMediaClient(id:remoteID)
+                let expected = try await remote.read()
+                guard expected.isAudiobook, expected.trackID == activity.content.state.bookID else { throw CancellationError() }
+                let next = try await remote.read(command:command,expected:expected)
+                await activity.update(RemoteBookActivity.content(next))
+                return
+            }
+            guard ["pause","resume","previous","next"].contains(command) else { return }
             let (nonce, proof) = try await LocalPeerVerification.proof(api: client, owner: activity.attributes.owner, epoch: activity.attributes.ownerEpoch, purpose: command)
             try Task.checkCancellation()
             let state = try await client.liveActivityCommand(id: activityID, owner: activity.attributes.owner,

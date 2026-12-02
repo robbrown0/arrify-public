@@ -2,6 +2,7 @@ import ExtensionFoundation
 import Foundation
 import NowPlaying
 import Observation
+import ArrifyCore
 
 @main
 struct ArrifyRemoteMedia: RemoteMediaSessionExtension {
@@ -20,11 +21,15 @@ struct ArrifyRemoteMedia: RemoteMediaSessionExtension {
     typealias Attributes = RemoteMediaState
     let id: String
     private var state: RemoteMediaState
-    private var verified=false
+    private var verifiedUntil = Date.distantPast
+    private var deadline = 0.0
+    private var verified: Bool { Date() < verifiedUntil && ProcessInfo.processInfo.systemUptime < deadline }
     @ObservationIgnored private var tokenTask: Task<Void,Never>?
     @ObservationIgnored private var refreshTask: Task<Void,Never>?
     @ObservationIgnored private var expiryTask: Task<Void,Never>?
-    @ObservationIgnored private var generation=UUID()
+    @ObservationIgnored private var refreshing=false
+    @ObservationIgnored private var refreshPending=false
+    @ObservationIgnored private var latestHint=0.0
     init(_ state: RemoteMediaState) { self.id=state.id; self.state=state }
     var content: (any MediaContentRepresentable)? {
         guard verified else { return nil }
@@ -32,52 +37,104 @@ struct ArrifyRemoteMedia: RemoteMediaSessionExtension {
         let artwork: Artwork?=data.map { bytes in
             Artwork(id:state.trackID) { _ in try ArtworkRepresentation(data:bytes) }
         }
+        let duration: MediaDuration? = state.duration > 0 ? .finite(state.duration) : nil
+        if state.isAudiobook {
+            return BookContent(id:state.trackID,title:state.title,authorName:state.artist,duration:duration,artwork:artwork)
+        }
         return MusicContent(id:state.trackID,songTitle:state.title,artistName:state.artist,albumName:state.album,
-                            type:.audio,duration:.finite(state.duration),artwork:artwork)
+                            type:.audio,duration:duration,artwork:artwork)
     }
     var playbackSnapshot: MediaPlaybackSnapshot? {
         guard verified else { return nil }
-        return MediaPlaybackSnapshot(state:state.playing ? .playing():.paused,elapsedTime:state.position,
+        return MediaPlaybackSnapshot(state:state.playing ? .playing(rate:state.playbackRate):.paused,
+                                     defaultPlaybackRate:state.playbackRate, elapsedTime:state.position,
                                      timestamp:Date(timeIntervalSince1970:state.timestamp))
     }
     var devices: [MediaDevice] {
-        [MediaDevice(id:state.owner,name:state.destination,type:.speaker,capabilities:[])]
+        guard verified else { return [] }
+        return [MediaDevice(id:state.owner,name:state.destination,type:.speaker,capabilities:[])]
     }
-    var commands: [MediaCommand] { [
-        .play { try await self.refresh(command:"resume") }.enabled(verified),
-        .pause { try await self.refresh(command:"pause") }.enabled(verified),
-        .previous { try await self.refresh(command:"previous") }.enabled(verified),
-        .next { try await self.refresh(command:"next") }.enabled(verified)
-    ] }
+    var commands: [MediaCommand] {
+        let expected=state // Capture displayed identity, not a later item at delivery time.
+        var result: [MediaCommand] = [
+            .play { try await self.refresh(command:"resume", expected:expected) }.enabled(verified),
+            .pause { try await self.refresh(command:"pause", expected:expected) }.enabled(verified)
+        ]
+        if state.isAudiobook {
+            result += [
+                .skipBackward(preferredIntervals:[state.backInterval ?? 30]) { _ in try await self.refresh(command:"back",expected:expected) }.enabled(verified),
+                .skipForward(preferredIntervals:[state.forwardInterval ?? 30]) { _ in try await self.refresh(command:"forward",expected:expected) }.enabled(verified),
+                .changePlaybackRate(supported:[0.5,0.75,1,1.25,1.5,1.75,2,2.5,3]) { rate in
+                    try await self.refresh(command:"rate",expected:expected,value:Double(rate))
+                }.enabled(verified)
+            ]
+        } else {
+            result += [
+                .previous { try await self.refresh(command:"previous") }.enabled(verified),
+                .next { try await self.refresh(command:"next") }.enabled(verified)
+            ]
+        }
+        result.append(.seekToPosition { position in
+            guard let position=RemoteControlPolicy.seek(position,duration:expected.duration) else { throw URLError(.badURL) }
+            try await self.refresh(command:"seek",expected:expected,value:position)
+        }.enabled(verified && state.duration > 0))
+        return result
+    }
     func update(_ attributes: RemoteMediaState) {
-        // A push is a wake-up hint, never proof that the devices are still on the same LAN.
-        guard attributes.id==id else { return }
-        refreshTask?.cancel()
-        refreshTask=Task { [weak self] in try? await self?.refresh() }
+        // Coalesce hints. Never cancel a sent command because a push arrived.
+        guard attributes.id==id, attributes.owner==state.owner, attributes.epoch==state.epoch,
+              attributes.timestamp.isFinite, attributes.timestamp > latestHint else { return }
+        latestHint=attributes.timestamp
+        scheduleRefresh()
     }
-    func refresh(command: String? = nil, token: String? = nil) async throws {
-        let epoch=UUID(); generation=epoch
+    private func scheduleRefresh() {
+        refreshPending=true
+        guard !refreshing, refreshTask == nil else { return }
+        refreshTask=Task { [weak self] in
+            guard let self else { return }
+            self.refreshPending=false
+            try? await self.refresh()
+            self.refreshTask=nil
+            if self.refreshPending { self.scheduleRefresh() }
+        }
+    }
+    func refresh(command: String? = nil, expected: RemoteMediaState? = nil, value: Double? = nil) async throws {
+        guard !refreshing else {
+            if command == nil { refreshPending=true; return }
+            throw URLError(.resourceUnavailable)
+        }
+        if command != nil {
+            guard verified else { throw URLError(.userAuthenticationRequired) }
+        }
+        refreshing=true
+        defer { refreshing=false; if refreshPending { scheduleRefresh() } }
+        let started=ProcessInfo.processInfo.systemUptime
         do {
-            let registration=token ?? (command == nil ? pushToken?.map { String(format:"%02x",$0) }.joined() : nil)
-            let next=try await RemoteMediaClient(id:id).read(command:command,token:registration)
-            guard !Task.isCancelled, epoch==generation else { return }
-            state=next; verified=true
+            let registration=command == nil ? pushToken?.map { String(format:"%02x",$0) }.joined() : nil
+            let next=try await RemoteMediaClient(id:id).read(command:command,token:registration,expected:expected,value:value)
+            guard !Task.isCancelled, next.owner==state.owner, next.epoch==state.epoch else { throw CancellationError() }
+            // Network latency never extends the server's verification window. Getters
+            // also check the deadline after suspension, before the expiry task resumes.
+            let remaining=max(0,min(90,(next.verifiedUntil ?? next.timestamp+90)-next.timestamp)-(ProcessInfo.processInfo.systemUptime-started))
+            state=next
+            verifiedUntil=Date().addingTimeInterval(remaining)
+            deadline=ProcessInfo.processInfo.systemUptime+remaining
             expiryTask?.cancel()
             expiryTask=Task { [weak self] in
-                do { try await Task.sleep(for:.seconds(90)) } catch { return }
-                self?.verified=false
+                do { try await Task.sleep(for:.seconds(remaining)) } catch { return }
+                self?.verifiedUntil = .distantPast
             }
         } catch {
-            if epoch==generation { verified=false }
+            verifiedUntil = .distantPast; deadline=0
             throw error
         }
     }
     func observeToken() {
         tokenTask=Task { [weak self] in
             guard let updates=self?.pushTokenUpdates else { return }
-            for await token in updates {
+            for await _ in updates {
                 guard let self, !Task.isCancelled else { return }
-                try? await self.refresh(token:token.map { String(format:"%02x",$0) }.joined())
+                self.scheduleRefresh()
             }
         }
     }

@@ -62,7 +62,7 @@ class LocalPresence:
     def challenge(self, uid, family, owner, epoch, purpose):
         self.prune()
         record = self.owners.get(uid)
-        if purpose not in ('status', 'pause', 'resume', 'previous', 'next'):
+        if purpose not in ('status', 'pause', 'resume', 'previous', 'next', 'seek', 'skipBackward', 'skipForward', 'rate', 'receipt', 'back', 'forward'):
             raise NativeError(400, 'invalid_request', 'Unsupported local verification purpose.')
         if not record or (record['owner'], record['epoch']) != (owner, epoch) or record['family'] == family:
             raise NativeError(403, 'local_network_required', 'The playing device is not available for local verification.')
