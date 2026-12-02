@@ -84,7 +84,7 @@ final class CarPlayPresentationTests: XCTestCase {
         model.books.clear(); model.playback.stop()
     }
 
-    @MainActor func testConnectionFailureDoesNotClaimPreparingOrHealthyControls() {
+    @MainActor func testConnectionFailureDoesNotClaimPreparingOrHealthyControls() async {
         let api=APIClient(transport:UITestTransport(),store:UITestStore())
         let activity=RemotePlaybackActivity(api:api)
         let old=activity.automatic
@@ -96,6 +96,11 @@ final class CarPlayPresentationTests: XCTestCase {
         XCTAssertFalse(activity.status.contains("are active"))
         activity.error=nil
         XCTAssertEqual(activity.status,"Lock Screen controls are active.")
+        activity.error="Old remote failure"
+        await activity.networkChanged(wifi:true)
+        await activity.update(state:nil,track:nil,destination:"",ownsOutput:true)
+        XCTAssertNil(activity.error,"A remote-controller error must not follow local playback ownership")
+        XCTAssertTrue(activity.status.contains("This device owns playback"))
         activity.automatic=false
         XCTAssertEqual(activity.status,"Off")
     }

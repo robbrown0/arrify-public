@@ -121,10 +121,12 @@ import ArrifyCore
         guard wifiAvailable else { waitingReason = "Connect to Wi-Fi to use remote Lock Screen controls."; error = nil; if active { await stop() }; return }
         guard automatic else { if active { await stop() }; return }
         guard !ownsOutput else {
+            error=nil
             waitingReason = "This device owns playback. Automatic controls follow playback owned by another device."
             if active { await stop() }; return
         }
         guard let state, state.ownerDeviceId != nil else {
+            error=nil
             waitingReason = "Waiting for another device to start playback."
             if active { await stop() }; return
         }
@@ -238,6 +240,7 @@ import ArrifyCore
         return nextGeneration
     }
     func restoreForSession() async {
+        error=nil
         if #available(iOS 27.2.1, *) {
             for old in Activity<PlaybackActivityAttributes>.activities {
                 await old.end(nil,dismissalPolicy:.immediate)
