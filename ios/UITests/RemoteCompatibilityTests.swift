@@ -52,25 +52,47 @@ final class RemoteCompatibilityTests: XCTestCase {
         let form = app.collectionViews.firstMatch
         XCTAssertTrue(form.waitForExistence(timeout: 30))
         let username = app.textFields["username"]
-        reveal(username, in: form)
+        reveal(username, in: form, app: app)
         XCTAssertTrue(app.textFields["username"].waitForExistence(timeout: 30))
         username.tap(); username.typeText("listener")
         let password = app.secureTextFields["password"]
-        reveal(password, in: form)
+        reveal(password, in: form, app: app)
         password.tap(); password.typeText("fixture")
         let signIn = app.buttons["signIn"]
-        reveal(signIn, in: form)
+        reveal(signIn, in: form, app: app)
         signIn.tap()
         return app
     }
 
-    @MainActor private func reveal(_ element: XCUIElement, in form: XCUIElement) {
-        // At accessibility sizes the Form lazily mounts account rows below the fold.
-        // Scroll the real sign-in form rather than bypassing login or reducing text size.
-        for _ in 0..<8 {
+    @MainActor private func reveal(_ element: XCUIElement, in form: XCUIElement, app: XCUIApplication) {
+        // A Form can report its full-screen frame even while the keyboard covers it.
+        // Keep short, non-flinging drags inside the unobscured area; a full swipe
+        // can hit the keyboard or scroll past a lazily mounted accessibility row.
+        for _ in 0..<12 {
             if element.exists && element.isHittable { break }
-            form.swipeUp()
+            let frame = form.frame.intersection(app.frame)
+            let navigationBar = app.navigationBars.firstMatch
+            let keyboard = app.keyboards.firstMatch
+            let top = max(frame.minY, navigationBar.exists ? navigationBar.frame.maxY : frame.minY) + 12
+            let bottom = min(frame.maxY, keyboard.exists ? keyboard.frame.minY : frame.maxY) - 12
+            XCTAssertGreaterThan(bottom - top, 60, "Sign-in form must have an unobscured scroll area")
+            let distance = min(160, (bottom - top) * 0.4)
+            // Recover in either direction if a row is already above the visible area.
+            let scrollDown = element.exists && element.frame.midY < (top + bottom) / 2
+            let middle = (top + bottom) / 2
+            let startY = middle + (scrollDown ? -distance : distance) / 2
+            let endY = middle + (scrollDown ? distance : -distance) / 2
+            let origin = app.coordinate(withNormalizedOffset: .zero)
+            let start = origin.withOffset(CGVector(dx: frame.minX + 10 - app.frame.minX, dy: startY - app.frame.minY))
+            let end = origin.withOffset(CGVector(dx: frame.minX + 10 - app.frame.minX, dy: endY - app.frame.minY))
+            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.1)
         }
-        XCTAssertTrue(element.exists && element.isHittable, "Sign-in control must be reachable")
+        if !element.exists || !element.isHittable {
+            let shot = XCTAttachment(screenshot: app.screenshot())
+            shot.name = "Unreachable sign-in control: \(element.identifier)"
+            shot.lifetime = .keepAlways
+            add(shot)
+        }
+        XCTAssertTrue(element.exists && element.isHittable, "Sign-in control must be reachable: \(element.identifier)")
     }
 }
