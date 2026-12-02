@@ -2,10 +2,10 @@ import Foundation
 
 /// API availability alone does not establish presentation reliability. 27.0.x
 /// keeps the proven ActivityKit path; native presentation was field-observed on
-/// 27.1.2. This policy can advance after the physical compatibility matrix passes.
+/// 27.2.1. This policy can advance after the physical compatibility matrix passes.
 public enum RemoteControlPolicy {
     public static func usesNative(major: Int, minor: Int, patch: Int) -> Bool {
-        major > 27 || (major == 27 && (minor > 1 || (minor == 1 && patch >= 2)))
+        major > 27 || (major == 27 && (minor > 2 || (minor == 2 && patch >= 1)))
     }
     public static func supplementaryMessage(_ message: String?, needsTakeover: Bool) -> String? {
         guard let message else { return nil }

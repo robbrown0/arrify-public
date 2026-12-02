@@ -10,6 +10,7 @@ import UIKit
     private var sessionID: String?
     private var tokenTask: Task<Void,Never>?
     private var generation=UUID()
+    private var lastUpdate=Date.distantPast
     var active: Bool { activity != nil }
     init(api: APIClient) { self.api=api }
     static func content(_ state: RemoteMediaState) -> ActivityContent<PlaybackActivityAttributes.ContentState> {
@@ -21,6 +22,8 @@ import UIKit
     func update(_ discovery: APIClient.RemoteMediaDiscovery) async throws {
         if sessionID != discovery.sessionId { await stop() }
         if let activity, activity.activityState != .active && activity.activityState != .stale { await stop() }
+        guard Date().timeIntervalSince(lastUpdate)>=5 else { return }
+        lastUpdate=Date()
         let generation=self.generation
         if let activity, let id {
             let next=try await RemoteMediaClient(id:id).read()
@@ -50,7 +53,7 @@ import UIKit
         } catch { await RemoteMediaClient(id:id).end(); throw error }
     }
     func stop() async {
-        generation=UUID(); tokenTask?.cancel(); tokenTask=nil
+        generation=UUID(); lastUpdate = .distantPast; tokenTask?.cancel(); tokenTask=nil
         let old=activity, id=self.id; activity=nil; self.id=nil; sessionID=nil
         if let old { await old.end(nil,dismissalPolicy:.immediate) }
         if let id { await RemoteMediaClient(id:id).end() }
