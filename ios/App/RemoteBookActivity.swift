@@ -39,8 +39,7 @@ import UIKit
         let scope=try await api.sessionScope()
         try RemoteMediaVault.save(.init(id:id,endpoint:endpoint,grant:grant.grant,expires:grant.expires,scope:scope))
         do {
-            let token=activity.pushToken?.map { String(format:"%02x",$0) }.joined()
-            let next=try await RemoteMediaClient(id:id).read(token:token)
+            let next=try await RemoteMediaClient(id:id).read()
             guard generation==self.generation, UIApplication.shared.applicationState == .active else { throw CancellationError() }
             let activity=try Activity.request(attributes:PlaybackActivityAttributes(owner:discovery.owner,ownerEpoch:discovery.epoch,sessionScope:scope),
                 content:Self.content(next),pushType:.token)
