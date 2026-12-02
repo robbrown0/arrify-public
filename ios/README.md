@@ -430,11 +430,14 @@ reported Sonos issue resolved, compare the actual control and audible response
 on both iPhone and iPad with one Sonos receiver and then a group; repeat after
 Control Center volume changes, route changes, foregrounding and reopening.
 
-### Native remote controls (iOS/iPadOS 27+)
+### Remote controls and compatibility
 
-`RemotePlaybackActivity` selects the native Now Playing remote extension on 27+
-and the existing ActivityKit card on older supported systems. Restoring a session
-on 27+ ends old Live Activities before registering native controls. Neither remote
+`RemotePlaybackActivity` selects the native Now Playing remote extension on
+27.2.1+ and the ActivityKit fallback on earlier supported systems. The API itself
+is available from 27.0; this conservative presentation cutover reflects the
+confirmed device reports, not an Apple API availability change. See
+[the compatibility audit](REMOTE-COMPATIBILITY.md). Restoring a native session
+ends old Live Activities before registering native controls. Neither remote
 path creates audio or activates an audio session. A system-primary request is made
 only in the foreground and is skipped while another app is playing audio.
 
@@ -459,7 +462,7 @@ iOS 27 remote extension. Distribution verifies the production push entitlement
 and shared Keychain capability in the actual exported app and extension.
 
 Physical-device acceptance (not established by simulator test success):
-- iPhone and iPad on 27+: non-playing device, same account/LAN, one native card;
+- iPhone and iPad on 27.2.1+: non-playing device, same account/LAN, one native card;
   artwork/progress/commands after locking and after app suspension.
 - Older supported iPhone/iPad: only the remote Live Activity; local music and
   audiobooks still use native system controls.
@@ -470,3 +473,42 @@ Physical-device acceptance (not established by simulator test success):
   owner transfer cannot deliver remote commands. Reconnect through the foreground.
 - APNs token rotation, delayed/lost pushes, session expiry and upgrade from an
   existing Live Activity leave no duplicate or wrongly authorized controls.
+
+
+### Remote reliability sprint (candidate, not yet released)
+
+Now Playing tokens use production APNs in every signing environment, as Apple
+requires. ActivityKit tokens retain their configured development/production
+environment. Tokens and grants are never exported in diagnostics. Old-token
+responses cannot delete a replacement registration. Pushes do not renew LAN
+authorization; the approximately 45-second push cadence fits inside a 90-second
+verified lease only if a fresh local proof actually succeeds. Legacy fallback
+cards cannot renew proof merely by receiving an update while suspended.
+
+Remote music seeking carries track/play identity and owner epoch and delegates to
+the existing seek command. Remote audiobook commands use a separate owned-session
+adapter and acknowledged, bounded, at-most-once mailbox; see
+[the audiobook adapter](REMOTE-AUDIOBOOK-CONTROLS.md). An ambiguous timeout is
+reported as a failure to confirm and never causes blind command replay.
+
+MetricKit reports remain delayed, local and explicitly exported. Modern APIs are
+availability-gated; older systems keep MXMetricManager support. Coarse remote
+command diagnostics use the existing scoped Keychain group, with no extra
+credentials or entitlements. No automatic diagnostic upload is added.
+
+Deployment is gated by the physical matrix and existing qualification/signing
+checks. The server adds columns to remote_media_sessions and live_activities;
+back up the account SQLite database and both running container images before
+migration. Preserve production's private playback-network adaptations when applying
+the candidate to each server overlay. Do not replace a deployed private entrypoint
+with the public source. New commands require the updated server before the app is
+distributed; an old server fails closed. Restarting the new server discards pending
+in-memory audiobook commands and requires foreground reconnection.
+
+Rollback requires the previous immutable server images and a schema-compatible
+account database. The previous remote-session code uses positional INSERTs, so
+rolling back only the image against the migrated database is unsafe. Use the
+established maintenance/backup procedure and preserve newer account changes before
+restoring any database snapshot. Keep the prior TestFlight build available; revoke
+new remote sessions on rollback. No production migration has been performed by this
+candidate worktree.
