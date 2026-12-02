@@ -163,6 +163,7 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
     private var operation: Task<Void, Never>?
     private var heartbeat: Task<Void, Never>?
     private var remoteOwnerTask: Task<Void, Never>?
+    private var remoteOwnerTaskGeneration = UUID()
     private var remoteOwnerRetry = Date.distantPast
     private var remoteOwnerSequence = Int(Date().timeIntervalSince1970 * 1_000)
     private var maintenance: Task<Void, Never>?
@@ -446,9 +447,14 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
         let session = SHA256.hash(data:Data(manifest.lease.utf8)).map { String(format:"%02x",$0) }.joined()
         remoteOwnerSequence += 1
         let sequence = remoteOwnerSequence
+        let taskGeneration = UUID(); remoteOwnerTaskGeneration = taskGeneration
         remoteOwnerTask = Task { [weak self] in
             guard let self else { return }
-            defer { if account == self.accountGeneration { self.remoteOwnerTask = nil } }
+            defer {
+                if account == self.accountGeneration, taskGeneration == self.remoteOwnerTaskGeneration {
+                    self.remoteOwnerTask = nil
+                }
+            }
             do {
                 let result = try await self.api.audiobookRemoteOwner(manifest:manifest, deviceId:device,
                     sequence:sequence, position:self.position, playing:self.playing, rate:self.preferences.speed,
@@ -1163,7 +1169,7 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
         await downloads.remove(id)
     }
     func stopForMusic() {
-        remoteOwnerTask?.cancel(); remoteOwnerTask = nil
+        remoteOwnerTaskGeneration = UUID(); remoteOwnerTask?.cancel(); remoteOwnerTask = nil
         remoteOwnerArtwork = nil
         pause(); systemSession.clear(); active = false; presented = false; book = nil; manifest = nil
         systemArtwork = nil; receiverArtwork = nil
@@ -1171,7 +1177,7 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
         player.replaceCurrentItem(with:nil); audioSession.invalidate()
     }
     func clear() {
-        remoteOwnerTask?.cancel(); remoteOwnerTask = nil; remoteOwnerRetry = .distantPast
+        remoteOwnerTaskGeneration = UUID(); remoteOwnerTask?.cancel(); remoteOwnerTask = nil; remoteOwnerRetry = .distantPast
         remoteOwnerArtwork = nil
         pause(); shelf.clear(); accountGeneration = UUID(); syncGate.reset(); heartbeat?.cancel(); heartbeat = nil
         maintenance?.cancel(); maintenance = nil

@@ -148,6 +148,15 @@ class RemoteAudiobookTests(unittest.TestCase):
         self.auth.revoke(self.uid,self.owner['session_id'])
         self.assertIsNone(self.adapter.current(self.uid))
 
+    def test_another_account_cannot_publish_enqueue_or_read_command_receipts(self):
+        self.publish(); identity = self.identity()
+        key = self.adapter.enqueue(self.uid,identity,'pause')
+        other = self.auth.login({'username':'readertwo','password':'a-strong-password','device_name':'Other'})
+        uid = self.a.identity(other['access_token'],'native')['id']
+        with self.assertRaises(BookError): self.adapter.dispatch(uid,other['access_token'],self.body())
+        with self.assertRaises(NativeError): self.adapter.enqueue(uid,identity,'pause')
+        with self.assertRaises(NativeError): self.adapter.receipt(uid,key,identity)
+
     def test_offline_download_grant_is_not_an_online_owner_lease(self):
         download = self.books.download(self.uid,dict(book_id='book-one'),self.owner['access_token'],'native')
         with self.assertRaises(BookError): self.publish(dict(lease=download['lease']))
