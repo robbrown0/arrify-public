@@ -1,0 +1,48 @@
+import Foundation
+
+/// Closed event/field vocabulary for both new writes and old on-disk exports.
+/// Never export arbitrary NSError descriptions, domains, URLs or interpolated strings.
+public enum PlaybackDiagnosticSanitizer {
+    private static let events = Set("""
+    artwork-read-retry audio-interruption audiobook-audio-ready audiobook-begin-retry audiobook-item-event audiobook-local-connect-deferred audiobook-local-session-connected audiobook-prepare-failed audiobook-progress-confirmed audiobook-recovery audiobook-recovery-exhausted audiobook-resume-read-deferred audiobook-start audiobook-start-failed audiobook-start-ready audiobook-state-read-deferred audiobook-sync-deferred audiobook-sync-ready audiobook-tick audiobook-player-state audiobook-open-offline audiobook-open-stream auth-refresh-start auth-refresh-ready auth-refresh-failed auth-sign-in-required bookshelf-read-deferred cache-download-failed cache-download-ready cache-download-route-retry cache-download-start cached-transition catalog-page-resumed catalog-read-deferred command-ack command-failed command-finish command-send command-state-local command-state-ready command-state-start expanded-player-appeared expanded-player-disappeared foreground-reconcile item-failed item-not-ready item-readiness-timeout item-seek-timeout item-stalled keyboard-frame-change keyboard-hidden launch library-load-finish library-load-start media-services-lost media-services-reset metadata-ready metadata-start navigation-coalesced navigation-finish navigation-next-start navigation-previous-start navigation-sync-finish navigation-sync-start playback-progress-confirmed playback-tick player-state preparation-expired preparation-failed preparation-finish preparation-item-install preparation-item-ready preparation-manifest-ready preparation-manifest-start preparation-protection preparation-recovering preparation-seek-skipped-at-start preparation-start read-recovery-retry recording-enabled recovery-attempt-failed recovery-cancelled recovery-exhausted recovery-item-install recovery-item-ready recovery-manifest-ready recovery-manifest-start recovery-ready recovery-start route-change selection-command-finish selection-start track-ended track-transition monitor-start main-unresponsive main-recovered remote-session-expired remote-verification-failed remote-command-finish remote-command-failed remote-push-token-changed remote-reconnect
+    """.split(whereSeparator: \.isWhitespace).map(String.init))
+    private static let numeric = Set("attempt bytes ms seconds position duration engine status time code rate part item-position item-duration expected-duration pending queue-ms play-ms metadata-ms build reason".split(separator: " ").map(String.init))
+    private static let booleans = Set("empty local requested preparing cancelled more cached newer-local granted resume previous-airplay current-airplay".split(separator: " ").map(String.init))
+    private static let choices: [String: Set<String>] = [
+        "waiting": ["none", "buffer", "evaluating", "no-item", "other"],
+        "source": ["local", "server"], "identity": ["reused"],
+        "domain": ["AVFoundationErrorDomain", "NSURLErrorDomain", "NSOSStatusErrorDomain", "NSCocoaErrorDomain", "unknown"],
+        "kind": ["failed-to-end", "stalled", "ended", "detail", "tracks", "albums", "artists", "playlists", "channels", "moods"],
+        "stage": ["metadata", "ownership", "manifest", "preparation", "local", "server"],
+        "reason": ["network", "authorization", "unavailable", "cancelled", "unknown", "unexpected-local-pause", "no-progress", "timeout", "server", "source", "conflict"],
+        "scene": ["active", "inactive", "background"],
+        "player-presented": ["true", "false"], "queue-presented": ["true", "false"],
+        "artwork-presented": ["true", "false"], "search-focused": ["true", "false"]
+    ]
+    private static func field(_ value: Substring) -> String? {
+        let parts = value.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return nil }
+        let key = String(parts[0]), raw = String(parts[1])
+        if choices[key]?.contains(raw) == true { return String(value) }
+        if booleans.contains(key), raw == "true" || raw == "false" { return String(value) }
+        if numeric.contains(key), let number = Double(raw), number.isFinite, abs(number) <= 1e16 { return "\(key)=\(raw)" }
+        if key == "reason", raw.hasPrefix("network-"), let code = Int(raw.dropFirst(8)), (-99999...99999).contains(code) { return "reason=network-\(code)" }
+        return nil
+    }
+    public static func event(_ raw: String) -> String? {
+        guard raw.utf8.count <= 4096, !raw.contains("\n"), !raw.contains("\r") else { return nil }
+        let pieces = raw.split(separator: " ")
+        guard let first = pieces.first else { return nil }
+        if pieces.count == 1, let standalone = field(first), choices[String(first.split(separator: "=")[0])] != nil { return standalone }
+        guard events.contains(String(first)) else { return nil }
+        let flags: Set<String> = ["began", "ended", "confirmed", "awaiting-server-confirmation", "local", "sync-deferred", "acknowledged"]
+        return ([String(first)] + pieces.dropFirst().prefix(24).compactMap { flags.contains(String($0)) ? String($0) : field($0) }).joined(separator: " ")
+    }
+    public static func exportedLine(_ raw: Substring, now: Double? = nil) -> String? {
+        let parts = raw.split(separator: " ", maxSplits: 1)
+        guard parts.count == 2, let timestamp = Double(parts[0]), timestamp.isFinite, timestamp >= 0,
+              let safe = event(String(parts[1])) else { return nil }
+        if let now, timestamp < now - 7 * 86400 || timestamp > now + 300 { return nil }
+        return "\(parts[0]) \(safe)\n"
+    }
+}

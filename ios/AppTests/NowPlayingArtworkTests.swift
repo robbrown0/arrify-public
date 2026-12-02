@@ -1046,13 +1046,13 @@ final class PlaybackDiagnosticsTests: XCTestCase {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let writer = DiagnosticWriter(directory: directory, limit: 1024)
         for n in 0..<100 {
-            writer.record("test-event-\(n)")
+            writer.record("command-finish ms=\(n)")
             if n % 20 == 0 { _ = try await writer.export() }
         }
         let export = try await writer.export()
         let data = try Data(contentsOf: export)
         XCTAssertLessThan(data.count, 2200)
-        XCTAssertTrue(String(decoding: data, as: UTF8.self).contains("test-event-99"))
+        XCTAssertTrue(String(decoding: data, as: UTF8.self).contains("command-finish ms=99"))
         let reopened = DiagnosticWriter(directory: directory, limit: 1024)
         let recovered = try await reopened.export()
         XCTAssertEqual(try Data(contentsOf: recovered), data)

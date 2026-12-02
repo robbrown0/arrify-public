@@ -1,15 +1,25 @@
 import SwiftUI
 import UIKit
+import ArrifyCore
 
 /// Only fixed event names and numeric/boolean measurements belong in this log.
 /// No titles, track IDs, endpoints, credentials, or notification userInfo are recorded.
 @MainActor enum PlaybackDiagnostics {
     nonisolated static let writer = DiagnosticWriter(directory: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("PlaybackDiagnostics"))
-    static var enabled: Bool { UserDefaults.standard.bool(forKey: "playbackDiagnostics") }
+    static var enabled: Bool {
+        #if DEBUG
+        UserDefaults.standard.bool(forKey: "playbackDiagnostics")
+        #else
+        false
+        #endif
+    }
     static func record(_ event: String) { if enabled { writer.record(event) } }
-    static func event(_ event: String) { writer.record(event) }
+    static func event(_ event: String) {
+        if !enabled, event.hasPrefix("audiobook-tick ") || event.hasPrefix("audiobook-player-state ") { return }
+        writer.record(event)
+    }
     static func configure(active: Bool) {
-        writer.monitor(enabled: active)
+        writer.monitor(enabled: active && enabled)
     }
 }
 
@@ -23,6 +33,7 @@ final class DiagnosticWriter: @unchecked Sendable {
     private var timer: DispatchSourceTimer?
     private var pendingSince: TimeInterval?
     private var generation = 0
+    private var lastPrune = Date.distantPast
     init(directory: URL, limit: Int = 128 * 1024) { self.directory = directory; self.limit = limit }
     func record(_ event: String) {
         // A runaway layout must not create an unbounded diagnostic work queue.
@@ -36,7 +47,24 @@ final class DiagnosticWriter: @unchecked Sendable {
             self.pendingLock.withLock { self.pendingWrites -= 1 }
         }
     }
+    private func prune(force: Bool = false) {
+        let now = Date()
+        guard force || now.timeIntervalSince(lastPrune) >= 3600 else { return }
+        lastPrune = now
+        for name in ["current.txt", "previous.txt", "Arrify-diagnostics.txt"] {
+            let url = directory.appendingPathComponent(name)
+            if let date = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+               now.timeIntervalSince(date) > 7 * 86400 { try? FileManager.default.removeItem(at: url); continue }
+            guard name != "Arrify-diagnostics.txt",
+                  let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= limit,
+                  let old = try? String(contentsOf: url, encoding: .utf8) else { continue }
+            let clean = old.split(separator: "\n").compactMap { PlaybackDiagnosticSanitizer.exportedLine($0, now: now.timeIntervalSince1970) }.joined()
+            if clean != old { try? Data(clean.utf8).write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]) }
+        }
+    }
     private func append(_ event: String) {
+        guard let event = PlaybackDiagnosticSanitizer.event(event) else { return }
+        prune()
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             var excluded = directory
@@ -88,9 +116,16 @@ final class DiagnosticWriter: @unchecked Sendable {
         try await withCheckedThrowingContinuation { continuation in
             queue.async {
                 do {
+                    self.prune(force: true)
                     var data = Data("Arrify playback diagnostics; no audio or account information\n".utf8)
                     for name in ["previous.txt", "current.txt"] {
-                        if let part = try? Data(contentsOf: self.directory.appendingPathComponent(name)) { data.append(part) }
+                        let source = self.directory.appendingPathComponent(name)
+                        if let size = try? source.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
+                           (size.fileSize ?? Int.max) <= self.limit,
+                           Date().timeIntervalSince(size.contentModificationDate ?? .distantPast) <= 7 * 86400,
+                           let part = try? String(contentsOf: source, encoding: .utf8) {
+                            data.append(Data(part.split(separator: "\n").compactMap { PlaybackDiagnosticSanitizer.exportedLine($0, now: Date().timeIntervalSince1970) }.joined().utf8))
+                        }
                     }
                     let url = self.directory.appendingPathComponent("Arrify-diagnostics.txt")
                     try FileManager.default.createDirectory(at: self.directory, withIntermediateDirectories: true)
@@ -114,21 +149,33 @@ struct PlaybackDiagnosticsView: View {
     @State private var error: String?
     var body: some View {
         Form {
+            #if DEBUG
             Toggle("Record detailed playback diagnostics", isOn: $enabled)
                 .onChange(of: enabled) {
                     PlaybackDiagnostics.configure(active: phase == .active)
                     PlaybackDiagnostics.record("recording-enabled")
                 }
-            Text("Basic command, recovery and responsiveness events are always retained locally. Enable detailed recording for playback ticks and UI events. After a problem, prepare and share the report. Logs stay on this device and contain timing and UI events, not song titles, audio, passwords, or server addresses. Up to 256 KB of recent events are kept; the export uses up to another 256 KB.")
+            #endif
+            Text("Basic command and recovery events are retained locally. Detailed playback recording is available only in internal development builds. After a problem, prepare and share the report. Logs stay on this device and contain timing and UI events, not song titles, audio, passwords, or server addresses. Events expire after seven days and use at most 256 KB. MetricKit adds up to 256 KB of sanitized performance reports from the last seven days. These reports arrive on Apple’s schedule and are not live monitoring. Nothing is uploaded automatically.")
                 .font(.footnote)
             Button("Prepare diagnostic report") {
-                Task { do { exportURL = try await PlaybackDiagnostics.writer.export(); error = nil } catch { self.error = "Could not prepare diagnostics. Please try again." } }
+                Task {
+                    do {
+                        let url = try await PlaybackDiagnostics.writer.export()
+                        let performance = await PerformanceDiagnostics.archive.export()
+                        var combined = try Data(contentsOf: url)
+                        combined.append(Data("\nSanitized MetricKit reports (deferred delivery; collection and receipt timestamps retained):\n".utf8))
+                        combined.append(performance)
+                        try combined.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+                        exportURL = url; error = nil
+                    } catch { self.error = "Could not prepare diagnostics. Please try again." }
+                }
             }.accessibilityIdentifier("exportPlaybackDiagnostics")
             if let exportURL { ShareLink("Share diagnostic report", item: exportURL) }
             Button("Delete diagnostics", role: .destructive) {
                 enabled = false
                 PlaybackDiagnostics.configure(active: false)
-                Task { await PlaybackDiagnostics.writer.clear(); exportURL = nil }
+                Task { await PlaybackDiagnostics.writer.clear(); await PerformanceDiagnostics.archive.clear(); exportURL = nil }
             }
             if let error { Text(error).foregroundStyle(.orange) }
         }.navigationTitle("Playback diagnostics")

@@ -128,6 +128,7 @@ import AVKit
         UserDefaults.standard.set(false, forKey: "playbackDiagnostics")
         PlaybackDiagnostics.configure(active: false)
         await PlaybackDiagnostics.writer.clear()
+        await PerformanceDiagnostics.archive.clear()
         await logout()
         accountDeleted = true
     }
@@ -138,6 +139,17 @@ import AVKit
     @UIApplicationDelegateAdaptor(ArrifyApplicationDelegate.self) private var applicationDelegate
     @State private var model = AppModel()
     @Environment(\.scenePhase) private var scenePhase
+    private var diagnosticContext: DiagnosticContext {
+        let music = model.playback, books = model.books
+        let mode: DiagnosticContext.Mode = !model.signedIn ? .idle : books.active ? .localAudiobook : music.hasOtherOutput ? .remoteController : music.track != nil ? .localMusic : .idle
+        let phase: DiagnosticContext.Phase = mode == .idle ? .idle : books.active
+            ? (books.preparing ? .preparing : books.recovery != nil ? .recovering : books.playing ? .playing : .paused)
+            : (music.recovering ? .recovering : music.busy ? .preparing : music.showsPauseControl ? .playing : .paused)
+        // Read only. Never activate the controller's audio session or inspect route names.
+        let route: DiagnosticContext.Route = mode == .idle || mode == .remoteController ? .none
+            : AVAudioSession.sharedInstance().currentRoute.outputs.contains { $0.portType == .airPlay } ? .airPlay : .local
+        return DiagnosticContext(mode: mode, phase: phase, visibility: scenePhase == .active ? .foreground : .background, route: route)
+    }
     var body: some Scene {
         WindowGroup {
             Group {
@@ -155,6 +167,9 @@ import AVKit
                 await model.api.setForeground(scenePhase == .active)
                 await model.restore()
             }
+            .onChange(of: diagnosticContext, initial: true) { PerformanceDiagnostics.update(diagnosticContext) }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in PerformanceDiagnostics.memoryWarning() }
+            .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)) { _ in PerformanceDiagnostics.update(diagnosticContext) }
             .onChange(of: scenePhase) {
                 Task { await model.api.setForeground(scenePhase == .active) }
                 PlaybackDiagnostics.event("scene=\(scenePhase)")
@@ -290,7 +305,7 @@ struct MainView: View {
                 Label("Reconnecting… Playback continues where possible.", systemImage: "wifi.exclamationmark")
                     .font(.footnote).padding().frame(maxWidth: .infinity).background(.thinMaterial, in: RoundedRectangle(cornerRadius: 12))
             }
-            if let message = model.playback.message {
+            if let message = RemoteControlPolicy.supplementaryMessage(model.playback.message, needsTakeover: model.playback.needsTakeover) {
                 Text(message).font(.footnote).padding().frame(maxWidth: .infinity)
                     .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 12))
                     .accessibilityIdentifier("playbackStatusMessage")
@@ -330,7 +345,9 @@ struct SettingsView: View {
                     }
                     Text("Applies to the next song.").font(.footnote).foregroundStyle(.secondary)
                     NavigationLink("Playback diagnostics") { PlaybackDiagnosticsView() }
+                    #if DEBUG
                     NavigationLink("Audio output diagnostics") { AudioRouteDiagnosticsView(playback: model.playback) }
+                    #endif
                 }
                 Section("Lock Screen") {
                     Toggle("Automatic Lock Screen controls", isOn: Binding(get: { model.playback.remoteActivity.automatic }, set: { model.playback.remoteActivity.automatic = $0 }))

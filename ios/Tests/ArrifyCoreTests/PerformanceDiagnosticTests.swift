@@ -1,0 +1,94 @@
+import XCTest
+@testable import ArrifyCore
+
+final class PerformanceDiagnosticTests: XCTestCase, @unchecked Sendable {
+    private let now = 1_800_000_000.0
+    func testOnlyOperationalStateAndAllowlistedFiniteMeasurementsSurvive() throws {
+        let report = PerformanceDiagnosticRecord(kind: .hang, start: now - 2, end: now, receivedAt: now,
+            measurements: ["hangSeconds": 2, "token": 1234, "cpuSeconds": .infinity, "peakMemoryBytes": -1],
+            states: ["mode": "remoteController", "phase": "https://user:pass@host/private", "title": "Secret book", "visibility": "background"])
+        let data = try JSONEncoder().encode(report)
+        let text = String(decoding: data, as: UTF8.self)
+        XCTAssertEqual(report.measurements, ["hangSeconds": 2])
+        XCTAssertEqual(report.states, ["mode": "remoteController", "visibility": "background"])
+        for sensitive in ["token", "pass", "Secret book", "host/private", "title"] { XCTAssertFalse(text.contains(sensitive)) }
+    }
+    func testInvalidCollectionTimesAndExpiredReportsAreRejected() {
+        XCTAssertNil(PerformanceDiagnosticRecord(kind: .crash, start: now, end: now - 1, receivedAt: now).sanitized(now: now))
+        XCTAssertNil(PerformanceDiagnosticRecord(kind: .crash, start: .nan, end: now, receivedAt: now).sanitized(now: now))
+        XCTAssertNil(PerformanceDiagnosticRecord(kind: .crash, start: now, end: now, receivedAt: now).sanitized(now: now + 7 * 86400 + 1))
+        XCTAssertNil(PerformanceDiagnosticRecord(kind: .crash, start: now, end: now + 301, receivedAt: now).sanitized(now: now))
+    }
+    func testLegacyStackKeepsSymbolicationOffsetsWithoutNamesOrURLs() throws {
+        let uuid = UUID()
+        let object: [String: Any] = ["callStackTree": ["callStacks": [["callStackRootFrames": [
+            ["binaryUUID": uuid.uuidString, "offsetIntoBinaryTextSegment": 99, "binaryName": "Secret title", "address": "https://host?token=secret"],
+            ["binaryUUID": "credential", "offsetIntoBinaryTextSegment": 2],
+            ["binaryUUID": uuid.uuidString, "offsetIntoBinaryTextSegment": -1],
+            ["binaryUUID": uuid.uuidString, "offsetIntoBinaryTextSegment": true]
+        ]]]]]
+        let frames = DiagnosticStackSanitizer.frames(from: try JSONSerialization.data(withJSONObject: object))
+        XCTAssertEqual(frames.count, 1)
+        XCTAssertEqual(frames.first?.binaryUUID, uuid)
+        XCTAssertEqual(frames.first?.offset, 99)
+        let text = String(decoding: try JSONEncoder().encode(frames), as: UTF8.self)
+        XCTAssertFalse(text.contains("Secret")); XCTAssertFalse(text.contains("token")); XCTAssertFalse(text.contains("host"))
+    }
+    func testStackTraversalAndPayloadSizeAreBounded() throws {
+        let frame: [String: Any] = ["binaryUUID": UUID().uuidString, "offsetIntoBinaryTextSegment": 10]
+        let object: [String: Any] = ["callStackRootFrames": Array(repeating: frame, count: 1000)]
+        XCTAssertEqual(DiagnosticStackSanitizer.frames(from: try JSONSerialization.data(withJSONObject: object)).count, 64)
+        XCTAssertTrue(DiagnosticStackSanitizer.frames(from: Data(repeating: 32, count: 1024 * 1024 + 1)).isEmpty)
+    }
+    func testArchiveRetainsCollectionTimesAndPrunesByReceiptAge() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let now = now
+        let archive = PerformanceDiagnosticArchive(directory: directory, now: { now })
+        await archive.append(.init(kind: .hang, start: now - 86400, end: now - 86399, receivedAt: now))
+        let data = await archive.export()
+        let reports = try JSONDecoder().decode([PerformanceDiagnosticRecord].self, from: data)
+        XCTAssertEqual(reports.count, 1)
+        XCTAssertEqual(reports.first?.collectedStart, now - 86400)
+        XCTAssertEqual(reports.first?.receivedAt, now)
+        let later = PerformanceDiagnosticArchive(directory: directory, now: { now + 7 * 86400 + 1 })
+        let pruned = await later.export()
+        XCTAssertEqual(String(decoding: pruned, as: UTF8.self), "[]")
+        await later.clear()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
+    }
+    func testArchiveBoundsBytesAndCountAndResanitizesStoredData() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let now = now
+        let archive = PerformanceDiagnosticArchive(directory: directory, now: { now })
+        let frames = Array(repeating: PerformanceDiagnosticRecord.Frame(binaryUUID: UUID(), offset: 512), count: 64)
+        for _ in 0..<100 {
+            await archive.append(.init(kind: .crash, start: now, end: now, receivedAt: now, frames: frames))
+        }
+        let data = await archive.export()
+        XCTAssertLessThanOrEqual(data.count, PerformanceDiagnosticArchive.maximumBytes)
+        let reports = try JSONDecoder().decode([PerformanceDiagnosticRecord].self, from: data)
+        XCTAssertLessThanOrEqual(reports.count, PerformanceDiagnosticArchive.maximumRecords)
+        XCTAssertGreaterThan(reports.count, 0)
+        var objects = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [[String: Any]])
+        objects[0]["states"] = ["mode": "Secret book", "token": "credential"]
+        objects[0]["measurements"] = ["token": 999, "hangSeconds": 2]
+        try JSONSerialization.data(withJSONObject: objects).write(to: directory.appendingPathComponent("performance.json"))
+        let sanitized = await archive.export()
+        let text = String(decoding: sanitized, as: UTF8.self)
+        XCTAssertFalse(text.contains("Secret book")); XCTAssertFalse(text.contains("credential")); XCTAssertFalse(text.contains("token"))
+    }
+    func testPlaybackLogSanitizesBothNewEventsAndExistingExports() {
+        XCTAssertEqual(PlaybackDiagnosticSanitizer.event("command-finish ms=213 token=private title=secret"), "command-finish ms=213")
+        XCTAssertEqual(PlaybackDiagnosticSanitizer.event("item-failed code=-11800 domain=https://private.example?token=abc"), "item-failed code=-11800")
+        XCTAssertEqual(PlaybackDiagnosticSanitizer.event("read-recovery-retry attempt=2 reason=network--1009"), "read-recovery-retry attempt=2 reason=network--1009")
+        XCTAssertNil(PlaybackDiagnosticSanitizer.event("Anomaly by Steve Harthun"))
+        XCTAssertNil(PlaybackDiagnosticSanitizer.event("command-failed\ntoken=secret"))
+        XCTAssertEqual(PlaybackDiagnosticSanitizer.exportedLine("1796155730.191 audiobook-item-event kind=failed-to-end code=-11800 secret=abc"), "1796155730.191 audiobook-item-event kind=failed-to-end code=-11800\n")
+        XCTAssertNil(PlaybackDiagnosticSanitizer.exportedLine("NaN command-failed"))
+        XCTAssertNil(PlaybackDiagnosticSanitizer.exportedLine("1000 command-failed", now: 1000 + 7 * 86400 + 1))
+        XCTAssertEqual(PlaybackDiagnosticSanitizer.exportedLine("1000 command-failed", now: 1000 + 7 * 86400), "1000 command-failed\n")
+        XCTAssertEqual(PlaybackDiagnosticSanitizer.event("read-recovery-retry reason=network--9223372036854775808"), "read-recovery-retry")
+    }
+}
