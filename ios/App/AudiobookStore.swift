@@ -359,7 +359,8 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
     private func resetPlayer() {
         if let observer { player.removeTimeObserver(observer) }
         player.pause(); player.replaceCurrentItem(with:nil)
-        player = AVPlayer(); part = nil; currentURL = nil; installTimeObserver()
+        player = AVPlayer(); systemSession.replacePlayer(player)
+        part = nil; currentURL = nil; installTimeObserver()
     }
 
     func restore() async {

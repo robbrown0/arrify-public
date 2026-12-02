@@ -4,6 +4,20 @@ import XCTest
 @testable import Arrify
 
 final class SystemMediaControlTests: XCTestCase {
+    @MainActor func testReplacementPlayerKeepsCommandsAndMovesSessionBinding() {
+        let old=AVPlayer(), replacement=AVPlayer(), other=AVPlayer()
+        let controls=PlayerSystemSession(player:old), unrelated=PlayerSystemSession(player:other)
+        let commands=controls.commands
+        unrelated.publish([MPMediaItemPropertyTitle:"Unrelated"],playing:false)
+        controls.replacePlayer(replacement)
+        controls.replacePlayer(replacement)
+        XCTAssertEqual(controls.session.players.count,1)
+        XCTAssertTrue(controls.session.players.first === replacement)
+        XCTAssertTrue(controls.commands === commands)
+        XCTAssertTrue(unrelated.session.players.first === other)
+        XCTAssertEqual(unrelated.info?[MPMediaItemPropertyTitle] as? String,"Unrelated")
+        XCTAssertEqual(old.rate,0); XCTAssertEqual(replacement.rate,0); XCTAssertEqual(other.rate,0)
+    }
     @MainActor func testSessionMetadataDoesNotActivateOrAlterEitherPlayer() {
         let music=AVPlayer(), book=AVPlayer()
         let musicControls=PlayerSystemSession(player:music), bookControls=PlayerSystemSession(player:book)

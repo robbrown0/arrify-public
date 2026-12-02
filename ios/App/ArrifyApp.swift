@@ -16,6 +16,8 @@ import AVKit
     var homeEndpoint = ""
     var error: String?
     var accountDeleted = false
+    private var restoreTask: Task<Void,Never>?
+    private var restored = false
     init(api suppliedAPI: APIClient? = nil) {
         if let suppliedAPI { api = suppliedAPI }
         else if let existing = RemoteControlRuntime.api { api = existing }
@@ -90,6 +92,14 @@ import AVKit
         await playback.remoteActivity.stop()
     }
     func restore() async {
+        if let restoreTask { await restoreTask.value; return }
+        guard !restored else { return }
+        let task=Task { await self.restoreSession() }
+        restoreTask=task
+        await task.value
+        restored=true; restoreTask=nil
+    }
+    private func restoreSession() async {
         await api.setAuthEvents { [weak self] event in
             await self?.authenticationEvent(event)
         }
@@ -138,7 +148,7 @@ import AVKit
 
 @main struct ArrifyApp: App {
     @UIApplicationDelegateAdaptor(ArrifyApplicationDelegate.self) private var applicationDelegate
-    @State private var model = AppModel()
+    @State private var model = AppRuntime.model
     @Environment(\.scenePhase) private var scenePhase
     private var diagnosticContext: DiagnosticContext {
         let music = model.playback, books = model.books
@@ -165,14 +175,14 @@ import AVKit
             .task {
                 PlaybackDiagnostics.event("launch build=" + (Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "unknown"))
                 PlaybackDiagnostics.configure(active: scenePhase == .active)
-                await model.api.setForeground(scenePhase == .active)
+                await AppRuntime.setPhoneActive(scenePhase == .active)
                 await model.restore()
             }
             .onChange(of: diagnosticContext, initial: true) { PerformanceDiagnostics.update(diagnosticContext) }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in PerformanceDiagnostics.memoryWarning() }
             .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)) { _ in PerformanceDiagnostics.update(diagnosticContext) }
             .onChange(of: scenePhase) {
-                Task { await model.api.setForeground(scenePhase == .active) }
+                Task { await AppRuntime.setPhoneActive(scenePhase == .active) }
                 PlaybackDiagnostics.event("scene=\(scenePhase)")
                 PlaybackDiagnostics.configure(active: scenePhase == .active)
             }
@@ -357,7 +367,16 @@ struct SettingsView: View {
                     if model.playback.remoteActivity.active {
                         Button("Stop Lock Screen controls") { model.playback.remoteActivity.automatic = false }
                     }
-                    if let error = model.playback.remoteActivity.error { Text(error).font(.footnote).foregroundStyle(.orange) }
+                    if let error = model.playback.remoteActivity.error {
+                        Text(error).font(.footnote).foregroundStyle(.orange)
+                        Button("Retry connection") {
+                            Task {
+                                let playback=model.playback
+                                await playback.remoteActivity.retry(state:playback.state,track:playback.track,
+                                    destination:playback.displayOutputName,ownsOutput:playback.ownsOutput)
+                            }
+                        }.disabled(model.playback.remoteActivity.connecting)
+                    }
                 }
                 Section("Artwork cache") {
                     Text("Recently viewed covers are kept on this device, up to 100 MB. They can be reused after signing back into the same account.").font(.footnote)
