@@ -38,6 +38,15 @@ class ProfileTests(unittest.TestCase):
         report=cp.audit(api,False,decode)
         self.assertFalse(report['complete']);self.assertEqual(report['missingTypes'],list(cp.TYPES))
         self.assertFalse(any(x[1]!='GET' for x in calls))
+    def test_identifier_search_can_include_extension_prefix_matches(self):
+        _,_,calls,api,decode=self.fixture()
+        def prefix_api(path,method='GET',payload=None):
+            result=api(path,method,payload)
+            if path.startswith('/v1/bundleIds?'):
+                result['data'].append({'id':'extension','attributes':{'identifier':cp.BUNDLE+'.remotemedia'}})
+            return result
+        self.assertTrue(cp.audit(prefix_api,False,decode)['complete'])
+        self.assertFalse(any('/extension/' in c[0] for c in calls))
     def test_refresh_preserves_certificates_devices_and_originals(self):
         _,_,calls,api,decode=self.fixture(False)
         checkpoints=[];report=cp.audit(api,True,decode,lambda r:checkpoints.append(copy.deepcopy(r)))
