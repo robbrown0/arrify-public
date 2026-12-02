@@ -830,6 +830,9 @@ def main():
     server.native_media=NativeMedia(server)
     from .live_activity import LiveActivities
     server.live_activities=LiveActivities(accounts,server.listening,DATA)
+    if server.audiobooks is not None:
+        from .remote_audiobooks import RemoteAudiobooks
+        server.live_activities.remote_media.books = RemoteAudiobooks(server.audiobooks, server.live_activities.local_presence)
     from .request_progress import RequestProgress
     server.request_progress=RequestProgress(accounts,lib)
     server.apple_music=AppleMusic(accounts,ORIGIN)

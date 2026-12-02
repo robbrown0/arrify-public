@@ -18,6 +18,9 @@ jobs:
           mkdir evidence
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
           cp "$SDK/System/Library/Frameworks/NowPlaying.framework/Modules/NowPlaying.swiftmodule/arm64e-apple-ios.swiftinterface" evidence/NowPlaying.swiftinterface
+          for FRAMEWORK in MetricKit StateReporting; do
+            cp "$SDK/System/Library/Frameworks/$FRAMEWORK.framework/Modules/$FRAMEWORK.swiftmodule/arm64e-apple-ios.swiftinterface" "evidence/$FRAMEWORK.swiftinterface"
+          done
           xcrun simctl list devices available -j > evidence/devices.json
       - name: Compile controls for physical devices
         run: |

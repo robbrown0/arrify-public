@@ -62,7 +62,7 @@ class LocalPresence:
     def challenge(self, uid, family, owner, epoch, purpose):
         self.prune()
         record = self.owners.get(uid)
-        if purpose not in ('status', 'pause', 'resume', 'previous', 'next'):
+        if purpose not in ('status', 'pause', 'resume', 'previous', 'next', 'seek', 'skipBackward', 'skipForward', 'rate', 'receipt', 'back', 'forward'):
             raise NativeError(400, 'invalid_request', 'Unsupported local verification purpose.')
         if not record or (record['owner'], record['epoch']) != (owner, epoch) or record['family'] == family:
             raise NativeError(403, 'local_network_required', 'The playing device is not available for local verification.')
@@ -75,7 +75,7 @@ class LocalPresence:
 
     def consume(self, uid, family, owner, epoch, purpose, nonce, proof):
         self.prune()
-        if not isinstance(nonce, str) or not isinstance(proof, str): return False
+        if not isinstance(nonce, str) or not isinstance(proof, str) or not re.fullmatch('[0-9a-f]{64}',nonce) or not re.fullmatch('[0-9a-f]{64}',proof): return False
         record = self.challenges.get(nonce)
         if not record or (record['uid'],record['family'],record['owner'],record['epoch'],record['purpose']) != (uid,family,owner,epoch,purpose): return False
         # Consume even a failed response, so a challenge cannot be brute-forced/replayed.

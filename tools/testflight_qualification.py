@@ -60,7 +60,7 @@ def verify(repo, source, native_run, baseline_run, get, logs):
                 require(failed == unexpected == 0, 'XCTest failures remain')
                 item.update(methods=total, skips=skipped)
                 if ', app,' in job['name']:
-                    require(total >= 175 and skipped == 0 and 'Executed 74 tests, with 0 failures' in log, 'Incomplete app/core regression coverage')
+                    require(total >= 190 and skipped == 0 and 'Executed 91 tests, with 0 failures' in log, 'Incomplete app/core regression coverage')
                 else:
                     device, shard = re.fullmatch(r'qualify \((iPhone|iPad), ui, ([01])\)', job['name']).groups()
                     audit = re.search(r'UI coverage verified: (\d+)/(\d+) methods in shard (\d+)/2', log)
@@ -79,7 +79,7 @@ def verify(repo, source, native_run, baseline_run, get, logs):
             evidence.append(item)
     for device in ('iPhone', 'iPad'):
         first, second = ui[(device, '0')], ui[(device, '1')]
-        require(first[1] == second[1] and first[1] >= 43 and first[0] + second[0] == first[1], 'UI partitions omit or duplicate coverage')
+        require(first[1] == second[1] and first[1] >= 45 and first[0] + second[0] == first[1], 'UI partitions omit or duplicate coverage')
     return {'source': source, 'tree': tree, 'native_run': int(native_run), 'baseline_run': int(baseline_run), 'jobs': evidence}
 
 

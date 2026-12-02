@@ -32,5 +32,17 @@ enum RemoteMediaVault {
         guard value.id==id, value.expires>Date().timeIntervalSince1970 else { throw URLError(.userAuthenticationRequired) }
         return value
     }
+    static func identifiers() -> [String] {
+        var q=query(""); q.removeValue(forKey:kSecAttrAccount as String)
+        q[kSecReturnAttributes as String]=true; q[kSecMatchLimit as String]=kSecMatchLimitAll
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(q as CFDictionary,&result)==errSecSuccess,
+              let values=result as? [[String:Any]] else { return [] }
+        return values.compactMap { $0[kSecAttrAccount as String] as? String }
+    }
+    static func removeAll() {
+        var q=query(""); q.removeValue(forKey:kSecAttrAccount as String)
+        SecItemDelete(q as CFDictionary)
+    }
     static func remove(_ id: String) { SecItemDelete(query(id) as CFDictionary) }
 }

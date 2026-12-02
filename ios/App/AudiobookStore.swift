@@ -162,6 +162,10 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
     private var accountGeneration = UUID()
     private var operation: Task<Void, Never>?
     private var heartbeat: Task<Void, Never>?
+    private var remoteOwnerTask: Task<Void, Never>?
+    private var remoteOwnerTaskGeneration = UUID()
+    private var remoteOwnerRetry = Date.distantPast
+    private var remoteOwnerSequence = Int(Date().timeIntervalSince1970 * 1_000)
     private var maintenance: Task<Void, Never>?
     private var pending: [String: Pending] = [:]
     private var journal: URL?
@@ -195,6 +199,7 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
     private var progressConfirmed = false
     private var systemArtwork: MPMediaItemArtwork?
     private var receiverArtwork: Data?
+    private var remoteOwnerArtwork: String?
     private var canonicalLoaded = false
     private(set) var enabled = false
     var preferences = AudiobookPreferences()
@@ -414,6 +419,7 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
                 do { try await Task.sleep(for:.seconds(1)) } catch { return }
                 guard let self else { return }
                 self.checkPlaybackProgress()
+                self.pollRemoteControls()
                 guard Date() >= nextMaintenance, self.maintenance == nil else { continue }
                 nextMaintenance = Date().addingTimeInterval(10)
                 if self.active { self.save() }
@@ -426,6 +432,94 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
                     await self.synchronize()
                     guard account == self.accountGeneration, !Task.isCancelled else { return }
                     if self.active && self.offline { await self.connectLocalPlayback(token:self.generation, account:account) }
+                }
+            }
+        }
+    }
+    /// Reuses the existing owner heartbeat. One bounded long poll sleeps on the
+    /// server until a command arrives; no audio session or background keepalive is
+    /// created for remote control. A suspended paused owner naturally expires.
+    private func pollRemoteControls() {
+        guard active, !offline, !preparing, !conflict, remoteOwnerTask == nil,
+              Date() >= remoteOwnerRetry, let manifest, let epoch = manifest.musicEpoch,
+              let device = music?.deviceId else { return }
+        let account = accountGeneration, token = generation
+        let session = SHA256.hash(data:Data(manifest.lease.utf8)).map { String(format:"%02x",$0) }.joined()
+        remoteOwnerSequence += 1
+        let sequence = remoteOwnerSequence
+        let taskGeneration = UUID(); remoteOwnerTaskGeneration = taskGeneration
+        remoteOwnerTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if account == self.accountGeneration, taskGeneration == self.remoteOwnerTaskGeneration {
+                    self.remoteOwnerTask = nil
+                }
+            }
+            do {
+                let result = try await self.api.audiobookRemoteOwner(manifest:manifest, deviceId:device,
+                    sequence:sequence, position:self.position, playing:self.playing, rate:self.preferences.speed,
+                    backSeconds:self.preferences.backSeconds, forwardSeconds:self.preferences.forwardSeconds,
+                    artwork:self.remoteOwnerArtwork)
+                guard result.command != nil else { return }
+                let ownership = try await self.api.audiobookState()
+                guard account == self.accountGeneration, token == self.generation, self.active, !self.offline,
+                      self.manifest?.lease == manifest.lease, self.book?.id == manifest.book.id, !Task.isCancelled,
+                      ownership.active, ownership.lease == manifest.lease, ownership.deviceId == device,
+                      let command = result.command,
+                      command.isCurrent(session:session, book:manifest.book.id, epoch:epoch,
+                                        now:Date().timeIntervalSince1970) else { return }
+                self.remoteOwnerSequence += 1
+                // Recheck the originating scoped grant after delivery. Signing
+                // out or revoking it while the command waited cancels execution.
+                _ = try await self.api.audiobookRemoteOwner(manifest:manifest, deviceId:device,
+                    sequence:self.remoteOwnerSequence, position:self.position, playing:self.playing,
+                    rate:self.preferences.speed, backSeconds:self.preferences.backSeconds, forwardSeconds:self.preferences.forwardSeconds,
+                    artwork:self.remoteOwnerArtwork, commandId:command.id, claim:true)
+                guard account == self.accountGeneration, token == self.generation, self.active, !self.offline,
+                      self.manifest?.lease == manifest.lease, self.book?.id == manifest.book.id, !Task.isCancelled,
+                      command.isCurrent(session:session, book:manifest.book.id, epoch:epoch,
+                                        now:Date().timeIntervalSince1970) else { return }
+                // No await between the identity fence and delegating to the same
+                // methods as local Lock Screen controls. Never route to music.
+                let startPosition = self.position
+                let target: Double? = command.action == "back" ? max(0,startPosition-Double(self.preferences.backSeconds))
+                    : command.action == "forward" ? min(manifest.book.duration,startPosition+Double(self.preferences.forwardSeconds))
+                    : command.value.map { min(manifest.book.duration,max(0,$0)) }
+                let accepted = self.remote(command.action, position:command.value, expectedLease:manifest.lease)
+                let appliedGeneration = self.generation
+                let deadline = min(command.expires, Date().timeIntervalSince1970+6)
+                var succeeded = false
+                while accepted && Date().timeIntervalSince1970 < deadline {
+                    guard account == self.accountGeneration, appliedGeneration == self.generation,
+                          self.active, self.manifest?.lease == manifest.lease, self.book?.id == manifest.book.id,
+                          !self.conflict, !Task.isCancelled else { break }
+                    if !self.preparing {
+                        switch command.action {
+                        case "pause": succeeded = !self.wantsPlayback && !self.playing
+                        case "resume": succeeded = self.playing
+                        case "seek", "back", "forward":
+                            succeeded = target.map { abs(self.position-$0) <= 2+self.preferences.speed } ?? false
+                        case "rate": succeeded = command.value.map { abs(self.preferences.speed-$0) < 0.001 } ?? false
+                        default: break
+                        }
+                    }
+                    if succeeded { break }
+                    try await Task.sleep(for:.milliseconds(100))
+                }
+                guard account == self.accountGeneration, self.manifest?.lease == manifest.lease,
+                      self.book?.id == manifest.book.id, !Task.isCancelled else { return }
+                self.remoteOwnerSequence += 1
+                // A lost ACK is intentionally not retried. The remote UI reports
+                // uncertainty; the existing playback operation may have succeeded.
+                _ = try await self.api.audiobookRemoteOwner(manifest:manifest, deviceId:device,
+                    sequence:self.remoteOwnerSequence, position:self.position, playing:self.playing,
+                    rate:self.preferences.speed, backSeconds:self.preferences.backSeconds, forwardSeconds:self.preferences.forwardSeconds,
+                    artwork:self.remoteOwnerArtwork, commandId:command.id, succeeded:succeeded)
+                PlaybackDiagnostics.event(succeeded ? "remote-audiobook-command-confirmed" : "remote-audiobook-command-unconfirmed")
+            } catch where RequestCancellation.matches(error) || Task.isCancelled {} catch {
+                if account == self.accountGeneration {
+                    self.remoteOwnerRetry = Date().addingTimeInterval(30)
+                    PlaybackDiagnostics.event("remote-audiobook-control-disconnected")
                 }
             }
         }
@@ -546,10 +640,13 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
         self.offline = offline; active = true; wantsPlayback = true; part = nil; finishing = false
         bookmarks = value.bookmarks ?? []; sleepChoice = "off"; sleepDeadline = nil; sleepChapter = nil
         systemArtwork = nil; receiverArtwork = nil; recoveryAttempts = 0; recoveryStableSince = nil
+        remoteOwnerArtwork = nil
         lastAudioPosition = position; lastAudioProgress = Date(); progressConfirmed = false; lastDiagnosticPosition = -Double.infinity
+        let artworkAccount = accountGeneration
         Task { [weak self] in
             guard let self, let image = await self.music?.artworkStore.image(value.cover, pixels:1024), self.book?.id == value.id, self.active else { return }
             self.systemArtwork = NowPlayingArtwork.make(image:image)
+            if self.accountGeneration == artworkAccount { self.remoteOwnerArtwork = ActivityThumbnail.encode(image) }
             self.receiverArtwork = image.jpegData(compressionQuality:0.9); self.publish()
         }
         if pending[value.id]?.dirty != true {
@@ -635,8 +732,9 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
         recoveryAttempts = 0
         resume(rebuildingPlayer:rebuild)
     }
-    private func resume(rebuildingPlayer: Bool) {
+    private func resume(rebuildingPlayer: Bool, expectedLease: String? = nil) {
         guard active, let book, !unreadBooks.contains(book.id) else { return }; message = nil
+        if let expectedLease { guard !offline, manifest?.lease == expectedLease else { return } }
         if conflict { presented = true; return }
         if rebuildingPlayer, let current = currentAudioPosition() { position = current }
         let localAvailable = AudiobookTimeline.part(book.parts ?? [],at:position)
@@ -653,7 +751,7 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
                 // Recover the still-requested local output without waiting on a
                 // network read. Explicit resume continues to validate ownership;
                 // observe/progress responses still fence a moved session.
-                if !localRecovery, !self.offline, let manifest = self.manifest {
+                if !localRecovery || expectedLease != nil, !self.offline, let manifest = self.manifest {
                     do {
                         let api = self.api
                         let state: AudiobookState
@@ -664,9 +762,13 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
                             state = try await AudiobookReadDeadline.load { try await api.audiobookState() }
                         } else { state = try await api.audiobookState() }
                         guard ticket == self.generation, !Task.isCancelled else { return }
+                        if let expectedLease, !state.active || state.lease != expectedLease {
+                            throw AudiobookPlaybackIssue.conflict("Audiobook playback moved. Reconnect remote controls.")
+                        }
                         if !state.active || state.lease != manifest.lease { self.play(book); return }
                     } catch where RequestCancellation.matches(error) || Task.isCancelled { throw CancellationError() }
                     catch {
+                        if expectedLease != nil { throw error }
                         let issue = AudiobookPlaybackIssue.classify(error)
                         if issue == .authentication || issue.isConflict { throw error }
                         guard localAvailable || self.player.currentItem?.status == .readyToPlay else { throw error }
@@ -1083,12 +1185,16 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
         await downloads.remove(id)
     }
     func stopForMusic() {
+        remoteOwnerTaskGeneration = UUID(); remoteOwnerTask?.cancel(); remoteOwnerTask = nil
+        remoteOwnerArtwork = nil
         pause(); systemSession.clear(); active = false; presented = false; book = nil; manifest = nil
         systemArtwork = nil; receiverArtwork = nil
         conflict = false; recovery = nil; recoveryBook = nil; recoveryCheckpoint = nil; message = nil
         player.replaceCurrentItem(with:nil); audioSession.invalidate()
     }
     func clear() {
+        remoteOwnerTaskGeneration = UUID(); remoteOwnerTask?.cancel(); remoteOwnerTask = nil; remoteOwnerRetry = .distantPast
+        remoteOwnerArtwork = nil
         pause(); shelf.clear(); accountGeneration = UUID(); syncGate.reset(); heartbeat?.cancel(); heartbeat = nil
         maintenance?.cancel(); maintenance = nil
         audioSession.invalidate()
@@ -1206,10 +1312,16 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
             } else if account == self.accountGeneration, token == self.generation { self.wantsPlayback = false; self.message = "You’ve finished " + book.title + "."; self.publish() }
         }
     }
-    func remote(_ action: String, position: Double?) -> Bool {
+    func remote(_ action: String, position: Double?, expectedLease: String? = nil) -> Bool {
         guard active else { return false }
+        if let expectedLease { guard !offline, manifest?.lease == expectedLease else { return false } }
         switch action {
-        case "resume": resume()
+        case "resume":
+            if let expectedLease {
+                let rebuild = recoveryAttempts > 0 || player.status == .failed || player.currentItem?.status == .failed
+                recoveryAttempts = 0
+                resume(rebuildingPlayer:rebuild, expectedLease:expectedLease)
+            } else { resume() }
         case "pause": pause()
         case "toggle": toggle()
         case "back": seek(self.position-Double(preferences.backSeconds))

@@ -10,6 +10,9 @@ struct PlaybackActivityAttributes: ActivityAttributes, Sendable {
         let updatedAt: Double
         var artwork: String? = nil
         var trackID: Int? = nil
+        var kind: String? = nil
+        var remoteSessionID: String? = nil
+        var bookID: String? = nil
     }
     let owner: String
     let ownerEpoch: Int

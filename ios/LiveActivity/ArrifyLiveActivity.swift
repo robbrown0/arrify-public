@@ -17,15 +17,15 @@ import UIKit
                     }.frame(maxWidth: .infinity, alignment: .leading)
                 }
                 HStack(spacing: 36) {
-                    Button(intent: RemotePlaybackIntent(activityID: context.activityID, command: "previous")) {
-                        Image(systemName: "backward.end.fill").font(.system(size: 24, weight: .semibold)).frame(width: 52, height: 48)
-                    }.accessibilityLabel("Previous song")
+                    Button(intent: RemotePlaybackIntent(activityID: context.activityID, command: context.state.kind == "audiobook" ? "back" : "previous")) {
+                        Image(systemName: context.state.kind == "audiobook" ? "gobackward" : "backward.end.fill").font(.system(size: 24, weight: .semibold)).frame(width: 52, height: 48)
+                    }.accessibilityLabel(context.state.kind == "audiobook" ? "Skip backward by your configured interval" : "Previous song")
                     Button(intent: RemotePlaybackIntent(activityID: context.activityID, command: context.state.playing ? "pause" : "resume")) {
                         Image(systemName: context.state.playing ? "pause.fill" : "play.fill").font(.system(size: 32, weight: .semibold)).frame(width: 56, height: 48)
                     }.accessibilityLabel(context.state.playing ? "Pause" : "Play")
-                    Button(intent: RemotePlaybackIntent(activityID: context.activityID, command: "next")) {
-                        Image(systemName: "forward.end.fill").font(.system(size: 24, weight: .semibold)).frame(width: 52, height: 48)
-                    }.accessibilityLabel("Next song")
+                    Button(intent: RemotePlaybackIntent(activityID: context.activityID, command: context.state.kind == "audiobook" ? "forward" : "next")) {
+                        Image(systemName: context.state.kind == "audiobook" ? "goforward" : "forward.end.fill").font(.system(size: 24, weight: .semibold)).frame(width: 52, height: 48)
+                    }.accessibilityLabel(context.state.kind == "audiobook" ? "Skip forward by your configured interval" : "Next song")
                 }.buttonStyle(.plain).frame(maxWidth: .infinity)
             }
             // Keep the card within Apple's documented 160-point Lock Screen limit.

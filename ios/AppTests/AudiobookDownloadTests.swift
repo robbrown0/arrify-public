@@ -249,6 +249,46 @@ final class AudiobookDownloadTests: XCTestCase {
             books.clear(); music.stop()
         }
     }
+    @MainActor func testScopedRemoteResumeCannotTakeOwnershipOrFallBackOfflineAfterItsFinalRead() async throws {
+        for loseNetwork in [false,true] {
+            let transport = DownloadContractTransport(fail:false,longAudio:true)
+            let api = APIClient(transport:transport,store:UITestStore())
+            try await api.login(endpoint:"https://book-download.invalid",username:"fixture",password:"fixture",deviceName:"Test")
+            let downloads = AudiobookDownloads(api:api,configuration:Self.configuration)
+            await downloads.download("book-one")
+            for _ in 0..<300 where !downloads.complete("book-one") { try await Task.sleep(for:.milliseconds(20)) }
+            let record = try XCTUnwrap(downloads.records["book-one"])
+            let music = PlaybackCoordinator(api:api,audioSession:UITestAudioSession())
+            let audio = DownloadPlaybackAudio()
+            let books = AudiobookStore(api:api,music:music,audioSession:audio,downloads:downloads)
+            defer { books.clear(); music.stop(); downloads.clear() }
+            await books.restore(); books.play(record.book,startingAt:20)
+            for _ in 0..<500 where books.manifest == nil || books.offline || books.position < 20.25 {
+                try await Task.sleep(for:.milliseconds(20))
+            }
+            let lease = try XCTUnwrap(books.manifest?.lease)
+            XCTAssertFalse(books.offline)
+            books.pause()
+            let paused = books.position, activations = audio.activations
+            let begins = await transport.beginRequests
+            // The owner adapter already checked this lease. Change authority while
+            // the existing resume method performs its independent final read.
+            await transport.holdStateRead()
+            XCTAssertTrue(books.remote("resume",position:nil,expectedLease:lease))
+            for _ in 0..<100 { if await transport.stateReadWaiting { break }; try await Task.sleep(for:.milliseconds(10)) }
+            let waiting = await transport.stateReadWaiting; XCTAssertTrue(waiting)
+            if loseNetwork { await transport.setOffline(true) }
+            else { await transport.replaceStateLease() }
+            await transport.releaseStateRead()
+            for _ in 0..<300 where books.preparing { try await Task.sleep(for:.milliseconds(20)) }
+            XCTAssertFalse(books.showsPauseControl); XCTAssertFalse(books.playing)
+            XCTAssertEqual(books.position,paused,accuracy:0.01)
+            XCTAssertEqual(audio.activations,activations,"A remote resume must not activate after authority cannot be confirmed")
+            let finalBegins = await transport.beginRequests
+            XCTAssertEqual(finalBegins,begins,"A remote resume must never seize a new audiobook lease")
+            XCTAssertTrue(downloads.complete(record.book.id))
+        }
+    }
     @MainActor func testDownloadedResumeStillHonorsImmediateAccessDenial() async throws {
         for status in [401,403,409] {
             let transport = DownloadContractTransport(fail:false,longAudio:true)
@@ -593,6 +633,8 @@ private actor DownloadContractTransport: HTTPTransport {
     private(set) var stateRequests = 0
     private var blockedState = false
     private var deniedState: Int?
+    private var replacedStateLease = false
+    func replaceStateLease() { replacedStateLease = true }
     private var stateWaiter: CheckedContinuation<Void,Never>?
     var stateReadWaiting: Bool { stateWaiter != nil }
     func holdStateRead() { blockedState = true }
@@ -672,7 +714,7 @@ private actor DownloadContractTransport: HTTPTransport {
         } else if path.hasSuffix("/audiobooks/status") {
             object = ["enabled":true,"preferences":["visible":true,"continuous":false,"speed":1,"back_seconds":30,"forward_seconds":30]]
         } else if path.hasSuffix("/audiobooks/state") {
-            object = ["active":true,"book_id":"book-one","lease":String(repeating:aacAudio ? "f" : longAudio ? "e" : "a",count:43),"position":remotePosition,
+            object = ["active":true,"book_id":"book-one","lease":String(repeating:replacedStateLease ? "z" : aacAudio ? "f" : longAudio ? "e" : "a",count:43),"position":remotePosition,
                 "preferences":["visible":true,"continuous":false,"speed":1,"back_seconds":30,"forward_seconds":30],"queue":[]]
         } else if path.hasSuffix("/offline-progress") || path.hasSuffix("/audiobooks/progress") { object = ["saved":true,"pending":false,"active":true,"remote_stamp":remoteStamp] }
         else if !path.contains("/audiobooks/") { return try await base.send(request) }

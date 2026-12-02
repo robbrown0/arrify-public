@@ -14,14 +14,14 @@ class LiveActivityTests(unittest.TestCase):
         self.auth = NativeSessions(self.a)
         self.login = self.auth.login({'username':'listener','password':'long-test-password','device_name':'iPad'})
         self.uid = self.a.identity(self.login['access_token'],'native')['id']
-        self.state = {'track':{'title':'Song','artist':'Artist'},'listening':{'owner':'player','playing':True,'seen':int(time.time()),'output':'Office'}}
+        self.state = {'track':{'title':'Song','artist':'Artist'},'listening':{'owner':'player','epoch':3,'playing':True,'seen':int(time.time()),'output':'Office'}}
         self.calls = []
         self.code = 200; self.reason = ""
         self.service = LiveActivities(self.a, SimpleNamespace(state=lambda uid:self.state), self.tmp.name,
             sender=SimpleNamespace(send=lambda *args:self.calls.append(args) or (self.code, self.reason)), start_worker=False)
         self.addCleanup(self.service.close)
     def test_account_erasure_during_push_does_not_retain_activity_cache(self):
-        self.a.db.execute('INSERT INTO live_activities VALUES(?,?,?,?,?)', (self.login['session_id'], 'first', 'a'*64, 'player', int(time.time())+1000))
+        self.register()
         def send(*args):
             self.a.delete_account('long-test-password', user_id=self.uid)
             return 200, ''
@@ -30,7 +30,19 @@ class LiveActivityTests(unittest.TestCase):
         self.assertFalse(self.service.sent)
         self.assertEqual(self.a.db.execute('SELECT count(*) FROM live_activities').fetchone()[0], 0)
 
+    def verify(self):
+        import hashlib, hmac
+        presence = self.service.local_presence
+        owner = self.auth.login({'username':'listener','password':'long-test-password','device_name':'Playing device'})
+        epoch = self.state['listening']['epoch']
+        presence.acquired(self.uid, owner['access_token'], {}, {'owner_device_id':'player','owner_epoch':epoch}, {'device_id':'player'})
+        presence.dispatch(self.uid, owner['access_token'], dict(action='publish',owner_device_id='player',owner_epoch=epoch,service='12'*16,secret='ab'*32), self.state['listening'])
+        nonce = presence.dispatch(self.uid, self.login['access_token'], dict(action='challenge',owner_device_id='player',owner_epoch=epoch,purpose='status'), self.state['listening'])['nonce']
+        proof = hmac.new(bytes.fromhex('ab'*32), nonce.encode(), hashlib.sha256).hexdigest()
+        self.assertTrue(self.service.dispatch(self.uid, self.login['access_token'], dict(action='verify',activity_id='verification',owner_device_id='player',owner_epoch=epoch,nonce=nonce,proof=proof))['controls_available'])
+
     def register(self, activity='first', token='a'*64, owner='player'):
+        self.verify()
         return self.service.dispatch(self.uid,self.login['access_token'],{'action':'register','activity_id':activity,'token':token,'owner_device_id':owner})
     def test_push_coalescing_pause_and_owner_change_end(self):
         self.register(); self.service.tick(); self.service.tick()
@@ -98,6 +110,7 @@ class LiveActivityTests(unittest.TestCase):
     def test_real_local_proof_controls_once_without_ip_configuration(self):
         import hashlib, hmac
         from unittest.mock import Mock, patch
+        self.register()
         owner=self.auth.login({'username':'listener','password':'long-test-password','device_name':'Actual player'})
         self.state['listening'].update(epoch=3,revision=7)
         presence=self.service.local_presence
@@ -105,7 +118,6 @@ class LiveActivityTests(unittest.TestCase):
         presence.dispatch(self.uid,owner['access_token'],dict(action='publish',owner_device_id='player',owner_epoch=3,service='12'*16,secret='ab'*32),self.state['listening'])
         nonce=presence.dispatch(self.uid,self.login['access_token'],dict(action='challenge',owner_device_id='player',owner_epoch=3,purpose='next'),self.state['listening'])['nonce']
         proof=hmac.new(bytes.fromhex('ab'*32),nonce.encode(),hashlib.sha256).hexdigest()
-        self.register()
         self.service.listening.command=Mock(return_value=self.state)
         data=dict(action='control',activity_id='first',command='next',owner_device_id='player',owner_epoch=3,nonce=nonce,proof=proof)
         with patch('app.live_activity.snapshot',return_value={'ok':True}):

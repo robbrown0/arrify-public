@@ -1,8 +1,7 @@
 import Foundation
 import NowPlaying
 
-@available(iOS 27.0, *)
-struct RemoteMediaState: RemoteMediaSessionAttributes, Sendable {
+struct RemoteMediaState: Codable, Sendable {
     let id: String
     let owner: String
     let epoch: Int
@@ -16,10 +15,25 @@ struct RemoteMediaState: RemoteMediaSessionAttributes, Sendable {
     let duration: Double
     let timestamp: Double
     let artwork: String?
+    let verifiedUntil: Double?
+    let playID: String?
+    let kind: String?
+    let sessionID: String?
+    let rate: Double?
+    let backInterval: Double?
+    let forwardInterval: Double?
+    var isAudiobook: Bool { kind == "audiobook" }
+    var playbackRate: Float { Float(min(3, max(0.5, rate ?? 1))) }
+    var identity: [String:String] {
+        ["trackID":trackID, "playID":playID ?? "", "epoch":String(epoch),
+         "sessionID":sessionID ?? "", "kind":kind ?? "music"]
+    }
 }
 
-/// The extension has no playback engine and never activates an audio session.
 @available(iOS 27.0, *)
+extension RemoteMediaState: RemoteMediaSessionAttributes {}
+
+/// The extension has no playback engine and never activates an audio session.
 @MainActor final class RemoteMediaClient {
     let id: String
     init(id: String) { self.id=id }
@@ -36,27 +50,80 @@ struct RemoteMediaState: RemoteMediaSessionAttributes, Sendable {
         configuration.httpShouldSetCookies=false
         let session=URLSession(configuration:configuration,delegate:NoRemoteRedirects(),delegateQueue:nil)
         defer { session.invalidateAndCancel() }
-        let (data,response)=try await session.data(for:request)
-        guard let response=response as? HTTPURLResponse, response.statusCode==200 else { throw URLError(.userAuthenticationRequired) }
+        let data: Data; let response: URLResponse
+        do { (data,response)=try await session.data(for:request) }
+        catch { RemoteControlDiagnostics.record(.requestFailed); throw error }
+        guard let response=response as? HTTPURLResponse, response.statusCode==200 else {
+            let status = (response as? HTTPURLResponse)?.statusCode
+            RemoteControlDiagnostics.record(status == 401 || status == 403 ? .authorizationFailed : .requestRejected)
+            throw URLError(.userAuthenticationRequired)
+        }
         // Read from the vault again: sign-out/replacement while a request was in flight invalidates its result.
         guard try RemoteMediaVault.load(id).grant==access.grant else { throw CancellationError() }
         return try JSONDecoder().decode(T.self,from:data)
     }
-    func read(command: String? = nil, token: String? = nil) async throws -> RemoteMediaState {
+    private func localProof(service: String, nonce: String) async throws -> String {
+        do { return try await LocalPeerVerification.exchange(service: service, nonce: nonce) }
+        catch { RemoteControlDiagnostics.record(.verificationFailed); throw error }
+    }
+    func read(command: String? = nil, token: String? = nil, expected: RemoteMediaState? = nil, value: Double? = nil) async throws -> RemoteMediaState {
+        let started = ProcessInfo.processInfo.systemUptime
+        var confirmed = false
+        if command != nil { RemoteControlDiagnostics.record(.commandStarted) }
+        defer {
+            if command != nil { RemoteControlDiagnostics.record(confirmed ? .commandConfirmed : .commandFailed,
+                latencySeconds: ProcessInfo.processInfo.systemUptime - started) }
+        }
         struct Challenge: Decodable { let nonce: String; let service: String }
         let challenge: Challenge=try await request(["action":"challenge","purpose":command ?? "status"])
-        let proof=try await LocalPeerVerification.exchange(service:challenge.service,nonce:challenge.nonce)
+        let proof=try await localProof(service:challenge.service,nonce:challenge.nonce)
         var body=["action":command == nil ? "read":"control","nonce":challenge.nonce,"proof":proof]
-        if let command { body["command"]=command }
+        if let command {
+            body["command"]=command
+            if let expected, command == "seek" || expected.isAudiobook {
+                body.merge(expected.identity) { _,new in new }
+                if let value {
+                    guard value.isFinite else { throw URLError(.badURL) }
+                    body["position"]=String(value)
+                }
+            }
+        }
         if let token { body["action"]="register"; body["token"]=token }
+        if let expected, expected.isAudiobook, command != nil {
+            struct Accepted: Decodable { let status: String; let commandID: String }
+            struct Receipt: Decodable { let status: String; let state: RemoteMediaState }
+            // Send once. A timeout means unknown outcome, never automatic resend.
+            let accepted: Accepted=try await request(body)
+            let deadline=ProcessInfo.processInfo.systemUptime+8
+            for _ in 0..<8 {
+                guard ProcessInfo.processInfo.systemUptime < deadline else { break }
+                try await Task.sleep(for:.milliseconds(500))
+                let challenge: Challenge=try await request(["action":"challenge","purpose":"receipt"])
+                let proof=try await localProof(service:challenge.service,nonce:challenge.nonce)
+                let receipt: Receipt=try await request(["action":"receipt","commandID":accepted.commandID,"nonce":challenge.nonce,"proof":proof])
+                if receipt.status == "succeeded" {
+                    let state = receipt.state
+                    guard state.id == id, state.owner == expected.owner, state.epoch == expected.epoch,
+                          state.kind == expected.kind, state.sessionID == expected.sessionID,
+                          state.trackID == expected.trackID, state.position.isFinite,
+                          state.duration.isFinite, state.timestamp.isFinite,
+                          state.position >= 0, state.duration >= 0 else { throw URLError(.badServerResponse) }
+                    confirmed = true; return state
+                }
+                if receipt.status != "pending" { throw URLError(.cannotParseResponse) }
+            }
+            throw URLError(.timedOut)
+        }
         let state: RemoteMediaState=try await request(body)
-        guard state.id==id else { throw URLError(.badServerResponse) }
+        guard state.id==id, state.position.isFinite, state.duration.isFinite, state.timestamp.isFinite, state.position >= 0, state.duration >= 0 else { throw URLError(.badServerResponse) }
+        confirmed = true
         return state
     }
     func end() async {
         struct Result: Decodable { let ok: Bool }
         let _: Result?=try? await request(["action":"end"])
         RemoteMediaVault.remove(id)
+        RemoteControlDiagnostics.record(.sessionEnded)
     }
 }
 private final class NoRemoteRedirects: NSObject, URLSessionTaskDelegate, Sendable {

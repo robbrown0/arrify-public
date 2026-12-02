@@ -42,6 +42,11 @@ import ArrifyCore
     private var thumbnailTask: Task<Void, Never>?
     var error: String?
     private var nativeControls: AnyObject?
+    private var bookActivity: RemoteBookActivity?
+    private var discovery: APIClient.RemoteMediaDiscovery?
+    private var lastDiscovery=Date.distantPast
+    private var lastLegacyVerification=Date.distantPast
+    private var reconciling=false
     private var activity: Activity<PlaybackActivityAttributes>?
     private var tokenTask: Task<Void, Never>?
     private var generation = UUID()
@@ -49,12 +54,13 @@ import ArrifyCore
     func start(state: PlaybackState?, track: Track?, destination: String) async {
         guard wifiAvailable, automatic, UIApplication.shared.applicationState == .active, !starting, let state, let owner = state.ownerDeviceId, let track, track.id == state.currentTrackId else { return }
         guard dismissedOwner != "\(owner):\(state.ownerEpoch)" else { return }
-        if #available(iOS 27.0, *) { return }
+        if #available(iOS 27.2.1, *) { return }
         starting = true
         defer { starting = false }
-        let requestedGeneration = generation
+        var requestedGeneration = generation
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { error = "Enable Live Activities for Arrify in Settings."; return }
         do {
+            let verificationStarted = Date()
             let (nonce, proof) = try await LocalPeerVerification.proof(api: api, owner: owner, epoch: state.ownerEpoch, purpose: "status")
             guard wifiAvailable, requestedGeneration == generation, !Task.isCancelled else { return }
             guard try await api.verifyLocalPresence(owner: owner, epoch: state.ownerEpoch, nonce: nonce, proof: proof) else {
@@ -63,6 +69,8 @@ import ArrifyCore
             guard wifiAvailable, requestedGeneration == generation, !Task.isCancelled else { return }
             let stoppedGeneration = await stop()
             guard stoppedGeneration == generation, !Task.isCancelled else { return }
+            requestedGeneration = stoppedGeneration
+            lastLegacyVerification = verificationStarted
             let content = content(state: state, track: track, destination: destination)
             let scope = try await api.sessionScope()
             guard wifiAvailable, automatic, UIApplication.shared.applicationState == .active, stoppedGeneration == generation else { return }
@@ -87,6 +95,10 @@ import ArrifyCore
             for await bytes in observedActivity.pushTokenUpdates {
                 guard let self, self.wifiAvailable, self.generation == token, !Task.isCancelled else { return }
                 do {
+                    let verificationStarted = Date()
+                    let (nonce,proof)=try await LocalPeerVerification.proof(api:api,owner:observedActivity.attributes.owner,epoch:observedActivity.attributes.ownerEpoch,purpose:"status")
+                    guard try await api.verifyLocalPresence(owner:observedActivity.attributes.owner,epoch:observedActivity.attributes.ownerEpoch,nonce:nonce,proof:proof), self.generation==token else { throw CancellationError() }
+                    self.lastLegacyVerification=verificationStarted
                     try await api.registerLiveActivity(id: observedActivity.id, token: bytes.map { String(format: "%02x", $0) }.joined(), owner: observedActivity.attributes.owner)
                 } catch {
                     guard self.generation == token else { return }
@@ -97,6 +109,8 @@ import ArrifyCore
         }
     }
     func update(state: PlaybackState?, track: Track?, destination: String, ownsOutput: Bool) async {
+        guard !reconciling else { return }
+        reconciling=true; defer { reconciling=false }
         guard wifiAvailable else { waitingReason = "Connect to Wi-Fi to use remote Lock Screen controls."; error = nil; if active { await stop() }; return }
         guard automatic else { if active { await stop() }; return }
         guard !ownsOutput else {
@@ -107,15 +121,26 @@ import ArrifyCore
             waitingReason = "Waiting for another device to start playback."
             if active { await stop() }; return
         }
-        guard let track, track.id == state.currentTrackId else {
-            waitingReason = "Waiting for the current song’s details."
-            return
+        guard UIApplication.shared.applicationState == .active else { return }
+        let requestedGeneration=generation
+        if discovery == nil || discovery?.owner != state.ownerDeviceId || discovery?.epoch != state.ownerEpoch || Date().timeIntervalSince(lastDiscovery)>5 {
+            do {
+                let next=try await api.remoteMediaDiscovery()
+                guard generation==requestedGeneration else { return }
+                discovery=next; lastDiscovery=Date()
+            } catch {
+                guard generation==requestedGeneration else { return }
+                self.error="Remote controls need the playing device and this device on the same network. Reopen Arrify to reconnect."
+                if active { await stop() }
+                return
+            }
         }
+        guard let discovery, discovery.owner==state.ownerDeviceId, discovery.epoch==state.ownerEpoch else { return }
         waitingReason = UIApplication.shared.applicationState == .active
             ? "Preparing remote Lock Screen controls…"
             : "Open Arrify to start remote Lock Screen controls."
 
-        if #available(iOS 27.0, *) {
+        if #available(iOS 27.2.1, *) {
             if !active {
                 guard Date().timeIntervalSince(lastAttempt) >= 15 else { return }
                 lastAttempt = Date()
@@ -124,10 +149,21 @@ import ArrifyCore
             if let existing = nativeControls as? NativeRemoteControls { native=existing }
             else { native=NativeRemoteControls(api:api); nativeControls=native }
             do {
-                try await native.update(state:state)
+                try await native.update(state:state,discovery:discovery)
                 active=native.active; error=nil
             } catch { active=native.active; self.error="Remote controls couldn’t reconnect. Open Arrify on the same network to retry." }
             return
+        }
+        if discovery.kind == "audiobook" {
+            if activity != nil { await stop() }
+            let book=bookActivity ?? RemoteBookActivity(api:api); bookActivity=book
+            do { try await book.update(discovery); active=book.active; error=nil }
+            catch { await book.stop(); active=false; self.error="Audiobook controls couldn’t reconnect. Open Arrify on both devices." }
+            return
+        }
+        if bookActivity?.active == true { await stop() }
+        guard let track, track.id == state.currentTrackId else {
+            waitingReason="Waiting for the current song’s details."; return
         }
         guard let activity else {
             if UIApplication.shared.applicationState == .active, Date().timeIntervalSince(lastAttempt) >= 15 {
@@ -140,6 +176,18 @@ import ArrifyCore
         if activity.activityState == .dismissed { dismissedOwner = "\(activity.attributes.owner):\(activity.attributes.ownerEpoch)"; await stop(); return }
         if activity.activityState == .ended { await stop(); return }
         guard track.id == state.currentTrackId else { return }
+        if Date().timeIntervalSince(lastLegacyVerification)>=30 {
+            let token=generation
+            do {
+                let verificationStarted = Date()
+                let (nonce,proof)=try await LocalPeerVerification.proof(api:api,owner:activity.attributes.owner,epoch:activity.attributes.ownerEpoch,purpose:"status")
+                guard try await api.verifyLocalPresence(owner:activity.attributes.owner,epoch:activity.attributes.ownerEpoch,nonce:nonce,proof:proof), token==generation else { throw CancellationError() }
+                lastLegacyVerification=verificationStarted
+            } catch {
+                await activity.update(ActivityContent(state:activity.content.state,staleDate:Date()))
+                self.error="Remote controls need a fresh local connection. Open Arrify on both devices."; return
+            }
+        }
         requestThumbnail(track.id)
         let next = content(state: state, track: track, destination: destination)
         let old = activity.content.state
@@ -161,12 +209,14 @@ import ArrifyCore
         }
     }
     private func content(state: PlaybackState, track: Track, destination: String) -> ActivityContent<PlaybackActivityAttributes.ContentState> {
-        ActivityContent(state: .init(title: String(track.title.prefix(100)), artist: String(track.artist.prefix(100)), destination: String(destination.prefix(80)), playing: state.playing, updatedAt: Date().timeIntervalSince1970, artwork: (thumbnailID == track.id ? thumbnail : nil) ?? (activity?.content.state.trackID == track.id ? activity?.content.state.artwork : nil), trackID: track.id), staleDate: Date().addingTimeInterval(90))
+        ActivityContent(state: .init(title: String(track.title.prefix(100)), artist: String(track.artist.prefix(100)), destination: String(destination.prefix(80)), playing: state.playing, updatedAt: Date().timeIntervalSince1970, artwork: (thumbnailID == track.id ? thumbnail : nil) ?? (activity?.content.state.trackID == track.id ? activity?.content.state.artwork : nil), trackID: track.id), staleDate: lastLegacyVerification.addingTimeInterval(90))
     }
     @discardableResult func stop() async -> UUID {
         let nextGeneration = UUID(); generation = nextGeneration; tokenTask?.cancel(); tokenTask = nil
         thumbnailTask?.cancel(); thumbnailTask = nil; thumbnailID = nil; thumbnail = nil
         if #available(iOS 27.0, *), let native=nativeControls as? NativeRemoteControls { await native.stop() }
+        await bookActivity?.stop()
+        discovery=nil; lastDiscovery = .distantPast; lastLegacyVerification = .distantPast
         let previous = activity; activity = nil; active = false
         if let previous {
             await previous.end(nil, dismissalPolicy: .immediate)
@@ -175,7 +225,7 @@ import ArrifyCore
         return nextGeneration
     }
     func restoreForSession() async {
-        if #available(iOS 27.0, *) {
+        if #available(iOS 27.2.1, *) {
             for old in Activity<PlaybackActivityAttributes>.activities {
                 await old.end(nil,dismissalPolicy:.immediate)
                 try? await api.stopLiveActivity(id:old.id)
@@ -184,9 +234,12 @@ import ArrifyCore
             await native.discardRestoredSessions()
             return
         }
+        if #available(iOS 27.0, *) {
+            await NativeRemoteControls(api:api).discardRestoredSessions()
+        }
         let scope = try? await api.sessionScope()
         for old in Activity<PlaybackActivityAttributes>.activities {
-            if wifiAvailable, automatic, old.activityState != .ended, old.activityState != .dismissed, old.attributes.sessionScope == scope, activity == nil {
+            if wifiAvailable, automatic, old.activityState != .ended, old.activityState != .dismissed, old.attributes.sessionScope == scope, old.content.state.remoteSessionID == nil, activity == nil {
                 activity = old; active = true; observePushToken(old)
             } else {
                 await old.end(nil, dismissalPolicy: .immediate)

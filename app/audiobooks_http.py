@@ -48,6 +48,13 @@ def dispatch(handler, path, data=None):
             result = books.continue_listening(uid)
         elif path == '/api/v1/audiobooks/state' and data is None:
             result = books.public_state(uid)
+        elif path == '/api/v1/audiobooks/remote-owner' and data is not None:
+            token, kind = handler.token()
+            adapter = getattr(getattr(getattr(handler.server, 'live_activities', None), 'remote_media', None), 'books', None)
+            if kind != 'native' or adapter is None:
+                raise BookError('Remote audiobook controls are unavailable.', 403)
+            handler.server.accounts.rate_limit(('audiobook-remote-owner', uid), 90, 60)
+            result = adapter.dispatch(uid, token, data)
         elif path == '/api/v1/audiobooks/play' and data is not None:
             handler.server.accounts.rate_limit(('audiobook-play', uid), 60, 60)
             token, kind = handler.token(); result = books.begin(uid, data, token, kind)

@@ -14,10 +14,10 @@ source_files = sorted('App/' + p.name for p in (ROOT/'App').glob('*.swift'))
 shared = ref('Shared/PlaybackActivityAttributes.swift', 'sourcecode.swift')
 intent = ref('Shared/RemotePlaybackIntent.swift', 'sourcecode.swift')
 widget_source = ref('LiveActivity/ArrifyLiveActivity.swift', 'sourcecode.swift')
-remote_shared = [ref('Shared/' + name, 'sourcecode.swift') for name in ['RemoteMediaAccess.swift','RemoteMediaState.swift']]
+remote_shared = [ref('Shared/' + name, 'sourcecode.swift') for name in ['RemoteMediaAccess.swift','RemoteMediaState.swift','RemoteControlDiagnostics.swift']]
 remote_source = ref('RemoteMedia/ArrifyRemoteMedia.swift', 'sourcecode.swift')
 files = [ref(p, 'sourcecode.swift') for p in source_files] + [shared, intent] + remote_shared
-test_file = ref('UITests/LaunchTests.swift', 'sourcecode.swift')
+test_files = [ref('UITests/' + p.name, 'sourcecode.swift') for p in sorted((ROOT/'UITests').glob('*.swift'))]
 app_test_files = [ref('AppTests/' + p.name, 'sourcecode.swift') for p in sorted((ROOT/'AppTests').glob('*.swift'))]
 plist = ref('App/Info.plist', 'text.plist.xml')
 privacy = ref('App/PrivacyInfo.xcprivacy', 'text.xml')
@@ -28,7 +28,7 @@ app_test_product = add('app-test-product', 'PBXFileReference', explicitFileType=
 remote_product = add('remote-product', 'PBXFileReference', explicitFileType='wrapper.extensionkit-extension', path='ArrifyRemoteMedia.appex', sourceTree='BUILT_PRODUCTS_DIR')
 widget_product = add('widget-product', 'PBXFileReference', explicitFileType='wrapper.app-extension', path='ArrifyLiveActivity.appex', sourceTree='BUILT_PRODUCTS_DIR')
 products = add('products', 'PBXGroup', children=[product, test_product, app_test_product, widget_product, remote_product], name='Products', sourceTree='<group>')
-group = add('root', 'PBXGroup', children=files + [remote_source, widget_source, test_file, plist, privacy, assets, products] + app_test_files, sourceTree='<group>')
+group = add('root', 'PBXGroup', children=files + [remote_source, widget_source, plist, privacy, assets, products] + app_test_files + test_files, sourceTree='<group>')
 package = add('package', 'XCLocalSwiftPackageReference', relativePath='.')
 package_product = add('core', 'XCSwiftPackageProductDependency', package=package, productName='ArrifyCore')
 def phase(key, kind, refs):
@@ -69,7 +69,7 @@ remote_embed_build=add('remote-embed-build','PBXBuildFile',fileRef=remote_produc
 objects[app]['buildPhases'].append(add('remote-embed','PBXCopyFilesBuildPhase',buildActionMask=2147483647,files=[remote_embed_build],runOnlyForDeploymentPostprocessing=0,dstPath='$(EXTENSIONS_FOLDER_PATH)',dstSubfolderSpec=16,name='Embed ExtensionKit Extensions'))
 proxy=add('proxy','PBXContainerItemProxy',containerPortal=uid('project'),proxyType=1,remoteGlobalIDString=app,remoteInfo='Arrify')
 dependency=add('dependency','PBXTargetDependency',target=app,targetProxy=proxy)
-tests=add('tests','PBXNativeTarget', buildConfigurationList=configs('tests',{**base,'PRODUCT_BUNDLE_IDENTIFIER':'com.robnets.arrify.uitests','PRODUCT_NAME':'$(TARGET_NAME)','GENERATE_INFOPLIST_FILE':'YES','TEST_TARGET_NAME':'Arrify'}),buildPhases=[phase('test-sources','PBXSourcesBuildPhase',[test_file]),phase('test-frameworks','PBXFrameworksBuildPhase',[])],buildRules=[],dependencies=[dependency],name='ArrifyUITests',productName='ArrifyUITests',productReference=test_product,productType='com.apple.product-type.bundle.ui-testing')
+tests=add('tests','PBXNativeTarget', buildConfigurationList=configs('tests',{**base,'PRODUCT_BUNDLE_IDENTIFIER':'com.robnets.arrify.uitests','PRODUCT_NAME':'$(TARGET_NAME)','GENERATE_INFOPLIST_FILE':'YES','TEST_TARGET_NAME':'Arrify'}),buildPhases=[phase('test-sources','PBXSourcesBuildPhase',test_files),phase('test-frameworks','PBXFrameworksBuildPhase',[])],buildRules=[],dependencies=[dependency],name='ArrifyUITests',productName='ArrifyUITests',productReference=test_product,productType='com.apple.product-type.bundle.ui-testing')
 app_tests=add('app-tests', 'PBXNativeTarget', buildConfigurationList=configs('app-tests',{**base,'PRODUCT_BUNDLE_IDENTIFIER':'com.robnets.arrify.apptests','PRODUCT_NAME':'$(TARGET_NAME)','GENERATE_INFOPLIST_FILE':'YES','TEST_HOST':'$(BUILT_PRODUCTS_DIR)/Arrify.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Arrify','BUNDLE_LOADER':'$(TEST_HOST)'}),buildPhases=[phase('app-test-sources','PBXSourcesBuildPhase',app_test_files),phase('app-test-frameworks','PBXFrameworksBuildPhase',[package_product])],buildRules=[],dependencies=[dependency],name='ArrifyAppTests',packageProductDependencies=[package_product],productName='ArrifyAppTests',productReference=app_test_product,productType='com.apple.product-type.bundle.unit-test')
 project=add('project','PBXProject',attributes={'LastUpgradeCheck':'2600'},buildConfigurationList=configs('project',base),compatibilityVersion='Xcode 14.0',developmentRegion='en',hasScannedForEncodings=0,knownRegions=['en','Base'],mainGroup=group,packageReferences=[package],productRefGroup=products,projectDirPath='',projectRoot='',targets=[app,tests,app_tests,widget,remote])
 def render(v, indent=0):
