@@ -207,7 +207,7 @@ class RemoteMedia:
                 attributes={}; status={}; ended=True
             if not row['token']:
                 if ended:
-                    with self.a.lock: self.a.db.execute('DELETE FROM remote_media_sessions WHERE id=?',(row['id'],))
+                    with self.a.lock: self.a.db.execute('DELETE FROM remote_media_sessions WHERE id=? AND token IS NULL AND verified_until=?',(row['id'],row['verified_until']))
                 continue
             attributes = attributes if not ended else {'id':row['id']}
             fingerprint = json.dumps({k:v for k,v in attributes.items() if k not in ('position','timestamp','verifiedUntil','sequence')},sort_keys=True)+str(status.get('seek_intent'))+str(status.get('play_id'))
@@ -222,15 +222,16 @@ class RemoteMedia:
                 attributes['artwork']=None
                 if row['transport']=='liveactivity': content['artwork']=None
             with self.a.lock:
-                if not self.a.db.execute('SELECT 1 FROM remote_media_sessions WHERE id=?',(row['id'],)).fetchone(): continue
+                if not self.a.db.execute('SELECT 1 FROM remote_media_sessions WHERE id=? AND token=? AND verified_until=?',(row['id'],row['token'],row['verified_until'])).fetchone(): continue
             try: code, reason = self.live.sender.send(row['token'],payload,row['id'],push_type=row['transport'])
             except (OSError, ValueError, subprocess.SubprocessError):
                 self.live.retry_after=now+30
                 return
             if code==200 or code==410 or (code==400 and reason in ('BadDeviceToken','DeviceTokenNotForTopic')):
                 if ended or code!=200:
-                    with self.a.lock: self.a.db.execute('DELETE FROM remote_media_sessions WHERE id=? AND token=?',(row['id'],row['token']))
-                    self.sent.pop(row['id'],None)
+                    with self.a.lock:
+                        removed=self.a.db.execute('DELETE FROM remote_media_sessions WHERE id=? AND token=? AND verified_until=?',(row['id'],row['token'],row['verified_until'])).rowcount
+                        if removed: self.sent.pop(row['id'],None)
                 else:
                     with self.a.lock:
                         if self.a.db.execute('SELECT 1 FROM remote_media_sessions WHERE id=? AND token=?',(row['id'],row['token'])).fetchone():

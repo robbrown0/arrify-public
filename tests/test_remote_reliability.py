@@ -53,6 +53,36 @@ class ReliabilityTests(RemoteMediaTests):
         self.remote.tick()
         self.assertEqual(self.a.db.execute('SELECT token FROM remote_media_sessions').fetchone()[0],'b'*64)
 
+    def test_expired_push_response_cannot_delete_freshly_verified_session(self):
+        self.bind()
+        self.remote.dispatch(self.grant,dict(action='register',token='a'*64,**self.proof('status')))
+        self.a.db.execute('UPDATE remote_media_sessions SET verified_until=?',(int(time.time())-1,))
+        def send(*args,**kwargs):
+            self.assertEqual(args[1]['aps']['event'],'end')
+            self.remote.dispatch(self.grant,dict(action='read',**self.proof('status')))
+            return 200,''
+        self.service.sender.send=send
+        self.remote.tick()
+        row=self.a.db.execute('SELECT verified_until FROM remote_media_sessions').fetchone()
+        self.assertIsNotNone(row)
+        self.assertGreater(row[0],time.time())
+
+    def test_cleanup_without_token_cannot_delete_concurrent_verified_registration(self):
+        self.bind()
+        self.a.db.execute('UPDATE remote_media_sessions SET verified_until=?',(int(time.time())-1,))
+        current=self.remote._current
+        def renew(row):
+            result=current(row)
+            self.remote._current=current
+            self.remote.dispatch(self.grant,dict(action='register',token='a'*64,**self.proof('status')))
+            return result
+        self.remote._current=renew
+        self.remote.tick()
+        row=self.a.db.execute('SELECT token,verified_until FROM remote_media_sessions').fetchone()
+        self.assertIsNotNone(row)
+        self.assertEqual(row[0],'a'*64)
+        self.assertGreater(row[1],time.time())
+
     def test_push_does_not_renew_verification(self):
         self.bind()
         self.remote.dispatch(self.grant,dict(action='register',token='a'*64,**self.proof('status')))
