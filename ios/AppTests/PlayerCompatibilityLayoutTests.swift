@@ -41,6 +41,9 @@ final class PlayerCompatibilityLayoutTests: XCTestCase {
         let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 834, height: 1100))
         window.rootViewController = host; window.makeKeyAndVisible()
         defer { window.isHidden = true }
+        // A detached test window does not schedule a hosting-view layout reliably.
+        host.view.frame = window.bounds
+        host.view.setNeedsLayout(); host.view.layoutIfNeeded()
         try? await Task.sleep(for: .milliseconds(80))
         guard let title = window.viewWithTag(701), let transport = window.viewWithTag(702), let output = window.viewWithTag(703) else {
             XCTFail("Missing accessible player groups"); return
