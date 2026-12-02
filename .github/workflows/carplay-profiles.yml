@@ -1,0 +1,42 @@
+name: Verify Arrify CarPlay provisioning
+on:
+  workflow_dispatch:
+    inputs:
+      refresh:
+        description: Create a replacement only for an existing profile missing CarPlay; preserve originals
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: arrify-carplay-provisioning
+  cancel-in-progress: false
+jobs:
+  profiles:
+    if: github.ref == 'refs/heads/main'
+    environment: testflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Check profile scope guards
+        run: python3 -m unittest discover -s tests -p test_carplay_profiles.py -v
+      - name: Verify existing development and distribution profiles
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+          REFRESH: ${{ inputs.refresh }}
+        run: |
+          if [ "$REFRESH" = true ]; then
+            python3 tools/carplay_profiles.py --refresh
+          else
+            python3 tools/carplay_profiles.py
+          fi
+      - name: Preserve sanitized capability report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: carplay-provisioning-${{ github.run_id }}
+          path: build/carplay-profiles.json
+          retention-days: 30
