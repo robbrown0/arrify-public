@@ -16,7 +16,7 @@ import AVKit
     var homeEndpoint = ""
     var error: String?
     var accountDeleted = false
-    private var restoreTask: Task<Void,Never>?
+    private var restoreTask: Task<Bool,Never>?
     private var restored = false
     private var authenticationGeneration=UUID()
     private var signingOut=false
@@ -95,14 +95,13 @@ import AVKit
         await playback.remoteActivity.stop()
     }
     func restore() async {
-        if let restoreTask { await restoreTask.value; return }
+        if let restoreTask { _ = await restoreTask.value; return }
         guard !restored else { return }
         let task=Task { await self.restoreSession() }
         restoreTask=task
-        await task.value
-        restored=true; restoreTask=nil
+        restored=await task.value; restoreTask=nil
     }
-    private func restoreSession() async {
+    private func restoreSession() async -> Bool {
         let ticket=authenticationGeneration
         await api.setAuthEvents { [weak self] event in
             await self?.authenticationEvent(event)
@@ -118,17 +117,21 @@ import AVKit
         do {
             if let saved = try await api.restore() {
                 let home=await api.connectionAddresses()?.homeAddress ?? ""
-                guard ticket==authenticationGeneration else { return }
-                endpoint=saved; homeEndpoint=home; signedIn=true; restoring=false
+                guard ticket==authenticationGeneration else { return false }
+                endpoint=saved; homeEndpoint=home; signedIn=true; restoring=false; error=nil
                 await playback.remoteActivity.restoreForSession()
-                guard ticket==authenticationGeneration, signedIn else { return }
+                guard ticket==authenticationGeneration, signedIn else { return false }
                 playback.start()
                 Task { [weak self] in
                     guard let self, self.authenticationGeneration==ticket, self.signedIn else { return }
                     await self.books.restore()
                 }
             }
-        } catch { if ticket==authenticationGeneration { self.error = error.localizedDescription } }
+            return true
+        } catch {
+            if ticket==authenticationGeneration { self.error = error.localizedDescription }
+            return false
+        }
     }
     func login(username: String, password: String) async {
         guard !signingOut else { return }

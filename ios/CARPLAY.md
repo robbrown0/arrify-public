@@ -52,11 +52,15 @@ entitlements and account/scoped-grant Keychain boundaries are unchanged. The
 archive and exported app/profile checks require CarPlay alongside the existing
 push and extension assertions. A successful unsigned compile is insufficient.
 
-Apple's current CarPlay setup guide specifies an explicit provisioning profile.
-The existing distribution workflow uses cloud-managed signing. Reconcile that
-requirement using actual development/distribution profile and exported-signature
-evidence before release; do not silently replace signing identities, revoke
-profiles or claim that approval in the portal proves the IPA is qualified.
+Apple's managed-capabilities account guide explicitly supports CarPlay automatic
+signing with Xcode 15+, despite manual-profile wording in the CarPlay setup guide.
+Preserve the existing cloud-managed distribution workflow. Verify the actual
+exported profile and signature before release; do not replace signing identities,
+revoke profiles or claim portal approval alone qualifies the IPA. Signature
+integrity, signing-certificate authorization, team, exact bundle/build identity,
+profile expiration/type, push and CarPlay entitlements are checked before upload.
+Xcode-managed profiles may not appear in the account inventory; an incomplete
+development-profile inventory does not establish that the distribution IPA fails.
 The protected `carplay-profiles.yml` workflow audits first. Its optional refresh
 preserves existing certificate/device scope and retains original profiles.
 
@@ -96,3 +100,5 @@ success does not establish tester availability.
 - [Native Now Playing](https://developer.apple.com/documentation/carplay/cpnowplayingtemplate)
 - [Player-bound media sessions](https://developer.apple.com/documentation/mediaplayer/mpnowplayingsession)
 - [Cloud-managed signing](https://developer.apple.com/help/account/certificates/cloud-managed-certificates/)
+- [Automatic provisioning with managed capabilities](https://developer.apple.com/help/account/reference/provisioning-with-managed-capabilities/)
+- [Provisioning profile authorization](https://developer.apple.com/documentation/technotes/tn3125-inside-code-signing-provisioning-profiles)

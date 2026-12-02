@@ -4,6 +4,18 @@ import ArrifyCore
 @testable import Arrify
 
 final class CarPlayPresentationTests: XCTestCase {
+    @MainActor func testCredentialRestorationCanRetryAfterProtectedStorageBecomesAvailable() async throws {
+        let store=RetryCarPlayCredentials(), transport=UITestTransport()
+        let seed=APIClient(transport:transport,store:store)
+        try await seed.login(endpoint:"https://fixture.invalid",username:"fixture",password:"fixture",deviceName:"Test")
+        let model=AppModel(api:APIClient(transport:transport,store:store))
+        await model.restore()
+        XCTAssertFalse(model.signedIn); XCTAssertNotNil(model.error)
+        await model.restore()
+        XCTAssertTrue(model.signedIn); XCTAssertNil(model.error)
+        let loads=await store.loads; XCTAssertEqual(loads,2)
+        await model.logout()
+    }
     @MainActor func testCarPlayCanPrepareSavedBookStateWithoutProviderNetworkReads() async throws {
         let transport=CarPlayReadTransport()
         let api=APIClient(transport:transport,store:UITestStore())
@@ -130,4 +142,16 @@ private actor CarPlayReadTransport: HTTPTransport {
         requests += 1
         return try await base.send(request)
     }
+}
+
+private actor RetryCarPlayCredentials: CredentialStore {
+    private var value: Credential?
+    private(set) var loads=0
+    func load() throws -> Credential? {
+        loads += 1
+        if loads==1 { throw CocoaError(.fileReadNoPermission) }
+        return value
+    }
+    func save(_ credential: Credential) { value=credential }
+    func clear() { value=nil }
 }

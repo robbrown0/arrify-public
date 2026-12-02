@@ -34,7 +34,10 @@ import UIKit
     }
     func sceneDidBecomeActive(_ scene: UIScene) {
         Task { await AppRuntime.setCarPlayActive(true) }
-        if !roots.isEmpty { run { await $0.refreshSelected() } }
+        run { owner in
+            if owner.roots.isEmpty { await owner.model.restore(); await owner.installRoot() }
+            else { await owner.refreshSelected() }
+        }
     }
     func sceneWillResignActive(_ scene: UIScene) { Task { await AppRuntime.setCarPlayActive(false) } }
     private func invalidate() {
@@ -101,7 +104,7 @@ import UIKit
         }
         if CPTabBarTemplate.maximumTabCount >= roots.count {
             let tabs=CPTabBarTemplate(templates:roots); tabs.delegate=self
-            setRoot(tabs)
+            setRoot(tabs,loadFirst:true)
         } else {
             // Keep every category available even on a restricted vehicle display.
             let rows=roots.map { template in
@@ -112,9 +115,8 @@ import UIKit
                 }
             }
             let list=CPListTemplate(title:"Arrify",sections:[])
-            render(rows,in:list); setRoot(list)
+            render(rows,in:list); setRoot(list,loadFirst:true)
         }
-        if let first=roots.first { await loadRoot(first) }
     }
     static func makeTabs() -> [CPListTemplate] {
         zip(["Stations","Audiobooks","Playlists","Liked Songs"],
@@ -160,11 +162,27 @@ import UIKit
         let close=CPAlertAction(title:"OK",style:.default) { [weak self] _ in self?.controller?.dismissTemplate(animated:true,completion:{ _,_ in }) }
         controller?.presentTemplate(CPAlertTemplate(titleVariants:[title + "\n" + detail],actions:[close]),animated:true,completion:{ _,_ in })
     }
-    private func setRoot(_ template: CPTemplate) {
+    private func setRoot(_ template: CPTemplate, loadFirst: Bool = false) {
         // Always supply completion: CarPlay otherwise raises an exception on a
         // rejected transition. Log only a coarse outcome, never error userInfo.
-        controller?.setRootTemplate(template,animated:false) { success,_ in
-            if !success { PlaybackDiagnostics.event("carplay-root-rejected") }
+        let token=generation
+        controller?.setRootTemplate(template,animated:false) { [weak self] success,_ in
+            Task { @MainActor in
+                guard let self, self.generation==token else { return }
+                if success {
+                    if loadFirst, let first=self.roots.first {
+                        self.run { owner in
+                            guard await owner.valid(token) else { return }
+                            await owner.loadRoot(first)
+                        }
+                    }
+                } else {
+                    // Permit another attempt on the next active event; never
+                    // loop or retain a failed root as an installed interface.
+                    self.roots=[]; self.scope=nil
+                    PlaybackDiagnostics.event("carplay-root-rejected")
+                }
+            }
         }
     }
     private func push(_ template: CPTemplate) async -> Bool {
@@ -194,7 +212,7 @@ import UIKit
     }
     private func loadRoot(_ template: CPListTemplate) async {
         let token=generation
-        guard await valid(token) else { return }
+        guard roots.contains(where:{ $0 === template }), await valid(token) else { return }
         switch template.title {
         case "Stations", "Playlists":
             let read=beginRead(template)

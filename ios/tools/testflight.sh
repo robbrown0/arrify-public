@@ -50,13 +50,28 @@ python3 ios/tools/report_bundle_size.py "$IPA_PATH" | tee build/bundle-size.txt
 VERIFY_DIR="$SIGNING_DIR/verify"
 mkdir "$VERIFY_DIR"
 unzip -q "$IPA_PATH" -d "$VERIFY_DIR"
+codesign --verify --deep --strict "$VERIFY_DIR/Payload/Arrify.app"
+codesign --display --extract-certificates "$SIGNING_DIR/distribution-cert-" "$VERIFY_DIR/Payload/Arrify.app"
 codesign --display --entitlements - --xml "$VERIFY_DIR/Payload/Arrify.app" 2>/dev/null > "$SIGNING_DIR/app-entitlements.plist"
 security cms -D -i "$VERIFY_DIR/Payload/Arrify.app/embedded.mobileprovision" > "$SIGNING_DIR/profile.plist"
 python3 - <<'PYVERIFY'
-import os, pathlib, plistlib
+import datetime, os, pathlib, plistlib
 root=pathlib.Path(os.environ['SIGNING_DIR'])
 app=plistlib.loads((root/'app-entitlements.plist').read_bytes())
-profile=plistlib.loads((root/'profile.plist').read_bytes())['Entitlements']
+profile_doc=plistlib.loads((root/'profile.plist').read_bytes())
+profile=profile_doc['Entitlements']
+info=plistlib.loads((root/'verify/Payload/Arrify.app/Info.plist').read_bytes())
+team='VW3VH2HPTV'
+identifier=team+'.com.robnets.arrify'
+assert info.get('CFBundleIdentifier') == 'com.robnets.arrify', 'Unexpected exported bundle ID'
+assert str(info.get('CFBundleVersion')) == os.environ['BUILD_NUMBER'], 'Unexpected exported build number'
+assert profile.get('application-identifier') == app.get('application-identifier') == identifier, 'App/profile application identifiers differ'
+assert app.get('com.apple.developer.team-identifier') == profile.get('com.apple.developer.team-identifier') == team, 'Unexpected app/profile signing team'
+assert team in profile_doc.get('TeamIdentifier', []), 'Unexpected provisioning profile team'
+assert profile_doc['ExpirationDate'].replace(tzinfo=datetime.timezone.utc) > datetime.datetime.now(datetime.timezone.utc), 'Expired distribution profile'
+assert app.get('get-task-allow') is not True and profile.get('get-task-allow') is not True, 'Development debugging entitlement in distribution build'
+assert 'ProvisionedDevices' not in profile_doc and profile_doc.get('ProvisionsAllDevices') is not True, 'Expected App Store distribution profile'
+assert (root/'distribution-cert-0').read_bytes() in profile_doc.get('DeveloperCertificates', []), 'Signing certificate is not authorized by the embedded profile'
 assert app.get('aps-environment') == 'production', 'Distribution app is missing production push entitlement'
 assert profile.get('aps-environment') == 'production', 'Provisioning profile is missing production push entitlement'
 assert app.get('application-identifier') == 'VW3VH2HPTV.com.robnets.arrify', 'Unexpected signed app identifier'
