@@ -1,4 +1,5 @@
 import SwiftUI
+import ArrifyCore
 
 /// iPad keeps navigation and search outside the scrolling content and keyboard layout.
 struct TabletShell: View {
@@ -12,9 +13,13 @@ struct TabletShell: View {
     @State private var searchKind = "all"
     @State private var creatingPlaylist = false
     @FocusState private var searching: Bool
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     var body: some View {
+        GeometryReader { geometry in
+        let compact = geometry.size.width < 700 || dynamicTypeSize.isAccessibilitySize
         VStack(spacing: 0) {
             HStack(spacing: 0) {
+                if !compact {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 10) {
@@ -44,8 +49,22 @@ struct TabletShell: View {
                         navigation("Settings", "gearshape")
                     }.padding(.horizontal, 12)
                 }.frame(width: 190).background(Color.white.opacity(0.025)).accessibilityIdentifier("tabletSidebar")
+                }
                 VStack(spacing: 0) {
                     HStack(spacing: 12) {
+                        if compact {
+                            Menu {
+                                ForEach(["Home", "Browse", "Songs", "Albums", "Artists", "Library", "Liked songs", "Playlists", "Moods", "Channels", "Settings"], id: \.self) { title in
+                                    navigation(title, "")
+                                }
+                                if model.books.visible { navigation("Audiobooks", "") }
+                                ForEach(model.library.overview?.items.filter { $0.section == "personal" } ?? [], id: \.identity) { item in
+                                    navigation(item.name, "", key: item.identity)
+                                }
+                            } label: {
+                                Image(systemName: "sidebar.left").frame(width: 44, height: 44)
+                            }.accessibilityLabel("Navigation").accessibilityIdentifier("tabletNavigationMenu")
+                        }
                         Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                         TextField(searchKind == "all" ? (model.books.visible ? "Search music and audiobooks" : "Search your music") : "Search \(searchKind == "tracks" ? "songs" : searchKind)", text: $query).focused($searching)
                             .textInputAutocapitalization(.never).autocorrectionDisabled().submitLabel(.search)
@@ -55,7 +74,10 @@ struct TabletShell: View {
                         if !query.isEmpty {
                             Button { query = "" } label: { Image(systemName: "xmark.circle.fill").frame(width: 44, height: 44) }.accessibilityLabel("Clear search")
                         }
-                        Button { creatingPlaylist = true } label: { Label("Create", systemImage: "plus").frame(minHeight: 44) }.accessibilityLabel("Create playlist")
+                        Button { creatingPlaylist = true } label: {
+                            if compact { Image(systemName: "plus").frame(width: 44, height: 44) }
+                            else { Label("Create", systemImage: "plus").frame(minHeight: 44) }
+                        }.accessibilityLabel("Create playlist")
                     }.padding(.horizontal, 16).padding(.vertical, 8).background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 12)).padding(16)
                     if ["Search", "Songs", "Albums", "Artists"].contains(destination) {
                         SearchScopePicker(kind: Binding(get: { searchKind }, set: { searchKind = $0; searchRoot = UUID(); destination = "Search" }))
@@ -70,7 +92,7 @@ struct TabletShell: View {
                 PlaybackTakeoverBanner(playback: model.playback)
                     .padding(.horizontal, 16).padding(.top, 8)
             }
-            if !model.books.active, let message = model.playback.message {
+            if !model.books.active, let message = RemoteControlPolicy.supplementaryMessage(model.playback.message, needsTakeover: model.playback.needsTakeover) {
                 HStack {
                     Text(message).font(.footnote)
                         .accessibilityIdentifier("playbackStatusMessage")
@@ -93,6 +115,7 @@ struct TabletShell: View {
             .onChange(of: query) { if searching { destination = "Search" } }
             .onChange(of: searching) { PlaybackDiagnostics.record("search-focused=\(searching)"); if searching { destination = "Search" } }
             .sheet(isPresented: $creatingPlaylist) { CreatePlaylistView(model: model) }
+        }
     }
     private func navigation(_ title: String, _ icon: String, key: String? = nil) -> some View {
         let value = key ?? title
@@ -104,7 +127,8 @@ struct TabletShell: View {
             query = ""
             destination = value
         } label: {
-            Label(title, systemImage: icon).font(.subheadline.weight(.medium)).lineLimit(2)
+            Label { Text(title) } icon: { if !icon.isEmpty { Image(systemName: icon) } }
+                .font(.subheadline.weight(.medium)).lineLimit(2)
                 .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).padding(.horizontal, 10)
                 .contentShape(Rectangle())
                 .foregroundStyle(destination == value ? Color.green : Color.secondary)

@@ -57,13 +57,14 @@ struct NowPlayingView: View {
     private var playback: PlaybackCoordinator { model.playback }
     private var favorites: FavoritesStore { model.favorites }
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var seeking = false
     @State private var seekPosition = 0.0
     @State private var showQueue = false
     @State private var showArtwork = false
     var body: some View {
         GeometryReader { proxy in
-            let landscape = proxy.size.width > proxy.size.height
+            let landscape = proxy.size.width >= 700 && proxy.size.width > proxy.size.height && !dynamicTypeSize.isAccessibilitySize
             let tablet = UIDevice.current.userInterfaceIdiom == .pad
             ZStack {
                 PlayerBackdrop(image: playback.artwork)
@@ -126,7 +127,7 @@ struct NowPlayingView: View {
             if let track = playback.track { FavoriteButton(favorites: favorites, track: track) }
             }
             FavoritesRefreshStatus(favorites: favorites)
-            if let message = playback.message {
+            if let message = RemoteControlPolicy.supplementaryMessage(playback.message, needsTakeover: playback.needsTakeover) {
                 HStack { Text(message).font(.caption); Button("Retry") { playback.retry() } }
             }
             if let transition = playback.transitionMessage { Text(transition).font(.caption).foregroundStyle(.secondary).accessibilityIdentifier("playbackTransition") }
@@ -383,10 +384,12 @@ struct AirPlayPicker: UIViewRepresentable {
 struct PlaybackTakeoverBanner: View {
     @Bindable var playback: PlaybackCoordinator
     var actionIdentifier = "takeOverPlayback"
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     var body: some View {
-        HStack(spacing: 16) {
-            Text("Playing on another device").font(.subheadline.weight(.medium))
-            Spacer(minLength: 8)
+        let layout = dynamicTypeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4)) : AnyLayout(HStackLayout(spacing: 16))
+        layout {
+            Text("Playing on another device").font(.subheadline.weight(.medium)).fixedSize(horizontal: false, vertical: true)
+            if !dynamicTypeSize.isAccessibilitySize { Spacer(minLength: 8) }
             Button("Play here") { Task { await playback.send("takeover") } }
                 .foregroundStyle(.green)
                 .font(.subheadline.weight(.semibold))
@@ -399,17 +402,18 @@ struct PlaybackTakeoverBanner: View {
 }
 
 struct TabletPlayerBar: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Bindable var playback: PlaybackCoordinator
     let expand: () -> Void
     @State private var showQueue = false
     var body: some View {
         if let track = playback.track {
-            HStack(spacing: 12) {
+            TabletPlayerLayout(stacked: dynamicTypeSize.isAccessibilitySize) {
                 Button(action: expand) {
                     HStack(spacing: 12) {
                         ArtworkView(image: playback.artwork, artwork: playback.artworkStore).frame(width: 56, height: 56).clipShape(RoundedRectangle(cornerRadius: 9))
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(track.title).font(.headline).lineLimit(1)
+                            Text(track.title).font(.headline).lineLimit(2)
                             Text(track.artist).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
                             Text(playback.contextName).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                         }.frame(maxWidth: .infinity, alignment: .leading)
@@ -424,13 +428,15 @@ struct TabletPlayerBar: View {
                         Button { Task { await playback.send("next") } } label: { Image(systemName: "forward.end.fill").opacity(playback.skipPending ? 0 : 1).overlay { if playback.skipPending { ProgressView().tint(.green) } }.frame(width: 44, height: 44) }.accessibilityLabel(playback.skipPending ? "Skipping" : "Next song").disabled(playback.skipPending)
                     }
                 }.frame(width: 180)
+                HStack(spacing: 12) {
                 if !playback.hasOtherOutput {
-                    SystemVolumeSlider(centersNativeHeight: true).frame(width: 130, height: 44)
+                    SystemVolumeSlider(centersNativeHeight: true).frame(minWidth: 44, maxWidth: 130, minHeight: 44, maxHeight: 44)
                         .accessibilityIdentifier("localVolumeControl")
                 }
                 if !playback.serverConnection.connected || playback.serverConnection.degraded { ServerConnectionBadge(connection: playback.serverConnection) }
                 AirPlayPicker(enabled: playback.ownsOutput, onDismiss: { playback.outputSelectionChanged() }, onPresent: { playback.refreshOutput(trigger: "picker-presented") }).frame(width: 44, height: 44)
                 Button { showQueue = true } label: { Image(systemName: "list.bullet").frame(width: 44, height: 44) }.accessibilityLabel("Up next")
+                }
             }.padding(16).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20))
                 .padding(.horizontal, 16).padding(.vertical, 8).foregroundStyle(.white)
                 .accessibilityElement(children: .contain)
@@ -580,5 +586,39 @@ struct PortraitPlayerLayout: Layout {
                           proposal: ProposedViewSize(width: d.artwork, height: d.artwork))
         subviews[1].place(at: CGPoint(x: bounds.midX, y: bounds.minY + d.artwork + spacing), anchor: .top,
                           proposal: ProposedViewSize(width: d.controlsWidth, height: d.controlsHeight))
+    }
+}
+
+
+/// Reflows the existing controls using the proposed window width, never screen
+/// bounds. Keeping the same children preserves native volume/control identity.
+struct TabletPlayerLayout: Layout {
+    var stacked = false
+    private let spacing: CGFloat = 12
+
+    private func arrangement(_ proposal: ProposedViewSize, _ subviews: Subviews) -> (width: CGFloat, sizes: [CGSize], stacked: Bool) {
+        let width = max(0, proposal.width ?? 800)
+        let vertical = stacked || width < 700
+        let widths: [CGFloat] = vertical ? [width, min(180, width), width] : [max(0, width - 464), 180, 260]
+        let sizes = zip(subviews, widths).map { view, width in
+            view.sizeThatFits(ProposedViewSize(width: width, height: nil))
+        }
+        return (width, sizes, vertical)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let value = arrangement(proposal, subviews)
+        let height = value.stacked ? value.sizes.map(\.height).reduce(0, +) + spacing * CGFloat(max(0, value.sizes.count - 1)) : value.sizes.map(\.height).max() ?? 0
+        return CGSize(width: value.width, height: height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let value = arrangement(ProposedViewSize(width: bounds.width, height: nil), subviews)
+        var offset: CGFloat = 0
+        for (view, size) in zip(subviews, value.sizes) {
+            let point = value.stacked ? CGPoint(x: bounds.midX, y: bounds.minY + offset) : CGPoint(x: bounds.minX + offset, y: bounds.midY)
+            view.place(at: point, anchor: value.stacked ? .top : .leading, proposal: ProposedViewSize(size))
+            offset += (value.stacked ? size.height : size.width) + spacing
+        }
     }
 }
