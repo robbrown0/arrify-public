@@ -294,10 +294,20 @@ public actor APIClient {
         struct Input: Encodable { let trackId: Int; let liked: Bool }
         return try await call("/api/v1/native/favorites", method: "POST", body: Self.encoder().encode(Input(trackId: id, liked: liked)))
     }
+    public struct RemoteMediaDiscovery: Decodable, Sendable {
+        public let owner: String
+        public let epoch: Int
+        public let kind: String
+        public let sessionId: String
+        public let trackId: String
+    }
+    public func remoteMediaDiscovery() async throws -> RemoteMediaDiscovery {
+        try await call("/api/v1/native/remote-media/discovery")
+    }
     public struct RemoteMediaGrant: Decodable, Sendable { public let grant: String; public let expires: Double }
-    public func createRemoteMedia(id: String, owner: String, epoch: Int, nonce: String, proof: String) async throws -> (RemoteMediaGrant, String) {
-        struct Input: Encodable { let id: String; let ownerDeviceId: String; let ownerEpoch: Int; let nonce: String; let proof: String }
-        let grant: RemoteMediaGrant = try await call("/api/v1/native/remote-media", method: "POST", body: Self.encoder().encode(Input(id:id, ownerDeviceId:owner, ownerEpoch:epoch, nonce:nonce, proof:proof)))
+    public func createRemoteMedia(id: String, owner: String, epoch: Int, nonce: String, proof: String, kind: String = "music", sessionID: String = "", transport: String = "nowplaying") async throws -> (RemoteMediaGrant, String) {
+        struct Input: Encodable { let id: String; let ownerDeviceId: String; let ownerEpoch: Int; let nonce: String; let proof: String; let kind: String; let sessionId: String; let transport: String }
+        let grant: RemoteMediaGrant = try await call("/api/v1/native/remote-media", method: "POST", body: Self.encoder().encode(Input(id:id, ownerDeviceId:owner, ownerEpoch:epoch, nonce:nonce, proof:proof, kind:kind, sessionId:sessionID, transport:transport)))
         let endpoint = try await router.selected()
         return (grant, endpoint.url.absoluteString)
     }
@@ -503,6 +513,21 @@ public actor APIClient {
     }
     public func audiobook(_ id: String) async throws -> Audiobook { try await call("/api/v1/audiobooks/book/" + bookIdentifier(id)) }
     public func audiobookState() async throws -> AudiobookState { try await call("/api/v1/audiobooks/state") }
+    public func audiobookRemoteOwner(manifest: AudiobookManifest, deviceId: String, sequence: Int, position: Double,
+                                     playing: Bool, rate: Double, backSeconds: Int, forwardSeconds: Int,
+                                     commandId: String? = nil, succeeded: Bool? = nil) async throws -> RemoteAudiobookPoll {
+        struct Input: Encodable {
+            let action: String; let lease: String; let deviceId: String; let bookId: String
+            let musicEpoch: Int; let musicIntent: Int; let sequence: Int; let position: Double
+            let playing: Bool; let rate: Double; let backSeconds: Int; let forwardSeconds: Int; let commandId: String?; let succeeded: Bool?
+        }
+        guard let epoch = manifest.musicEpoch, let intent = manifest.musicIntent else { throw APIError.invalidResponse }
+        let body = try Self.encoder().encode(Input(action:commandId == nil ? "poll" : "ack", lease:manifest.lease,
+            deviceId:deviceId, bookId:manifest.book.id, musicEpoch:epoch, musicIntent:intent,
+            sequence:sequence, position:position, playing:playing, rate:rate, backSeconds:backSeconds,
+            forwardSeconds:forwardSeconds, commandId:commandId, succeeded:succeeded))
+        return try await call("/api/v1/audiobooks/remote-owner", method:"POST", body:body)
+    }
     public func beginAudiobook(_ id: String, deviceId: String, revision: Int, requestId: String, restart: Bool = false, useRemote: Bool = false, previousLease: String? = nil) async throws -> AudiobookManifest {
         struct Input: Encodable { let bookId: String; let deviceId: String; let deviceName = "Arrify iOS"; let musicRevision: Int; let requestId: String; let restart: Bool; let useRemote: Bool; let automatic: Bool; let previousLease: String? }
         return try await call("/api/v1/audiobooks/play", method:"POST", body:Self.encoder().encode(Input(bookId:try bookIdentifier(id), deviceId:deviceId, musicRevision:revision, requestId:requestId, restart:restart, useRemote:useRemote, automatic:previousLease != nil, previousLease:previousLease)))
