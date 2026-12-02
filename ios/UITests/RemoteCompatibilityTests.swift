@@ -27,6 +27,7 @@ final class RemoteCompatibilityTests: XCTestCase {
         XCTAssertTrue(expand.waitForExistence(timeout: 15))
         for orientation in [UIDeviceOrientation.landscapeLeft, .portrait] {
             XCUIDevice.shared.orientation = orientation
+            waitForMiniPlayer(in: app, orientation: orientation)
             XCTAssertTrue(expand.isHittable)
             expand.tap()
             let close = app.buttons["Close player"]
@@ -39,7 +40,28 @@ final class RemoteCompatibilityTests: XCTestCase {
             if !close.isHittable { app.swipeDown() }
             close.tap()
             XCTAssertTrue(expand.waitForExistence(timeout: 10))
+            waitForMiniPlayer(in: app, orientation: orientation)
         }
+    }
+
+    @MainActor private func waitForMiniPlayer(in app: XCUIApplication, orientation: UIDeviceOrientation) {
+        // The underlying mini player can exist while its full-screen cover is still
+        // dismissing. Wait for both dismissal and the requested rotation's layout
+        // before checking reachability or starting the next transition.
+        let expand = app.buttons["expandPlayer"]
+        let ready = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            let frame = app.frame
+            let rotated = orientation.isLandscape ? frame.width > frame.height : frame.height > frame.width
+            return rotated && !app.buttons["Close player"].exists && expand.exists && expand.isHittable
+        }, object: nil)
+        let result = XCTWaiter.wait(for: [ready], timeout: 10)
+        if result != .completed {
+            let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+            shot.name = "Mini player not ready after rotation or dismissal: \(orientation.rawValue)"
+            shot.lifetime = .keepAlways
+            add(shot)
+        }
+        XCTAssertEqual(result, .completed, "Mini player must be reachable in the requested orientation after dismissal")
     }
 
     @MainActor private func openRemoteOwner(largeText: Bool) -> XCUIApplication {
