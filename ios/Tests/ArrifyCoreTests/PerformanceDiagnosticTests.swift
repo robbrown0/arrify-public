@@ -81,6 +81,8 @@ final class PerformanceDiagnosticTests: XCTestCase, @unchecked Sendable {
     }
     func testPlaybackLogSanitizesBothNewEventsAndExistingExports() {
         XCTAssertEqual(PlaybackDiagnosticSanitizer.event("command-finish ms=213 token=private title=secret"), "command-finish ms=213")
+        XCTAssertEqual(PlaybackDiagnosticSanitizer.event("remote-control-failed ms=2100 owner=private"), "remote-control-failed ms=2100")
+        XCTAssertEqual(PlaybackDiagnosticSanitizer.event("remote-audiobook-command-unconfirmed"), "remote-audiobook-command-unconfirmed")
         XCTAssertEqual(PlaybackDiagnosticSanitizer.event("item-failed code=-11800 domain=https://private.example?token=abc"), "item-failed code=-11800")
         XCTAssertEqual(PlaybackDiagnosticSanitizer.event("read-recovery-retry attempt=2 reason=network--1009"), "read-recovery-retry attempt=2 reason=network--1009")
         XCTAssertNil(PlaybackDiagnosticSanitizer.event("Anomaly by Steve Harthun"))

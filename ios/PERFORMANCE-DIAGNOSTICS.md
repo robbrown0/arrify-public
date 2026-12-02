@@ -39,9 +39,9 @@ on-disk exports pass a fixed vocabulary sanitizer. This prevents a future caller
 from accidentally exporting an interpolated URL or error description.
 
 Settings → Playback diagnostics prepares an explicit local report containing the
-sanitized event log and performance summaries. Sharing is user initiated. There
+sanitized event log, performance summaries and the remote-control ring described below. Sharing is user initiated. There
 is no automatic upload, collection endpoint or third-party analytics SDK. A shared
-export can be up to approximately 512 KB in addition to the two bounded archives.
+export can be up to approximately 528 KB in addition to the two bounded archives.
 Delete diagnostics removes these local archives and the prepared export; normal
 basic collection resumes for subsequent events. Account deletion also clears them.
 
@@ -51,6 +51,26 @@ explicit opt-in. TestFlight Release builds do not expose those captures. Basic
 command/recovery timing and sanitized MetricKit summaries remain available to beta
 testers. The route capture's internal-only UI explicitly remains separate from the
 sanitized general export.
+
+## Remote-control diagnostics
+
+App and remote extension share one separate Keychain item in the existing scoped
+remote-control access group. No entitlement or credential scope is added. The ring
+contains at most 64 events, 16 KB and seven days of history: fixed event names,
+whole-second timestamps and optional latency buckets (<250 ms, <1 s, <3 s, <10 s,
+or ≥10 s). It records command start/completion/failure, proof failures, request
+failures/rejections, authorization rejection, token changes and actual verification
+expiry or local session removal. It never records token values, errors, commands, media IDs, account IDs,
+network addresses or content. Healthy status reads do not generate events.
+
+Writes run on a bounded utility queue and do not delay commands. This is best-effort
+observability: cross-process updates can lose concurrent events and storage failure
+drops data. It is never an authorization or command receipt ledger. The exact item
+is sanitized again on export and deleted by diagnostic/account deletion. Retention
+is pruned on writes and export; no timer wakes a suspended app just to prune.
+APNs delivery failures are server-side evidence, not inferred from a client token
+change or absence of a push. Physical suspension tests must verify shared Keychain
+access in both signed targets and assess the overhead of failure bursts.
 
 ## Verification
 

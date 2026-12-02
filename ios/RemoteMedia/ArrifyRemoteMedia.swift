@@ -122,7 +122,9 @@ struct ArrifyRemoteMedia: RemoteMediaSessionExtension {
             expiryTask?.cancel()
             expiryTask=Task { [weak self] in
                 do { try await Task.sleep(for:.seconds(remaining)) } catch { return }
-                self?.verifiedUntil = .distantPast
+                guard let self else { return }
+                self.verifiedUntil = .distantPast
+                RemoteControlDiagnostics.record(.sessionExpired)
             }
         } catch {
             verifiedUntil = .distantPast; deadline=0
@@ -134,6 +136,7 @@ struct ArrifyRemoteMedia: RemoteMediaSessionExtension {
             guard let updates=self?.pushTokenUpdates else { return }
             for await _ in updates {
                 guard let self, !Task.isCancelled else { return }
+                RemoteControlDiagnostics.record(.tokenChanged)
                 self.scheduleRefresh()
             }
         }

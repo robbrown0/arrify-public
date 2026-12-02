@@ -156,7 +156,7 @@ struct PlaybackDiagnosticsView: View {
                     PlaybackDiagnostics.record("recording-enabled")
                 }
             #endif
-            Text("Basic command and recovery events are retained locally. Detailed playback recording is available only in internal development builds. After a problem, prepare and share the report. Logs stay on this device and contain timing and UI events, not song titles, audio, passwords, or server addresses. Events expire after seven days and use at most 256 KB. MetricKit adds up to 256 KB of sanitized performance reports from the last seven days. These reports arrive on Apple’s schedule and are not live monitoring. Nothing is uploaded automatically.")
+            Text("Basic command and recovery events are retained locally. Detailed playback recording is available only in internal development builds. After a problem, prepare and share the report. Logs stay on this device and contain timing and UI events, not song titles, audio, passwords, or server addresses. Events expire after seven days and use at most 256 KB. MetricKit adds up to 256 KB of sanitized performance reports from the last seven days. Remote-control diagnostics add at most 64 coarse events and 16 KB. These reports arrive on Apple’s schedule and are not live monitoring. Nothing is uploaded automatically.")
                 .font(.footnote)
             Button("Prepare diagnostic report") {
                 Task {
@@ -166,6 +166,8 @@ struct PlaybackDiagnosticsView: View {
                         var combined = try Data(contentsOf: url)
                         combined.append(Data("\nSanitized MetricKit reports (deferred delivery; collection and receipt timestamps retained):\n".utf8))
                         combined.append(performance)
+                        combined.append(Data("\nRemote-control diagnostics (best effort; latency buckets 0:<250ms, 1:<1s, 2:<3s, 3:<10s, 4:>=10s):\n".utf8))
+                        combined.append(await RemoteControlDiagnostics.export())
                         try combined.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
                         exportURL = url; error = nil
                     } catch { self.error = "Could not prepare diagnostics. Please try again." }
@@ -175,7 +177,7 @@ struct PlaybackDiagnosticsView: View {
             Button("Delete diagnostics", role: .destructive) {
                 enabled = false
                 PlaybackDiagnostics.configure(active: false)
-                Task { await PlaybackDiagnostics.writer.clear(); await PerformanceDiagnostics.archive.clear(); exportURL = nil }
+                Task { await PlaybackDiagnostics.writer.clear(); await PerformanceDiagnostics.archive.clear(); await RemoteControlDiagnostics.clear(); exportURL = nil }
             }
             if let error { Text(error).foregroundStyle(.orange) }
         }.navigationTitle("Playback diagnostics")
