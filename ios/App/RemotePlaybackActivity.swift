@@ -29,6 +29,7 @@ import ArrifyCore
     var status: String {
         if !automatic { return "Off" }
         if starting { return "Connecting Lock Screen controls…" }
+        if error != nil { return "Arrify’s remote connection needs attention. System controls may still be available." }
         if active { return "Lock Screen controls are active." }
         if dismissedOwner != nil { return "Dismissed for this playback session. Switch this option off and on to show controls again." }
         return waitingReason
@@ -47,6 +48,12 @@ import ArrifyCore
     private var lastDiscovery=Date.distantPast
     private var lastLegacyVerification=Date.distantPast
     private var reconciling=false
+    var connecting: Bool { starting || reconciling }
+    func retry(state: PlaybackState?, track: Track?, destination: String, ownsOutput: Bool) async {
+        guard !reconciling else { return }
+        lastAttempt = .distantPast; lastDiscovery = .distantPast; error = nil
+        await update(state:state,track:track,destination:destination,ownsOutput:ownsOutput)
+    }
     private var activity: Activity<PlaybackActivityAttributes>?
     private var tokenTask: Task<Void, Never>?
     private var generation = UUID()
@@ -114,10 +121,12 @@ import ArrifyCore
         guard wifiAvailable else { waitingReason = "Connect to Wi-Fi to use remote Lock Screen controls."; error = nil; if active { await stop() }; return }
         guard automatic else { if active { await stop() }; return }
         guard !ownsOutput else {
+            error=nil
             waitingReason = "This device owns playback. Automatic controls follow playback owned by another device."
             if active { await stop() }; return
         }
         guard let state, state.ownerDeviceId != nil else {
+            error=nil
             waitingReason = "Waiting for another device to start playback."
             if active { await stop() }; return
         }
@@ -150,8 +159,14 @@ import ArrifyCore
             else { native=NativeRemoteControls(api:api); nativeControls=native }
             do {
                 try await native.update(state:state,discovery:discovery)
+                guard requestedGeneration==generation, !Task.isCancelled else { return }
                 active=native.active; error=nil
-            } catch { active=native.active; self.error="Remote controls couldn’t reconnect. Open Arrify on the same network to retry." }
+            } catch {
+                guard requestedGeneration==generation, !Task.isCancelled else { return }
+                PlaybackDiagnostics.event("remote-controls-connect-failed reason=\(ReadRecovery.reason(error))")
+                active=native.active
+                self.error="Arrify couldn’t verify its remote connection. Keep both devices on the same network and tap Retry connection."
+            }
             return
         }
         if discovery.kind == "audiobook" {
@@ -225,6 +240,7 @@ import ArrifyCore
         return nextGeneration
     }
     func restoreForSession() async {
+        error=nil
         if #available(iOS 27.2.1, *) {
             for old in Activity<PlaybackActivityAttributes>.activities {
                 await old.end(nil,dismissalPolicy:.immediate)

@@ -19,11 +19,27 @@
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Connect to your Arrify server and verify nearby Arrify devices for same-account Lock Screen controls.</string>
 	<key>NSBonjourServices</key>
-	<array><string>_arrify-local._tcp</string></array>
+	<array>
+		<string>_arrify-local._tcp</string>
+	</array>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
-		<false/>
+		<true/>
+		<key>UISceneConfigurations</key>
+		<dict>
+			<key>CPTemplateApplicationSceneSessionRoleApplication</key>
+			<array>
+				<dict>
+					<key>UISceneClassName</key>
+					<string>CPTemplateApplicationScene</string>
+					<key>UISceneConfigurationName</key>
+					<string>Arrify CarPlay</string>
+					<key>UISceneDelegateClassName</key>
+					<string>$(PRODUCT_MODULE_NAME).CarPlaySceneDelegate</string>
+				</dict>
+			</array>
+		</dict>
 	</dict>
 	<key>UIBackgroundModes</key>
 	<array>

@@ -215,12 +215,20 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
     private(set) var position = 0.0
     private(set) var playing = false
     private(set) var preparing = false
+    @ObservationIgnored private var systemCommandGeneration=UUID()
     @ObservationIgnored lazy var systemSession: PlayerSystemSession = {
         let value=PlayerSystemSession(player:player)
-        let commands=value.commands
+        installSystemCommands(value.commands)
+        return value
+    }()
+    private func installSystemCommands(_ commands: MPRemoteCommandCenter) {
+        let ticket=UUID(); systemCommandGeneration=ticket
         func register(_ command: MPRemoteCommand, _ action: String) {
             command.addTarget { @Sendable [weak self] _ in
-                Task { @MainActor in _ = self?.remote(action,position:nil) }
+                Task { @MainActor in
+                    guard let self, self.systemCommandGeneration==ticket else { return }
+                    _ = self.remote(action,position:nil)
+                }
                 return .success
             }
         }
@@ -230,15 +238,21 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
         commands.changePlaybackPositionCommand.addTarget { @Sendable [weak self] event in
             guard let event=event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
             let position=event.positionTime
-            Task { @MainActor in _ = self?.remote("seek",position:position) }; return .success
+            Task { @MainActor in
+                guard let self, self.systemCommandGeneration==ticket else { return }
+                _ = self.remote("seek",position:position)
+            }; return .success
         }
         commands.changePlaybackRateCommand.addTarget { @Sendable [weak self] event in
             guard let event=event as? MPChangePlaybackRateCommandEvent else { return .commandFailed }
             let rate=Double(event.playbackRate)
-            Task { @MainActor in _ = self?.remote("rate",position:rate) }; return .success
+            Task { @MainActor in
+                guard let self, self.systemCommandGeneration==ticket else { return }
+                _ = self.remote("rate",position:rate)
+            }; return .success
         }
-        return value
-    }()
+        systemControls(commands)
+    }
     private(set) var active = false
     private(set) var offline = false
     private(set) var conflict = false
@@ -359,11 +373,38 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
     private func resetPlayer() {
         if let observer { player.removeTimeObserver(observer) }
         player.pause(); player.replaceCurrentItem(with:nil)
-        player = AVPlayer(); part = nil; currentURL = nil; installTimeObserver()
+        player = AVPlayer()
+        if systemSession.replacePlayer(player) { installSystemCommands(systemSession.commands) }
+        part = nil; currentURL = nil; installTimeObserver()
     }
 
+    private var localRestoreTask: Task<Void,Never>?
+    private var localRestoreReady=false
     func restore() async {
         let ticket = accountGeneration
+        guard await restoreLocalState(), ticket==accountGeneration else { return }
+        // Optional provider reads never gate music startup or an offline launch.
+        startHeartbeat(); await refresh()
+    }
+    /// CarPlay may open before the phone's asynchronous book restoration finishes.
+    /// Share that local initialization so saved progress/skip settings are loaded
+    /// before a selection, without waiting for the optional provider refresh.
+    func restoreLocalState() async -> Bool {
+        let ticket=accountGeneration
+        if !localRestoreReady {
+            let task: Task<Void,Never>
+            if let existing=localRestoreTask { task=existing }
+            else {
+                task=Task { await self.loadLocalState(ticket:ticket) }
+                localRestoreTask=task
+            }
+            await task.value
+            guard ticket==accountGeneration else { return false }
+            localRestoreTask=nil
+        }
+        return localRestoreReady
+    }
+    private func loadLocalState(ticket: UUID) async {
         guard let scope = try? await api.sessionScope() else { return }
         let key = SHA256.hash(data:Data(scope.utf8)).map { String(format:"%02x", $0) }.joined()
         let directory = URL.applicationSupportDirectory.appending(path:"AudiobookProgress")
@@ -381,9 +422,8 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
             await downloads.configure()
             guard ticket == accountGeneration else { return }
             enabled = !downloads.records.isEmpty
-            // Optional provider reads never gate music startup or an offline launch.
-            startHeartbeat(); await refresh()
-        } catch { message = "Your device could not open saved audiobook progress." }
+            localRestoreReady=true
+        } catch { if ticket==accountGeneration { message = "Your device could not open saved audiobook progress." } }
     }
     private func persist() {
         guard let journal else { return }
@@ -1193,6 +1233,7 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
         player.replaceCurrentItem(with:nil); audioSession.invalidate()
     }
     func clear() {
+        localRestoreTask?.cancel(); localRestoreTask=nil; localRestoreReady=false
         remoteOwnerTaskGeneration = UUID(); remoteOwnerTask?.cancel(); remoteOwnerTask = nil; remoteOwnerRetry = .distantPast
         remoteOwnerArtwork = nil
         pause(); shelf.clear(); accountGeneration = UUID(); syncGate.reset(); heartbeat?.cancel(); heartbeat = nil
@@ -1331,8 +1372,8 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
         default: return true
         }; return true
     }
-    private func systemControls() {
-        let commands = systemSession.commands
+    private func systemControls(_ center: MPRemoteCommandCenter? = nil) {
+        let commands = center ?? systemSession.commands
         commands.playCommand.isEnabled=true; commands.pauseCommand.isEnabled=true
         commands.togglePlayPauseCommand.isEnabled=true; commands.changePlaybackPositionCommand.isEnabled=true
         commands.skipBackwardCommand.preferredIntervals = [NSNumber(value:preferences.backSeconds)]

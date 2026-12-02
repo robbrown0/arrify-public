@@ -9,5 +9,7 @@
 		<string>$(AppIdentifierPrefix)com.robnets.arrify</string>
 		<string>$(AppIdentifierPrefix)com.robnets.arrify.remote-controls</string>
 	</array>
+	<key>com.apple.developer.carplay-audio</key>
+	<true/>
 </dict>
 </plist>

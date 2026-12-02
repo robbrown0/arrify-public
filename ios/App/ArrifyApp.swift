@@ -16,6 +16,10 @@ import AVKit
     var homeEndpoint = ""
     var error: String?
     var accountDeleted = false
+    private var restoreTask: Task<Bool,Never>?
+    private var restored = false
+    private var authenticationGeneration=UUID()
+    private var signingOut=false
     init(api suppliedAPI: APIClient? = nil) {
         if let suppliedAPI { api = suppliedAPI }
         else if let existing = RemoteControlRuntime.api { api = existing }
@@ -85,33 +89,64 @@ import AVKit
             return
         }
         guard event == "sign-in-required" else { return }
+        authenticationGeneration=UUID()
         books.clear(); playback.stop(); library.clear(); favorites.clear(); artwork.clear()
         signedIn = false; error = "Your session has ended. Please sign in again."
         await playback.remoteActivity.stop()
     }
     func restore() async {
+        if let restoreTask { _ = await restoreTask.value; return }
+        guard !restored else { return }
+        let task=Task { await self.restoreSession() }
+        restoreTask=task
+        restored=await task.value; restoreTask=nil
+    }
+    private func restoreSession() async -> Bool {
+        let ticket=authenticationGeneration
         await api.setAuthEvents { [weak self] event in
             await self?.authenticationEvent(event)
         }
         defer {
-            if !signedIn, ProcessInfo.processInfo.environment["ARRIFY_UI_TESTING"] != "1",
+            if ticket==authenticationGeneration, !signedIn, ProcessInfo.processInfo.environment["ARRIFY_UI_TESTING"] != "1",
                let addresses = SavedServerAddresses.value {
                 endpoint = addresses["public"] ?? endpoint
                 homeEndpoint = addresses["home"] ?? ""
             }
-            restoring = false
+            if ticket==authenticationGeneration { restoring = false }
         }
         do {
-            if let saved = try await api.restore() { endpoint = saved; homeEndpoint = await api.connectionAddresses()?.homeAddress ?? ""; signedIn = true; restoring = false; await playback.remoteActivity.restoreForSession(); if signedIn { playback.start() } }
-            if signedIn { Task { await books.restore() } }
-        } catch { self.error = error.localizedDescription }
+            if let saved = try await api.restore() {
+                let home=await api.connectionAddresses()?.homeAddress ?? ""
+                guard ticket==authenticationGeneration else { return false }
+                endpoint=saved; homeEndpoint=home; signedIn=true; restoring=false; error=nil
+                await playback.remoteActivity.restoreForSession()
+                guard ticket==authenticationGeneration, signedIn else { return false }
+                playback.start()
+                Task { [weak self] in
+                    guard let self, self.authenticationGeneration==ticket, self.signedIn else { return }
+                    await self.books.restore()
+                }
+            }
+            return true
+        } catch {
+            if ticket==authenticationGeneration { self.error = error.localizedDescription }
+            return false
+        }
     }
     func login(username: String, password: String) async {
+        guard !signingOut else { return }
+        authenticationGeneration=UUID(); let ticket=authenticationGeneration
         do {
             try await api.login(endpoint: endpoint, homeEndpoint: homeEndpoint, username: username, password: password, deviceName: UIDevice.current.model)
-            signedIn = true; error = nil; await playback.remoteActivity.restoreForSession(); if signedIn { playback.start() }
-            Task { await books.restore() }
-        } catch { self.error = error.localizedDescription }
+            guard ticket==authenticationGeneration else { return }
+            signedIn = true; restoring=false; error = nil; await playback.remoteActivity.restoreForSession()
+            guard ticket==authenticationGeneration, signedIn else { return }
+            playback.start()
+            Task { [weak self] in
+                guard let self, self.authenticationGeneration==ticket, self.signedIn else { return }
+                await self.books.restore()
+            }
+        } catch { if ticket==authenticationGeneration { self.error = error.localizedDescription } }
     }
     func refreshBranding() async {
         let scope = await api.artworkCacheScope()
@@ -133,12 +168,18 @@ import AVKit
         await logout()
         accountDeleted = true
     }
-    func logout() async { books.clear(); await playback.remoteActivity.stop(); brandIcon = nil; playback.stop(); library.clear(); favorites.clear(); artwork.clear(); signedIn = false; await api.logout() }
+    func logout() async {
+        guard !signingOut else { return }
+        signingOut=true; authenticationGeneration=UUID(); signedIn=false; restoring=true
+        defer { signingOut=false; restoring=false }
+        books.clear(); brandIcon = nil; playback.stop(); library.clear(); favorites.clear(); artwork.clear()
+        await playback.remoteActivity.stop(); await api.logout()
+    }
 }
 
 @main struct ArrifyApp: App {
     @UIApplicationDelegateAdaptor(ArrifyApplicationDelegate.self) private var applicationDelegate
-    @State private var model = AppModel()
+    @State private var model = AppRuntime.model
     @Environment(\.scenePhase) private var scenePhase
     private var diagnosticContext: DiagnosticContext {
         let music = model.playback, books = model.books
@@ -165,14 +206,14 @@ import AVKit
             .task {
                 PlaybackDiagnostics.event("launch build=" + (Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "unknown"))
                 PlaybackDiagnostics.configure(active: scenePhase == .active)
-                await model.api.setForeground(scenePhase == .active)
+                await AppRuntime.setPhoneActive(scenePhase == .active)
                 await model.restore()
             }
             .onChange(of: diagnosticContext, initial: true) { PerformanceDiagnostics.update(diagnosticContext) }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in PerformanceDiagnostics.memoryWarning() }
             .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)) { _ in PerformanceDiagnostics.update(diagnosticContext) }
             .onChange(of: scenePhase) {
-                Task { await model.api.setForeground(scenePhase == .active) }
+                Task { await AppRuntime.setPhoneActive(scenePhase == .active) }
                 PlaybackDiagnostics.event("scene=\(scenePhase)")
                 PlaybackDiagnostics.configure(active: scenePhase == .active)
             }
@@ -357,7 +398,16 @@ struct SettingsView: View {
                     if model.playback.remoteActivity.active {
                         Button("Stop Lock Screen controls") { model.playback.remoteActivity.automatic = false }
                     }
-                    if let error = model.playback.remoteActivity.error { Text(error).font(.footnote).foregroundStyle(.orange) }
+                    if let error = model.playback.remoteActivity.error {
+                        Text(error).font(.footnote).foregroundStyle(.orange)
+                        Button("Retry connection") {
+                            Task {
+                                let playback=model.playback
+                                await playback.remoteActivity.retry(state:playback.state,track:playback.track,
+                                    destination:playback.displayOutputName,ownsOutput:playback.ownsOutput)
+                            }
+                        }.disabled(model.playback.remoteActivity.connecting)
+                    }
                 }
                 Section("Artwork cache") {
                     Text("Recently viewed covers are kept on this device, up to 100 MB. They can be reused after signing back into the same account.").font(.footnote)
