@@ -51,7 +51,8 @@ VERIFY_DIR="$SIGNING_DIR/verify"
 mkdir "$VERIFY_DIR"
 unzip -q "$IPA_PATH" -d "$VERIFY_DIR"
 codesign --verify --deep --strict "$VERIFY_DIR/Payload/Arrify.app"
-codesign --display --extract-certificates "$SIGNING_DIR/distribution-cert-" "$VERIFY_DIR/Payload/Arrify.app"
+# The optional prefix must be attached; a separate argument is a code path.
+codesign --display --extract-certificates="$SIGNING_DIR/distribution-cert-" "$VERIFY_DIR/Payload/Arrify.app"
 codesign --display --entitlements - --xml "$VERIFY_DIR/Payload/Arrify.app" 2>/dev/null > "$SIGNING_DIR/app-entitlements.plist"
 security cms -D -i "$VERIFY_DIR/Payload/Arrify.app/embedded.mobileprovision" > "$SIGNING_DIR/profile.plist"
 python3 - <<'PYVERIFY'
