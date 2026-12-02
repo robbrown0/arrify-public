@@ -75,9 +75,10 @@ def audit(api, refresh=False, decode=decode_profile, checkpoint=lambda report: N
                 path = url.path + ('?' + url.query if url.query else '')
             else: path = None
         return values
-    apps = listing('/v1/bundleIds?' + urlencode({'filter[identifier]': BUNDLE, 'limit': 200}))
-    if len(apps) != 1 or apps[0]['attributes']['identifier'] != BUNDLE:
-        raise ValueError('Expected the existing Arrify App ID')
+    candidates = listing('/v1/bundleIds?' + urlencode({'filter[identifier]': BUNDLE, 'limit': 200}))
+    apps = [item for item in candidates if item['attributes']['identifier'] == BUNDLE]
+    if len(apps) != 1:
+        raise ValueError(f'Expected the exact existing Arrify App ID (matches={len(apps)}, returned={len(candidates)})')
     bundle = apps[0]['id']
     report = {'bundleID': BUNDLE, 'checkedAt': dt.datetime.now(dt.timezone.utc).isoformat(),
               'profiles': [], 'createdProfiles': [], 'missingTypes': [], 'complete': False}
