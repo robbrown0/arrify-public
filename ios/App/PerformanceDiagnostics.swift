@@ -37,8 +37,10 @@ private struct EmptyDiagnosticMetadata: ReportableMetadata {
 @available(iOS 27.0, *)
 @MainActor private final class ModernPerformanceCollector {
     private static let prefix = "com.robnets.arrify.performance."
-    private let manager = MetricManager(enabledStateReportingDomains:
-        ["mode", "phase", "visibility", "route"].map { StateReportingDomain(ModernPerformanceCollector.prefix + $0) })
+    private let manager = MetricManager(enabledStateReportingDomains: [
+        "com.robnets.arrify.performance.mode", "com.robnets.arrify.performance.phase",
+        "com.robnets.arrify.performance.visibility", "com.robnets.arrify.performance.route"])
+
     private let reporters = Dictionary(uniqueKeysWithValues: ["mode", "phase", "visibility", "route"].map {
         ($0, StateReporter.reporter(for: ModernPerformanceCollector.prefix + $0, stableMetadata: EmptyDiagnosticMetadata.self, volatileMetadata: EmptyDiagnosticMetadata.self))
     })
