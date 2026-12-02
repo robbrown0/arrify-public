@@ -33,6 +33,8 @@ class ProfileTests(unittest.TestCase):
         _,_,calls,api,decode=self.fixture()
         report=cp.audit(api,True,decode)
         self.assertTrue(report['complete']);self.assertFalse(any(x[1]!='GET' for x in calls))
+        self.assertFalse(any(c[0].startswith('/v1/profiles/') for c in calls),
+                         'Do not reread complete profiles returned by the bundle relationship')
     def test_read_only_reports_missing_without_creating(self):
         _,_,calls,api,decode=self.fixture(False)
         report=cp.audit(api,False,decode)
@@ -55,7 +57,8 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(posts[0]['relationships']['devices']['data'],[{'type':'devices','id':'existing-device'}])
         self.assertEqual(posts[0]['relationships']['certificates']['data'],[{'type':'certificates','id':'existing-certificate'}])
         self.assertNotIn('devices',posts[1]['relationships']);self.assertFalse(any(c[1]=='DELETE' for c in calls))
-        self.assertEqual(len(checkpoints[0]['createdProfiles']),1)
+        self.assertEqual(len(checkpoints[0]['createdProfiles']),0)
+        self.assertEqual(len(checkpoints[1]['createdProfiles']),1)
     def test_no_profile_does_not_invent_device_scope(self):
         profiles,_,calls,api,decode=self.fixture();profiles.clear()
         report=cp.audit(api,True,decode)
