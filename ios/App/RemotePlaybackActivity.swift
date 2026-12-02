@@ -57,9 +57,10 @@ import ArrifyCore
         if #available(iOS 27.2.1, *) { return }
         starting = true
         defer { starting = false }
-        let requestedGeneration = generation
+        var requestedGeneration = generation
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { error = "Enable Live Activities for Arrify in Settings."; return }
         do {
+            let verificationStarted = Date()
             let (nonce, proof) = try await LocalPeerVerification.proof(api: api, owner: owner, epoch: state.ownerEpoch, purpose: "status")
             guard wifiAvailable, requestedGeneration == generation, !Task.isCancelled else { return }
             guard try await api.verifyLocalPresence(owner: owner, epoch: state.ownerEpoch, nonce: nonce, proof: proof) else {
@@ -68,6 +69,8 @@ import ArrifyCore
             guard wifiAvailable, requestedGeneration == generation, !Task.isCancelled else { return }
             let stoppedGeneration = await stop()
             guard stoppedGeneration == generation, !Task.isCancelled else { return }
+            requestedGeneration = stoppedGeneration
+            lastLegacyVerification = verificationStarted
             let content = content(state: state, track: track, destination: destination)
             let scope = try await api.sessionScope()
             guard wifiAvailable, automatic, UIApplication.shared.applicationState == .active, stoppedGeneration == generation else { return }
@@ -92,9 +95,10 @@ import ArrifyCore
             for await bytes in observedActivity.pushTokenUpdates {
                 guard let self, self.wifiAvailable, self.generation == token, !Task.isCancelled else { return }
                 do {
+                    let verificationStarted = Date()
                     let (nonce,proof)=try await LocalPeerVerification.proof(api:api,owner:observedActivity.attributes.owner,epoch:observedActivity.attributes.ownerEpoch,purpose:"status")
                     guard try await api.verifyLocalPresence(owner:observedActivity.attributes.owner,epoch:observedActivity.attributes.ownerEpoch,nonce:nonce,proof:proof), self.generation==token else { throw CancellationError() }
-                    self.lastLegacyVerification=Date()
+                    self.lastLegacyVerification=verificationStarted
                     try await api.registerLiveActivity(id: observedActivity.id, token: bytes.map { String(format: "%02x", $0) }.joined(), owner: observedActivity.attributes.owner)
                 } catch {
                     guard self.generation == token else { return }
@@ -175,9 +179,10 @@ import ArrifyCore
         if Date().timeIntervalSince(lastLegacyVerification)>=30 {
             let token=generation
             do {
+                let verificationStarted = Date()
                 let (nonce,proof)=try await LocalPeerVerification.proof(api:api,owner:activity.attributes.owner,epoch:activity.attributes.ownerEpoch,purpose:"status")
                 guard try await api.verifyLocalPresence(owner:activity.attributes.owner,epoch:activity.attributes.ownerEpoch,nonce:nonce,proof:proof), token==generation else { throw CancellationError() }
-                lastLegacyVerification=Date()
+                lastLegacyVerification=verificationStarted
             } catch {
                 await activity.update(ActivityContent(state:activity.content.state,staleDate:Date()))
                 self.error="Remote controls need a fresh local connection. Open Arrify on both devices."; return
@@ -204,7 +209,7 @@ import ArrifyCore
         }
     }
     private func content(state: PlaybackState, track: Track, destination: String) -> ActivityContent<PlaybackActivityAttributes.ContentState> {
-        ActivityContent(state: .init(title: String(track.title.prefix(100)), artist: String(track.artist.prefix(100)), destination: String(destination.prefix(80)), playing: state.playing, updatedAt: Date().timeIntervalSince1970, artwork: (thumbnailID == track.id ? thumbnail : nil) ?? (activity?.content.state.trackID == track.id ? activity?.content.state.artwork : nil), trackID: track.id), staleDate: Date().addingTimeInterval(90))
+        ActivityContent(state: .init(title: String(track.title.prefix(100)), artist: String(track.artist.prefix(100)), destination: String(destination.prefix(80)), playing: state.playing, updatedAt: Date().timeIntervalSince1970, artwork: (thumbnailID == track.id ? thumbnail : nil) ?? (activity?.content.state.trackID == track.id ? activity?.content.state.artwork : nil), trackID: track.id), staleDate: lastLegacyVerification.addingTimeInterval(90))
     }
     @discardableResult func stop() async -> UUID {
         let nextGeneration = UUID(); generation = nextGeneration; tokenTask?.cancel(); tokenTask = nil
