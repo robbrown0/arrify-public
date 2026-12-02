@@ -27,13 +27,13 @@ class TestFlightQualificationTests(unittest.TestCase):
             name = job['name']
             log = '2026-11-29T00:00:00Z ' + self.checkout + '\n'
             if ', app,' in name:
-                log += 'Executed 74 tests, with 0 failures (0 unexpected)\nExecuted 175 tests, with 0 failures (0 unexpected)\n** TEST SUCCEEDED **\n'
+                log += 'Executed 91 tests, with 0 failures (0 unexpected)\nExecuted 190 tests, with 0 failures (0 unexpected)\n** TEST SUCCEEDED **\n'
             elif ', ui,' in name:
                 shard = 0 if ', 0)' in name else 1
-                count = 22 if shard == 0 else 21
+                count = 23 if shard == 0 else 22
                 skips = (1 if shard == 0 else 2) if 'iPhone' in name else 0
                 skipped = f'{skips} tests skipped and ' if skips else ''
-                log += f'Executed {count} tests, with {skipped}0 failures (0 unexpected)\n** TEST SUCCEEDED **\nUI coverage verified: {count}/43 methods in shard {shard+1}/2\n'
+                log += f'Executed {count} tests, with {skipped}0 failures (0 unexpected)\n** TEST SUCCEEDED **\nUI coverage verified: {count}/45 methods in shard {shard+1}/2\n'
             elif name == 'server':
                 log += 'Ran 802 tests\nMP3/AAC/FLAC encode, probe, decode passed\n503/401/200/404/429 and rotation/revocation passed\n'
             elif name == 'web':
@@ -89,7 +89,7 @@ class TestFlightQualificationTests(unittest.TestCase):
 
     def test_rejects_failed_or_reduced_app_results(self):
         original = self.logs[1]
-        for text in [original.replace('175 tests', '174 tests'), original.replace('0 failures', '1 failures')]:
+        for text in [original.replace('190 tests', '189 tests'), original.replace('91 tests', '90 tests'), original.replace('0 failures', '1 failures')]:
             self.logs[1] = text
             with self.assertRaises(QualificationError): self.check()
 
@@ -98,7 +98,7 @@ class TestFlightQualificationTests(unittest.TestCase):
         with self.assertRaises(QualificationError): self.check()
 
     def test_rejects_inconsistent_ui_partition_totals(self):
-        self.logs[3] = self.logs[3].replace('21/43', '21/44')
+        self.logs[3] = self.logs[3].replace('22/45', '22/46')
         with self.assertRaises(QualificationError): self.check()
 
     def test_rejects_unexpected_ui_skips(self):
