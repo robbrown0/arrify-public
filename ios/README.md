@@ -1,7 +1,7 @@
 # Arrify listening prototype
 
-The native CarPlay candidate, signing gates and outstanding physical acceptance
-are documented in [CARPLAY.md](CARPLAY.md). It is not yet a released feature.
+Native CarPlay shipped in build 61. The artwork/reconnect follow-up, signing
+gates, and outstanding physical acceptance are documented in [CARPLAY.md](CARPLAY.md).
 
 Native SwiftUI iPhone/iPad app, iOS 18+, in the Arrify repository. `ArrifyCore`
 contains Sendable API DTOs, HTTPS transport, rotating session handling and playback
@@ -10,7 +10,7 @@ view lifetimes. No third-party Swift dependencies.
 
 ## Build and test
 
-Open `Arrify.xcodeproj`, scheme `Arrify`. CI uses Xcode 26.5 on the macOS 26 runner;
+Open `Arrify.xcodeproj`, scheme `Arrify`. CI uses Xcode 27.1 on the xcode-27 runner;
 recorded compiler/SDK versions and artifacts accompany every qualification run.
 
 ```

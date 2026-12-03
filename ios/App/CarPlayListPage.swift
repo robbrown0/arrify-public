@@ -5,4 +5,9 @@ enum CarPlayListPage {
         guard actions>=0, limit>actions, limit-actions>2 else { return nil }
         return min(40,limit-actions-2)
     }
+    static func tileCapacity(limit: Int, imagesPerRow: Int) -> Int? {
+        guard imagesPerRow>0, let rows=capacity(limit:limit) else { return nil }
+        // Clamp before multiplying so unusual vehicle limits cannot overflow.
+        return min(24,min(rows,24)*min(imagesPerRow,4))
+    }
 }

@@ -420,7 +420,7 @@ public actor APIClient {
     public func artwork(path: String) async throws -> Data? {
         // Only our authenticated image endpoints; never fetch arbitrary catalog URLs.
         guard let c = URLComponents(string: path), c.scheme == nil, c.host == nil,
-              ["/api/v1/artwork/", "/api/v1/artist-artwork/", "/api/v1/stations/artwork/", "/api/v1/audiobooks/cover/", "/api/v1/branding/icon"].contains(where: c.path.hasPrefix) else { return nil }
+              ["/api/v1/artwork/", "/api/v1/artist-artwork/", "/api/v1/stations/artwork/", "/api/v1/stations/carplay-artwork/", "/api/v1/audiobooks/cover/", "/api/v1/branding/icon"].contains(where: c.path.hasPrefix) else { return nil }
         let response = try await authorizedResponse(path)
         guard response.status == 200, response.data.count <= 10 * 1024 * 1024 else { return nil }
         return response.data
@@ -432,7 +432,7 @@ public actor APIClient {
     }
     public func artworkResource(path: String) async throws -> ArtworkResource? {
         guard var components = URLComponents(string: path), components.scheme == nil, components.host == nil,
-              ["/api/v1/artwork/", "/api/v1/artist-artwork/", "/api/v1/stations/artwork/", "/api/v1/audiobooks/cover/", "/api/v1/branding/icon"].contains(where: components.path.hasPrefix) else { return nil }
+              ["/api/v1/artwork/", "/api/v1/artist-artwork/", "/api/v1/stations/artwork/", "/api/v1/stations/carplay-artwork/", "/api/v1/audiobooks/cover/", "/api/v1/branding/icon"].contains(where: components.path.hasPrefix) else { return nil }
         let music = components.path.hasPrefix("/api/v1/artwork/")
         if music {
             components.queryItems = (components.queryItems ?? []).filter { $0.name != "placeholder" }

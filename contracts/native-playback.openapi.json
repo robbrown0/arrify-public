@@ -1399,6 +1399,11 @@
           "track_count": {
             "type": "integer",
             "minimum": 0
+          },
+          "carplay_artwork": {
+            "type": "string",
+            "nullable": true,
+            "description": "Optional authenticated same-server CarPlay artwork URL for an available channel visible to this account. Version changes with configured image bytes; absent or failed images fall back to artwork. Never introduces a channel."
           }
         },
         "required": [
