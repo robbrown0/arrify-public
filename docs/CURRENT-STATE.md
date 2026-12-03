@@ -14,7 +14,7 @@ Production and review containers were running at the check time on the immutable
 | --- | --- | --- |
 | Music | Browse/search, favorites, playlist creation/addition/sharing, requests, song/artist radio, queue editing, shuffle/repeat | Build 62 distributed; saved-playlist editing remains incomplete |
 | Audiobooks | Chapters, speed, sleep timer, bookmarks, reading status, progress synchronization, persistent downloads | Build 62 distributed; offline and cross-device edge cases require hardware acceptance |
-| CarPlay | Channels, audiobook Home/Library/Downloaded, playlists, liked songs, artwork and system playback controls | User reports responsive commute use, music/books/call switching; reconnect test pending |
+| CarPlay | Channels, audiobook Home/Library/Downloaded, playlists, liked songs, artwork and system playback controls | User reports responsive commute use, music/books/call switching; paused-book wired reconnect also reported successful |
 | Remote control | Music seeking and isolated audiobook commands; account/owner-scoped grants and fresh local proofs | Automated coverage exists; complete hardware matrix is not established |
 | Diagnostics | Bounded local event reports and delayed MetricKit reports | Explicit sanitized export, no automatic upload; not real-time telemetry |
 
@@ -34,7 +34,7 @@ Diagnostics retain coarse states without audio, titles, credentials or account i
 
 User-reported evidence: redesigned CarPlay interface looked good and responded well; music, audiobooks and a phone call worked during the commute. Exact build/device/OS were not supplied with that report and are not inferred.
 
-Pending: **pause audiobook → car off → unplug → longer stop → reconnect wired CarPlay with XM playing → explicitly resume**. Expected: speakers transfer without force-quitting. This is not an abrupt unplug test.
+User confirmed on 2026-12-03 that **pause audiobook → car off → unplug → longer stop → reconnect wired CarPlay with XM playing → explicitly resume** worked: audiobook audio took over the car speakers without restarting Arrify. This closes that reported scenario as user-reported physical success, not an exhaustive reconnect guarantee. Exact build/device/OS were not recorded. This was not an abrupt unplug test.
 
 Also pending complete recorded acceptance: older-OS fallback, prolonged suspension, Wi-Fi departure/return, lost pushes, receiver/group changes, other apps' audio, offline downloaded books, account/owner changes. Earlier reports of working native controls and intermittent audiobook controls are partial observations, not a passed matrix. Automated qualification (93 core + 211 app tests/device and UI partitions) cannot establish hardware audio routing.
 

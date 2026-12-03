@@ -6,7 +6,7 @@ Proposal only; no implementation authorized by this document. Baseline: [current
 
 | Priority/type | Finding | Next action |
 | --- | --- | --- |
-| P1 unverified | Paused CarPlay reconnect and older-system remote fallback | Reproduce exact physical sequences and record build/OS |
+| P1 unverified | Older-system remote fallback and broader reconnect coverage | Paused wired reconnect has user-reported success; record build/OS for expanded tests |
 | P1 enhancement | Remote status may appear inconsistent with system controls | Audit session-specific messages and expiry |
 | P1 missing | Catalog-aware Siri and discoverable Shortcuts | Resolve authorized server catalog; evaluate modern Media Intents and older SiriKit |
 | P2 enhancement | Bookmarks already exist | Audit offline persistence, naming, duplicate prevention and CarPlay access |
