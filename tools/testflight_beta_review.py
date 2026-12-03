@@ -2,6 +2,7 @@
 """Submit an explicitly selected TestFlight build using protected CI credentials."""
 import base64
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -110,6 +111,43 @@ def build_notes(number, version):
     if not value or len(value) > 4000: raise ValueError('Build-specific beta notes must contain 1 to 4000 characters')
     return value
 
+# Strict isolated demo contract. See docs/demo-audiobook-provenance.md for the
+# exact public-domain recordings and deployment ordering; production is untouched.
+DEMO_AUDIOBOOKS = {
+    'Welcome to Arrify': ('Arrify', None),
+    'A Guide to Listening': ('Arrify', None),
+    "Alice's Adventures in Wonderland": ('Lewis Carroll', 11392),
+    'The Adventures of Sherlock Holmes': ('Arthur Conan Doyle', 37079),
+}
+
+
+def validate_demo_audiobooks(books):
+    """Reject missing, substituted, duplicate or additional review-library items."""
+    failure = 'Review account must expose exactly the four approved demo audiobooks'
+    if not isinstance(books, dict):
+        raise RuntimeError(failure)
+    items = books.get('items')
+    if type(books.get('total')) is not int or books['total'] != len(DEMO_AUDIOBOOKS) or not isinstance(items, list) or len(items) != len(DEMO_AUDIOBOOKS):
+        raise RuntimeError(failure)
+    if any(not isinstance(item, dict) for item in items):
+        raise RuntimeError(failure)
+    titles = [item.get('title') for item in items]
+    if any(not isinstance(title, str) for title in titles) or set(titles) != set(DEMO_AUDIOBOOKS):
+        raise RuntimeError(failure)
+    ids = [item.get('id') for item in items]
+    if any(not isinstance(value, str) or not value for value in ids) or len(set(ids)) != len(ids):
+        raise RuntimeError(failure)
+    for item in items:
+        author, expected_duration = DEMO_AUDIOBOOKS[item['title']]
+        duration = item.get('duration')
+        if item.get('author') != author or type(duration) not in (int, float) or not math.isfinite(duration) or duration <= 0:
+            raise RuntimeError(failure)
+        # Prevent a short tutorial relabelled as a complete classic from passing.
+        # File authenticity is separately pinned by the import SHA-256 evidence.
+        if expected_duration is not None and abs(duration - expected_duration) > 60:
+            raise RuntimeError(failure + ': recording duration mismatch')
+
+
 def main():
     number = os.environ['BUILD_NUMBER']; version = os.environ['APP_VERSION']
     if not re.fullmatch(r'[1-9][0-9]*', number) or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', version):
@@ -127,9 +165,7 @@ def main():
             raise RuntimeError('Review account must contain only the six original demo tracks')
         if int(number) >= 42:
             books = request(DEMO+'/api/v1/audiobooks/library', token=pair['access_token'])
-            titles = {item.get('title') for item in books.get('items', [])}
-            if books.get('total') != 2 or titles != {'Welcome to Arrify', 'A Guide to Listening'} or any(item.get('author') != 'Arrify' for item in books.get('items', [])):
-                raise RuntimeError('Review account must expose only the two generated audiobook samples')
+            validate_demo_audiobooks(books)
     finally:
         request(DEMO+'/api/v1/native/sessions/revoke', 'POST', {'session_id': pair['session_id']}, pair['access_token'])
     token = signing_token()
@@ -152,7 +188,7 @@ def main():
     detail = api(f'/v1/apps/{app}/betaAppReviewDetail')['data']
     notes = ('Review server: '+DEMO+'. On the sign-in screen replace the Server address with this URL, then use the supplied review login. '
              'Open Library > Songs and play First Light by Arrify Studio. The isolated server contains six original synthesized instrumentals across Daylight and Afterglow albums, original artwork, two demo channels, and Feel Good / Unwind mood playlists. No commercial recordings or external music services are used on the demo server. '
-             'For Audiobooks, open Library > Audiobooks. The isolated review library contains two short generated narration samples with chapters. Try narration speed, bookmarks, sleep timer, Up Next, download/offline playback, and switching back to music. Private audiobook libraries are not exposed on this server. '
+             'For Audiobooks, open Library > Audiobooks. The isolated review library contains the two original Arrify narration guides plus complete public-domain LibriVox recordings of Alice’s Adventures in Wonderland by Lewis Carroll and The Adventures of Sherlock Holmes by Arthur Conan Doyle, with chapters. Try narration speed, bookmarks, sleep timer, Up Next, download/offline playback, and switching back to music. Private audiobook libraries are not exposed on this server. '
              'Test browsing, search, next/previous, shuffle, repeat, seeking, background audio, lock-screen controls, and AirPlay. Privacy policy: https://arrify.robnets.com/privacy. The policy is also linked on sign-in and in Settings. Other users connect to their own Arrify server and approved account. No purchase or subscription is required. Account deletion: Settings > Account > Delete account, current password, permanent confirmation. Pending accounts can use Delete an existing account on sign-in. Deletion is real and irreversible, including for the review account.')
     attrs = {'contactFirstName': config['first_name'], 'contactLastName': config['last_name'], 'contactEmail': config['email'], 'contactPhone': config['phone'],
              'demoAccountRequired': True, 'demoAccountName': config['username'], 'demoAccountPassword': config['password'], 'notes': notes}
