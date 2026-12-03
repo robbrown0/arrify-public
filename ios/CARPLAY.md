@@ -93,8 +93,10 @@ private API is added.
 
 The user reported successful audiobook playback followed by car-off/unplug/dinner,
 then playback progress with XM still owning the speakers after wired reconnection.
-Force-quitting and reopening restored output. The code had a stale activation cache:
-book route loss paused playback without invalidating the earlier session activation.
+Force-quitting and reopening restored output. Review found a stale activation-cache
+risk: book route loss paused playback without invalidating the earlier session
+activation. This is a plausible contributor addressed by this change; the symptom
+has not been physically reproduced to establish its root cause.
 
 The correction invalidates old activation on route departure/arrival and before an
 explicit book play/resume. iOS 27's inactive-session notification also invalidates
