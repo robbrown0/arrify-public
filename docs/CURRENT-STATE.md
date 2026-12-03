@@ -4,7 +4,7 @@ Reconciled 2026-12-03 against main `661f23a`, the build 62 source, and retained 
 
 ## Release evidence
 
-Build 62 (0.3.0), source `d078ab8`, was merged through PR115; PR117 corrected the qualification parser without changing the qualified app. Apple status workflow [47020720972](https://github.com/robbrown0/arrify-public/actions/runs/47020720972) and the worker receipt recorded approved, processed, available to internal and Friends & Family at 2026-12-03 02:34 UTC. Evidence was rechecked at 19:59 UTC; this is not a new direct Apple inventory query. No newer publication appeared in the latest workflow list inspected. PR116 subsequently merged the demo catalog contract; it is not another app build.
+Build 62 (0.3.0), source `d078ab8`, was merged through PR115; PR117 corrected the qualification parser without changing the qualified app. Apple status workflow [47020720972](https://github.com/robbrown0/arrify-public/actions/runs/47020720972) and the worker receipt recorded approved, processed, available to internal and Friends & Family at 2026-12-03 02:34 UTC. Fresh read-only Apple inventory [47228696783](https://github.com/robbrown0/arrify-public/actions/runs/47228696783) confirmed at 23:35 UTC that build 62 remains the latest uploaded build, valid, unexpired, approved and in beta testing internally and externally. PR116 subsequently merged the demo catalog contract; it is not another app build.
 
 Production and review containers were running at the check time on the immutable images recorded by the build 62 deployment receipts. Private image identifiers, backups, configuration and operational paths remain in the private evidence directory. Demo follow-up records four books, including two imported public-domain classics, verified at 02:44 UTC; physical playback of those recordings remains unverified.
 
@@ -59,4 +59,4 @@ Recovery must reconcile receipts and pending mutations before retrying. Preserve
 
 ## Reconciliation notes
 
-Corrected the interpretation of prototype scope, read-only remote controls, candidate release status, queue editing, verified server routing and persistent audiobook downloads. Original handoffs and release notes are historical evidence, not live status. Direct current Apple inventory, exact hardware/build attribution and the full physical matrix remain unresolved; do not infer them from CI.
+Corrected the interpretation of prototype scope, read-only remote controls, candidate release status, queue editing, verified server routing and persistent audiobook downloads. Original handoffs and release notes are historical evidence, not live status. Exact hardware/build attribution and the full physical matrix remain unresolved; do not infer them from CI.
