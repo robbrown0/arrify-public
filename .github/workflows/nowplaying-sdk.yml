@@ -1,6 +1,11 @@
 name: Now Playing SDK qualification
 on:
   workflow_dispatch:
+    inputs:
+      inspect_only:
+        description: Inspect installed Apple SDK contracts without compiling the app
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -21,8 +26,13 @@ jobs:
           for FRAMEWORK in MetricKit StateReporting; do
             cp "$SDK/System/Library/Frameworks/$FRAMEWORK.framework/Modules/$FRAMEWORK.swiftmodule/arm64e-apple-ios.swiftinterface" "evidence/$FRAMEWORK.swiftinterface"
           done
+          for FRAMEWORK in CarPlay AVFAudio; do
+            mkdir -p "evidence/$FRAMEWORK"
+            cp "$SDK/System/Library/Frameworks/$FRAMEWORK.framework/Headers/"*.h "evidence/$FRAMEWORK/"
+          done
           xcrun simctl list devices available -j > evidence/devices.json
       - name: Compile controls for physical devices
+        if: '!inputs.inspect_only'
         run: |
           set -o pipefail
           xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -configuration Release -destination 'generic/platform=iOS' -derivedDataPath build/device CODE_SIGNING_ALLOWED=NO build 2>&1 | tee evidence/build.log
