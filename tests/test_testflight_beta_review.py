@@ -25,7 +25,7 @@ class BetaReviewTests(unittest.TestCase):
             if url.endswith('/revoke'): return {}
             self.fail('Unexpected external request')
         with patch.dict(os.environ,{'BUILD_NUMBER':'42','APP_VERSION':'0.3.0','ASC_BETA_REVIEW_CONFIG':json.dumps(config)}), patch.object(review,'request',side_effect=request), patch.object(review,'signing_token') as sign:
-            with self.assertRaisesRegex(RuntimeError,'two generated'): review.main()
+            with self.assertRaisesRegex(RuntimeError,'four approved'): review.main()
             sign.assert_not_called()
 
     def test_der_signature_handles_sign_padding_and_rejects_malformed(self):
@@ -82,3 +82,41 @@ class PendingReviewTests(unittest.TestCase):
         def api(path):
             return {'data': [{'id': 'selected', 'attributes': {'version': '9'}, 'relationships': {'betaAppReviewSubmission': {'data': {'id': 'review'}}}}], 'included': [{'id': 'review', 'type': 'betaAppReviewSubmissions', 'attributes': {'betaReviewState': 'WAITING_FOR_REVIEW'}}]}
         review.ensure_no_other_review(api, 'app', 'selected')
+
+
+class DemoAudiobookContractTests(unittest.TestCase):
+    def books(self):
+        return {'total': 4, 'items': [
+            {'id': str(index), 'title': title, 'author': author, 'duration': duration or 78.0}
+            for index, (title, (author, duration)) in enumerate(review.DEMO_AUDIOBOOKS.items())]}
+
+    def test_exact_guides_and_complete_classics_are_accepted(self):
+        review.validate_demo_audiobooks(self.books())
+
+    def test_missing_extra_and_duplicate_titles_are_rejected(self):
+        for kind in ('missing', 'extra', 'duplicate', 'wrong-total'):
+            books = self.books()
+            if kind == 'missing': books['items'].pop(); books['total'] -= 1
+            elif kind == 'extra': books['items'].append(dict(id='private', title='Private book', author='Private author', duration=500)); books['total'] += 1
+            elif kind == 'duplicate': books['items'][2]['title'] = books['items'][0]['title']
+            else: books['total'] = 5
+            with self.subTest(kind=kind), self.assertRaisesRegex(RuntimeError, 'four approved'):
+                review.validate_demo_audiobooks(books)
+
+    def test_author_substitution_and_duplicate_ids_are_rejected(self):
+        for field, value in (('author', 'Arrify'), ('id', '0')):
+            books = self.books(); books['items'][2][field] = value
+            with self.subTest(field=field), self.assertRaisesRegex(RuntimeError, 'four approved'):
+                review.validate_demo_audiobooks(books)
+
+    def test_relabelled_tutorial_and_invalid_durations_are_rejected(self):
+        for duration in (78, 0, -1, float('nan'), float('inf'), True, '11392'):
+            books = self.books(); books['items'][2]['duration'] = duration
+            with self.subTest(duration=duration), self.assertRaises(RuntimeError):
+                review.validate_demo_audiobooks(books)
+
+    def test_malformed_catalog_fails_closed(self):
+        for books in ({'total': True, 'items': []}, {'total': 4, 'items': None},
+                      {'total': 4, 'items': [None] * 4}):
+            with self.subTest(books=books), self.assertRaises(RuntimeError):
+                review.validate_demo_audiobooks(books)
