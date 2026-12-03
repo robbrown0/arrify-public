@@ -1,3 +1,5 @@
+> Current product and release status: [reconciled state](CURRENT-STATE.md). Older prototype/design and candidate sections below are historical where they conflict with that dated evidence.
+
 # Native listening experience
 
 Use Apple platform conventions and familiar music-app behavior while retaining
