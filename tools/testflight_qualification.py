@@ -28,6 +28,25 @@ def github_api(repo, path):
         raise
 
 
+def core_test_count(log):
+    # Match the named suite's own adjacent summary, not a coincidental count
+    # elsewhere in swift test or the later iPhone/iPad app test invocation.
+    prefix = r'(?:\S+Z[ \t]+)?[ \t]*'
+    suite = prefix + r"Test Suite 'ArrifyCoreTests\.xctest' (passed|failed) at [^\r\n]+"
+    completions = re.findall(r'(?m)^' + suite + r'\r?$', log)
+    results = re.findall(
+        r'(?m)^' + suite + r'\r?\n' + prefix
+        + r'Executed (\d+) tests?, with (?:(\d+) tests? skipped and )?(\d+) failures \((\d+) unexpected\)', log)
+    require(results and len(results) == len(completions), 'Missing complete ArrifyCore suite summary')
+    counts = []
+    for status, total, skipped, failed, unexpected in results:
+        require(status == 'passed' and int(total) >= 91
+                and int(skipped or 0) == int(failed) == int(unexpected) == 0,
+                'Incomplete or failed ArrifyCore regression coverage')
+        counts.append(int(total))
+    return min(counts)
+
+
 def verify(repo, source, native_run, baseline_run, get, logs):
     require(re.fullmatch(r'[0-9a-f]{40}', source), 'Expected a full source SHA')
     tree = get(f'git/commits/{source}')['tree']['sha']
@@ -60,7 +79,8 @@ def verify(repo, source, native_run, baseline_run, get, logs):
                 require(failed == unexpected == 0, 'XCTest failures remain')
                 item.update(methods=total, skips=skipped)
                 if ', app,' in job['name']:
-                    require(total >= 190 and skipped == 0 and 'Executed 91 tests, with 0 failures' in log, 'Incomplete app/core regression coverage')
+                    require(total >= 190 and skipped == 0, 'Incomplete app regression coverage')
+                    item['coreMethods'] = core_test_count(log)
                 else:
                     device, shard = re.fullmatch(r'qualify \((iPhone|iPad), ui, ([01])\)', job['name']).groups()
                     audit = re.search(r'UI coverage verified: (\d+)/(\d+) methods in shard (\d+)/2', log)

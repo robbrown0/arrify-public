@@ -27,7 +27,10 @@ class TestFlightQualificationTests(unittest.TestCase):
             name = job['name']
             log = '2026-11-29T00:00:00Z ' + self.checkout + '\n'
             if ', app,' in name:
-                log += 'Executed 91 tests, with 0 failures (0 unexpected)\nExecuted 190 tests, with 0 failures (0 unexpected)\n** TEST SUCCEEDED **\n'
+                log += "Test Suite 'ArrifyCoreTests.xctest' passed at 2026-11-29 00:00:00.000.\n"
+                log += '\t Executed 91 tests, with 0 failures (0 unexpected)\n'
+                log += "Test Suite 'ArrifyAppTests.xctest' passed at 2026-11-29 00:00:01.000.\n"
+                log += 'Executed 190 tests, with 0 failures (0 unexpected)\n** TEST SUCCEEDED **\n'
             elif ', ui,' in name:
                 shard = 0 if ', 0)' in name else 1
                 count = 23 if shard == 0 else 22
@@ -92,6 +95,54 @@ class TestFlightQualificationTests(unittest.TestCase):
         for text in [original.replace('190 tests', '189 tests'), original.replace('91 tests', '90 tests'), original.replace('0 failures', '1 failures')]:
             self.logs[1] = text
             with self.assertRaises(QualificationError): self.check()
+
+    def test_allows_growing_core_suite_with_actual_timestamped_summary_format(self):
+        for job in (1, 4):
+            self.logs[job] = self.logs[job].replace(
+                "Test Suite 'ArrifyCoreTests.xctest' passed at 2026-11-29 00:00:00.000.\n\t Executed 91 tests, with 0 failures (0 unexpected)",
+                "2026-12-03T01:33:01.2647990Z Test Suite 'ArrifyCoreTests.xctest' passed at 2026-12-03 01:33:00.723.\n"
+                "2026-12-03T01:33:01.2649180Z \t Executed 93 tests, with 0 failures (0 unexpected) in 6.562 (6.595) seconds"
+            ).replace('190 tests', '211 tests')
+        receipt = self.check()
+        apps = [job for job in receipt['jobs'] if ', app,' in job['name']]
+        self.assertEqual([(job['coreMethods'], job['methods']) for job in apps], [(93, 211), (93, 211)])
+        self.assertEqual(receipt['source'], self.source)
+        self.assertEqual(receipt['tree'], self.tree)
+        self.assertEqual({job['checkout'] for job in receipt['jobs']}, {self.checkout})
+
+    def test_core_summary_accepts_zero_skips_and_crlf(self):
+        self.logs[1] = self.logs[1].replace('91 tests, with 0 failures', '93 tests, with 0 tests skipped and 0 failures').replace('\n', '\r\n')
+        self.assertEqual(self.check()['jobs'][0]['coreMethods'], 93)
+
+    def test_rejects_missing_or_unrelated_core_summary(self):
+        original = self.logs[1]
+        for text in [original.replace("Test Suite 'ArrifyCoreTests.xctest' passed at 2026-11-29 00:00:00.000.\n", ''),
+                     original.replace('ArrifyCoreTests.xctest', 'UnrelatedTests.xctest'),
+                     original.replace('\t Executed 91 tests, with 0 failures (0 unexpected)\n', ''),
+                     original.replace('\t Executed', 'unrelated output\n\t Executed')]:
+            with self.subTest(log=text):
+                self.logs[1] = text
+                with self.assertRaises(QualificationError): self.check()
+
+    def test_rejects_core_failure_skip_unexpected_and_insufficient_count(self):
+        original = self.logs[1]
+        for before, after in [('91 tests', '90 tests'),
+                              ('91 tests, with 0 failures', '93 tests, with 1 test skipped and 0 failures'),
+                              ('91 tests, with 0 failures', '93 tests, with 1 failures'),
+                              ('91 tests, with 0 failures (0 unexpected)', '93 tests, with 0 failures (1 unexpected)'),
+                              (".xctest' passed", ".xctest' failed")]:
+            with self.subTest(change=after):
+                self.logs[1] = original.replace(before, after)
+                with self.assertRaises(QualificationError): self.check()
+
+    def test_rejects_failed_core_attempt_followed_by_passing_attempt(self):
+        failed = "Test Suite 'ArrifyCoreTests.xctest' failed at 2026-11-29 00:00:00.000.\n\t Executed 93 tests, with 1 failures (0 unexpected)\n"
+        self.logs[1] = failed + self.logs[1]
+        with self.assertRaises(QualificationError): self.check()
+
+    def test_rejects_failed_core_completion_without_summary_before_passing_attempt(self):
+        self.logs[1] = "Test Suite 'ArrifyCoreTests.xctest' failed at 2026-11-29 00:00:00.000.\nmissing summary\n" + self.logs[1]
+        with self.assertRaises(QualificationError): self.check()
 
     def test_rejects_missing_ui_audit(self):
         self.logs[2] = self.logs[2].split('UI coverage verified:')[0]

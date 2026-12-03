@@ -18,8 +18,18 @@ extension PlaybackAudioSession {
 
 @MainActor final class SystemPlaybackAudioSession: PlaybackAudioSession {
     private let worker: AudioSessionWorker
-    init(activate: (@Sendable () throws -> Void)? = nil, deactivate: (@Sendable () throws -> Void)? = nil) {
+    private var inactivityObserver: AudioSessionInactivityObservation?
+    init(activate: (@Sendable () throws -> Void)? = nil, deactivate: (@Sendable () throws -> Void)? = nil,
+         notifications: NotificationCenter = .default) {
         worker = AudioSessionWorker(activation: activate, deactivation: deactivate)
+        if #available(iOS 27.0, *) {
+            // The OS can deactivate the shared session while the app is suspended.
+            // Only a successful activation may populate the cache again; a route
+            // or lifecycle notification must never start playback by itself.
+            inactivityObserver = AudioSessionInactivityObservation(center:notifications) { [weak self] in
+                MainActor.assumeIsolated { self?.invalidate() }
+            }
+        }
     }
     private var active = false
     private var activation: Task<Void, Error>?
@@ -64,6 +74,19 @@ extension PlaybackAudioSession {
         invalidate()
         try await worker.deactivate()
     }
+}
+
+/// NotificationCenter removal is thread-safe; the weak owner is never retained.
+private final class AudioSessionInactivityObservation: @unchecked Sendable {
+    private let center: NotificationCenter
+    private let token: NSObjectProtocol
+    @available(iOS 27.0, *)
+    init(center: NotificationCenter, invalidated: @escaping @Sendable () -> Void) {
+        self.center = center
+        token = center.addObserver(forName:AVAudioSession.didBecomeInactiveNotification,
+                                   object:nil, queue:.main) { _ in invalidated() }
+    }
+    deinit { center.removeObserver(token) }
 }
 
 /// Blocking system activation runs serially off the UI actor.

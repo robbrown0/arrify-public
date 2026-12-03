@@ -12,10 +12,11 @@ public struct LibraryEntry: Codable, Identifiable, Hashable, Sendable {
     public let subtitle: String
     public let section: String
     public let artwork: String?
+    public let carplayArtwork: String?
     public let trackCount: Int
-    public init(id: String, kind: String, name: String, subtitle: String = "", section: String = "", artwork: String? = nil, trackCount: Int = 0) {
+    public init(id: String, kind: String, name: String, subtitle: String = "", section: String = "", artwork: String? = nil, carplayArtwork: String? = nil, trackCount: Int = 0) {
         self.id = id; self.kind = kind; self.name = name; self.subtitle = subtitle
-        self.section = section; self.artwork = artwork; self.trackCount = trackCount
+        self.section = section; self.artwork = artwork; self.carplayArtwork = carplayArtwork; self.trackCount = trackCount
     }
     public var source: LibrarySource { LibrarySource(kind: kind, id: id) }
     public var identity: String { kind + ":" + id }

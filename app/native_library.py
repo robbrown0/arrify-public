@@ -7,6 +7,7 @@ from .native_auth import NativeError
 from .channels import PersonalStations
 from .playlists import Playlists
 from .native_moods import MOOD_GROUPS
+from . import carplay_artwork
 
 
 def track(row):
@@ -41,9 +42,15 @@ def entry(row, kind, section=''):
 
 
 def overview(library, accounts, uid):
-    collections = PersonalStations(accounts).collections(uid, library.collections())
+    available_collections = library.collections()
+    collections = PersonalStations(accounts).collections(uid, available_collections)
     items = [entry(x, 'channels' if x.get('section') == 'channels' else 'collections', x.get('section', 'playlists'))
              for x in collections if x['slug'] != 'jazz-for-sleep']
+    available_channels = {x['slug'] for x in available_collections if x.get('section') == 'channels'}
+    for item in items:
+        if item['kind'] == 'channels' and item['id'] in available_channels:
+            artwork = carplay_artwork.url(accounts, item['id'])
+            if artwork: item['carplay_artwork'] = artwork
     for p in Playlists(accounts, library).rows(uid):
         item = entry(p, 'playlists', 'personal')
         if p['track_ids']: item['artwork'] = '/api/v1/artwork/' + str(p['track_ids'][0])
@@ -132,6 +139,9 @@ def detail(library, accounts, uid, path):
     kind, key = q.get('kind', [''])[0], q.get('id', [''])[0]
     if len(key) > 200: raise NativeError(400, 'invalid_request', 'Invalid library item.')
     item, ids = selection(library, accounts, uid, kind, key)
+    if kind == 'channels':
+        tile = carplay_artwork.authorized_image(library, accounts, uid, key)
+        if tile: item['carplay_artwork'] = carplay_artwork.PREFIX + key + '?v=' + tile[2]
     with library.index_lock:
         ids = [i for i in ids if i in library.tracks]
         revision = hashlib.sha256(json.dumps([kind, key, library.search.revision, ids]).encode()).hexdigest()[:24]

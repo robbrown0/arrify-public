@@ -338,6 +338,14 @@ class Handler(BaseHTTPRequestHandler):
             self.server.request_submissions.mark_requested(chart['items'])
             mark_background_requested(chart['items'])
             return self.json(chart)
+        if path.startswith('/api/v1/stations/carplay-artwork/'):
+            from .carplay_artwork import authorized_image, PREFIX
+            tile=authorized_image(lib,a,uid,path.removeprefix(PREFIX))
+            if tile is None or ('v' in q and q['v'] != [tile[2]]):
+                raise Error(404,'Artwork not available.')
+            mime,image,revision=tile
+            return self.send(200,image,mime,{'Cache-Control':'private, max-age=86400',
+                'Vary':'Cookie, Authorization','ETag':'"'+revision+'"'})
         logo=re.fullmatch(r'/api/v1/stations/artwork/((?:sirius-[a-z0-9-]{1,80}|the-spectrum))',path)
         if logo:
             image=Path('/spectrum-channel/artwork')/(logo[1]+'.webp')
