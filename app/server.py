@@ -33,6 +33,7 @@ from .spotify import Spotify
 from .native_media import NativeMedia
 from .media_type import audio_mime
 from . import edgewatch
+from .playback_network import PlaybackNetwork, observe_music
 from . import audiobooks_http
 from . import native_http
 from . import spotify_http
@@ -627,6 +628,7 @@ class Handler(BaseHTTPRequestHandler):
                 try:data=expand_playback(lib,a,uid,data)
                 except NativeError as exc:raise Error(exc.status,exc.message) from None
             result=self.server.listening.command(uid,data)
+            observe_music(self,uid,data)
             return self.listening_result(result,user)
         if path=='/api/v1/player':
             with a.lock:
@@ -754,9 +756,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header('Cache-Control','no-store');self.send_header('Server-Timing',f'prepare;dur={(time.perf_counter()-self.stream_prepare_started)*1000:.1f}');self.send_header('Connection','close');self.end_headers();self.close_connection=True
                 self.server.active_streams.sending(self.active_stream_key)
                 self.wfile.write(first)
+                self.server.active_streams.transferred(self.active_stream_key,len(first))
                 while chunk:=proc.stdout.read(65536):
                     if not authorized():break
                     self.wfile.write(chunk)
+                    self.server.active_streams.transferred(self.active_stream_key,len(chunk))
             finally:
                 if proc:
                     proc.kill();proc.wait();proc.stdout.close()
@@ -798,6 +802,7 @@ class Handler(BaseHTTPRequestHandler):
             chunk=audio.read(min(131072,length))
             if not chunk: break
             self.wfile.write(chunk);length-=len(chunk)
+            self.server.active_streams.transferred(self.active_stream_key,len(chunk))
 
 def main():
     parser=argparse.ArgumentParser();parser.add_argument('operation',nargs='?',default='serve');parser.add_argument('username',nargs='?');parser.add_argument('new_username',nargs='?');args=parser.parse_args()
@@ -829,7 +834,8 @@ def main():
     server.avatars=Avatars(accounts)
     server.branding=Branding(DATA,WEB/'assets/icon-512.png')
     server.diagnostics=Diagnostics(DATA)
-    server.active_streams=ActiveStreams()
+    server.playback_network=PlaybackNetwork(os.environ.get('ARRIFY_TRUSTED_PROXIES',''))
+    server.active_streams=ActiveStreams(telemetry=server.playback_network)
     server.stream_grants=StreamGrants(accounts,server.player,Path(DATA)/'secrets')
     server.sound=Sound(DATA,lib,accounts)
     server.transcodes=threading.BoundedSemaphore(2)

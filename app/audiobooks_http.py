@@ -85,6 +85,12 @@ def dispatch(handler, path, data=None):
                 handler.send(200, content, mime, {'Cache-Control': 'private, no-store'})
             return True
         else: raise BookError('Audiobook request not found.', 404)
+        network = getattr(handler.server, 'playback_network', None)
+        if network and data is not None and (path.endswith('/play') or path.endswith('/progress') and result.get('active')):
+            with books.locks[uid % 64]:
+                state = books.read('state', uid)
+                if state and state.get('device_id') == data.get('device_id'):
+                    network.observe(uid, 'audiobookshelf', state['device_id'], state.get('revision'), handler)
         handler.json(result)
     except BookError as exc:
         # Provider credentials are managed privately. Their failure is never an
@@ -133,3 +139,4 @@ def serve_stream(handler, books, lease, index, key):
             chunk = response.read(131072)
             if not chunk: return
             handler.wfile.write(chunk)
+            handler.server.active_streams.transferred(key, len(chunk))

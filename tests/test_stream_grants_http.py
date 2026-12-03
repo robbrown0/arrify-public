@@ -122,3 +122,37 @@ class StreamGrantHTTPTests(unittest.TestCase):
         self.lib.supplemental_artwork=lambda *args,**kwargs:None
         self.lib.music.bounded_artwork=lambda tid:('image/png',b'recovered-cover','embedded')
         self.assertEqual(self.raw('/api/v1/artwork/1',Cookie=self.hostcookie)[:2],(200,b'recovered-cover'))
+
+    def test_edgewatch_counts_successful_audio_ranges_and_records_heartbeat_ip(self):
+        from app.playback_network import PlaybackNetwork
+        tick=[100.0]
+        network=PlaybackNetwork(clock=lambda:tick[0])
+        self.s.playback_network=network;self.s.active_streams.telemetry=network
+        d=self.state['listening'];url=self.url();invalid=self.url(token='invalid')
+        self.cmd('heartbeat',intent=d['intent'],expected_current=1,position=0,duration=180,observed='playing')
+        self.assertEqual(network.client(1,'library','a'*32,d['epoch'])[0],'127.0.0.1')
+        tick[0]=110.5
+        self.assertEqual(self.raw(url,Range='bytes=3-8')[0],206)
+        self.assertEqual(self.raw(url,'HEAD')[0],200)
+        self.assertEqual(self.raw(url,Range='bytes=999-')[0],416)
+        self.assertEqual(self.raw(invalid)[0],403)
+        tick[0]=111
+        self.assertEqual(network.bandwidth(1),(6,4.8))
+
+    def test_native_heartbeat_records_ip_only_after_auth_and_owner_validation(self):
+        from app.native_auth import NativeSessions
+        from app.playback_network import PlaybackNetwork
+        network=PlaybackNetwork();self.s.playback_network=network
+        pair=NativeSessions(self.a).login({'username':'partyhost','password':'a-strong-password','device_name':'iPhone'})
+        d=self.state['listening']
+        data=dict(action='heartbeat',device_id='a'*32,owner_epoch=d['epoch'],intent=d['intent'],expected_current=1,
+                  position=10,duration=180,observed='playing',profile='original')
+        def request(token,body):
+            c=http.client.HTTPConnection('127.0.0.1',self.s.server_port,timeout=5)
+            c.request('POST','/api/v1/native/playback',json.dumps(body),{'Authorization':'Bearer '+token,'Content-Type':'application/json'})
+            r=c.getresponse();status=r.status;r.read();c.close();return status
+        self.assertEqual(request('invalid',data),401)
+        self.assertEqual(network.client(1,'library','a'*32,d['epoch']),(None,None))
+        self.assertEqual(request(pair['access_token'],{**data,'owner_epoch':99}),409)
+        self.assertEqual(request(pair['access_token'],data),200)
+        self.assertEqual(network.client(1,'library','a'*32,d['epoch'])[0],'127.0.0.1')

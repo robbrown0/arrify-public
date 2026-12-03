@@ -1,6 +1,8 @@
 import io
 import json
 import tempfile
+import sqlite3
+from app.playback_network import PlaybackNetwork, observe_music
 import threading
 import unittest
 from pathlib import Path
@@ -118,3 +120,58 @@ class EdgewatchTests(unittest.TestCase):
         rows=self.snap()['sessions']
         self.assertEqual([x['user']['id'] for x in rows],[1,2])
         self.assertNotEqual(rows[0]['session_id'],rows[1]['session_id'])
+
+    def test_network_fields_original_bitrate_and_revision_fencing(self):
+        catalog = sqlite3.connect(':memory:')
+        self.addCleanup(catalog.close)
+        catalog.executescript("""CREATE TABLE tracks(id INTEGER,modified_ns INTEGER,available INTEGER,size INTEGER,mime_type TEXT);
+            CREATE TABLE track_technical(track_id INTEGER,file_modified_ns INTEGER,bitrate_kbps INTEGER,codec TEXT);
+            INSERT INTO tracks VALUES(10,99,1,36000000,'audio/flac');
+            INSERT INTO track_technical VALUES(10,99,932,'audio/flac');""")
+        self.lib.music=SimpleNamespace(lock=threading.RLock(),db=catalog)
+        tick=[100.0]; network=PlaybackNetwork(clock=lambda:tick[0]);self.server.playback_network=network
+        h=self.handler();h.client_address=('203.0.113.25',1234)
+        network.observe(1,'library',self.d['owner'],self.d['epoch'],h)
+        tick[0]=110.1;network.sent(1,500000);tick[0]=111
+        row=self.snap()['sessions'][0]
+        self.assertEqual((row['client_ip'],row['bitrate_kbps'],row['bitrate_source']),('203.0.113.25',932,'source_metadata'))
+        self.assertEqual((row['bandwidth_bytes'],row['bandwidth_bps'],row['bandwidth_window_seconds']),(500000,400000,10))
+        self.assertEqual((row['encoding'],row['encoding_source']),('FLAC','source_metadata'))
+        catalog.execute('UPDATE tracks SET modified_ns=100')
+        self.assertEqual(self.snap()['sessions'][0]['bitrate_kbps'],960)
+        self.assertEqual(self.snap()['sessions'][0]['bitrate_source'],'file_average')
+        for profile,rate in (('aac',192),('mp3',192),('pcm',1411.2),('flac',None),('',None)):
+            self.d['profile']=profile;self.save()
+            self.assertEqual(self.snap()['sessions'][0]['bitrate_kbps'],rate)
+            self.assertEqual(self.snap()['sessions'][0]['encoding'],profile.upper() if profile else None)
+        self.d['profile']='aac';self.d['ack']=3;self.save()
+        self.assertIsNone(self.snap()['sessions'][0]['bitrate_kbps'])
+        self.d['epoch']+=1;self.save()
+        self.assertIsNone(self.snap()['sessions'][0]['client_ip'])
+
+    def test_unknown_rates_are_null_and_book_average_uses_current_part(self):
+        row=self.snap()['sessions'][0]
+        for key in ('client_ip','bitrate_kbps','bandwidth_bps'):self.assertIsNone(row[key])
+        book=self.book()
+        book['book']['parts']=[dict(start=0,duration=10,size_bytes=10000),dict(start=10,duration=30,size_bytes=480000)]
+        row=self.snap()['sessions'][0]
+        self.assertEqual((row['bitrate_kbps'],row['bitrate_source']),(128,'file_average'))
+        book['book']['parts'][1]['size_bytes']=0
+        self.assertIsNone(self.snap()['sessions'][0]['bitrate_kbps'])
+
+    def test_observe_only_matching_playback_device_heartbeat(self):
+        self.server.playback_network=PlaybackNetwork()
+        h=self.handler();h.client_address=('203.0.113.25',1234)
+        data=dict(action='heartbeat',device_id=self.d['owner'],owner_epoch=2,intent=4,expected_current=10)
+        for changed in (dict(action='pause'),dict(device_id='b'*32),dict(owner_epoch=1),dict(expected_current=11),dict(intent=3)):
+            observe_music(h,1,{**data,**changed})
+            self.assertIsNone(self.snap()['sessions'][0]['client_ip'])
+        observe_music(h,1,data)
+        self.assertEqual(self.snap()['sessions'][0]['client_ip'],'203.0.113.25')
+
+    def test_encoding_never_guesses_aac_from_mp4_container(self):
+        from app.edgewatch import encoding
+        self.assertEqual(encoding('audio/mp4; codecs="mp4a.40.2"'),'AAC')
+        self.assertEqual(encoding('audio/mp4; codecs="alac"'),'ALAC')
+        self.assertIsNone(encoding('audio/mp4'))
+        self.assertIsNone(encoding('audio/wav'))
