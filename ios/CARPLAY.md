@@ -22,14 +22,47 @@ and layout. Older supported systems retain artwork-based list navigation. Phone 
 iPad layouts are unchanged. Native CarPlay supplies its own Now Playing interface
 and supported system MiniPlayer; the app does not imitate them with custom UI.
 
-Known SiriusXM channels use bundled, full-color official tile artwork only in
-CarPlay; provenance and hashes are recorded in CARPLAY-ARTWORK-PROVENANCE.json.
-There are no runtime requests to SiriusXM, and phone/iPad artwork is unchanged.
-Other artwork uses the existing authenticated, account-scoped bounded cache. Missing art
-gets a readable symbol fallback; images are sized for the car display. Page changes,
+Channels come exclusively from the connected server and account. The optional
+`carplay_artwork` field supplies a versioned, authenticated artwork URL from that
+server. No channel images or channel catalog are bundled in the app. Older servers
+and missing preferred images fall back to the existing artwork. All images use the
+existing authenticated, account-scoped bounded cache; missing art gets a readable
+symbol fallback; images are sized for the car display. Page changes,
 disconnection, and account changes fence late loads. Vehicle limits and pagination
 must retain access to every item, including on restrictive displays. The app never
 exposes authenticated artwork URLs through a public endpoint.
+
+### Server-owned channel tile configuration
+
+Channel tiles are optional per-instance files under the server account data root:
+`<accounts.directory>/carplay-artwork/<channel-slug>.<extension>`. Use an existing
+channel's exact catalog slug; the file does not create or enable a channel. Slugs
+must match `[a-z0-9][a-z0-9-]{0,99}`. Supported extensions are `.jpg`, `.jpeg`, `.png`
+and `.webp`, with a matching raster signature and a nonempty size of at most 1 MiB.
+Square 512px artwork is suitable; the app downscales it for the vehicle display.
+Use one extension per slug: when several exist, the server checks them in the order
+listed above. Directory/file symlinks and nonregular files are rejected.
+
+Install only artwork belonging to that server's catalog. Keep production-specific
+assets out of the application bundle, demo server and other operators' instances.
+The operator supplies the files; this adapter never downloads remote artwork.
+Back up the current directory before replacing files. Stage a complete new file on
+the same filesystem, then atomically rename it to the final slug filename rather
+than modifying a live file in place. Preserve service-readable ownership/permissions.
+Remove an obsolete alternate extension when intentionally changing formats, so an
+older higher-priority file cannot mask the replacement.
+
+The library advertises `carplay_artwork` only when a supported configured file exists
+for an available channel. The URL uses the existing authenticated server origin:
+`/api/v1/stations/carplay-artwork/<slug>?v=<24-hex-content-hash>`. The GET endpoint
+checks current channel availability and that the signed-in account can see it.
+It returns private cache headers and a content-revision ETag; missing/hidden channels,
+invalid files and mismatched supplied revisions return 404. Replacement changes the
+URL revision on the next library refresh, avoiding reuse of the old cached image.
+Existing cached artwork may remain visible until refresh; it grants no access to a
+channel or playback command. Old apps ignore the field. New apps connected to old
+servers, or unable to read the preferred tile, retain ordinary authenticated artwork
+and then a neutral symbol fallback.
 
 Local audiobook progress and preferences restore before selection without waiting
 for optional provider reads. Downloaded playback uses the existing offline path.
@@ -92,9 +125,13 @@ development-profile inventory does not establish that the distribution IPA fails
 The protected `carplay-profiles.yml` workflow audits first. Its optional refresh
 preserves existing certificate/device scope and retains original profiles.
 
-No server migration is required for this candidate. Existing production/review
-server adaptations are untouched. Keep build 61 available. Backout is the previous
-app build; any newly created profiles can remain unused without revoking originals.
+Server support is additive and requires no database migration. Deploy only the
+reviewed artwork adapters over each server’s existing private image; preserve its
+configuration, accounts and channel definitions. Install channel tile files only
+on the server that owns them. The demo keeps its own catalog and images. Older
+apps ignore the optional field. Keep build 61 and both previous server images for
+backout; no profile revocation is needed. See the deployment evidence for backups
+and exact image rollback commands.
 Register a real release/build and worker with the Release Monitor during release
 setup, then use existing qualification, signing and TestFlight distribution gates.
 The intended audience is internal and Friends & Family after readiness; upload

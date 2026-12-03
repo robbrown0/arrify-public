@@ -5,6 +5,39 @@ import FoundationNetworking
 #endif
 
 final class ContractTests: XCTestCase {
+    func testCarPlayArtworkIsOptionalForOldServersAndDecodesVersionedServerPaths() throws {
+        let decoder=JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let legacy=try decoder.decode(LibraryEntry.self,from:Data(#"{"id":"demo","kind":"channels","name":"Demo channel","subtitle":"","section":"channels","artwork":"/api/v1/stations/artwork/demo","track_count":2}"#.utf8))
+        XCTAssertNil(legacy.carplayArtwork)
+        XCTAssertEqual(legacy.artwork,"/api/v1/stations/artwork/demo")
+        let custom=try decoder.decode(LibraryEntry.self,from:Data(#"{"id":"custom","kind":"channels","name":"Custom channel","subtitle":"","section":"channels","artwork":null,"carplay_artwork":"/api/v1/stations/carplay-artwork/custom?v=revision","track_count":0}"#.utf8))
+        XCTAssertEqual(custom.carplayArtwork,"/api/v1/stations/carplay-artwork/custom?v=revision")
+        XCTAssertEqual(custom.id,"custom")
+        XCTAssertNil(LibraryEntry(id:"local",kind:"channels",name:"Local").carplayArtwork)
+    }
+
+    func testCarPlayArtworkUsesAuthenticatedServerOriginAndPreservesVersion() async throws {
+        let transport=BrandingContractTransport()
+        let client=APIClient(transport:transport,store:MemoryStore())
+        try await client.login(endpoint:"https://custom-server.example",username:"test",password:"test",deviceName:"test")
+        let path="/api/v1/stations/carplay-artwork/custom?v=revision"
+        guard case .image(let data)? = try await client.artworkResource(path:path) else { return XCTFail("Expected server artwork") }
+        XCTAssertEqual(data,Data("channel-image".utf8))
+        let request=await transport.lastChannelRequest
+        XCTAssertEqual(request?.url?.host,"custom-server.example")
+        XCTAssertEqual(request?.url?.query,"v=revision")
+        XCTAssertTrue(request?.value(forHTTPHeaderField:"Authorization")?.hasPrefix("Bearer ") == true)
+        let direct=try await client.artwork(path:path)
+        XCTAssertEqual(direct,data)
+        for invalid in ["https://untrusted.invalid"+path,"//untrusted.invalid"+path,"/assets/channel.jpg"] {
+            let resource=try await client.artworkResource(path:invalid)
+            let image=try await client.artwork(path:invalid)
+            XCTAssertNil(resource); XCTAssertNil(image)
+        }
+        let requests=await transport.channelRequests
+        XCTAssertEqual(requests,2,"Rejected paths must never reach transport")
+    }
+
     func testDeferredCoversAreRetryableAcrossMusicArtistsAndAudiobooks() async throws {
         let transport = BrandingContractTransport()
         let client = APIClient(transport: transport, store: MemoryStore())
@@ -129,11 +162,17 @@ private actor BrandingContractTransport: HTTPTransport {
     private var legacyImage = false
     private var artworkStatus = 200
     private(set) var lastQuery: [URLQueryItem]?
+    private(set) var lastChannelRequest: URLRequest?
+    private(set) var channelRequests=0
     func setIconPath(_ value: String) { iconPath = value }
     func useImageResponse() { legacyImage = true }
     func setArtworkStatus(_ value: Int) { artworkStatus = value }
     func send(_ request: URLRequest) async throws -> HTTPResult {
         let path = request.url!.path
+        if path.hasPrefix("/api/v1/stations/carplay-artwork/") {
+            channelRequests += 1; lastChannelRequest=request
+            return HTTPResult(status:200,data:Data("channel-image".utf8))
+        }
         let value = ["revision":revision, "icon_url":iconPath]
         if path == "/api/v1/branding" { return HTTPResult(status:200, data:try JSONSerialization.data(withJSONObject:value)) }
         if artworkStatus != 200, path.contains("artwork/") || path.hasPrefix("/api/v1/audiobooks/cover/") {

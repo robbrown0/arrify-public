@@ -2,17 +2,20 @@ import UIKit
 
 /// CarPlay uses its own display scale, independent of the connected phone.
 @MainActor enum CarPlayArtwork {
-    // Exact server identities, never display-name matching. These public brand
-    // assets are CarPlay-only and require no network access or credentials.
-    static let channelIDs: Set<String> = [
-        "sirius-80son8", "sirius-thebridge", "sirius-theblend", "sirius-1stwave",
-        "sirius-thepulse", "sirius-classicrewind", "the-spectrum",
-        "sirius-chrisstapletonradio", "sirius-holly", "sirius-ozzysboneyard",
-        "sirius-primecountry", "sirius-thehighway", "sirius-watercolors"
-    ]
-    static func channel(kind: String, id: String) -> UIImage? {
-        guard kind == "channels", channelIDs.contains(id) else { return nil }
-        return UIImage(named:"CarPlayChannel-"+id)?.withRenderingMode(.alwaysOriginal)
+    /// Each attempt is fenced before and after suspension. A stale account or
+    /// replaced page must neither publish a late image nor fetch its fallback.
+    static func load(path: String?, fallback: String?,
+                     valid: @MainActor () async -> Bool,
+                     fetch: @MainActor (String) async -> UIImage?) async -> UIImage? {
+        var seen=Set<String>()
+        for candidate in [path,fallback].compactMap({ $0 }) where !candidate.isEmpty {
+            guard seen.insert(candidate).inserted else { continue }
+            guard !Task.isCancelled, await valid(), !Task.isCancelled else { return nil }
+            let image=await fetch(candidate)
+            guard !Task.isCancelled, await valid(), !Task.isCancelled else { return nil }
+            if let image { return image }
+        }
+        return nil
     }
     static func pixels(maximum: CGSize, scale: CGFloat) -> Int {
         guard maximum.width.isFinite, maximum.height.isFinite, scale.isFinite,

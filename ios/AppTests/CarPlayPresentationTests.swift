@@ -147,35 +147,87 @@ final class CarPlayPresentationTests: XCTestCase {
         XCTAssertNil(CarPlayListPage.tileCapacity(limit:12,imagesPerRow:0))
     }
 
-    @MainActor func testBundledChannelTilesMatchOnlyExactChannelIdentitiesAndKeepFallback() throws {
-        XCTAssertEqual(CarPlayArtwork.channelIDs.count,13)
-        for id in CarPlayArtwork.channelIDs {
-            let image=try XCTUnwrap(CarPlayArtwork.channel(kind:"channels",id:id),"Missing bundled tile: \(id)")
-            XCTAssertEqual(image.renderingMode,.alwaysOriginal)
-            XCTAssertEqual(try XCTUnwrap(image.cgImage).width,512)
-            XCTAssertEqual(try XCTUnwrap(image.cgImage).height,512)
-            XCTAssertNil(CarPlayArtwork.channel(kind:"playlists",id:id))
-        }
-        XCTAssertNil(CarPlayArtwork.channel(kind:"channels",id:"The Spectrum"))
-        XCTAssertNil(CarPlayArtwork.channel(kind:"channels",id:"unknown-channel"))
-        XCTAssertNil(CarPlayArtwork.channel(kind:"channels",id:"SIRIUS-80SON8"))
+    @MainActor func testCarPlayTilesComeOnlyFromConnectedServerEntriesAndUseItsArtwork() throws {
         let model=AppModel(api:APIClient(transport:UITestTransport(),store:UITestStore()))
         defer { model.books.clear(); model.playback.stop() }
         let scene=CarPlaySceneDelegate(model:model)
-        let image=try XCTUnwrap(CarPlayArtwork.channel(kind:"channels",id:"the-spectrum"))
-        let entries=[
-            CarPlaySceneDelegate.ArtEntry(title:"Spectrum",subtitle:"",path:"/api/v1/stations/artwork/the-spectrum",symbol:"music.note",bundledImage:image) { _ in },
-            CarPlaySceneDelegate.ArtEntry(title:"Unknown",subtitle:"",path:"/api/v1/stations/artwork/unknown",symbol:"music.note") { _ in }
-        ]
-        let result=scene.artworkRows(entries,heading:"Channels",style:.tiles)
-        XCTAssertNil(result.bindings[0].path,"Bundled color art must not be overwritten by a fetched logo")
-        XCTAssertEqual(result.bindings[1].path,entries[1].path,"Unknown channels retain authenticated artwork fallback")
-        if #available(iOS 26.0,*), CPMaximumNumberOfGridImages>0 {
-            let tile=try XCTUnwrap((result.rows.first as? CPListImageRowItem)?.elements.first?.image)
-            XCTAssertEqual(tile.renderingMode,.alwaysOriginal)
-        } else {
-            XCTAssertNotNil((result.rows.first as? CPListItem)?.image)
+        XCTAssertTrue(scene.collectionEntries([]).isEmpty)
+        let legacy=LibraryEntry(id:"demo-station",kind:"channels",name:"Demo station",artwork:"/api/v1/stations/artwork/demo-station")
+        let custom=LibraryEntry(id:"my-channel",kind:"channels",name:"Custom station",artwork:"/api/v1/stations/artwork/my-channel",carplayArtwork:"/api/v1/stations/carplay-artwork/my-channel?v=revision")
+        let entries=scene.collectionEntries([legacy,custom])
+        XCTAssertEqual(entries.map(\.title),["Demo station","Custom station"])
+        XCTAssertEqual(entries.map(\.path),[legacy.artwork,custom.carplayArtwork])
+        let built=scene.artworkRows(entries,heading:"Channels",style:.tiles)
+        XCTAssertEqual(built.bindings.count,2,"No bundled channel membership may be synthesized")
+        XCTAssertEqual(built.bindings.map(\.fallbackPath),[legacy.artwork,custom.artwork])
+        let replacement=scene.collectionEntries([LibraryEntry(id:"another",kind:"channels",name:"Other server")])
+        XCTAssertEqual(replacement.map(\.title),["Other server"])
+        XCTAssertNil(replacement.first?.path)
+    }
+
+    @MainActor func testServerArtworkFallbackAndStaleAccountFences() async {
+        let image=CarPlayArtwork.placeholder(symbol:"music.note",maximum:CGSize(width:64,height:64),scale:1)
+        var fetched:[String]=[]
+        let result=await CarPlayArtwork.load(path:"preferred",fallback:"original",valid:{ true },fetch:{ path in
+            fetched.append(path); return path == "original" ? image:nil
+        })
+        XCTAssertTrue(result === image)
+        XCTAssertEqual(fetched,["preferred","original"])
+        fetched=[]
+        let preferred=await CarPlayArtwork.load(path:"preferred",fallback:"original",valid:{ true },fetch:{ path in
+            fetched.append(path); return image
+        })
+        XCTAssertTrue(preferred === image); XCTAssertEqual(fetched,["preferred"])
+        fetched=[]
+        let missing=await CarPlayArtwork.load(path:"same",fallback:"same",valid:{ true },fetch:{ path in fetched.append(path); return nil })
+        XCTAssertNil(missing); XCTAssertEqual(fetched,["same"],"Identical paths must not be fetched twice")
+        for lateResult in [image,nil] as [UIImage?] {
+            fetched=[]; var current=true
+            let stale=await CarPlayArtwork.load(path:"old-account",fallback:"old-fallback",valid:{ current },fetch:{ path in
+                fetched.append(path); current=false; return lateResult
+            })
+            XCTAssertNil(stale,"An account/page change must discard a late result")
+            XCTAssertEqual(fetched,["old-account"],"Revoked context must not fetch fallback")
         }
+        fetched=[]
+        let unauthorized=await CarPlayArtwork.load(path:"preferred",fallback:"original",valid:{ false },fetch:{ path in fetched.append(path); return image })
+        XCTAssertNil(unauthorized); XCTAssertTrue(fetched.isEmpty)
+    }
+
+    @MainActor func testCancelledArtworkReadCannotPublishOrStartFallback() async {
+        let entered=expectation(description:"Artwork request is suspended")
+        var gate:CheckedContinuation<UIImage?,Never>?
+        var fetched:[String]=[]
+        let task=Task { @MainActor in
+            await CarPlayArtwork.load(path:"preferred",fallback:"original",valid:{ true },fetch:{ path in
+                fetched.append(path)
+                // On timeout, a task that has not entered yet must not create
+                // a new suspended continuation after the cleanup below.
+                guard !Task.isCancelled else { return nil }
+                return await withCheckedContinuation { gate=$0; entered.fulfill() }
+            })
+        }
+        await fulfillment(of:[entered],timeout:2)
+        task.cancel(); gate?.resume(returning:nil); gate=nil
+        let result=await task.value
+        XCTAssertNil(result); XCTAssertEqual(fetched,["preferred"])
+    }
+
+    @MainActor func testCancellationDuringAccountValidationDoesNotStartArtworkFetch() async {
+        let entered=expectation(description:"Account validation is suspended")
+        var gate:CheckedContinuation<Bool,Never>?
+        var fetched:[String]=[]
+        let task=Task { @MainActor in
+            await CarPlayArtwork.load(path:"preferred",fallback:"original",valid:{
+                guard !Task.isCancelled else { return false }
+                return await withCheckedContinuation { gate=$0; entered.fulfill() }
+            },fetch:{ path in fetched.append(path); return nil })
+        }
+        await fulfillment(of:[entered],timeout:2)
+        task.cancel(); gate?.resume(returning:true); gate=nil
+        let result=await task.value
+        XCTAssertNil(result)
+        XCTAssertTrue(fetched.isEmpty,"Cancellation during suspended validation must prevent the network fetch")
     }
 
     @MainActor func testArtworkUsesCarScalePreservesPortraitAndBoundsMemory() throws {

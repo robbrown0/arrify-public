@@ -225,11 +225,12 @@ import UIKit
         let subtitle: String
         let path: String?
         let symbol: String
-        var bundledImage: UIImage? = nil
+        var fallbackPath: String? = nil
         let action: @MainActor (CarPlaySceneDelegate) async -> Void
     }
     struct ArtBinding {
         let path: String?
+        var fallbackPath: String? = nil
         let maximum: CGSize
         let apply: @MainActor (UIImage) -> Void
     }
@@ -258,10 +259,7 @@ import UIKit
             for offset in stride(from:0,to:entries.count,by:Self.tileCount) {
                 let page=Array(entries.dropFirst(offset).prefix(Self.tileCount))
                 let maximum=style == .books ? CPListImageRowItemRowElement.maximumImageSize:CPListImageRowItemImageGridElement.maximumImageSize
-                let images=page.map { entry in
-                    entry.bundledImage.map { CarPlayArtwork.fitted($0,maximum:maximum,scale:scale) }
-                        ?? CarPlayArtwork.placeholder(symbol:entry.symbol,maximum:maximum,scale:scale)
-                }
+                let images=page.map { CarPlayArtwork.placeholder(symbol:$0.symbol,maximum:maximum,scale:scale) }
                 let item:CPListImageRowItem
                 if style == .books {
                     let elements=zip(page,images).map { CPListImageRowItemRowElement(image:$0.1,title:$0.0.title,subtitle:$0.0.subtitle) }
@@ -281,7 +279,7 @@ import UIKit
                     }
                 }
                 for (index,entry) in page.enumerated() {
-                    bindings.append(ArtBinding(path:entry.bundledImage == nil ? entry.path:nil,maximum:maximum) { [weak item] image in
+                    bindings.append(ArtBinding(path:entry.path,fallbackPath:entry.fallbackPath,maximum:maximum) { [weak item] image in
                         guard let item, item.elements.indices.contains(index) else { return }
                         let elements=item.elements
                         elements[index].image=image
@@ -296,9 +294,8 @@ import UIKit
             // legacy horizontal image row on a narrow car display.
             for entry in entries {
                 let item=row(entry.title,detail:entry.subtitle,symbol:entry.symbol,action:entry.action)
-                if let image=entry.bundledImage { item.setImage(CarPlayArtwork.fitted(image,maximum:CPListItem.maximumImageSize,scale:scale)) }
                 rows.append(item)
-                bindings.append(ArtBinding(path:entry.bundledImage == nil ? entry.path:nil,maximum:CPListItem.maximumImageSize) { [weak item] image in item?.setImage(image) })
+                bindings.append(ArtBinding(path:entry.path,fallbackPath:entry.fallbackPath,maximum:CPListItem.maximumImageSize) { [weak item] image in item?.setImage(image) })
             }
         }
         return (rows,bindings)
@@ -307,12 +304,12 @@ import UIKit
                                                   heading: String?, style: ArtStyle, navigation: [CPListItem] = []) -> UUID {
         let built=artworkRows(entries,heading:heading,style:style)
         let read=render(built.rows + navigation,in:template)
-        for binding in built.bindings { loadArtwork(binding.path,in:template,read:read,maximum:binding.maximum,apply:binding.apply) }
+        for binding in built.bindings { loadArtwork(binding.path,fallback:binding.fallbackPath,in:template,read:read,maximum:binding.maximum,apply:binding.apply) }
         return read
     }
-    private func loadArtwork(_ path: String?, in template: CPListTemplate, read: UUID, maximum: CGSize,
+    private func loadArtwork(_ path: String?, fallback: String? = nil, in template: CPListTemplate, read: UUID, maximum: CGSize,
                              apply: @escaping @MainActor (UIImage) -> Void) {
-        guard let path, !path.isEmpty else { return }
+        guard path?.isEmpty == false || fallback?.isEmpty == false else { return }
         let token=generation, key=ObjectIdentifier(template), scale=carScale
         let pixels=CarPlayArtwork.pixels(maximum:maximum,scale:scale)
         let id=UUID()
@@ -325,8 +322,10 @@ import UIKit
             guard await self.valid(token), self.reads[key]==read else { return }
             // Shared store bounds memory, disk retention, and concurrent HTTP
             // transfers; account credentials remain in the existing API client.
-            guard let image=await self.model.playback.artworkStore.image(path,pixels:pixels),
-                  await self.valid(token), self.reads[ObjectIdentifier(template)]==read else { return }
+            guard let image=await CarPlayArtwork.load(path:path,fallback:fallback,valid:{
+                await self.valid(token) && self.reads[key]==read
+            },fetch:{ await self.model.playback.artworkStore.image($0,pixels:pixels) }) else { return }
+            guard await self.valid(token), self.reads[key]==read else { return }
             apply(CarPlayArtwork.fitted(image,maximum:maximum,scale:scale))
         }
     }
@@ -390,7 +389,7 @@ import UIKit
         }
         rows.append(row("Downloaded",detail:"Available offline",symbol:"arrow.down.circle") { await $0.localBooks(resuming:false) })
         let read=render(rows,in:template)
-        for binding in bindings { loadArtwork(binding.path,in:template,read:read,maximum:binding.maximum,apply:binding.apply) }
+        for binding in bindings { loadArtwork(binding.path,fallback:binding.fallbackPath,in:template,read:read,maximum:binding.maximum,apply:binding.apply) }
         return read
     }
     private func loadRoot(_ template: CPListTemplate) async {
@@ -412,12 +411,9 @@ import UIKit
         default: break
         }
     }
-    private func collections(_ entries: [LibraryEntry], in template: CPListTemplate, offset: Int) {
-        let tiles=Self.tileCount
-        guard let count=CarPlayListPage.tileCapacity(limit:CPListTemplate.maximumItemCount,imagesPerRow:tiles) else { render([],in:template,empty:"Browsing is limited by this vehicle"); return }
-        let selected=Array(entries.dropFirst(offset).prefix(count)), end=min(entries.count,offset+count)
-        let values=selected.map { entry in
-            ArtEntry(title:entry.name,subtitle:entry.subtitle,path:entry.artwork,symbol:entry.kind == "channels" ? "antenna.radiowaves.left.and.right":"music.note.list",bundledImage:CarPlayArtwork.channel(kind:entry.kind,id:entry.id)) { owner in
+    func collectionEntries(_ entries: [LibraryEntry]) -> [ArtEntry] {
+        entries.map { entry in
+            ArtEntry(title:entry.name,subtitle:entry.subtitle,path:entry.carplayArtwork ?? entry.artwork,symbol:entry.kind == "channels" ? "antenna.radiowaves.left.and.right":"music.note.list",fallbackPath:entry.artwork) { owner in
                 if entry.kind == "channels" { await owner.playMusic(entry.source) }
                 else {
                     let list=CPListTemplate(title:entry.name,sections:[])
@@ -426,6 +422,12 @@ import UIKit
                 }
             }
         }
+    }
+    private func collections(_ entries: [LibraryEntry], in template: CPListTemplate, offset: Int) {
+        let tiles=Self.tileCount
+        guard let count=CarPlayListPage.tileCapacity(limit:CPListTemplate.maximumItemCount,imagesPerRow:tiles) else { render([],in:template,empty:"Browsing is limited by this vehicle"); return }
+        let selected=Array(entries.dropFirst(offset).prefix(count)), end=min(entries.count,offset+count)
+        let values=collectionEntries(selected)
         var navigation:[CPListItem]=[]
         if offset>0 { navigation.append(row("Previous page",symbol:"chevron.left") { [weak template] owner in if let template { owner.collections(entries,in:template,offset:max(0,offset-count)) } }) }
         if end<entries.count { navigation.append(row("Next page",symbol:"chevron.right") { [weak template] owner in if let template { owner.collections(entries,in:template,offset:end) } }) }
