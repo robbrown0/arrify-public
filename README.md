@@ -1,3 +1,5 @@
+> Current product and release status: [reconciled state](docs/CURRENT-STATE.md). Older prototype/design and candidate sections below are historical where they conflict with that dated evidence.
+
 # Arrify
 
 Arrify is a personal music server and native iOS client. It supports library

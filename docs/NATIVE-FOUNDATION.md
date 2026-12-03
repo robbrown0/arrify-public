@@ -1,3 +1,5 @@
+> Current product and release status: [reconciled state](CURRENT-STATE.md). Older prototype/design and candidate sections below are historical where they conflict with that dated evidence.
+
 # Native API foundation
 
 This first increment adds native session lifecycle and discovery under `/api/v1/native/`.
