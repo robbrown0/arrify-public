@@ -5,6 +5,121 @@ import ArrifyCore
 @testable import Arrify
 
 final class AudiobookSessionTests: XCTestCase {
+    @MainActor func testInvalidatedActivationSettlesCurrentBookAndWaitsForExplicitRetry() async throws {
+        guard #available(iOS 27.0, *) else { return }
+        for event in ["route", "inactive", "user-pause"] {
+            let transport = BookSessionTransport(), probe = HeldBookActivation()
+            let notifications = NotificationCenter()
+            let audio = SystemPlaybackAudioSession(activate:{ probe.activate() },deactivate:{},notifications:notifications)
+            let api = APIClient(transport:transport,store:UITestStore())
+            try await api.login(endpoint:"https://fixture.invalid",username:"fixture",password:"fixture",deviceName:"Test")
+            let music = PlaybackCoordinator(api:api,audioSession:UITestAudioSession())
+            await transport.owner(music.deviceId)
+            let file = try UITestAudiobookAudio.make()
+            let books = AudiobookStore(api:api,music:music,audioSession:audio,localMedia:{ _,_ in file })
+            let automatic = books.automaticDownloads; books.automaticDownloads = false
+            defer { probe.release(); books.automaticDownloads = automatic; books.clear(); music.stop(); try? FileManager.default.removeItem(at:file) }
+            await books.restore(); books.play(try await api.audiobook("book-one"),startingAt:20)
+            for _ in 0..<500 where probe.attempts == 0 { try await Task.sleep(for:.milliseconds(20)) }
+            XCTAssertEqual(probe.attempts,1,event)
+            XCTAssertTrue(books.preparing,event)
+            if event == "route" {
+                NotificationCenter.default.post(name:AVAudioSession.routeChangeNotification,object:nil,
+                    userInfo:[AVAudioSessionRouteChangeReasonKey:AVAudioSession.RouteChangeReason.newDeviceAvailable.rawValue])
+            } else {
+                if event == "user-pause" { books.pause() }
+                notifications.post(name:AVAudioSession.didBecomeInactiveNotification,object:nil)
+            }
+            probe.release()
+            for _ in 0..<500 where books.preparing { try await Task.sleep(for:.milliseconds(20)) }
+            XCTAssertFalse(books.preparing,event)
+            XCTAssertFalse(books.showsPauseControl,event)
+            XCTAssertFalse(books.playing,event)
+            let player = try XCTUnwrap(books.systemSession.session.players.first)
+            XCTAssertEqual(player.rate,0,event)
+            let position = books.position
+            try await Task.sleep(for:.milliseconds(150))
+            XCTAssertEqual(books.position,position,accuracy:0.01,event)
+            XCTAssertEqual(probe.attempts,1,"Invalidation cannot retry activation automatically")
+            if event == "user-pause" { XCTAssertNil(books.message,"Cancelled old work must not replace the user's paused state") }
+            else { XCTAssertEqual(books.message,"Audio output changed. Your place is saved. Tap Play to retry.") }
+            books.resume()
+            for _ in 0..<500 where !books.playing { try await Task.sleep(for:.milliseconds(20)) }
+            XCTAssertTrue(books.playing,books.message ?? event)
+            XCTAssertEqual(probe.attempts,2,event)
+            XCTAssertTrue(books.systemSession.session.players.first === player)
+            let begins = await transport.beginRequests
+            XCTAssertEqual(begins,1,event)
+        }
+    }
+
+    @MainActor func testWiredRouteReconnectWaitsForExplicitResumeAndReactivatesSession() async throws {
+        let transport = BookSessionTransport(), audio = BookSessionAudio()
+        let api = APIClient(transport:transport,store:UITestStore())
+        try await api.login(endpoint:"https://fixture.invalid",username:"fixture",password:"fixture",deviceName:"Test")
+        let music = PlaybackCoordinator(api:api,audioSession:UITestAudioSession())
+        await transport.owner(music.deviceId)
+        let file = try UITestAudiobookAudio.make()
+        let books = AudiobookStore(api:api,music:music,audioSession:audio,localMedia:{ _,_ in file })
+        let automatic = books.automaticDownloads; books.automaticDownloads = false
+        defer { books.automaticDownloads = automatic; books.clear(); music.stop(); try? FileManager.default.removeItem(at:file) }
+        await books.restore(); books.play(try await api.audiobook("book-one"),startingAt:20)
+        for _ in 0..<500 where !books.playing { try await Task.sleep(for:.milliseconds(20)) }
+        XCTAssertTrue(books.playing,books.message ?? "Book did not start")
+        let player = try XCTUnwrap(books.systemSession.session.players.first)
+        let attempts = audio.activationAttempts
+        NotificationCenter.default.post(name:AVAudioSession.routeChangeNotification,object:nil,
+            userInfo:[AVAudioSessionRouteChangeReasonKey:AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue])
+        XCTAssertFalse(books.playing); XCTAssertFalse(books.preparing)
+        let position = books.position
+        NotificationCenter.default.post(name:AVAudioSession.routeChangeNotification,object:nil,
+            userInfo:[AVAudioSessionRouteChangeReasonKey:AVAudioSession.RouteChangeReason.newDeviceAvailable.rawValue])
+        try await Task.sleep(for:.milliseconds(100))
+        XCTAssertFalse(books.playing,"Reconnecting the car cannot resume audio by itself")
+        XCTAssertEqual(audio.activationAttempts,attempts)
+        books.resume()
+        for _ in 0..<500 where !books.playing { try await Task.sleep(for:.milliseconds(20)) }
+        XCTAssertTrue(books.playing,books.message ?? "Resume failed")
+        XCTAssertEqual(audio.activationAttempts,attempts+1,"Explicit resume must obtain system audio focus again")
+        XCTAssertGreaterThanOrEqual(books.position,position-0.05)
+        XCTAssertTrue(books.systemSession.session.players.first === player,"Reconnect does not rebuild the player or queue")
+        let begins = await transport.beginRequests
+        XCTAssertEqual(begins,1,"Resume retains the existing ownership lease")
+    }
+
+    @MainActor func testExplicitResumeRequiresFreshActivationEvenWithoutRouteNotification() async throws {
+        let transport = BookSessionTransport(), audio = BookSessionAudio()
+        let api = APIClient(transport:transport,store:UITestStore())
+        try await api.login(endpoint:"https://fixture.invalid",username:"fixture",password:"fixture",deviceName:"Test")
+        let music = PlaybackCoordinator(api:api,audioSession:UITestAudioSession())
+        await transport.owner(music.deviceId)
+        let file = try UITestAudiobookAudio.make()
+        let books = AudiobookStore(api:api,music:music,audioSession:audio,localMedia:{ _,_ in file })
+        let automatic = books.automaticDownloads; books.automaticDownloads = false
+        defer { books.automaticDownloads = automatic; books.clear(); music.stop(); try? FileManager.default.removeItem(at:file) }
+        await books.restore(); books.play(try await api.audiobook("book-one"),startingAt:20)
+        for _ in 0..<500 where !books.playing { try await Task.sleep(for:.milliseconds(20)) }
+        XCTAssertTrue(books.playing,books.message ?? "Book did not start")
+        books.pause()
+        let attempts = audio.activationAttempts
+        audio.rejectActivation = true
+        books.resume()
+        for _ in 0..<500 where books.preparing { try await Task.sleep(for:.milliseconds(20)) }
+        XCTAssertEqual(audio.activationAttempts,attempts+1,"Do not trust the pre-suspension activation cache")
+        XCTAssertFalse(books.playing,"Failed system activation must not set the player running")
+        XCTAssertFalse(books.preparing); XCTAssertNotNil(books.message)
+        let position = books.position
+        try await Task.sleep(for:.milliseconds(150))
+        XCTAssertEqual(books.position,position,accuracy:0.01)
+        audio.rejectActivation = false
+        books.resume()
+        for _ in 0..<500 where !books.playing { try await Task.sleep(for:.milliseconds(20)) }
+        XCTAssertTrue(books.playing,books.message ?? "Retry failed")
+        XCTAssertEqual(audio.activationAttempts,attempts+2)
+        let begins = await transport.beginRequests
+        XCTAssertEqual(begins,1)
+    }
+
     @MainActor func testLocalM4BAdvancesAfterResumeAndChapterSeek() async throws {
         let wave = try UITestAudiobookAudio.make()
         let exported = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".m4a")
@@ -522,9 +637,27 @@ private actor BookPageTransport: HTTPTransport {
 @MainActor private final class BookSessionAudio: PlaybackAudioSession {
     private var active = false
     var activations = 0
-    func activate() async throws { if !active { active = true; activations += 1 } }
+    var activationAttempts = 0
+    var rejectActivation = false
+    func activate() async throws {
+        guard !active else { return }
+        activationAttempts += 1
+        if rejectActivation { throw NSError(domain:"AudioSessionTest",code:1) }
+        active = true; activations += 1
+    }
     func deactivate() async throws { active = false }
     func invalidate() { active = false }
+}
+private final class HeldBookActivation: @unchecked Sendable {
+    private let lock = NSLock()
+    private let gate = DispatchSemaphore(value:0)
+    private var count = 0
+    var attempts: Int { lock.lock(); defer { lock.unlock() }; return count }
+    func activate() {
+        lock.lock(); count += 1; let held = count == 1; lock.unlock()
+        if held { _ = gate.wait(timeout:.now()+15) }
+    }
+    func release() { gate.signal() }
 }
 @MainActor private final class FailingBookSessionAudio: PlaybackAudioSession {
     var activations = 0

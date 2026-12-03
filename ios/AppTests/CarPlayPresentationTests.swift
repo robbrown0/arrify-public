@@ -1,9 +1,37 @@
 import XCTest
 import ArrifyCore
 @preconcurrency import AVFoundation
+@preconcurrency import CarPlay
+import UIKit
 @testable import Arrify
 
 final class CarPlayPresentationTests: XCTestCase {
+    @MainActor func testContinueListeningUsesCanonicalMembershipAndRetainsOnlyDirtyOfflineProgress() throws {
+        func book(_ id: String, position: Double = 20, finished: Bool = false) throws -> Audiobook {
+            let value:[String:Any]=["id":id,"libraryId":"books","title":id,"author":"Author",
+                "narrator":"","series":"","description":"","cover":"","duration":120,
+                "progress":["currentTime":position,"lastUpdate":1,"isFinished":finished]]
+            return try JSONDecoder().decode(Audiobook.self,from:JSONSerialization.data(withJSONObject:value))
+        }
+        let stale=try book("acknowledged"), offline=try book("dirty-offline")
+        let finished=try book("dirty-finished",position:120,finished:true)
+        let unread=try book("dirty-unread",position:0)
+        let local=[stale,offline,finished,unread]
+        let dirty:Set<String>=[offline.id,finished.id,unread.id]
+        XCTAssertEqual(CarPlaySceneDelegate.continueListening(authoritative:[],local:local,
+            hasPendingProgress:dirty.contains).map(\.id),[offline.id],
+            "A successful empty server list cannot resurrect acknowledged, finished, or unread books")
+        XCTAssertTrue(CarPlaySceneDelegate.continueListening(authoritative:[],local:[stale],
+            hasPendingProgress:{ _ in false }).isEmpty)
+        XCTAssertEqual(CarPlaySceneDelegate.continueListening(authoritative:nil,local:local,
+            hasPendingProgress:dirty.contains).map(\.id),[stale.id,offline.id],
+            "A failed network read must retain the usable local fallback")
+        let remote=try book("server-current")
+        XCTAssertEqual(CarPlaySceneDelegate.continueListening(authoritative:[remote,offline],local:local,
+            hasPendingProgress:dirty.contains).map(\.id),[remote.id,offline.id],
+            "Dirty progress supplements canonical membership without duplicate cards")
+    }
+
     @MainActor func testCredentialRestorationCanRetryAfterProtectedStorageBecomesAvailable() async throws {
         let store=RetryCarPlayCredentials(), transport=UITestTransport()
         let seed=APIClient(transport:transport,store:store)
@@ -87,13 +115,125 @@ final class CarPlayPresentationTests: XCTestCase {
         let player=model.playback.player, bookPlayer=try XCTUnwrap(model.books.systemSession.session.players.first)
         let scene=CarPlaySceneDelegate(model:model)
         let tabs=CarPlaySceneDelegate.makeTabs()
-        XCTAssertEqual(tabs.map(\.title),["Stations","Audiobooks","Playlists","Liked Songs"])
+        XCTAssertEqual(tabs.map(\.tabTitle),["Channels","Audiobooks","Playlists","Liked Songs"])
+        XCTAssertEqual(tabs[1].title,"Home")
         XCTAssertTrue(model.playback.player === player)
         XCTAssertTrue(model.books.systemSession.session.players.first === bookPlayer)
         XCTAssertEqual(player.rate,0); XCTAssertEqual(bookPlayer.rate,0)
         XCTAssertNil(player.currentItem); XCTAssertNil(bookPlayer.currentItem)
         XCTAssertNotNil(scene)
         model.books.clear(); model.playback.stop()
+    }
+
+    func testArtworkPagesRespectTileAndVehicleLimitsWithoutLosingOccurrences() {
+        for limit in [3,4,12,50,Int.max] {
+            for tiles in [1,2,4,Int.max] {
+                guard let capacity=CarPlayListPage.tileCapacity(limit:limit,imagesPerRow:tiles) else { XCTFail("Expected usable page"); continue }
+                XCTAssertLessThanOrEqual(capacity,24)
+                let perRow=min(4,tiles)
+                for total in [1,4,25,50,103] {
+                    var found:[Int]=[]
+                    for offset in stride(from:0,to:total,by:capacity) {
+                        let count=min(capacity,total-offset)
+                        let rows=(count+perRow-1)/perRow
+                        XCTAssertLessThanOrEqual(rows+2,limit)
+                        found += Array(offset..<(offset+count))
+                    }
+                    XCTAssertEqual(found,Array(0..<total))
+                }
+            }
+        }
+        XCTAssertNil(CarPlayListPage.tileCapacity(limit:2,imagesPerRow:4))
+        XCTAssertNil(CarPlayListPage.tileCapacity(limit:12,imagesPerRow:0))
+    }
+
+    @MainActor func testBundledChannelTilesMatchOnlyExactChannelIdentitiesAndKeepFallback() throws {
+        XCTAssertEqual(CarPlayArtwork.channelIDs.count,13)
+        for id in CarPlayArtwork.channelIDs {
+            let image=try XCTUnwrap(CarPlayArtwork.channel(kind:"channels",id:id),"Missing bundled tile: \(id)")
+            XCTAssertEqual(image.renderingMode,.alwaysOriginal)
+            XCTAssertEqual(try XCTUnwrap(image.cgImage).width,512)
+            XCTAssertEqual(try XCTUnwrap(image.cgImage).height,512)
+            XCTAssertNil(CarPlayArtwork.channel(kind:"playlists",id:id))
+        }
+        XCTAssertNil(CarPlayArtwork.channel(kind:"channels",id:"The Spectrum"))
+        XCTAssertNil(CarPlayArtwork.channel(kind:"channels",id:"unknown-channel"))
+        XCTAssertNil(CarPlayArtwork.channel(kind:"channels",id:"SIRIUS-80SON8"))
+        let model=AppModel(api:APIClient(transport:UITestTransport(),store:UITestStore()))
+        defer { model.books.clear(); model.playback.stop() }
+        let scene=CarPlaySceneDelegate(model:model)
+        let image=try XCTUnwrap(CarPlayArtwork.channel(kind:"channels",id:"the-spectrum"))
+        let entries=[
+            CarPlaySceneDelegate.ArtEntry(title:"Spectrum",subtitle:"",path:"/api/v1/stations/artwork/the-spectrum",symbol:"music.note",bundledImage:image) { _ in },
+            CarPlaySceneDelegate.ArtEntry(title:"Unknown",subtitle:"",path:"/api/v1/stations/artwork/unknown",symbol:"music.note") { _ in }
+        ]
+        let result=scene.artworkRows(entries,heading:"Channels",style:.tiles)
+        XCTAssertNil(result.bindings[0].path,"Bundled color art must not be overwritten by a fetched logo")
+        XCTAssertEqual(result.bindings[1].path,entries[1].path,"Unknown channels retain authenticated artwork fallback")
+        if #available(iOS 26.0,*), CPMaximumNumberOfGridImages>0 {
+            let tile=try XCTUnwrap((result.rows.first as? CPListImageRowItem)?.elements.first?.image)
+            XCTAssertEqual(tile.renderingMode,.alwaysOriginal)
+        } else {
+            XCTAssertNotNil((result.rows.first as? CPListItem)?.image)
+        }
+    }
+
+    @MainActor func testArtworkUsesCarScalePreservesPortraitAndBoundsMemory() throws {
+        let source=UIGraphicsImageRenderer(size:CGSize(width:300,height:500)).image { context in
+            UIColor.red.setFill(); context.fill(CGRect(x:0,y:0,width:300,height:500))
+        }
+        let fitted=CarPlayArtwork.fitted(source,maximum:CGSize(width:120,height:120),scale:3)
+        XCTAssertEqual(fitted.size.width/fitted.size.height,0.6,accuracy:0.001)
+        XCTAssertEqual(fitted.size.height,120,accuracy:0.001)
+        XCTAssertEqual(fitted.scale,3)
+        XCTAssertEqual(fitted.renderingMode,.alwaysOriginal)
+        let huge=CarPlayArtwork.fitted(source,maximum:CGSize(width:10000,height:10000),scale:3)
+        XCTAssertLessThanOrEqual(try XCTUnwrap(huge.cgImage).height,768)
+        XCTAssertEqual(CarPlayArtwork.pixels(maximum:CGSize(width:120,height:120),scale:3),360)
+        XCTAssertEqual(CarPlayArtwork.pixels(maximum:CGSize(width:10000,height:10000),scale:3),768)
+        XCTAssertEqual(CarPlayArtwork.pixels(maximum:.zero,scale:CGFloat.nan),384)
+    }
+
+    @MainActor func testNativeArtworkRowsKeepTitlesIndicesAndCompleteDisconnectedSelections() async throws {
+        guard #available(iOS 26.0,*) else { throw XCTSkip("Modern CarPlay image elements require iOS26") }
+        let model=AppModel(api:APIClient(transport:UITestTransport(),store:UITestStore()))
+        defer { model.books.clear(); model.playback.stop() }
+        let scene=CarPlaySceneDelegate(model:model)
+        var selected=false
+        let entries=(0..<7).map { index in
+            CarPlaySceneDelegate.ArtEntry(title:"Channel \(index)",subtitle:"Subtitle \(index)",path:nil,symbol:"music.note") { _ in selected=true }
+        }
+        let result=scene.artworkRows(entries,heading:"Channels",style:.tiles)
+        let rows=try result.rows.map { try XCTUnwrap($0 as? CPListImageRowItem) }
+        XCTAssertEqual(rows.first?.text,"Channels")
+        XCTAssertTrue(rows.dropFirst().allSatisfy { $0.text == nil })
+        XCTAssertTrue(rows.allSatisfy { $0.allowsMultipleLines && $0.elements.count<=min(4,CPMaximumNumberOfGridImages) })
+        let titles=rows.flatMap(\.elements).compactMap { ($0 as? CPListImageRowItemImageGridElement)?.title }
+        XCTAssertEqual(titles,entries.map(\.title))
+        XCTAssertEqual(result.bindings.count,entries.count)
+        let completed=expectation(description:"Disconnected selection completes without playback")
+        rows[0].listImageRowHandler?(rows[0],0,{ completed.fulfill() })
+        await fulfillment(of:[completed],timeout:2)
+        XCTAssertFalse(selected)
+        let badIndex=expectation(description:"Invalid native selection index completes")
+        rows[0].listImageRowHandler?(rows[0],999,{ badIndex.fulfill() })
+        await fulfillment(of:[badIndex],timeout:2)
+        XCTAssertFalse(selected)
+        XCTAssertEqual(model.playback.player.rate,0)
+    }
+
+    @MainActor func testBookArtworkElementsKeepTitleAuthorAndAspect() throws {
+        guard #available(iOS 26.0,*) else { throw XCTSkip("Modern CarPlay image elements require iOS26") }
+        let model=AppModel(api:APIClient(transport:UITestTransport(),store:UITestStore()))
+        defer { model.books.clear(); model.playback.stop() }
+        let scene=CarPlaySceneDelegate(model:model)
+        let entries=[CarPlaySceneDelegate.ArtEntry(title:"A long audiobook title",subtitle:"The author",path:nil,symbol:"book.closed") { _ in }]
+        let result=scene.artworkRows(entries,heading:"Continue Listening",style:.books)
+        let row=try XCTUnwrap(result.rows.first as? CPListImageRowItem)
+        let book=try XCTUnwrap(row.elements.first as? CPListImageRowItemRowElement)
+        XCTAssertEqual(book.title,"A long audiobook title"); XCTAssertEqual(book.subtitle,"The author")
+        XCTAssertTrue(row.allowsMultipleLines)
+        XCTAssertNotNil(book.image.cgImage)
     }
 
     @MainActor func testConnectionFailureDoesNotClaimPreparingOrHealthyControls() async {

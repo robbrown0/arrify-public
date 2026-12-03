@@ -1470,6 +1470,38 @@ actor CallResumeTransitionTransport: HTTPTransport {
 }
 
 final class AudioActivationTests: XCTestCase {
+    @MainActor func testSystemDeactivationInvalidatesCachedActivationWithoutStartingAudio() async throws {
+        guard #available(iOS 27.0, *) else { return }
+        let calls = ActivationCalls(), notifications = NotificationCenter()
+        let session = SystemPlaybackAudioSession(activate:{ calls.record() }, deactivate:{}, notifications:notifications)
+        try await session.activate()
+        notifications.post(name:AVAudioSession.didBecomeInactiveNotification,object:nil)
+        XCTAssertEqual(calls.snapshot.count,1,"A system lifecycle event must never activate audio")
+        try await session.activate()
+        XCTAssertEqual(calls.snapshot.count,2,"The system's deactivation invalidates an earlier successful activation")
+        XCTAssertFalse(calls.snapshot.main)
+    }
+
+    @MainActor func testSystemDeactivationFencesAnActivationAlreadyInFlight() async throws {
+        guard #available(iOS 27.0, *) else { return }
+        let calls = ActivationCalls(), notifications = NotificationCenter()
+        let gate = DispatchSemaphore(value:0)
+        let session = SystemPlaybackAudioSession(activate:{
+            calls.record()
+            if calls.snapshot.count == 1 { _ = gate.wait(timeout:.now()+5) }
+        }, deactivate:{}, notifications:notifications)
+        let activation = Task { try await session.activate() }
+        defer { gate.signal() }
+        for _ in 0..<100 where calls.snapshot.count == 0 { try await Task.sleep(for:.milliseconds(10)) }
+        XCTAssertEqual(calls.snapshot.count,1)
+        notifications.post(name:AVAudioSession.didBecomeInactiveNotification,object:nil)
+        gate.signal()
+        do { try await activation.value; XCTFail("A superseded activation cannot authorize playback") }
+        catch is CancellationError {} catch { XCTFail("Unexpected error: \(error)") }
+        try await session.activate()
+        XCTAssertEqual(calls.snapshot.count,2,"A fresh request must perform system activation again")
+    }
+
     @MainActor func testActivationRunsOffMainAndReusesSessionUntilInvalidated() async throws {
         let calls = ActivationCalls()
         let session = SystemPlaybackAudioSession(activate: { calls.record() }, deactivate: {})

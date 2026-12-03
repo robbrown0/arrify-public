@@ -13,6 +13,8 @@ import UIKit
     private var scope: String?
     private var reads: [ObjectIdentifier:UUID] = [:]
     private var connection=UUID()
+    private var artworkTasks: [ObjectIdentifier:[UUID:Task<Void,Never>]] = [:]
+    private var recentBooks: [Audiobook] = []
     override init() { model=AppRuntime.model; super.init() }
     init(model: AppModel) { self.model=model; super.init() }
 
@@ -41,7 +43,8 @@ import UIKit
     }
     func sceneWillResignActive(_ scene: UIScene) { Task { await AppRuntime.setCarPlayActive(false) } }
     private func invalidate() {
-        generation=UUID(); reads.removeAll()
+        generation=UUID(); reads.removeAll(); recentBooks=[]
+        for values in artworkTasks.values { values.values.forEach { $0.cancel() } }; artworkTasks.removeAll()
         for task in tasks.values { task.cancel() }
         tasks.removeAll()
     }
@@ -85,7 +88,8 @@ import UIKit
         let token=generation, current=try? await model.api.sessionScope()
         guard generation==token, model.signedIn, controller != nil, let current else { return }
         if scope==current, !roots.isEmpty { return }
-        generation=UUID(); reads.removeAll()
+        generation=UUID(); reads.removeAll(); recentBooks=[]
+        for values in artworkTasks.values { values.values.forEach { $0.cancel() } }; artworkTasks.removeAll()
         scope=current
         roots=Self.makeTabs()
         let rootGeneration=generation
@@ -101,6 +105,11 @@ import UIKit
                     await owner.loadRoot(template)
                 }
             }]
+            if template.tabTitle == "Audiobooks" {
+                template.trailingNavigationBarButtons.insert(CPBarButton(title:"Library") { [weak self] _ in
+                    self?.run { await $0.browseBooks() }
+                },at:0)
+            }
         }
         if CPTabBarTemplate.maximumTabCount >= roots.count {
             let tabs=CPTabBarTemplate(templates:roots); tabs.delegate=self
@@ -108,7 +117,7 @@ import UIKit
         } else {
             // Keep every category available even on a restricted vehicle display.
             let rows=roots.map { template in
-                row(template.title ?? "Library", symbol:"chevron.right") { [weak template] owner in
+                row(template.tabTitle ?? template.title ?? "Library", symbol:"chevron.right") { [weak template] owner in
                     guard let template else { return }
                     guard await owner.push(template) else { return }
                     await owner.loadRoot(template)
@@ -119,9 +128,9 @@ import UIKit
         }
     }
     static func makeTabs() -> [CPListTemplate] {
-        zip(["Stations","Audiobooks","Playlists","Liked Songs"],
+        zip(["Channels","Audiobooks","Playlists","Liked Songs"],
             ["antenna.radiowaves.left.and.right","book.closed","music.note.list","heart.fill"]).map { title,symbol in
-            let template=CPListTemplate(title:title,sections:[])
+            let template=CPListTemplate(title:title == "Audiobooks" ? "Home":title,sections:[])
             template.tabTitle=title; template.tabImage=UIImage(systemName:symbol)
             template.emptyViewTitleVariants=["Loading…"]
             return template
@@ -201,43 +210,214 @@ import UIKit
         guard controller?.topTemplate !== CPNowPlayingTemplate.shared else { return }
         _ = await push(CPNowPlayingTemplate.shared)
     }
-    private func render(_ rows: [CPListItem], in template: CPListTemplate, empty: String = "Nothing here yet") {
-        _ = beginRead(template)
+    @discardableResult private func render(_ rows: [any CPListTemplateItem], in template: CPListTemplate, empty: String = "Nothing here yet") -> UUID {
+        let read=beginRead(template)
         template.emptyViewTitleVariants=[empty]
         let limit=CPListTemplate.maximumItemCount
         if rows.count>limit {
             template.emptyViewTitleVariants=["Browsing is limited by this vehicle"]
             template.updateSections([])
         } else { template.updateSections(rows.isEmpty ? [] : [CPListSection(items:rows)]) }
+        return read
+    }
+    struct ArtEntry {
+        let title: String
+        let subtitle: String
+        let path: String?
+        let symbol: String
+        var bundledImage: UIImage? = nil
+        let action: @MainActor (CarPlaySceneDelegate) async -> Void
+    }
+    struct ArtBinding {
+        let path: String?
+        let maximum: CGSize
+        let apply: @MainActor (UIImage) -> Void
+    }
+    enum ArtStyle { case tiles, books }
+    private static var tileCount: Int {
+        if #available(iOS 26.0,*), CPMaximumNumberOfGridImages>0 { return min(4,CPMaximumNumberOfGridImages) }
+        return 1
+    }
+    private var carScale: CGFloat { controller?.carTraitCollection.displayScale ?? 2 }
+    private func select(_ action: @escaping @MainActor (CarPlaySceneDelegate) async -> Void,
+                        token: UUID, completion: @escaping () -> Void) {
+        let id=UUID()
+        tasks[id]=Task { @MainActor [weak self] in
+            defer { completion() }
+            guard let self else { return }
+            defer { self.tasks[id]=nil }
+            guard await self.valid(token) else { return }
+            await action(self)
+        }
+    }
+    func artworkRows(_ entries: [ArtEntry], heading: String?, style: ArtStyle,
+                             openAll: (@MainActor (CarPlaySceneDelegate) async -> Void)? = nil) -> (rows:[any CPListTemplateItem],bindings:[ArtBinding]) {
+        var rows:[any CPListTemplateItem]=[], bindings:[ArtBinding]=[]
+        let token=generation, scale=carScale
+        if #available(iOS 26.0,*), CPMaximumNumberOfGridImages>0 {
+            for offset in stride(from:0,to:entries.count,by:Self.tileCount) {
+                let page=Array(entries.dropFirst(offset).prefix(Self.tileCount))
+                let maximum=style == .books ? CPListImageRowItemRowElement.maximumImageSize:CPListImageRowItemImageGridElement.maximumImageSize
+                let images=page.map { entry in
+                    entry.bundledImage.map { CarPlayArtwork.fitted($0,maximum:maximum,scale:scale) }
+                        ?? CarPlayArtwork.placeholder(symbol:entry.symbol,maximum:maximum,scale:scale)
+                }
+                let item:CPListImageRowItem
+                if style == .books {
+                    let elements=zip(page,images).map { CPListImageRowItemRowElement(image:$0.1,title:$0.0.title,subtitle:$0.0.subtitle) }
+                    item=CPListImageRowItem(text:offset == 0 ? heading:nil,elements:elements,allowsMultipleLines:true)
+                } else {
+                    let elements=zip(page,images).map { CPListImageRowItemImageGridElement(image:$0.1,imageShape:.roundedRectangle,title:$0.0.title,accessorySymbolName:nil) }
+                    item=CPListImageRowItem(text:offset == 0 ? heading:nil,imageGridElements:elements,allowsMultipleLines:true)
+                }
+                item.listImageRowHandler={ [weak self] _,index,completion in
+                    guard let self, page.indices.contains(index) else { completion(); return }
+                    self.select(page[index].action,token:token,completion:completion)
+                }
+                if let openAll, offset==0 {
+                    item.handler={ [weak self] _,completion in
+                        guard let self else { completion(); return }
+                        self.select(openAll,token:token,completion:completion)
+                    }
+                }
+                for (index,entry) in page.enumerated() {
+                    bindings.append(ArtBinding(path:entry.bundledImage == nil ? entry.path:nil,maximum:maximum) { [weak item] image in
+                        guard let item, item.elements.indices.contains(index) else { return }
+                        let elements=item.elements
+                        elements[index].image=image
+                        // Reassignment is Apple's documented refresh mechanism.
+                        item.elements=elements
+                    })
+                }
+                rows.append(item)
+            }
+        } else {
+            // iOS18–25 retain readable artwork rows rather than truncating a
+            // legacy horizontal image row on a narrow car display.
+            for entry in entries {
+                let item=row(entry.title,detail:entry.subtitle,symbol:entry.symbol,action:entry.action)
+                if let image=entry.bundledImage { item.setImage(CarPlayArtwork.fitted(image,maximum:CPListItem.maximumImageSize,scale:scale)) }
+                rows.append(item)
+                bindings.append(ArtBinding(path:entry.bundledImage == nil ? entry.path:nil,maximum:CPListItem.maximumImageSize) { [weak item] image in item?.setImage(image) })
+            }
+        }
+        return (rows,bindings)
+    }
+    @discardableResult private func renderArtwork(_ entries: [ArtEntry], in template: CPListTemplate,
+                                                  heading: String?, style: ArtStyle, navigation: [CPListItem] = []) -> UUID {
+        let built=artworkRows(entries,heading:heading,style:style)
+        let read=render(built.rows + navigation,in:template)
+        for binding in built.bindings { loadArtwork(binding.path,in:template,read:read,maximum:binding.maximum,apply:binding.apply) }
+        return read
+    }
+    private func loadArtwork(_ path: String?, in template: CPListTemplate, read: UUID, maximum: CGSize,
+                             apply: @escaping @MainActor (UIImage) -> Void) {
+        guard let path, !path.isEmpty else { return }
+        let token=generation, key=ObjectIdentifier(template), scale=carScale
+        let pixels=CarPlayArtwork.pixels(maximum:maximum,scale:scale)
+        let id=UUID()
+        artworkTasks[key,default:[:]][id]=Task { @MainActor [weak self,weak template] in
+            guard let self, let template else { return }
+            defer {
+                self.artworkTasks[key]?[id]=nil
+                if self.artworkTasks[key]?.isEmpty == true { self.artworkTasks[key]=nil }
+            }
+            guard await self.valid(token), self.reads[key]==read else { return }
+            // Shared store bounds memory, disk retention, and concurrent HTTP
+            // transfers; account credentials remain in the existing API client.
+            guard let image=await self.model.playback.artworkStore.image(path,pixels:pixels),
+                  await self.valid(token), self.reads[ObjectIdentifier(template)]==read else { return }
+            apply(CarPlayArtwork.fitted(image,maximum:maximum,scale:scale))
+        }
+    }
+    private func bookEntries(_ books: [Audiobook]) -> [ArtEntry] {
+        books.map { book in ArtEntry(title:book.title,subtitle:book.author,path:book.cover,symbol:"book.closed") { await $0.playBook(book) } }
+    }
+    private func bookHome(in template: CPListTemplate) async {
+        let token=generation
+        let ready=await model.books.restoreLocalState()
+        guard await valid(token) else { return }
+        guard ready else { render([row("Saved books aren’t ready",detail:"Unlock your iPhone and tap to retry",symbol:"arrow.clockwise") { [weak template] owner in if let template { await owner.bookHome(in:template) } }],in:template); return }
+        let read=renderBookHome(model.books.resumeBooks,recent:recentBooks,in:template,loading:true)
+        // Read-only fetches do not alter audiobook preferences or playback and
+        // never block already-restored offline books from being selected.
+        let api=model.api
+        async let continued=try? api.continueAudiobooks()
+        async let added=try? api.audiobookLibrary(sort:"added")
+        let (remote,recent)=await (continued,added)
+        guard await valid(token), reads[ObjectIdentifier(template)]==read else { return }
+        let resumes=Self.continueListening(authoritative:remote?.map(model.books.presentation),
+            local:model.books.resumeBooks,hasPendingProgress:model.books.hasPendingProgress)
+            .filter { !model.books.isUpdatingReadingState($0.id) }
+        if let recent { recentBooks=recent.items }
+        renderBookHome(resumes,recent:recentBooks,in:template,loading:false)
+    }
+    static func continueListening(authoritative: [Audiobook]?, local: [Audiobook],
+                                  hasPendingProgress: (String) -> Bool) -> [Audiobook] {
+        // A successful empty response is authoritative. Only genuinely unsynced
+        // local progress may supplement it; a failed read keeps the offline list.
+        var books=(authoritative ?? local).filter { $0.readingState == .started }
+        guard authoritative != nil else { return books }
+        var included=Set(books.map(\.id))
+        for book in local where hasPendingProgress(book.id) && book.readingState == .started {
+            if included.insert(book.id).inserted { books.append(book) }
+        }
+        return books
+    }
+    @discardableResult func renderBookHome(_ resumed: [Audiobook], recent: [Audiobook], in template: CPListTemplate, loading: Bool) -> UUID {
+        let limit=CPListTemplate.maximumItemCount
+        guard limit>=3 else { return render([],in:template,empty:"Browsing is limited by this vehicle") }
+        let modern:Bool
+        if #available(iOS 26.0,*), CPMaximumNumberOfGridImages>0 { modern=true } else { modern=false }
+        let preview=modern ? Self.tileCount:min(4,max(0,(limit-3)/2))
+        var rows:[any CPListTemplateItem]=[], bindings:[ArtBinding]=[]
+        let sections:[(String,[Audiobook],@MainActor (CarPlaySceneDelegate) async -> Void)]=[
+            ("Continue Listening",resumed,{ @MainActor (owner:CarPlaySceneDelegate) async in
+                let list=CPListTemplate(title:"Continue Listening",sections:[])
+                guard await owner.push(list) else { return }
+                owner.bookPage(resumed,in:list,offset:0)
+            }),
+            ("Recently Added",recent,{ @MainActor (owner:CarPlaySceneDelegate) async in await owner.browseBooks(sort:"added") })]
+        for (title,books,openAll) in sections {
+            let built=artworkRows(bookEntries(Array(books.prefix(preview))),heading:title,style:.books,openAll:openAll)
+            if !modern {
+                rows.append(row(title,symbol:"chevron.right",action:openAll))
+                rows += built.rows; bindings += built.bindings
+            } else if built.rows.isEmpty {
+                let item=CPListItem(text:title,detailText:loading ? "Loading…":(title == "Continue Listening" ? "No books in progress":"Connect to load recent books")); item.isEnabled=false
+                rows.append(item)
+            } else { rows += built.rows; bindings += built.bindings }
+        }
+        rows.append(row("Downloaded",detail:"Available offline",symbol:"arrow.down.circle") { await $0.localBooks(resuming:false) })
+        let read=render(rows,in:template)
+        for binding in bindings { loadArtwork(binding.path,in:template,read:read,maximum:binding.maximum,apply:binding.apply) }
+        return read
     }
     private func loadRoot(_ template: CPListTemplate) async {
         let token=generation
         guard roots.contains(where:{ $0 === template }), await valid(token) else { return }
-        switch template.title {
-        case "Stations", "Playlists":
+        switch template.tabTitle ?? template.title {
+        case "Channels", "Playlists":
             let read=beginRead(template)
             await model.library.refresh()
             guard await valid(token), reads[ObjectIdentifier(template)]==read else { return }
             let entries=(model.library.overview?.items ?? []).filter {
-                template.title == "Stations" ? $0.kind == "channels" : $0.kind != "channels" && $0.section != "moods"
+                template.tabTitle == "Channels" ? $0.kind == "channels" : $0.kind != "channels" && $0.section != "moods"
             }
             collections(entries,in:template,offset:0)
         case "Liked Songs":
             await tracks(LibrarySource(kind:"favorites",id:"liked"),in:template)
         case "Audiobooks":
-            // Local downloads do not wait for a provider/network refresh.
-            var rows=[row("Continue Listening",symbol:"play.circle") { await $0.localBooks(resuming:true) },
-                      row("Downloaded",detail:"Available offline",symbol:"arrow.down.circle") { await $0.localBooks(resuming:false) }]
-            rows.append(row("Browse Audiobooks",symbol:"books.vertical") { await $0.browseBooks() })
-            render(rows,in:template)
+            await bookHome(in:template)
         default: break
         }
     }
     private func collections(_ entries: [LibraryEntry], in template: CPListTemplate, offset: Int) {
-        guard let count=CarPlayListPage.capacity(limit:CPListTemplate.maximumItemCount) else { render([],in:template,empty:"Browsing is limited by this vehicle"); return }
-        let end=min(entries.count,offset+count)
-        var rows=entries.dropFirst(offset).prefix(count).map { entry in
-            row(entry.name,detail:entry.subtitle,symbol:entry.kind == "channels" ? "antenna.radiowaves.left.and.right" : "music.note.list") { owner in
+        let tiles=Self.tileCount
+        guard let count=CarPlayListPage.tileCapacity(limit:CPListTemplate.maximumItemCount,imagesPerRow:tiles) else { render([],in:template,empty:"Browsing is limited by this vehicle"); return }
+        let selected=Array(entries.dropFirst(offset).prefix(count)), end=min(entries.count,offset+count)
+        let values=selected.map { entry in
+            ArtEntry(title:entry.name,subtitle:entry.subtitle,path:entry.artwork,symbol:entry.kind == "channels" ? "antenna.radiowaves.left.and.right":"music.note.list",bundledImage:CarPlayArtwork.channel(kind:entry.kind,id:entry.id)) { owner in
                 if entry.kind == "channels" { await owner.playMusic(entry.source) }
                 else {
                     let list=CPListTemplate(title:entry.name,sections:[])
@@ -246,14 +426,20 @@ import UIKit
                 }
             }
         }
-        if offset>0 { rows.append(row("Previous page",symbol:"chevron.left") { [weak template] owner in if let template { owner.collections(entries,in:template,offset:max(0,offset-count)) } }) }
-        if end<entries.count { rows.append(row("Next page",symbol:"chevron.right") { [weak template] owner in if let template { owner.collections(entries,in:template,offset:end) } }) }
-        if rows.isEmpty, model.library.error != nil { rows.append(row("Couldn’t load library",detail:"Tap to retry",symbol:"arrow.clockwise") { [weak template] owner in if let template { await owner.loadRoot(template) } }) }
-        render(rows,in:template)
+        var navigation:[CPListItem]=[]
+        if offset>0 { navigation.append(row("Previous page",symbol:"chevron.left") { [weak template] owner in if let template { owner.collections(entries,in:template,offset:max(0,offset-count)) } }) }
+        if end<entries.count { navigation.append(row("Next page",symbol:"chevron.right") { [weak template] owner in if let template { owner.collections(entries,in:template,offset:end) } }) }
+        if selected.isEmpty, model.library.error != nil { navigation.append(row("Couldn’t load library",detail:"Tap to retry",symbol:"arrow.clockwise") { [weak template] owner in if let template { await owner.loadRoot(template) } }) }
+        renderArtwork(values,in:template,heading:template.tabTitle ?? template.title,style:.tiles,navigation:navigation)
     }
     private func beginRead(_ template: CPListTemplate) -> UUID {
-        if reads.count>=128 { reads.removeAll() }
-        let token=UUID(); reads[ObjectIdentifier(template)]=token; return token
+        let key=ObjectIdentifier(template)
+        artworkTasks.removeValue(forKey:key)?.values.forEach { $0.cancel() }
+        if reads.count>=128 {
+            reads.removeAll()
+            for values in artworkTasks.values { values.values.forEach { $0.cancel() } }; artworkTasks.removeAll()
+        }
+        let token=UUID(); reads[key]=token; return token
     }
     private func tracks(_ source: LibrarySource, in template: CPListTemplate, offset: Int = 0, revision: String? = nil, history: [Int] = []) async {
         let token=generation, read=beginRead(template)
@@ -273,9 +459,11 @@ import UIKit
         guard let count=CarPlayListPage.capacity(limit:CPListTemplate.maximumItemCount,actions:2) else { render([],in:template,empty:"Browsing is limited by this vehicle"); return }
         var rows=[row("Play",symbol:"play.fill") { await $0.playMusic(source) },
                   row("Shuffle",symbol:"shuffle") { await $0.playMusic(source,shuffle:true) }]
-        rows += page.items.dropFirst(start).prefix(count).map { track in
-            row(track.title,detail:track.artist) { await $0.playMusic(source,track:track.id) }
+        let selected=Array(page.items.dropFirst(start).prefix(count))
+        let trackRows=selected.map { track in
+            row(track.title,detail:track.artist,symbol:"music.note") { await $0.playMusic(source,track:track.id) }
         }
+        rows += trackRows
         if start>0 { rows.append(row("Previous songs",symbol:"chevron.left") { [weak template] owner in
             guard let template else { return }; owner.trackPage(page,source:source,in:template,start:max(0,start-count),offset:offset,history:history)
         }) } else if let previous=history.last { rows.append(row("Previous page",symbol:"chevron.left") { [weak template] owner in
@@ -284,7 +472,10 @@ import UIKit
         if start+count<page.items.count { rows.append(row("More songs",symbol:"chevron.right") { [weak template] owner in
             guard let template else { return }; owner.trackPage(page,source:source,in:template,start:start+count,offset:offset,history:history)
         }) } else if let next=page.nextOffset { rows.append(row("Next page",symbol:"chevron.right") { [weak template] owner in if let template { await owner.tracks(source,in:template,offset:next,revision:page.revision,history:Array((history+[offset]).suffix(128))) } }) }
-        render(rows,in:template,empty:"No saved songs")
+        let read=render(rows,in:template,empty:"No saved songs")
+        for (track,item) in zip(selected,trackRows) {
+            loadArtwork(track.artwork,in:template,read:read,maximum:CPListItem.maximumImageSize) { [weak item] image in item?.setImage(image) }
+        }
     }
     private func playMusic(_ source: LibrarySource, track: Int? = nil, shuffle: Bool = false) async {
         let token=generation
@@ -306,30 +497,35 @@ import UIKit
         guard await push(list) else { return }
         bookPage(values,in:list,offset:0)
     }
-    private func browseBooks(in existing: CPListTemplate? = nil, page: Int = 0) async {
-        let list=existing ?? CPListTemplate(title:"Audiobooks",sections:[]), token=generation
+    private func browseBooks(in existing: CPListTemplate? = nil, page: Int = 0, sort: String = "title") async {
+        let list=existing ?? CPListTemplate(title:sort == "added" ? "Recently Added":"Library",sections:[]), token=generation
         if existing == nil, !(await push(list)) { return }
         let read=beginRead(list)
         do {
-            let result=try await model.api.audiobookLibrary(page:page)
+            let result=try await model.api.audiobookLibrary(page:page,sort:sort)
             guard await valid(token), reads[ObjectIdentifier(list)]==read else { return }
             if let next=result.nextPage, next<=page { throw APIError.invalidResponse }
-            bookPage(result.items,in:list,offset:0,nextPage:result.nextPage,serverPage:page)
+            bookPage(result.items,in:list,offset:0,nextPage:result.nextPage,serverPage:page,sort:sort)
         } catch {
             guard await valid(token), reads[ObjectIdentifier(list)]==read else { return }
-            render([row("Couldn’t load audiobooks",detail:"Tap to retry; downloaded books remain available",symbol:"arrow.clockwise") { [weak list] owner in if let list { await owner.browseBooks(in:list,page:page) } }],in:list)
+            render([row("Couldn’t load audiobooks",detail:"Tap to retry; downloaded books remain available",symbol:"arrow.clockwise") { [weak list] owner in if let list { await owner.browseBooks(in:list,page:page,sort:sort) } }],in:list)
         }
     }
-    private func bookPage(_ books: [Audiobook], in list: CPListTemplate, offset: Int, nextPage: Int? = nil, serverPage: Int? = nil) {
+    private func bookPage(_ books: [Audiobook], in list: CPListTemplate, offset: Int, nextPage: Int? = nil, serverPage: Int? = nil, sort: String = "title") {
         guard let count=CarPlayListPage.capacity(limit:CPListTemplate.maximumItemCount) else { render([],in:list,empty:"Browsing is limited by this vehicle"); return }
-        var rows=books.dropFirst(offset).prefix(count).map { book in
+        let selected=Array(books.dropFirst(offset).prefix(count))
+        let bookRows=selected.map { book in
             row(book.title,detail:book.author,symbol:model.books.downloads.complete(book.id) ? "arrow.down.circle" : "book.closed") { await $0.playBook(book) }
         }
-        if offset>0 { rows.append(row("Previous books",symbol:"chevron.left") { [weak list] owner in if let list { owner.bookPage(books,in:list,offset:max(0,offset-count),nextPage:nextPage,serverPage:serverPage) } }) }
-        else if let serverPage, serverPage>0 { rows.append(row("Previous page",symbol:"chevron.left") { [weak list] owner in if let list { await owner.browseBooks(in:list,page:serverPage-1) } }) }
-        if offset+count<books.count { rows.append(row("More books",symbol:"chevron.right") { [weak list] owner in if let list { owner.bookPage(books,in:list,offset:offset+count,nextPage:nextPage,serverPage:serverPage) } }) }
-        else if let nextPage { rows.append(row("Next page",symbol:"chevron.right") { [weak list] owner in if let list { await owner.browseBooks(in:list,page:nextPage) } }) }
-        render(rows,in:list)
+        var rows=bookRows
+        if offset>0 { rows.append(row("Previous books",symbol:"chevron.left") { [weak list] owner in if let list { owner.bookPage(books,in:list,offset:max(0,offset-count),nextPage:nextPage,serverPage:serverPage,sort:sort) } }) }
+        else if let serverPage, serverPage>0 { rows.append(row("Previous page",symbol:"chevron.left") { [weak list] owner in if let list { await owner.browseBooks(in:list,page:serverPage-1,sort:sort) } }) }
+        if offset+count<books.count { rows.append(row("More books",symbol:"chevron.right") { [weak list] owner in if let list { owner.bookPage(books,in:list,offset:offset+count,nextPage:nextPage,serverPage:serverPage,sort:sort) } }) }
+        else if let nextPage { rows.append(row("Next page",symbol:"chevron.right") { [weak list] owner in if let list { await owner.browseBooks(in:list,page:nextPage,sort:sort) } }) }
+        let read=render(rows,in:list)
+        for (book,item) in zip(selected,bookRows) {
+            loadArtwork(book.cover,in:list,read:read,maximum:CPListItem.maximumImageSize) { [weak item] image in item?.setImage(image) }
+        }
     }
     private func playBook(_ book: Audiobook) async {
         let token=generation
