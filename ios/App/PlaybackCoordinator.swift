@@ -43,6 +43,8 @@ import Network
     private var cachedMetadata: [Int: Track] = [:]
     private var offlinePausePending = false
     private var cachedSyncAfter = 0.0
+    private var cachedSyncFailures = 0
+    private var commandSequence = 0
     private var cachedConfirmedRevision: Int?
     @ObservationIgnored lazy var systemSession = PlayerSystemSession(player:player)
     private var nowPlayingGate = NowPlayingUpdateGate()
@@ -107,6 +109,7 @@ import Network
     private var connectionFailures = 0
     var profile = "original"
     var isPlaying: Bool { player.timeControlStatus == .playing }
+    var playbackProgressConfirmed: Bool { isPlaying && loadedKey != nil && progressVerifiedKey == loadedKey && !recovering && !playbackFailed }
     private(set) var rowOutputIsPlaying = false
     var ownsOutput: Bool { state?.ownerDeviceId == deviceId }
     var hasOtherOutput: Bool { state?.ownerDeviceId != nil && !ownsOutput }
@@ -181,6 +184,8 @@ import Network
     }
 
     private var endedInFlight = false
+    private var endedTask: Task<Void, Never>?
+    private var endedGeneration = UUID()
     private var sessionGeneration = UUID()
 
     /// Replace visible/system artwork without touching the player or queue.
@@ -242,6 +247,8 @@ import Network
         }
         observe(AVPlayerItem.didPlayToEndTimeNotification) { owner, note in
             guard let identity = note.itemId, let ended = owner.queuedTracks[identity],
+                  identity == owner.player.currentItem.map(ObjectIdentifier.init),
+                  owner.loadedKey != nil, owner.loadedKey != owner.completedKey,
                   ended == owner.state?.currentTrackId, !owner.endedInFlight,
                   owner.permission.allowsPlayback(ownsOutput: owner.ownsOutput, serverPlaying: owner.state?.playing == true, mediaReady: true) else { return }
             owner.cancelRecovery()
@@ -259,14 +266,27 @@ import Network
                 owner?.finishBackgroundTransition()
             }
             let playID = owner.state?.playId
-            Task {
+            let session = owner.sessionGeneration
+            let completion = UUID(); owner.endedGeneration = completion
+            owner.endedTask = Task {
+                defer {
+                    if owner.endedGeneration == completion {
+                        owner.endedTask = nil; owner.endedInFlight = false
+                        owner.finishBackgroundTransition()
+                    }
+                }
                 // Never drop an end event just because a user command is finishing.
                 for attempt in 0..<3 {
-                    while owner.commandInFlight { try? await Task.sleep(for: .milliseconds(100)) }
+                    while owner.commandInFlight {
+                        do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+                        guard owner.sessionGeneration == session, owner.endedGeneration == completion else { return }
+                    }
+                    guard !Task.isCancelled, owner.sessionGeneration == session, owner.endedGeneration == completion else { return }
                     guard owner.permission.allowsPlayback(ownsOutput: owner.ownsOutput, serverPlaying: owner.state?.playing == true, mediaReady: true), owner.state?.currentTrackId == ended, owner.state?.playId == playID else { break }
                     await owner.send("next", automatic: true)
+                    guard !Task.isCancelled, owner.sessionGeneration == session, owner.endedGeneration == completion else { return }
                     if owner.state?.playId != playID { break }
-                    try? await Task.sleep(for: .seconds(attempt + 1))
+                    do { try await Task.sleep(for: .seconds(attempt + 1)) } catch { return }
                 }
                 if owner.state?.playId == playID, owner.state?.playing == true {
                     // Keep the ended item fenced: reloading the unchanged server
@@ -372,6 +392,7 @@ import Network
                 self.itemObservation = self.player.currentItem?.observe(\.status, options: [.new]) { [weak self] _, _ in
                     Task { @MainActor [weak self] in self?.playerStateChanged() }
                 }
+                self.protectInstalledCache()
                 self.playerStateChanged()
             }
         }
@@ -425,7 +446,6 @@ import Network
     /// Wall-clock observation still runs when AVPlayer's media-time observer stops.
     func checkPlaybackProgress(now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         if now >= cachedSyncAfter, !cachedTransitions.isEmpty || cachedReconcileRequired {
-            cachedSyncAfter = now + 3
             synchronizeCachedTransitions()
         }
         guard ownsOutput, loadedKey != nil, loadedKey != completedKey, !busy, !recovering, !playbackFailed,
@@ -474,6 +494,9 @@ import Network
         cancelPreparation(); cancelRecovery(); activationTask?.cancel(); activationTask = nil
         if busy || preparationSeeking { desiredKey = nil; loadedKey = nil; busy = false; preparationSeeking = false }
         audioSession.invalidate()
+        aheadTask?.cancel(); aheadTask = nil; aheadGeneration = UUID(); aheadCompletedRevision = nil
+        artworkPrefetchTask?.cancel(); artworkPrefetchTask = nil
+        cache.pausePrefetch()
         // Retain downloaded successors and the music queue for the next music tap.
         Task { await remoteActivity.stop() }
     }
@@ -489,7 +512,9 @@ import Network
                 await self.remoteActivity.networkChanged(wifi: wifi)
                 if self.receivedNetworkPath { await self.api.networkChanged() }
                 self.receivedNetworkPath = true
-                if path.status == .satisfied { self.onNetworkAvailable?() }
+                let interface = path.status != .satisfied ? "unavailable" : wifi ? "wifi" : path.usesInterfaceType(.cellular) ? "cellular" : path.usesInterfaceType(.wiredEthernet) ? "wired" : "other"
+                PlaybackDiagnostics.event("network-path interface=\(interface) expensive=\(path.isExpensive) constrained=\(path.isConstrained)")
+                if path.status == .satisfied { self.cachedSyncAfter = 0; self.onNetworkAvailable?() }
                 await self.reconcile()
             }
         }
@@ -517,18 +542,19 @@ import Network
     }
     func stop() {
         externalOutput = false
+        endedGeneration = UUID(); endedTask?.cancel(); endedTask = nil; endedInFlight = false
         cancelRecovery(); resumeCheckpoint = nil; preparationSeeking = false; playbackFailed = false; recoveryUsed = false; mediaWindow = [:]; pendingPause = false; reportedHistoryKey = nil; historyRequestKey = nil
         networkMonitor?.cancel(); networkMonitor = nil; serverConnection = ServerConnection()
         localPeer.stop()
         outputRefreshTask?.cancel(); outputRefreshTask = nil; routeDiagnostics.clear()
         selectionToken = UUID(); selectingTrackID = nil
-        cachedSyncGeneration = UUID(); cachedSyncTask?.cancel(); cachedSyncTask = nil
+        cachedSyncGeneration = UUID(); cachedSyncTask?.cancel(); cachedSyncTask = nil; cachedSyncAfter = 0; cachedSyncFailures = 0
         cachedTransitions = []; cachedReconcileRequired = false; cachedConfirmedRevision = nil; cachedMetadata = [:]; offlinePausePending = false
         sessionGeneration = UUID(); permission = PlaybackPermission(); connectionInterrupted = false; connectionFailures = 0; message = nil
-        aheadTask?.cancel(); aheadTask = nil; aheadCompletedRevision = nil; cache.reset(); finishBackgroundTransition()
+        aheadTask?.cancel(); aheadTask = nil; aheadCompletedRevision = nil; finishBackgroundTransition()
         eventsTask?.cancel(); eventsTask = nil; liveUpdatePending = false; reportPending = false; liveConnected = false
         pollTask?.cancel(); pollTask = nil; cancelPreparation(); prepareTask = nil
-        player.pause(); player.removeAllItems(); queuedTracks = [:]
+        player.pause(); player.removeAllItems(); queuedTracks = [:]; cache.reset()
         artworkPrefetchTask?.cancel(); artworkPrefetchTask = nil
         artworkTask?.cancel(); artworkTask = nil; artwork = nil; receiverArtwork = nil; systemArtwork = nil
         endedRetryAfter = nil
@@ -618,7 +644,7 @@ import Network
         let token = UUID(); selectionToken = token; selectingTrackID = track.id
         defer { if selectionToken == token { selectingTrackID = nil } }
         let ids = Array(tracks.drop(while: { $0.id != track.id }).prefix(1000).map(\.id))
-        await send("play", ids: ids.isEmpty ? [track.id] : ids)
+        await send("play", ids: ids.isEmpty ? [track.id] : ids, selection: token)
     }
     func play(source: LibrarySource, trackId: Int? = nil, shuffle: Bool = false) async {
         let token = UUID(); selectionToken = token; selectingTrackID = trackId
@@ -628,7 +654,7 @@ import Network
             if selectionToken == token { selectingTrackID = nil }
             PlaybackDiagnostics.event("selection-command-finish ms=\(Int((ProcessInfo.processInfo.systemUptime - started) * 1000))")
         }
-        await send("play", source: source, trackId: trackId, shuffle: shuffle)
+        await send("play", source: source, trackId: trackId, shuffle: shuffle, selection: token)
     }
     func isCurrentSource(_ source: LibrarySource) -> Bool {
         state?.currentTrackId != nil && state?.context?.matches(source) == true
@@ -662,7 +688,12 @@ import Network
         await send("repeat", mode: next)
     }
     func send(_ action: String, ids: [Int]? = nil, seek: Double? = nil, automatic: Bool = false,
-              source: LibrarySource? = nil, trackId: Int? = nil, shuffle: Bool? = nil, mode: String? = nil, index: Int? = nil, from: Int? = nil, to: Int? = nil, revision: Int? = nil) async {
+              source: LibrarySource? = nil, trackId: Int? = nil, shuffle: Bool? = nil, mode: String? = nil, index: Int? = nil, from: Int? = nil, to: Int? = nil, revision: Int? = nil, selection: UUID? = nil) async {
+        commandSequence += 1
+        let operation = commandSequence
+        func trace(_ value: String) { PlaybackDiagnostics.event("\(value) op=\(operation)") }
+        func selectionIsCurrent() -> Bool { selection == nil || selection == selectionToken }
+        guard selectionIsCurrent(), !Task.isCancelled else { return }
         if !automatic, ["play", "resume", "next", "previous", "takeover", "seek"].contains(action) {
             onExplicitMusic?(); externalOutput = false
             let commands = systemSession.commands
@@ -672,7 +703,7 @@ import Network
         }
         let navigation = !automatic && ["next", "previous"].contains(action)
         if navigation && (navigationPending || endedInFlight) {
-            PlaybackDiagnostics.event("navigation-coalesced")
+            trace("navigation-coalesced")
             return
         }
         let tapTrack = state?.currentTrackId
@@ -680,16 +711,17 @@ import Network
         let navigationRevision = controlRevision
         if navigation {
             navigationPending = true; navigationStarted = ProcessInfo.processInfo.systemUptime
-            PlaybackDiagnostics.event(action == "next" ? "navigation-next-start" : "navigation-previous-start")
+            trace(action == "next" ? "navigation-next-start" : "navigation-previous-start")
         }
         let commandStarted = ProcessInfo.processInfo.systemUptime
-        defer { PlaybackDiagnostics.event("command-finish ms=\(Int((ProcessInfo.processInfo.systemUptime - commandStarted) * 1000))") }
+        defer { trace("command-finish ms=\(Int((ProcessInfo.processInfo.systemUptime - commandStarted) * 1000))") }
         if action == "resume", !commandInFlight, ownsOutput, state?.playing == true,
            loadedKey != nil, loadedKey != completedKey, playbackFailed || player.currentItem?.status == .failed {
             retry(); return
         }
         let requestGeneration = sessionGeneration
         if action == "pause" {
+            selectionToken = UUID(); selectingTrackID = nil
             cancelRecovery(); player.pause(); permission.userPause(); finishNavigation(); controlRevision += 1
             publishNowPlaying()
             if commandInFlight { pendingPause = true; return }
@@ -718,23 +750,23 @@ import Network
         if !cachedTransitions.isEmpty || cachedSyncTask != nil || cachedReconcileRequired {
             synchronizeCachedTransitions()
             let syncStarted = ProcessInfo.processInfo.systemUptime
-            PlaybackDiagnostics.event("navigation-sync-start pending=\(cachedTransitions.count)")
+            trace("navigation-sync-start pending=\(cachedTransitions.count)")
             while cachedSyncTask != nil {
-                guard requestGeneration == sessionGeneration else { return }
+                guard requestGeneration == sessionGeneration, selectionIsCurrent(), !Task.isCancelled else { return }
                 if navigation, controlRevision != navigationRevision { finishNavigation(); return }
                 // One acknowledged transition can authorize a refreshed cache window.
                 // A manual skip need not wait for every later acknowledgement if its
                 // exact successor is now verified locally and the journal has room.
                 if navigation, action == "next", !commandInFlight, advanceCachedSuccessor(automatic: false) {
                     controlRevision += 1; navigationTarget = desiredKey
-                    PlaybackDiagnostics.event("navigation-sync-finish ms=\(Int((ProcessInfo.processInfo.systemUptime-syncStarted)*1000)) cached=true")
+                    trace("navigation-sync-finish ms=\(Int((ProcessInfo.processInfo.systemUptime-syncStarted)*1000)) cached=true")
                     return
                 }
                 do { try await Task.sleep(for: .milliseconds(25)) } catch { finishNavigation(); return }
                 guard requestGeneration == sessionGeneration else { return }
                 if navigation, controlRevision != navigationRevision { finishNavigation(); return }
             }
-            PlaybackDiagnostics.event("navigation-sync-finish ms=\(Int((ProcessInfo.processInfo.systemUptime-syncStarted)*1000)) cached=false")
+            trace("navigation-sync-finish ms=\(Int((ProcessInfo.processInfo.systemUptime-syncStarted)*1000)) cached=false")
             guard requestGeneration == sessionGeneration else { return }
             if !cachedTransitions.isEmpty || cachedReconcileRequired {
                 if action == "pause" { offlinePausePending = true }
@@ -745,9 +777,11 @@ import Network
         if navigation, controlRevision != navigationRevision { finishNavigation(); return }
         while commandInFlight {
             do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
-            guard requestGeneration == sessionGeneration else { return }
+            guard requestGeneration == sessionGeneration, selectionIsCurrent() else { return }
             if navigation, controlRevision != navigationRevision { finishNavigation(); return }
         }
+        guard requestGeneration == sessionGeneration, selectionIsCurrent(), !Task.isCancelled else { return }
+        trace("command-queue-ready ms=\(Int((ProcessInfo.processInfo.systemUptime - commandStarted) * 1000))")
         let action = action == "resume" && loadedKey != nil && completedKey == loadedKey ? "next" : action
         if action == "pause" { player.pause(); permission.userPause() }
         let endedTrack = state?.currentTrackId
@@ -774,13 +808,13 @@ import Network
                 // Next/Previous already carry revision and song fences. The server
                 // validates those atomically; an extra GET only adds a round trip.
                 fresh = known
-                PlaybackDiagnostics.event("command-state-local")
+                trace("command-state-local")
             } else {
-                PlaybackDiagnostics.event("command-state-start")
+                trace("command-state-start")
                 fresh = try await api.state()
-                PlaybackDiagnostics.event("command-state-ready")
+                trace("command-state-ready")
             }
-            guard generation == sessionGeneration else { return }
+            guard generation == sessionGeneration, selectionIsCurrent(), !Task.isCancelled else { return }
             state = PlaybackState.merging(fresh, into: state)
             if navigation && (state?.currentTrackId != tapTrack || state?.playId != tapPlay) {
                 finishNavigation(); await apply(fresh); return
@@ -791,7 +825,7 @@ import Network
                     guard await activateExplicitSession(generation:requestGeneration,revision:commandRevision) else { finishNavigation(); return }
                 }
                 guard requestGeneration == sessionGeneration, controlRevision == commandRevision,
-                      !pendingPause, !Task.isCancelled else { finishNavigation(); return }
+                      selectionIsCurrent(), !pendingPause, !Task.isCancelled else { finishNavigation(); return }
                 if navigation && (state?.currentTrackId != tapTrack || state?.playId != tapPlay) { finishNavigation(); return }
                 // Cache readiness can change while an older control/activation
                 // completes. Recheck the exact authorized successor before POST.
@@ -816,10 +850,10 @@ import Network
                 command.expectedNext = state?.upcomingTrackIds?.first; command.automatic = automatic
                 if automatic && !ownsOutput { return }
             }
-            PlaybackDiagnostics.event("command-send")
+            trace("command-send")
             let update = try await api.command(command)
-            PlaybackDiagnostics.event("command-ack")
-            guard generation == sessionGeneration else { return }
+            trace("command-ack")
+            guard generation == sessionGeneration, selectionIsCurrent(), !Task.isCancelled else { return }
             message = nil; connectionFailures = 0; connectionInterrupted = false
             await apply(update)
             if navigation {
@@ -835,7 +869,7 @@ import Network
             finishNavigation()
             guard !Task.isCancelled, !RequestCancellation.matches(error) else { return }
             message = error.localizedDescription
-            PlaybackDiagnostics.event("command-failed")
+            trace("command-failed \(DiagnosticError.fields(error))")
             liveUpdatePending = true
         }
     }
@@ -894,12 +928,14 @@ import Network
             cancelPreparation()
             preparationGeneration = UUID()
             let token = preparationGeneration
-            preparationBackgroundTask = backgroundTasks.begin("Prepare current song") { [weak self] in
-                guard let self, self.preparationGeneration == token else { return }
-                PlaybackDiagnostics.event("preparation-expired")
-                self.failPreparation()
+            if permission.enabled, metadataState.playing, !permission.interrupted, !permission.needsUserResume {
+                preparationBackgroundTask = backgroundTasks.begin("Prepare current song") { [weak self] in
+                    guard let self, self.preparationGeneration == token else { return }
+                    PlaybackDiagnostics.event("preparation-expired")
+                    self.failPreparation()
+                }
+                PlaybackDiagnostics.event("preparation-protection granted=\(preparationBackgroundTask != .invalid)")
             }
-            PlaybackDiagnostics.event("preparation-protection granted=\(preparationBackgroundTask != .invalid)")
         }
         // Fence audio immediately, before any metadata/artwork await can yield.
         if !ownsOutput || !metadataState.playing || (loadedKey != nil && incomingKey != loadedKey) {
@@ -970,7 +1006,7 @@ import Network
            let next = player.items().dropFirst().first, queuedTracks[ObjectIdentifier(next)] == id {
             // Only a confirmed server transition releases the prebuffered next item.
             if let old = player.currentItem { queuedTracks.removeValue(forKey: ObjectIdentifier(old)) }
-            player.advanceToNextItem()
+            player.advanceToNextItem(); protectInstalledCache()
             desiredKey = key; loadedKey = key; seekIntent = state.seekIntent
             position = 0; duration = 0; resetProgressClock()
             busy = false; clearPreparationMessage(); updateReceiverMetadata()
@@ -1103,7 +1139,7 @@ import Network
         let resumePosition = resumeCheckpoint ?? (current.status != .failed && sample.isFinite ? max(0, sample) : position)
         resumeCheckpoint = resumePosition
         let originalURL = (current.asset as? AVURLAsset)?.url
-        if originalURL?.isFileURL == true { cache.invalidate(id, matching: originalURL) }
+        if let originalURL, originalURL.isFileURL { cache.bypass(id, matching: originalURL) }
         aheadTask?.cancel(); aheadTask = nil; aheadGeneration = UUID(); aheadCompletedRevision = nil
         player.pause(); message = "Reconnecting playback…"
         PlaybackDiagnostics.event("recovery-start cached=\(mediaWindow[id].flatMap { cache.file(for: $0) } != nil)")
@@ -1143,11 +1179,11 @@ import Network
                     if self.player.status == .failed || self.player.currentItem?.status == .unknown { self.resetPlayerEngine() }
                     let replacement = AVPlayerItem(url: url)
                     self.player.removeAllItems(); self.queuedTracks = [ObjectIdentifier(replacement): id]
-                    self.player.insert(replacement, after: nil)
+                    self.player.insert(replacement, after: nil); self.protectInstalledCache()
                     let itemStarted = ProcessInfo.processInfo.systemUptime
                     do { try await self.readyAndSeek(replacement, position: resumePosition) }
                     catch {
-                        if url.isFileURL { self.cache.invalidate(id) }
+                        if url.isFileURL { self.cache.bypass(id, matching: url) }
                         throw error
                     }
                     PlaybackDiagnostics.event("recovery-item-ready ms=\(Int((ProcessInfo.processInfo.systemUptime - itemStarted) * 1000))")
@@ -1179,9 +1215,9 @@ import Network
                     guard self.recoveryGeneration == token, !Task.isCancelled else { return }
                     self.player.pause()
                     if let failedURL = (self.player.currentItem?.asset as? AVURLAsset)?.url, failedURL.isFileURL {
-                        self.cache.invalidate(id, matching: failedURL)
+                        self.cache.bypass(id, matching: failedURL)
                     }
-                    PlaybackDiagnostics.event("recovery-attempt-failed attempt=\(attempt + 1) code=\((error as NSError).code)")
+                    PlaybackDiagnostics.event("recovery-attempt-failed attempt=\(attempt + 1) \(DiagnosticError.fields(error))")
                     do { try await Task.sleep(for: .seconds(1)) } catch { return }
                 }
             }
@@ -1189,18 +1225,22 @@ import Network
         }
     }
     private func readyAndSeek(_ item: AVPlayerItem, position: Double) async throws {
+        try Task.checkCancellation()
+        guard player.currentItem === item else { throw CancellationError() }
         let deadline = ProcessInfo.processInfo.systemUptime + 8
         while item.status == .unknown {
             try Task.checkCancellation()
             guard player.currentItem === item else { throw CancellationError() }
             guard ProcessInfo.processInfo.systemUptime < deadline else {
-                PlaybackDiagnostics.event("item-readiness-timeout code=\((item.error as NSError?)?.code ?? 0)")
+                PlaybackDiagnostics.event("item-readiness-timeout \(DiagnosticError.fields(item.error))")
                 throw PlaybackFailure()
             }
             try await Task.sleep(for: .milliseconds(50))
         }
+        try Task.checkCancellation()
+        guard player.currentItem === item else { throw CancellationError() }
         guard item.status == .readyToPlay else {
-            PlaybackDiagnostics.event("item-not-ready code=\((item.error as NSError?)?.code ?? 0)")
+            PlaybackDiagnostics.event("item-not-ready \(DiagnosticError.fields(item.error))")
             throw PlaybackFailure()
         }
         // A newly installed item already at zero needs no frame-accurate seek.
@@ -1266,7 +1306,7 @@ import Network
                     PlaybackDiagnostics.event("preparation-item-install cached=\(url.isFileURL)")
                     let current = makePlayerItem(url)
                     player.removeAllItems(); queuedTracks = [ObjectIdentifier(current): id]; queuedEpoch = epoch
-                    player.insert(current, after: nil)
+                    player.insert(current, after: nil); protectInstalledCache()
                     updateReceiverMetadata()
                     loadedKey = key; loadedProfile = requestedProfile; clearPreparationMessage()
                     preparationSeeking = true
@@ -1307,7 +1347,7 @@ import Network
             if desiredKey == key, preparationGeneration == preparationToken {
                 preparationSeeking = false; busy = false; playbackFailed = true; finishNavigation()
                 message = "This song could not be prepared. Tap Retry or choose another song."
-                PlaybackDiagnostics.event("preparation-failed code=\((error as NSError).code)")
+                PlaybackDiagnostics.event("preparation-failed \(DiagnosticError.fields(error))")
             }
         }
     }
@@ -1356,10 +1396,10 @@ import Network
         if let next = player.items().dropFirst().first, queuedTracks[ObjectIdentifier(next)] == id,
            next.status != .failed, (next.asset as? AVURLAsset)?.url == file {
             if let old = player.currentItem { queuedTracks.removeValue(forKey: ObjectIdentifier(old)) }
-            player.advanceToNextItem(); item = next
+            player.advanceToNextItem(); protectInstalledCache(); item = next
         } else {
             item = AVPlayerItem(url: file)
-            player.removeAllItems(); queuedTracks = [ObjectIdentifier(item): id]; player.insert(item, after: nil)
+            player.removeAllItems(); queuedTracks = [ObjectIdentifier(item): id]; player.insert(item, after: nil); protectInstalledCache()
         }
         let queueFinished = ProcessInfo.processInfo.systemUptime
         state = after
@@ -1391,7 +1431,8 @@ import Network
     }
 
     private func synchronizeCachedTransitions() {
-        guard cachedSyncTask == nil, !cachedTransitions.isEmpty || cachedReconcileRequired else { return }
+        guard cachedSyncTask == nil, ProcessInfo.processInfo.systemUptime >= cachedSyncAfter,
+              !cachedTransitions.isEmpty || cachedReconcileRequired else { return }
         let generation = cachedSyncGeneration
         cachedSyncTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -1417,6 +1458,7 @@ import Network
                         PlaybackDiagnostics.event("cached-transition superseded")
                         return
                     }
+                    self.cachedSyncFailures = 0; self.cachedSyncAfter = 0
                     self.cachedTransitions.removeFirst()
                     self.cachedConfirmedRevision = ack.queueRevision
                     if self.cachedTransitions.isEmpty {
@@ -1449,11 +1491,14 @@ import Network
                     let fresh = try await self.api.state()
                     guard self.cachedSyncGeneration == generation, !Task.isCancelled else { return }
                     self.cachedReconcileRequired = false; self.state = nil
+                    self.cachedSyncFailures = 0; self.cachedSyncAfter = 0
                     await self.apply(fresh)
                 }
                 self.startReadAhead()
             } catch {
                 guard self.cachedSyncGeneration == generation, !Task.isCancelled else { return }
+                self.cachedSyncFailures = min(self.cachedSyncFailures + 1, 5)
+                self.cachedSyncAfter = ProcessInfo.processInfo.systemUptime + min(60, 3 * pow(2, Double(self.cachedSyncFailures - 1))) * Double.random(in: 0.8...1.2)
                 if case APIError.rejected(let status, _, _) = error, [401, 403, 409].contains(status) {
                     self.cachedTransitions = []; self.cachedReconcileRequired = true
                     self.player.pause(); self.permission.userPause(); self.cancelRecovery()
@@ -1465,6 +1510,9 @@ import Network
         }
     }
 
+    private func protectInstalledCache() {
+        cache.protect(Set(player.items().compactMap { ($0.asset as? AVURLAsset)?.url }.filter(\.isFileURL)))
+    }
     private func synchronizeQueuedItems() {
         let expected = state?.repeatMode == "one" ? [] : Array((state?.upcomingTrackIds ?? []).prefix(3))
         let queued = Array(player.items().dropFirst())
@@ -1504,14 +1552,14 @@ import Network
         try await enqueueAhead(manifest,expectedRevision:expectedRevision)
     }
     private func startReadAhead() {
-        guard !cachedReconcileRequired, !cache.startupPending,
+        guard !externalOutput, !cachedReconcileRequired, !cache.startupPending,
               cachedTransitions.isEmpty || cachedConfirmedRevision != nil else { return }
         guard aheadTask == nil, !endedInFlight, !recovering, !playbackFailed, !busy, ownsOutput, permission.enabled, state?.playing == true, aheadCompletedRevision != state?.queueRevision else { return }
         let generation = UUID(); aheadGeneration = generation
         aheadTask = Task { [weak self] in
             guard let self else { return }
             defer { if self.aheadGeneration == generation { self.aheadTask = nil } }
-            while !Task.isCancelled, self.ownsOutput, let state = self.state, state.playing {
+            while !Task.isCancelled, !self.externalOutput, self.ownsOutput, let state = self.state, state.playing {
                 do {
                     let manifest = try await self.api.manifest(deviceId: self.deviceId, epoch: state.ownerEpoch, profile: self.loadedProfile)
                     guard self.acceptsReadAhead(manifest, expected: state) else { return }
@@ -1530,6 +1578,7 @@ import Network
                         }
                     }
                     // Download current first. Do not open duplicate remote players for future songs.
+                    self.protectInstalledCache()
                     await self.cache.fill(manifest, api: self.api, prioritizing: [state.currentTrackId].compactMap { $0 } + (state.upcomingTrackIds ?? [])) { [weak self] in
                         guard let self, self.acceptsReadAhead(manifest, expected: state) else { return }
                         try? await self.enqueueAhead(manifest, expectedRevision: state.queueRevision)
@@ -1650,7 +1699,7 @@ private struct AudioNotice: Sendable {
         let error = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? NSError
         errorCode = error?.code
         // Never log localized descriptions, URLs or arbitrary userInfo.
-        errorDomain = [NSURLErrorDomain, AVFoundationErrorDomain, NSOSStatusErrorDomain].contains(error?.domain ?? "") ? error!.domain : "other"
+        errorDomain = [NSURLErrorDomain, AVFoundationErrorDomain, NSOSStatusErrorDomain].contains(error?.domain ?? "") ? error!.domain : "unknown"
         itemId = (note.object as? AVPlayerItem).map(ObjectIdentifier.init)
         interruptionType = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
         interruptionOptions = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt

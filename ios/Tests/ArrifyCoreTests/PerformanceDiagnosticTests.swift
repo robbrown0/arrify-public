@@ -2,6 +2,41 @@ import XCTest
 @testable import ArrifyCore
 
 final class PerformanceDiagnosticTests: XCTestCase, @unchecked Sendable {
+    func testErrorSummaryAllowsCodesButNeverDescriptionsOrUnknownDomains() {
+        let underlying = NSError(domain: NSURLErrorDomain, code: -1005, userInfo: [NSURLErrorFailingURLStringErrorKey: "https://secret/token"])
+        let error = NSError(domain: "private-server-name", code: 6, userInfo: [NSUnderlyingErrorKey: underlying, NSLocalizedDescriptionKey: "Secret title"])
+        let fields = DiagnosticError.fields(error)
+        XCTAssertEqual(fields, "domain=unknown code=6 underlying-domain=NSURLErrorDomain underlying-code=-1005")
+        XCTAssertEqual(PlaybackDiagnosticSanitizer.event("command-failed \(fields) op=12"), "command-failed \(fields) op=12")
+        XCTAssertEqual(PlaybackDiagnosticSanitizer.event("network-path interface=wifi expensive=false ssid=secret"), "network-path interface=wifi expensive=false")
+        XCTAssertEqual(PlaybackDiagnosticSanitizer.event("cache-bypassed reason=playback-failure"), "cache-bypassed reason=playback-failure")
+        XCTAssertEqual(PlaybackDiagnosticSanitizer.event("activation-finish ms=5"), "activation-finish ms=5")
+    }
+    func testFrequentStateTransitionsRetainCrashEvidence() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let now = now
+        let archive = PerformanceDiagnosticArchive(directory: directory, now: { now })
+        await archive.append(.init(kind: .crash, start: now - 100, end: now - 100, receivedAt: now))
+        for _ in 0..<300 { await archive.append(.init(kind: .stateTransition, start: now, end: now, receivedAt: now)) }
+        let data = await archive.export()
+        let reports = try JSONDecoder().decode([PerformanceDiagnosticRecord].self, from: data)
+        XCTAssertEqual(reports.count, PerformanceDiagnosticArchive.maximumRecords)
+        XCTAssertEqual(reports.filter { $0.kind == .crash }.count, 1)
+    }
+
+    func testCrashProvenanceAndHierarchyAreBoundedAndVersionStringsAreSanitized() throws {
+        let frames = [PerformanceDiagnosticRecord.Frame(binaryUUID: UUID(), offset: 12, thread: 0, depth: 0, attributed: true),
+                      .init(binaryUUID: UUID(), offset: 24, thread: 0, depth: 1, parent: 0, attributed: true),
+                      .init(binaryUUID: UUID(), offset: 48, thread: 999, depth: -1, parent: 63)]
+        let report = PerformanceDiagnosticRecord(kind: .crash, start: now, end: now, receivedAt: now,
+            frames: frames, process: .application, build: "62", version: "private-url/token")
+        let decoded = try JSONDecoder().decode(PerformanceDiagnosticRecord.self, from: JSONEncoder().encode(report))
+        XCTAssertEqual(decoded.process, .application); XCTAssertEqual(decoded.build, "62")
+        XCTAssertNil(decoded.version)
+        XCTAssertEqual(decoded.frames[1].parent, 0); XCTAssertEqual(decoded.frames[1].attributed, true)
+        XCTAssertNil(decoded.frames[2].parent); XCTAssertNil(decoded.frames[2].thread)
+    }
     private let now = 1_800_000_000.0
     func testOnlyOperationalStateAndAllowlistedFiniteMeasurementsSurvive() throws {
         let report = PerformanceDiagnosticRecord(kind: .hang, start: now - 2, end: now, receivedAt: now,

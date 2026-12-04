@@ -89,9 +89,19 @@ private struct EmptyDiagnosticMetadata: ReportableMetadata {
     }
     private static func frames(_ tree: CallStackTree) -> [PerformanceDiagnosticRecord.Frame] {
         var result: [PerformanceDiagnosticRecord.Frame] = []
-        tree.forEachFrame { frame in
-            guard result.count < 64, let uuid = frame.binaryUUID, let offset = frame.offsetIntoBinaryTextSegment else { return }
-            result.append(.init(binaryUUID: uuid, offset: UInt64(offset)))
+        var visited = 0
+        func visit(_ frame: CallStackFrame, thread: Int, depth: Int, parent: Int?, attributed: Bool?) {
+            guard result.count < 64, depth < 32, visited < 1024 else { return }
+            visited += 1
+            var nextParent = parent
+            if let uuid = frame.binaryUUID, let offset = frame.offsetIntoBinaryTextSegment {
+                nextParent = result.count
+                result.append(.init(binaryUUID: uuid, offset: UInt64(offset), thread: thread, depth: depth, parent: parent, attributed: attributed))
+            }
+            for child in frame.subFrames.prefix(64) { visit(child, thread: thread, depth: depth + 1, parent: nextParent, attributed: attributed) }
+        }
+        for (index, thread) in tree.callStackThreads.prefix(128).enumerated() {
+            for root in thread.rootFrames.prefix(64) { visit(root, thread: index, depth: 0, parent: nil, attributed: thread.threadAttributed) }
         }
         return result
     }
@@ -116,9 +126,17 @@ private struct EmptyDiagnosticMetadata: ReportableMetadata {
             kind = .appLaunch; stack = value.callStackTree; measurements["launchSeconds"] = value.launchDuration.converted(to: .seconds).value
         @unknown default: return
         }
+        let process: PerformanceDiagnosticRecord.Process
+        switch report.environment.bundleIdentifier {
+        case "com.robnets.arrify": process = .application
+        case "com.robnets.arrify.remotemedia": process = .remoteExtension
+        case "com.robnets.arrify.liveactivity": process = .liveActivityExtension
+        default: process = .unknown
+        }
         await PerformanceDiagnostics.archive.append(.init(kind: kind, start: report.timeRange.start.timeIntervalSince1970,
             end: report.timeRange.end.timeIntervalSince1970, measurements: measurements,
-            states: labels(report.environment.states), frames: frames(stack)))
+            states: labels(report.environment.states), frames: frames(stack), process: process,
+            build: report.environment.applicationBuildVersion, version: report.environment.applicationVersion))
     }
 }
 

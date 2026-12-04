@@ -16,6 +16,9 @@ public struct PlaybackPermission: Sendable {
     }
     public mutating func userPause() { needsUserResume = true; resumeAfterInterruption = false }
     public mutating func interruptionBegan(wasPlaying: Bool, ownsOutput: Bool) {
+        // Duplicate begin notifications must not overwrite the pre-interruption
+        // intent with the paused state produced by the first notification.
+        guard !interrupted else { return }
         resumeAfterInterruption = wasPlaying && ownsOutput && enabled && !needsUserResume
         interrupted = true; needsUserResume = true
     }

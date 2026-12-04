@@ -14,6 +14,17 @@ public protocol HTTPTransport: Sendable {
     func listeningEvents(_ request: URLRequest, changed: @escaping @Sendable () async -> Void) async throws
 }
 private final class RejectRedirects: NSObject, URLSessionTaskDelegate, Sendable {
+    let diagnostic: (@Sendable (String) -> Void)?
+    let source: String
+    init(source: String = "api", diagnostic: (@Sendable (String) -> Void)? = nil) {
+        self.source = source; self.diagnostic = diagnostic
+    }
+    #if !canImport(FoundationNetworking)
+    func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+        guard let diagnostic else { return }
+        for event in NetworkDiagnosticMetrics.events(task: task, metrics: metrics, source: source) { diagnostic(event) }
+    }
+    #endif
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
         completionHandler(nil)
@@ -22,16 +33,16 @@ private final class RejectRedirects: NSObject, URLSessionTaskDelegate, Sendable 
 public final class SessionTransport: HTTPTransport, Sendable {
     private let session: URLSession
     private let images: URLSession
-    public init() {
+    public init(diagnostic: (@Sendable (String) -> Void)? = nil) {
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil; config.httpCookieStorage = nil; config.httpShouldSetCookies = false
         config.timeoutIntervalForRequest = 20; config.timeoutIntervalForResource = 30
-        session = URLSession(configuration: config, delegate: RejectRedirects(), delegateQueue: nil)
+        session = URLSession(configuration: config, delegate: RejectRedirects(diagnostic: diagnostic), delegateQueue: nil)
         let artwork = URLSessionConfiguration.ephemeral
         artwork.urlCache = nil; artwork.httpCookieStorage = nil; artwork.httpShouldSetCookies = false
         artwork.timeoutIntervalForRequest = 5; artwork.timeoutIntervalForResource = 8
         artwork.httpMaximumConnectionsPerHost = 3
-        images = URLSession(configuration: artwork, delegate: RejectRedirects(), delegateQueue: nil)
+        images = URLSession(configuration: artwork, delegate: RejectRedirects(source: "artwork", diagnostic: diagnostic), delegateQueue: nil)
     }
     static func isArtwork(_ path: String) -> Bool {
         path.hasPrefix("/api/v1/artwork/") || path.hasPrefix("/api/v1/artist-artwork/") || path.hasPrefix("/api/v1/audiobooks/cover/") || path == "/api/v1/branding/icon" || path == "/api/v1/branding"

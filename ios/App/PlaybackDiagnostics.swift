@@ -42,8 +42,9 @@ final class DiagnosticWriter: @unchecked Sendable {
             pendingWrites += 1; return true
         }
         guard accepted else { return }
+        let timestamp = Date().timeIntervalSince1970
         queue.async {
-            self.append(event)
+            self.append(event, timestamp: timestamp)
             self.pendingLock.withLock { self.pendingWrites -= 1 }
         }
     }
@@ -62,7 +63,7 @@ final class DiagnosticWriter: @unchecked Sendable {
             if clean != old { try? Data(clean.utf8).write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]) }
         }
     }
-    private func append(_ event: String) {
+    private func append(_ event: String, timestamp: Double = Date().timeIntervalSince1970) {
         guard let event = PlaybackDiagnosticSanitizer.event(event) else { return }
         prune()
         do {
@@ -72,7 +73,7 @@ final class DiagnosticWriter: @unchecked Sendable {
             try excluded.setResourceValues(values)
             let current = directory.appendingPathComponent("current.txt")
             let previous = directory.appendingPathComponent("previous.txt")
-            let bytes = Data((String(format: "%.3f", Date().timeIntervalSince1970) + " " + event.prefix(240) + "\n").utf8)
+            let bytes = Data((String(format: "%.3f", timestamp) + " " + event.prefix(512) + "\n").utf8)
             let size = (try? current.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
             if size + bytes.count > limit {
                 try? FileManager.default.removeItem(at: previous)

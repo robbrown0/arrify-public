@@ -349,6 +349,7 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
             MainActor.assumeIsolated {
                 guard let self, self.active else { return }
                 if kind == AVAudioSession.InterruptionType.began.rawValue {
+                    guard !self.interrupted else { return }
                     self.resumeAfterInterruption = self.wantsPlayback; self.pause(); self.interrupted = true; self.audioSession.invalidate()
                 } else {
                     self.interrupted = false
@@ -739,7 +740,7 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
                 try await seekAndPlay(selected:selected, target:target, token:token); return
             } catch where RequestCancellation.matches(error) || Task.isCancelled { throw CancellationError() }
             catch {
-                PlaybackDiagnostics.event("audiobook-prepare-failed attempt=\(attempt+1) code=\((error as NSError).code)")
+                PlaybackDiagnostics.event("audiobook-prepare-failed attempt=\(attempt+1) \(DiagnosticError.fields(error))")
                 if address.isFileURL || attempt == 2 { throw error }
                 if let alternate = try? await api.alternateMediaURL(address) { address = alternate }
                 try await Task.sleep(for:.milliseconds(Int(Double(400 * (1 << attempt))*Double.random(in:0.8...1.2))))

@@ -27,9 +27,9 @@ import AVKit
         #if DEBUG
         if ProcessInfo.processInfo.environment["ARRIFY_UI_TESTING"] == "1" {
             api = APIClient(transport: UITestTransport(), store: UITestStore())
-        } else { api = APIClient(store: KeychainStore()) }
+        } else { api = APIClient(transport: SessionTransport(diagnostic: { PlaybackDiagnostics.writer.record($0) }), store: KeychainStore()) }
         #else
-        api = APIClient(store: KeychainStore())
+        api = APIClient(transport: SessionTransport(diagnostic: { PlaybackDiagnostics.writer.record($0) }), store: KeychainStore())
         #endif
         }
         #if DEBUG
@@ -186,7 +186,8 @@ import AVKit
         let mode: DiagnosticContext.Mode = !model.signedIn ? .idle : books.active ? .localAudiobook : music.hasOtherOutput ? .remoteController : music.track != nil ? .localMusic : .idle
         let phase: DiagnosticContext.Phase = mode == .idle ? .idle : books.active
             ? (books.preparing ? .preparing : books.recovery != nil ? .recovering : books.playing ? .playing : .paused)
-            : (music.recovering ? .recovering : music.busy ? .preparing : music.showsPauseControl ? .playing : .paused)
+            : mode == .remoteController ? (music.showsPauseControl ? .playing : .paused)
+            : (music.recovering ? .recovering : music.busy ? .preparing : music.playbackProgressConfirmed ? .playing : music.showsPauseControl ? .buffering : .paused)
         // Read only. Never activate the controller's audio session or inspect route names.
         let route: DiagnosticContext.Route = mode == .idle || mode == .remoteController ? .none
             : AVAudioSession.sharedInstance().currentRoute.outputs.contains { $0.portType == .airPlay } ? .airPlay : .local

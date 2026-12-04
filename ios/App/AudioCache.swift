@@ -7,6 +7,9 @@ import ArrifyCore
 @MainActor @Observable final class AudioCache {
     private struct Entry { let key: String; let url: URL; let bytes: Int }
     private var files: [Int: Entry] = [:]
+    private var protectedFiles: Set<URL> = []
+    private var retiredFiles: [URL: Int] = [:]
+    private var bypassedFiles: Set<URL> = []
     private let directory: URL
     private let download: @Sendable (URL) async throws -> (URL, URLResponse)
     private static var didPrune = false
@@ -22,7 +25,7 @@ import ArrifyCore
         let configuration = URLSessionConfiguration.ephemeral
         configuration.urlCache = nil; configuration.timeoutIntervalForRequest = 30
         configuration.timeoutIntervalForResource = 180; configuration.httpMaximumConnectionsPerHost = 1
-        let session = URLSession(configuration: configuration)
+        let session = URLSession(configuration: configuration, delegate: CacheMetrics(), delegateQueue: nil)
         self.download = download ?? { url in try await session.download(from: url) }
         // A force-quit may leave disposable files; never retain another session's audio.
         if !Self.didPrune, let old = try? FileManager.default.contentsOfDirectory(at: FileManager.default.temporaryDirectory, includingPropertiesForKeys: nil) {
@@ -37,23 +40,49 @@ import ArrifyCore
         guard entry.key == key(item) else { invalidate(item.trackId); return nil }
         guard let bytes = try? FileManager.default.attributesOfItem(atPath: entry.url.path)[.size] as? NSNumber,
               bytes.intValue == entry.bytes else { invalidate(item.trackId); return nil }
-        return entry.url
+        return bypassedFiles.contains(entry.url) ? nil : entry.url
+    }
+    /// AVFoundation may reopen an asset later (including after a route change).
+    /// Keep files referenced by installed items until those items are replaced.
+    func protect(_ urls: Set<URL>) {
+        protectedFiles = urls
+        for url in Array(retiredFiles.keys) where !urls.contains(url) {
+            try? FileManager.default.removeItem(at: url)
+            retiredFiles.removeValue(forKey: url); bypassedFiles.remove(url)
+        }
+    }
+    private func retire(_ entry: Entry) {
+        if protectedFiles.contains(entry.url) { retiredFiles[entry.url] = entry.bytes }
+        else { try? FileManager.default.removeItem(at: entry.url); bypassedFiles.remove(entry.url) }
+    }
+    /// A playback failure doesn't prove damaged bytes. Bypass this instance for
+    /// recovery, retain it while installed, and let normal window eviction retire it.
+    func bypass(_ id: Int, matching url: URL) {
+        guard files[id]?.url == url else { return }
+        bypassedFiles.insert(url)
+        PlaybackDiagnostics.event("cache-bypassed reason=playback-failure")
     }
     func invalidate(_ id: Int, matching url: URL? = nil) {
         if let url, files[id]?.url != url { return }
-        if let entry = files.removeValue(forKey: id) { try? FileManager.default.removeItem(at: entry.url) }
+        if let entry = files.removeValue(forKey: id) { retire(entry) }
         update(id, state: "retrying")
     }
     func reset() {
         generation = UUID(); fillGeneration = UUID()
         startupPending = false
         for task in downloads.values { task.cancel() }; downloads = [:]; downloadTokens = [:]
-        files = [:]; items = []
+        files = [:]; items = []; protectedFiles = []; retiredFiles = [:]; bypassedFiles = []
         try? FileManager.default.removeItem(at: directory)
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     }
     func prioritizePlaybackStartup() {
-        startupPending = true; fillGeneration = UUID()
+        startupPending = true
+        pausePrefetch()
+    }
+    /// Switching to a book releases network work without discarding music already on disk.
+    func pausePrefetch() {
+        fillGeneration = UUID()
+        if !downloads.isEmpty { PlaybackDiagnostics.event("cache-download-cancelled reason=priority pending=\(downloads.count)") }
         for task in downloads.values { task.cancel() }
         downloads = [:]; downloadTokens = [:]
         for index in items.indices where items[index].state == "downloading" { items[index].state = "queued" }
@@ -68,7 +97,7 @@ import ArrifyCore
         let wantedKeys = Set(window.map { key($0) })
         for key in Array(downloads.keys) where !wantedKeys.contains(key) { downloads.removeValue(forKey: key)?.cancel(); downloadTokens.removeValue(forKey: key) }
         for id in Array(files.keys) where !wanted.contains(id) {
-            if let old = files.removeValue(forKey: id) { try? FileManager.default.removeItem(at: old.url) }
+            if let old = files.removeValue(forKey: id) { retire(old) }
         }
         items = window.map { item in
             let ready = file(for: item) != nil
@@ -80,7 +109,7 @@ import ArrifyCore
             if file(for: item) != nil { await onReady?(); continue }
             guard item.state == "ready", let size = item.sizeBytes, size > 0 else { continue }
             guard size <= 256 * 1024 * 1024 else { update(item.trackId, state: "oversized"); continue }
-            guard files.values.reduce(0, { $0 + $1.bytes }) + size <= 512 * 1024 * 1024 else { update(item.trackId, state: "budget"); continue }
+            guard files.values.reduce(0, { $0 + $1.bytes }) + retiredFiles.values.reduce(0, +) + size <= 512 * 1024 * 1024 else { update(item.trackId, state: "budget"); continue }
             let cacheKey = key(item)
             if downloads[cacheKey] == nil {
                 update(item.trackId, state: "downloading")
@@ -102,14 +131,14 @@ import ArrifyCore
                         let target = self.directory.appendingPathComponent(UUID().uuidString + suffix)
                         try FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: temporary.path)
                         try FileManager.default.moveItem(at: temporary, to: target)
-                        if let old = self.files[item.trackId] { try? FileManager.default.removeItem(at: old.url) }
+                        if let old = self.files[item.trackId] { self.retire(old) }
                         self.files[item.trackId] = Entry(key: cacheKey, url: target, bytes: size)
                         self.update(item.trackId, state: "ready", bytes: size)
                         PlaybackDiagnostics.event("cache-download-ready bytes=\(size)")
                     } catch {
                         guard self.generation == epoch, self.downloadTokens[cacheKey] == token, !Task.isCancelled else { return }
                         self.update(item.trackId, state: "retrying")
-                        PlaybackDiagnostics.event("cache-download-failed code=\((error as NSError).code)")
+                        PlaybackDiagnostics.event("cache-download-failed \(DiagnosticError.fields(error))")
                     }
                 }
             }
@@ -141,5 +170,11 @@ import ArrifyCore
     private func update(_ id: Int, state: String, bytes: Int = 0) {
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
         items[index].state = state; items[index].loadedBytes = bytes
+    }
+}
+
+private final class CacheMetrics: NSObject, URLSessionTaskDelegate, Sendable {
+    func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+        for event in NetworkDiagnosticMetrics.events(task: task, metrics: metrics, source: "cache") { PlaybackDiagnostics.writer.record(event) }
     }
 }

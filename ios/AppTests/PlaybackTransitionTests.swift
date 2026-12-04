@@ -7,6 +7,77 @@ import Network
 @testable import Arrify
 
 final class PlaybackTransitionTests: XCTestCase {
+    @MainActor func testOnlyLatestQueuedTrackSelectionIsSent() async throws {
+        let (player, transport) = try await fixture(cachedNext: true, windowSize: 3)
+        defer { player.stop() }
+        await transport.delayPoll()
+        let first = Task { await player.play(source: LibrarySource(kind: "favorites", id: "liked"), trackId: 1) }
+        for _ in 0..<200 { if await transport.pollWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+        let blocked = await transport.pollWaiting
+        XCTAssertTrue(blocked)
+        let second = Task { await player.play(source: LibrarySource(kind: "favorites", id: "liked"), trackId: 2) }
+        for _ in 0..<100 where player.selectingTrackID != 2 { await Task.yield() }
+        let latest = Task { await player.play(source: LibrarySource(kind: "favorites", id: "liked"), trackId: 3) }
+        for _ in 0..<100 where player.selectingTrackID != 3 { await Task.yield() }
+        await transport.releasePoll()
+        await first.value; await second.value; await latest.value
+        let selections = await transport.selectedTracks
+        XCTAssertEqual(selections, [3], "Superseded selections must not mutate the server queue")
+        XCTAssertEqual(player.state?.currentTrackId, 3)
+    }
+
+    @MainActor func testPauseRevokesSelectionWaitingForState() async throws {
+        let (player, transport) = try await fixture(cachedNext: true)
+        defer { player.stop() }
+        await transport.delayPoll()
+        let selection = Task { await player.play(source: LibrarySource(kind: "favorites", id: "liked"), trackId: 2) }
+        for _ in 0..<200 { if await transport.pollWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+        await player.send("pause")
+        await transport.releasePoll(); await selection.value
+        for _ in 0..<100 where player.state?.playing == true { try await Task.sleep(for: .milliseconds(10)) }
+        let selections = await transport.selectedTracks
+        XCTAssertTrue(selections.isEmpty)
+        XCTAssertFalse(player.showsPauseControl)
+        XCTAssertEqual(player.player.rate, 0)
+    }
+
+    @MainActor func testDuplicateEndFromRetiredItemCannotAdvanceAgain() async throws {
+        let (player, transport) = try await fixture(cachedNext: true, windowSize: 3)
+        defer { player.stop() }
+        await transport.allowTransitionsImmediately()
+        let retired = try XCTUnwrap(player.player.currentItem)
+        NotificationCenter.default.post(name: AVPlayerItem.didPlayToEndTimeNotification, object: retired)
+        for _ in 0..<200 { if await transport.nextCommits == 1 { break }; try await Task.sleep(for: .milliseconds(10)) }
+        for _ in 0..<3 { NotificationCenter.default.post(name: AVPlayerItem.didPlayToEndTimeNotification, object: retired) }
+        await player.reconcile()
+        let commits = await transport.nextCommits
+        XCTAssertEqual(commits, 1)
+        XCTAssertEqual(player.state?.currentTrackId, 2)
+    }
+
+    @MainActor func testInactiveReconciliationDoesNotAcquirePreparationAssertions() async throws {
+        let assertions = RecordingBackgroundTasks()
+        let (player, _) = try await fixture(cachedNext: true, backgroundTasks: assertions)
+        player.stop()
+        let before = assertions.expirations.count
+        await player.reconcile(report: false)
+        await player.reconcile(report: false)
+        XCTAssertEqual(assertions.expirations.count, before)
+        player.stop()
+    }
+
+    @MainActor func testCacheInvalidationRetainsInstalledFileUntilReleased() async throws {
+        let (player, _) = try await fixture(cachedNext: true)
+        defer { player.stop() }
+        let item = try XCTUnwrap(player.player.currentItem)
+        let file = try XCTUnwrap((item.asset as? AVURLAsset)?.url)
+        player.cache.protect([file])
+        player.cache.invalidate(1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+        player.player.removeAllItems()
+        player.cache.protect([])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+    }
     @MainActor func testSilentAudioFixturesHaveFinalizedNativeFrameCounts() throws {
         for seconds in [0.5,1.0,180.0] {
             let url = try UITestAudiobookAudio.make(seconds:seconds)
@@ -209,7 +280,8 @@ final class PlaybackTransitionTests: XCTestCase {
         XCTAssertTrue(player.player.currentItem === next,"The cached successor must be retained before its acknowledgement")
         await transport.releaseNext()
         for _ in 0..<100 { if await transport.nextCommits == 1 { break }; try await Task.sleep(for: .milliseconds(10)) }
-        for _ in 0..<100 {
+        // Deferred reconciliation uses bounded backoff rather than retrying on every poll.
+        for _ in 0..<500 {
             await player.reconcile()
             if await transport.nextRequests >= 2 { break }
             try await Task.sleep(for:.milliseconds(10))
@@ -1316,6 +1388,7 @@ private final class SilentMediaConnection: @unchecked Sendable {
 }
 
 actor CallResumeTransitionTransport: HTTPTransport {
+    private(set) var selectedTracks: [Int] = []
     struct Observation: Sendable { let current: Int; let observed: String; let afterNext: Bool }
     private let fallback = UITestTransport()
     private(set) var capabilityRequests = 0
@@ -1420,6 +1493,8 @@ actor CallResumeTransitionTransport: HTTPTransport {
                     current = value["expected_next"] as? Int ?? 2; revision += 1; nextCommits += 1
                     lastTransition = value["transition_id"] as? String
                     if loseNextAck { loseNextAck = false; throw URLError(.networkConnectionLost) }
+                } else if action == "play", let selected = value["track_id"] as? Int {
+                    selectedTracks.append(selected); current = selected; revision += 1; playing = true
                 } else if action == "pause" { playing = false; revision += 1 }
                 else if action == "heartbeat" {
                     observations.append(Observation(current: value["expected_current"] as? Int ?? 0,
