@@ -61,7 +61,9 @@ def symbolicate(report, symbols):
             if type(frame.get("attributed")) is bool: row["attributed"] = frame["attributed"]
             if binary in index:
                 path, arch = index[binary]
-                symbol = subprocess.check_output(["xcrun", "atos", "-o", str(path), "-arch", arch, "-l", "0", hex(offset)], text=True, stderr=subprocess.PIPE).strip()
+                # MetricKit supplies an image offset, not a runtime address with
+                # load address zero. Use the explicit mode supported since Xcode 13.3.
+                symbol = subprocess.check_output(["xcrun", "atos", "-o", str(path), "-arch", arch, "-offset", hex(offset)], text=True, stderr=subprocess.PIPE).strip()
                 row["symbol"] = symbol[:1000]
                 row["resolved"] = bool(symbol) and re.match(r"^(?:0x[0-9a-fA-F]+|\?{3})(?:\s|$)", symbol) is None
             output["frames"].append(row)
@@ -74,7 +76,7 @@ def validate_archived_main(binary, symbols):
 
     nm supplies the known link-time _main address; otool supplies __TEXT's base.
     Passing their difference through the normal offset symbolicator also checks
-    its atos load-address convention. No application code is executed.
+    its atos offset convention. No application code is executed.
     """
     manifest, index = verified_symbols(symbols)
     rows = manifest.get("exportedUUIDs", {}).get(binary.name)

@@ -46,7 +46,7 @@ requires the private destination and credential, and retains two checkpoints:
 The synthetic check uses `nm -arch ARCH -n` to locate the dSYM's unique `_main`
 text symbol and `otool -arch ARCH -l` to read the archived binary's `__TEXT` base.
 Their difference becomes an image offset. The existing symbolicator rechecks the
-dSYM's file hash and UUID, then uses `atos -l 0 OFFSET`; the result must identify
+dSYM's file hash and UUID, then uses `atos -offset OFFSET`; the result must identify
 `main` in the expected app. Missing/ambiguous symbols, invalid offsets, mismatched
 UUIDs or failed resolution stop the release. The private proof identifies its
 purpose as `synthetic-release-symbolication-validation`, with `realCrash: false`.
@@ -55,7 +55,8 @@ it does not retain `atos` source-path output. It is not a collected crash or
 evidence about an older build. No application code runs during this check.
 
 The command choices follow Apple's [symbolication procedure](https://developer.apple.com/documentation/xcode/adding-identifiable-symbol-names-to-a-crash-report)
-and its [nm](https://github.com/apple-oss-distributions/cctools/blob/main/man/nm.1)
+and its explicit binary-offset support introduced in [Xcode 13.3](https://developer.apple.com/documentation/xcode-release-notes/xcode-13_3-release-notes),
+plus the [nm](https://github.com/apple-oss-distributions/cctools/blob/main/man/nm.1)
 and [otool](https://github.com/apple-oss-distributions/cctools/blob/main/man/otool-classic.1)
 manuals (checked December 4, 2026). The hosted macOS qualification job also exercises these commands on a
 disposable compiled fixture before a release build is allocated.
