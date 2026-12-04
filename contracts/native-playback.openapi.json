@@ -1146,6 +1146,11 @@
             "type": "integer",
             "minimum": 0
           },
+          "last_transition_id": {
+            "type": "string",
+            "nullable": true,
+            "description": "Last committed Next transition identifier from authoritative full state. Optional for older servers; null on compact updates. It is a receipt, not proof that no later playback command occurred."
+          },
           "upcoming_track_ids": {
             "type": "array",
             "items": {

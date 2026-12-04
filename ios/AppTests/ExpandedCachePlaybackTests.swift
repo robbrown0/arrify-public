@@ -1,9 +1,208 @@
 import XCTest
 import ArrifyCore
+import UIKit
 @preconcurrency import AVFoundation
 @testable import Arrify
 
 extension PlaybackTransitionTests {
+    @MainActor func testCancelledActivationCannotClearReplacementDuringConflictRecovery() async throws {
+        let audio = ReconciliationActivationSession()
+        let (player, transport) = try await fixture(cachedNext: true, windowSize: 3, audioSession: audio)
+        defer { audio.releaseAll(); player.stop() }
+        try await settleSourceFixture(player)
+        audio.hold = true
+        player.player.pause()
+        await player.reconcile(report: false)
+        for _ in 0..<500 where audio.waiting.count != 1 { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(audio.waiting.count, 1)
+        await transport.conflictNextWithAuthority(current: 2, revision: 2)
+        await player.send("next")
+        for _ in 0..<500 where audio.waiting.count != 2 { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(audio.waiting.count, 2)
+        let before = audio.calls
+        audio.releaseFirst()
+        try await Task.sleep(for: .milliseconds(50))
+        player.handleAudioSessionLifecycle(.inactive(.system))
+        player.handleAudioSessionLifecycle(.resumption(shouldResume: true))
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(audio.calls, before, "Cancelled activation must not clear the replacement task reference")
+        audio.releaseAll()
+        for _ in 0..<500 where !player.isPlaying { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(player.isPlaying)
+    }
+
+    @MainActor func testConflictVerificationProtectionExpiresWithoutResumingOrLeakingAssertion() async throws {
+        let assertions = ReconciliationAssertions()
+        let (player, transport) = try await fixture(cachedNext: true, windowSize: 3, backgroundTasks: assertions)
+        defer { player.stop(); Task { await transport.releaseStateRequests() } }
+        try await settleSourceFixture(player)
+        await transport.conflictNextWithAuthority(current: 2, revision: 2)
+        await transport.holdStateRequests()
+        await player.send("next")
+        for _ in 0..<500 { if await transport.stateRequestWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(assertions.hasVerification)
+        assertions.expireVerification()
+        XCTAssertFalse(assertions.hasVerification)
+        await transport.releaseStateRequests()
+        for _ in 0..<500 where player.message != "The queue changed. Tap Play to continue." { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(player.player.rate, 0)
+        XCTAssertFalse(player.showsPauseControl)
+        player.stop()
+        XCTAssertTrue(assertions.active.isEmpty)
+        XCTAssertEqual(assertions.duplicateEnds, 0)
+    }
+
+    @MainActor func testConflictReadConfirmsCachedItemWithoutReplayingSkipOrReplacingAudio() async throws {
+        let (player, transport) = try await fixture(cachedNext: true, windowSize: 3)
+        defer { player.stop(); Task { await transport.releaseStateRequests() } }
+        try await settleSourceFixture(player)
+        await transport.conflictNextWithAuthority(current: 2, revision: 2)
+        await transport.holdStateRequests()
+        await player.send("next")
+        let cachedItem = player.player.currentItem
+        for _ in 0..<500 { if await transport.stateRequestWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+        let waiting = await transport.stateRequestWaiting
+        XCTAssertTrue(waiting)
+        XCTAssertEqual(player.player.rate, 0, "Unverified ownership/queue must block playback")
+        XCTAssertFalse(player.showsPauseControl)
+        await transport.releaseStateRequests()
+        for _ in 0..<500 where !player.isPlaying { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(player.isPlaying)
+        XCTAssertEqual(player.state?.currentTrackId, 2)
+        XCTAssertTrue(player.player.currentItem === cachedItem, "Confirmation must preserve the prepared local item")
+        let requests = await transport.nextRequests
+        XCTAssertEqual(requests, 1, "A 409 permits a read, never a repeated Next")
+    }
+
+    @MainActor func testConflictReadAdoptsNewerSameOwnerPlaybackWithoutAnExtraNext() async throws {
+        let (player, transport) = try await fixture(cachedNext: true, windowSize: 4)
+        defer { player.stop() }
+        try await settleSourceFixture(player)
+        await transport.conflictNextWithAuthority(current: 3, revision: 3)
+        await player.send("next")
+        for _ in 0..<500 where player.state?.currentTrackId != 3 || !player.isPlaying { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(player.state?.currentTrackId, 3)
+        XCTAssertTrue(player.isPlaying)
+        let requests = await transport.nextRequests
+        XCTAssertEqual(requests, 1)
+    }
+
+    @MainActor func testSameSongAndOptimisticCountersWithoutReceiptCannotResumeOldPosition() async throws {
+        let (player, transport) = try await fixture(cachedNext: true, windowSize: 3)
+        defer { player.stop(); Task { await transport.releaseStateRequests() } }
+        try await settleSourceFixture(player)
+        // Concurrent remote Play of the same target can produce identical
+        // optimistic counters without committing this device's cached Next.
+        await transport.conflictNextWithAuthority(current: 2, revision: 2, committed: false)
+        await transport.holdStateRequests()
+        await player.send("next")
+        for _ in 0..<500 { if await transport.stateRequestWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+        await transport.releaseStateRequests()
+        for _ in 0..<500 where player.message != "The queue changed. Tap Play to continue." { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(player.player.rate, 0)
+        XCTAssertFalse(player.showsPauseControl)
+        XCTAssertEqual(player.message, "The queue changed. Tap Play to continue.")
+    }
+
+    @MainActor func testNewNextDuringConflictReadReactivatesAndAdvancesOnlyOnce() async throws {
+        let (player, transport) = try await fixture(cachedNext: true, windowSize: 4)
+        defer { player.stop(); Task { await transport.releaseStateRequests() } }
+        try await settleSourceFixture(player)
+        await transport.allowTransitionsImmediately()
+        await transport.conflictNextWithAuthority(current: 2, revision: 2)
+        await transport.holdStateRequests()
+        await player.send("next")
+        for _ in 0..<500 { if await transport.stateRequestWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+        let next = Task { await player.send("next") }
+        for _ in 0..<100 where !player.navigationPending { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(player.navigationPending)
+        await transport.releaseStateRequests(); await next.value
+        for _ in 0..<500 where player.state?.currentTrackId != 3 || !player.isPlaying { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(player.state?.currentTrackId, 3)
+        XCTAssertTrue(player.isPlaying)
+        let requests = await transport.nextRequests
+        XCTAssertEqual(requests, 2, "The rejected Next plus exactly one new explicit Next")
+    }
+
+    @MainActor func testRetryDuringConflictReadWaitsForVerificationThenHonorsExplicitPlay() async throws {
+        let (player, transport) = try await fixture(cachedNext: true, windowSize: 3)
+        defer { player.stop(); Task { await transport.releaseStateRequests() } }
+        try await settleSourceFixture(player)
+        await transport.conflictNextWithAuthority(current: 2, revision: 2, committed: false)
+        await transport.holdStateRequests()
+        await player.send("next")
+        for _ in 0..<500 { if await transport.stateRequestWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+        player.retry()
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(player.player.rate, 0)
+        await transport.releaseStateRequests()
+        for _ in 0..<500 where !player.isPlaying { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(player.isPlaying)
+        let requests = await transport.nextRequests
+        XCTAssertEqual(requests, 1)
+    }
+
+    @MainActor func testConflictReadCannotResumePausedOrTransferredPlayback() async throws {
+        for transfer in [false, true] {
+            let (player, transport) = try await fixture(cachedNext: true, windowSize: 3)
+            defer { player.stop() }
+            try await settleSourceFixture(player)
+            await transport.conflictNextWithAuthority(current: 3, revision: 3, owner: transfer ? "other" : nil, playing: transfer)
+            await player.send("next")
+            for _ in 0..<500 where player.state?.queueRevision != 3 { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertEqual(player.state?.queueRevision, 3)
+            XCTAssertEqual(player.player.rate, 0)
+            XCTAssertFalse(player.isPlaying)
+            if !transfer { XCTAssertFalse(player.showsPauseControl) }
+        }
+    }
+
+    @MainActor func testPauseWhileConflictReadWaitsCannotBeUndoneByPlayingResponse() async throws {
+        let (player, transport) = try await fixture(cachedNext: true, windowSize: 3)
+        defer { player.stop(); Task { await transport.releaseStateRequests() } }
+        try await settleSourceFixture(player)
+        await transport.conflictNextWithAuthority(current: 2, revision: 2)
+        await transport.holdStateRequests()
+        await player.send("next")
+        for _ in 0..<500 { if await transport.stateRequestWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+        let pause = Task { await player.send("pause") }
+        for _ in 0..<20 { await Task.yield() }
+        await transport.releaseStateRequests(); await pause.value
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(player.player.rate, 0)
+        XCTAssertFalse(player.showsPauseControl)
+        XCTAssertEqual(player.state?.playing, false)
+        let requests = await transport.nextRequests
+        XCTAssertEqual(requests, 1)
+        await player.send("resume")
+        for _ in 0..<500 where !player.isPlaying { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(player.isPlaying, "A completed barrier must not block later explicit Play")
+    }
+
+    @MainActor func testInterruptionOrAudiobookHandoffDuringConflictReadRevokesAutomaticResume() async throws {
+        for audiobook in [false, true] {
+            let (player, transport) = try await fixture(cachedNext: true, windowSize: 3)
+            defer { player.stop(); Task { await transport.releaseStateRequests() } }
+            try await settleSourceFixture(player)
+            await transport.conflictNextWithAuthority(current: 2, revision: 2)
+            await transport.holdStateRequests()
+            await player.send("next")
+            for _ in 0..<500 { if await transport.stateRequestWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+            if audiobook { player.suspendForAudiobook() }
+            else {
+                player.handleAudioSessionLifecycle(.inactive(.system))
+                player.handleAudioSessionLifecycle(.resumption(shouldResume: true))
+            }
+            await transport.releaseStateRequests()
+            for _ in 0..<100 { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertEqual(player.player.rate, 0)
+            XCTAssertFalse(player.showsPauseControl)
+            await player.send("resume")
+            for _ in 0..<500 where !player.isPlaying { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertTrue(player.isPlaying)
+        }
+    }
+
     @MainActor private func settleSourceFixture(_ player: PlaybackCoordinator) async throws {
         for _ in 0..<500 where player.reconciling || player.historyRevision == 0 {
             if !player.reconciling { await player.reconcile() }
@@ -260,4 +459,36 @@ extension PlaybackTransitionTests {
             await probe.releaseDownloads(); await speculative.value
         }
     }
+}
+
+@MainActor private final class ReconciliationAssertions: PlaybackBackgroundTasks {
+    private var sequence = 0
+    private(set) var active: Set<UIBackgroundTaskIdentifier> = []
+    private var verification: (UIBackgroundTaskIdentifier, @MainActor @Sendable () -> Void)?
+    private(set) var duplicateEnds = 0
+    var hasVerification: Bool { verification.map { active.contains($0.0) } ?? false }
+    func begin(_ name: String, expiration: @escaping @MainActor @Sendable () -> Void) -> UIBackgroundTaskIdentifier {
+        sequence += 1
+        let id = UIBackgroundTaskIdentifier(rawValue: sequence)
+        active.insert(id)
+        if name == "Verify playback transition" { verification = (id, expiration) }
+        return id
+    }
+    func end(_ identifier: UIBackgroundTaskIdentifier) {
+        if active.remove(identifier) == nil { duplicateEnds += 1 }
+    }
+    func expireVerification() { verification?.1() }
+}
+
+@MainActor private final class ReconciliationActivationSession: PlaybackAudioSession {
+    var hold = false
+    private(set) var calls = 0
+    private(set) var waiting: [CheckedContinuation<Void, Never>] = []
+    func activate() async throws {
+        calls += 1
+        if hold { await withCheckedContinuation { waiting.append($0) } }
+    }
+    func deactivate() async throws {}
+    func releaseFirst() { if !waiting.isEmpty { waiting.removeFirst().resume() } }
+    func releaseAll() { hold = false; while !waiting.isEmpty { releaseFirst() } }
 }

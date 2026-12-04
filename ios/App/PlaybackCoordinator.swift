@@ -43,11 +43,19 @@ import Network
     private var cachedSyncTask: Task<Void, Never>?
     private var cachedSyncGeneration = UUID()
     private var cachedReconcileRequired = false
+    private struct CachedResumeCandidate {
+        let projected: PlaybackState
+        let controlRevision: Int
+        let selection: UUID
+        let transitionId: String?
+    }
+    private var cachedResumeCandidate: CachedResumeCandidate?
     private var cachedMetadata: [Int: Track] = [:]
     private var offlinePausePending = false
     private var cachedSyncAfter = 0.0
     private var cachedSyncFailures = 0
     private var commandSequence = 0
+    private var pendingUserPlaybackRequests = 0
     private var cachedConfirmedRevision: Int?
     @ObservationIgnored lazy var systemSession = PlayerSystemSession(player:player)
     private var nowPlayingGate = NowPlayingUpdateGate()
@@ -175,6 +183,7 @@ import Network
     private var navigationTarget: String?
     private var navigationStarted = 0.0
     private var activationTask: Task<Void, Never>?
+    private var activationGeneration = UUID()
     private var deactivationTask: Task<Void, Never>?
     private var metadataTask: Task<Void, Never>?
     private var metadataRequestedId: Int?
@@ -529,6 +538,7 @@ import Network
     private var externalOutput = false
     func suspendForAudiobook() {
         systemSession.clear()
+        controlRevision += 1
         externalOutput = true; permission.userPause(); player.pause()
         cancelPreparation(); cancelRecovery(); activationTask?.cancel(); activationTask = nil
         if busy || preparationSeeking { desiredKey = nil; loadedKey = nil; busy = false; preparationSeeking = false }
@@ -607,7 +617,7 @@ import Network
         selectionToken = UUID(); selectingTrackID = nil
         sourceActionToken = UUID(); pendingSourceAction = nil
         cachedSyncGeneration = UUID(); cachedSyncTask?.cancel(); cachedSyncTask = nil; cachedSyncAfter = 0; cachedSyncFailures = 0
-        cachedTransitions = []; cachedReconcileRequired = false; cachedConfirmedRevision = nil; cachedMetadata = [:]; offlinePausePending = false
+        cachedTransitions = []; cachedReconcileRequired = false; cachedResumeCandidate = nil; cachedConfirmedRevision = nil; cachedMetadata = [:]; offlinePausePending = false
         sessionGeneration = UUID(); permission = PlaybackPermission(); connectionInterrupted = false; connectionFailures = 0; message = nil
         aheadTask?.cancel(); aheadTask = nil; aheadCompletedRevision = nil; finishBackgroundTransition()
         eventsTask?.cancel(); eventsTask = nil; liveUpdatePending = false; reportPending = false; liveConnected = false
@@ -762,6 +772,9 @@ import Network
         func trace(_ value: String) { PlaybackDiagnostics.event("\(value) op=\(operation)") }
         func selectionIsCurrent() -> Bool { selection == nil || selection == selectionToken }
         guard selectionIsCurrent(), !Task.isCancelled else { return }
+        let userPlaybackRequest = !automatic && ["play", "resume", "next", "previous", "takeover", "seek", "queue_jump", "pause"].contains(action)
+        if userPlaybackRequest { pendingUserPlaybackRequests += 1 }
+        defer { if userPlaybackRequest { pendingUserPlaybackRequests -= 1 } }
         if !automatic, ["play", "resume", "next", "previous", "takeover", "seek"].contains(action) {
             onExplicitMusic?(); externalOutput = false
             let commands = systemSession.commands
@@ -784,6 +797,7 @@ import Network
         let commandStarted = ProcessInfo.processInfo.systemUptime
         defer { trace("command-finish ms=\(Int((ProcessInfo.processInfo.systemUptime - commandStarted) * 1000))") }
         if action == "resume", !commandInFlight, ownsOutput, state?.playing == true,
+           cachedTransitions.isEmpty, cachedSyncTask == nil, !cachedReconcileRequired,
            loadedKey != nil, loadedKey != completedKey, playbackFailed || player.currentItem?.status == .failed {
             retry(); return
         }
@@ -801,7 +815,7 @@ import Network
             // An interruption-ended notification can be lost while suspended.
             // Reactivate on this explicit intent before checking cached playback;
             // otherwise a verified local successor unnecessarily waits for POST.
-            if ownsOutput, state?.playing == true, !offlinePausePending,
+            if ownsOutput, state?.playing == true, !offlinePausePending, !permission.reconciling,
                !permission.allowsPlayback(ownsOutput:true,serverPlaying:true,mediaReady:true) {
                 guard await activateExplicitSession(generation:requestGeneration,revision:navigationRevision) else { finishNavigation(); return }
                 activatedForNavigation = true
@@ -838,7 +852,9 @@ import Network
             guard requestGeneration == sessionGeneration else { return }
             if !cachedTransitions.isEmpty || cachedReconcileRequired {
                 if action == "pause" { offlinePausePending = true }
-                message = action == "pause" ? "Paused. Waiting to sync." : "Playing downloaded music. This control needs a connection."
+                message = action == "pause" ? "Paused. Waiting to sync." : permission.reconciling
+                    ? "Playback paused while checking the queue. This control needs a connection."
+                    : "Playing downloaded music. This control needs a connection."
                 finishNavigation(); return
             }
         }
@@ -898,7 +914,7 @@ import Network
             }
             if automatic && (state?.currentTrackId != endedTrack || state?.playId != endedPlay || !ownsOutput) { await apply(fresh); return }
             if explicitPlayback && (!needsTakeover || action == "takeover") {
-                if !activatedForNavigation {
+                if !activatedForNavigation || permission.needsUserResume || permission.interrupted || permission.reconciling {
                     guard await activateExplicitSession(generation:requestGeneration,revision:commandRevision) else { finishNavigation(); return }
                 }
                 guard requestGeneration == sessionGeneration, controlRevision == commandRevision,
@@ -973,6 +989,9 @@ import Network
     }
     func retry() {
         guard !recovering else { return }
+        if !cachedTransitions.isEmpty || cachedSyncTask != nil || cachedReconcileRequired {
+            Task { await send("resume") }; return
+        }
         if ownsOutput, state?.playing == true, loadedKey != nil, loadedKey != completedKey {
             let generation = sessionGeneration
             let revision = controlRevision
@@ -981,6 +1000,9 @@ import Network
                 do {
                     try await self.audioSession.activate()
                     guard self.sessionGeneration == generation, self.controlRevision == revision else { return }
+                    if !self.cachedTransitions.isEmpty || self.cachedSyncTask != nil || self.cachedReconcileRequired {
+                        await self.send("resume"); return
+                    }
                     self.permission.userPlayAfterSessionActivation()
                     self.recoveryUsed = false; self.playbackFailed = false; self.recoverServerRoute()
                 } catch {
@@ -1020,7 +1042,7 @@ import Network
             cancelPreparation()
             preparationGeneration = UUID()
             let token = preparationGeneration
-            if permission.enabled, metadataState.playing, !permission.interrupted, !permission.needsUserResume {
+            if permission.allowsPlayback(ownsOutput: ownsOutput, serverPlaying: metadataState.playing, mediaReady: true) {
                 preparationBackgroundTask = backgroundTasks.begin("Prepare current song") { [weak self] in
                     guard let self, self.preparationGeneration == token else { return }
                     PlaybackDiagnostics.event("preparation-expired")
@@ -1587,25 +1609,90 @@ import Network
                     PlaybackDiagnostics.event("cached-transition acknowledged")
                 }
                 if self.cachedReconcileRequired {
-                    let fresh = try await self.api.state()
-                    guard self.cachedSyncGeneration == generation, !Task.isCancelled else { return }
-                    self.cachedReconcileRequired = false; self.state = nil
-                    self.cachedSyncFailures = 0; self.cachedSyncAfter = 0
-                    await self.apply(fresh)
+                    try await self.reconcileRejectedCachedTransition(generation: generation)
                 }
                 self.startReadAhead()
             } catch {
                 guard self.cachedSyncGeneration == generation, !Task.isCancelled else { return }
                 self.cachedSyncFailures = min(self.cachedSyncFailures + 1, 5)
                 self.cachedSyncAfter = ProcessInfo.processInfo.systemUptime + min(60, 3 * pow(2, Double(self.cachedSyncFailures - 1))) * Double.random(in: 0.8...1.2)
-                if case APIError.rejected(let status, _, _) = error, [401, 403, 409].contains(status) {
+                if case APIError.rejected(let status, let code, _) = error, [401, 403, 409].contains(status) {
+                    // Capture the entire local projection before clearing its journal.
+                    // Authentication failures and an unknown conflict never grant resume.
+                    if status == 409, code == "playback_changed", let projected = self.state,
+                       !self.externalOutput, !self.busy, !self.recovering, !self.playbackFailed,
+                       !self.offlinePausePending, !self.pendingPause, self.pendingUserPlaybackRequests == 0,
+                       self.permission.allowsPlayback(ownsOutput: self.ownsOutput, serverPlaying: projected.playing, mediaReady: true) {
+                        self.cachedResumeCandidate = CachedResumeCandidate(projected: projected,
+                            controlRevision: self.controlRevision, selection: self.selectionToken,
+                            transitionId: self.cachedTransitions.last?.transitionId)
+                    } else { self.cachedResumeCandidate = nil }
                     self.cachedTransitions = []; self.cachedReconcileRequired = true
-                    self.player.pause(); self.permission.userPause(); self.cancelRecovery()
+                    self.permission.beginReconciliation()
+                    self.cancelPreparation()
+                    self.protectCachedReconciliation()
+                    self.player.pause(); self.cancelRecovery()
+                    self.activationTask?.cancel(); self.activationTask = nil
+                    if self.busy || self.preparationSeeking {
+                        self.desiredKey = nil; self.loadedKey = nil; self.busy = false; self.preparationSeeking = false
+                    }
+                    self.finishNavigation()
+                    self.message = "Playback paused while checking the queue."
+                    self.publishNowPlaying()
                     PlaybackDiagnostics.event("cached-transition rejected status=\(status)")
+                    // One immediate read, never a replayed mutating Next. A failed
+                    // read retains the barrier and uses the existing bounded backoff.
+                    if status == 409 {
+                        do { try await self.reconcileRejectedCachedTransition(generation: generation) }
+                        catch {
+                            guard self.cachedSyncGeneration == generation, !Task.isCancelled else { return }
+                            PlaybackDiagnostics.event("cached-transition sync-deferred")
+                        }
+                    }
                 } else {
                     PlaybackDiagnostics.event("cached-transition sync-deferred")
                 }
             }
+        }
+    }
+
+    private func reconcileRejectedCachedTransition(generation: UUID) async throws {
+        protectCachedReconciliation()
+        let protection = preparationGeneration
+        defer { if preparationGeneration == protection { finishPreparationBackgroundTask() } }
+        let fresh = try await api.state()
+        guard cachedSyncGeneration == generation, !Task.isCancelled else { return }
+        let candidate = cachedResumeCandidate
+        cachedResumeCandidate = nil
+        let confirmed = candidate.map {
+            $0.controlRevision == controlRevision && $0.selection == selectionToken &&
+            !externalOutput && !offlinePausePending && !pendingPause && pendingUserPlaybackRequests == 0 &&
+            fresh.confirmsCachedPlayback($0.projected, deviceId: deviceId, transitionId: $0.transitionId)
+        } ?? false
+        // This task owns the single reconciliation barrier; stop() invalidates its
+        // generation. Never restore a permission snapshot over a newer Pause.
+        permission.finishReconciliation(confirmed: confirmed)
+        cachedReconcileRequired = false
+        cachedSyncFailures = 0; cachedSyncAfter = 0
+        state = nil
+        if confirmed { message = nil } else { message = Self.changedQueueMessage }
+        await apply(fresh)
+        // Same-item confirmation has no new prepare task. Retain the bounded
+        // assertion through activation; a new item has its own preparation token.
+        if confirmed, preparationGeneration == protection { await activationTask?.value }
+    }
+
+    private func protectCachedReconciliation() {
+        guard cachedResumeCandidate != nil, preparationBackgroundTask == .invalid else { return }
+        let token = preparationGeneration
+        preparationBackgroundTask = backgroundTasks.begin("Verify playback transition") { [weak self] in
+            guard let self, self.preparationGeneration == token else { return }
+            self.cachedResumeCandidate = nil
+            self.permission.userPause()
+            self.player.pause(); self.finishNavigation()
+            self.message = Self.changedQueueMessage
+            self.publishNowPlaying()
+            self.finishPreparationBackgroundTask()
         }
     }
 
@@ -1720,19 +1807,20 @@ import Network
         guard player.timeControlStatus == .paused else { return }
         guard activationTask == nil else { return }
         let generation = sessionGeneration
+        let activation = UUID(); activationGeneration = activation
         activationTask = Task { [weak self] in
             guard let self else { return }
-            defer { if self.sessionGeneration == generation { self.activationTask = nil } }
+            defer { if self.sessionGeneration == generation, self.activationGeneration == activation { self.activationTask = nil } }
             do {
                 await self.deactivationTask?.value
-                guard !Task.isCancelled, self.sessionGeneration == generation else { return }
+                guard !Task.isCancelled, self.sessionGeneration == generation, self.activationGeneration == activation else { return }
                 try await self.audioSession.activate()
-                guard !Task.isCancelled, self.sessionGeneration == generation,
+                guard !Task.isCancelled, self.sessionGeneration == generation, self.activationGeneration == activation,
                       self.loadedKey == self.desiredKey, !self.busy, !self.recovering, !self.playbackFailed,
                       self.permission.allowsPlayback(ownsOutput: self.ownsOutput, serverPlaying: self.state?.playing == true, mediaReady: self.loadedKey != nil) else { return }
                 self.refreshOutput(trigger: "playback-activated"); self.player.play()
             } catch {
-                guard !Task.isCancelled, self.sessionGeneration == generation, !RequestCancellation.matches(error) else { return }
+                guard !Task.isCancelled, self.sessionGeneration == generation, self.activationGeneration == activation, !RequestCancellation.matches(error) else { return }
                 self.player.pause(); self.permission.userPause(); self.finishNavigation()
                 self.message = "Audio is unavailable. Tap Play to try again."
             }

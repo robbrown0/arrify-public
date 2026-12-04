@@ -85,6 +85,7 @@ public struct PlaybackState: Codable, Sendable {
     public var context: PlaybackContext?
     public var durationSeconds: Double?
     public var output: String?
+    public var lastTransitionId: String?
 
     /// Predict only a known successor; no new rotation choices are made offline.
     public func advancingCached(to next: Int, automatic: Bool = true) -> Self? {
@@ -110,6 +111,23 @@ public struct PlaybackState: Codable, Sendable {
             projected = after
         }
         return projected
+    }
+
+    /// A full authenticated read may confirm an already audible transition, or
+    /// a newer same-owner Play. A state behind ANY pending local skip is unsafe.
+    public func confirmsCachedPlayback(_ projected: Self, deviceId: String, transitionId: String?) -> Bool {
+        guard !partial, !projected.partial, playing, projected.playing,
+              ownerDeviceId == deviceId, projected.ownerDeviceId == deviceId,
+              ownerEpoch == projected.ownerEpoch, currentTrackId != nil,
+              projected.currentTrackId != nil, queueRevision >= projected.queueRevision,
+              intent >= projected.intent else { return false }
+        if playId == projected.playId {
+            // An optimistic Next and a concurrent Play can predict identical
+            // counters and song IDs. Only its exact receipt proves this occurrence.
+            guard let transitionId, !transitionId.isEmpty else { return false }
+            return currentTrackId == projected.currentTrackId && lastTransitionId == transitionId
+        }
+        return playId > projected.playId && queueRevision > projected.queueRevision && intent > projected.intent
     }
 
     public static func merging(_ update: Self, into current: Self?) -> Self {

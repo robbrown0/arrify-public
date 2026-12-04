@@ -4,6 +4,7 @@ public struct PlaybackPermission: Sendable {
     public private(set) var enabled = false
     public private(set) var interrupted = false
     public private(set) var needsUserResume = false
+    public private(set) var reconciling = false
     private var resumeAfterInterruption = false
     public init() {}
     public mutating func userPlay() { enabled = true; needsUserResume = false }
@@ -15,6 +16,14 @@ public struct PlaybackPermission: Sendable {
         userPlay()
     }
     public mutating func userPause() { needsUserResume = true; resumeAfterInterruption = false }
+    /// A rejected optimistic transition blocks audio without inventing a user Pause.
+    /// Explicit Play and interruption recommendations cannot bypass verification.
+    public mutating func beginReconciliation() { reconciling = true }
+    public mutating func finishReconciliation(confirmed: Bool) {
+        guard reconciling else { return }
+        reconciling = false
+        if !confirmed { userPause() }
+    }
     public mutating func interruptionBegan(wasPlaying: Bool, ownsOutput: Bool) {
         // Duplicate begin notifications must not overwrite the pre-interruption
         // intent with the paused state produced by the first notification.
@@ -28,6 +37,6 @@ public struct PlaybackPermission: Sendable {
         resumeAfterInterruption = false
     }
     public func allowsPlayback(ownsOutput: Bool, serverPlaying: Bool, mediaReady: Bool) -> Bool {
-        enabled && !interrupted && !needsUserResume && ownsOutput && serverPlaying && mediaReady
+        enabled && !interrupted && !needsUserResume && !reconciling && ownsOutput && serverPlaying && mediaReady
     }
 }

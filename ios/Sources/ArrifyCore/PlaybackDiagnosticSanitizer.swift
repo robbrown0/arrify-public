@@ -19,8 +19,8 @@ public enum PlaybackDiagnosticSanitizer {
         "underlying-domain": ["AVFoundationErrorDomain", "NSURLErrorDomain", "NSOSStatusErrorDomain", "NSCocoaErrorDomain", "unknown"],
         "interface": ["wifi", "cellular", "wired", "other", "unavailable"],
         "kind": ["music", "audiobook", "failed-to-end", "stalled", "ended", "detail", "tracks", "albums", "artists", "playlists", "channels", "moods"],
-        "stage": ["metadata", "ownership", "manifest", "preparation", "local", "server"],
-        "reason": ["network", "authorization", "unavailable", "cancelled", "unknown", "unexpected-local-pause", "no-progress", "timeout", "server", "source", "conflict", "playback-failure", "window-changed", "priority", "reset", "storage"],
+        "stage": ["metadata", "ownership", "manifest", "preparation", "local", "server", "local-check", "resume-read", "local-open", "progress", "begin", "stream-open"],
+        "reason": ["network", "authorization", "unavailable", "cancelled", "unknown", "unexpected-local-pause", "no-progress", "timeout", "server", "source", "conflict", "playback-failure", "window-changed", "priority", "reset", "storage", "authentication", "invalid-response", "progress-pending", "edition-changed", "media"],
         "scene": ["active", "inactive", "background"],
         "player-presented": ["true", "false"], "queue-presented": ["true", "false"],
         "artwork-presented": ["true", "false"], "search-focused": ["true", "false"]
@@ -41,7 +41,7 @@ public enum PlaybackDiagnosticSanitizer {
         guard let first = pieces.first else { return nil }
         if pieces.count == 1, let standalone = field(first), choices[String(first.split(separator: "=")[0])] != nil { return standalone }
         guard events.contains(String(first)) else { return nil }
-        let flags: Set<String> = ["began", "ended", "confirmed", "awaiting-server-confirmation", "local", "sync-deferred", "acknowledged"]
+        let flags: Set<String> = ["began", "ended", "confirmed", "awaiting-server-confirmation", "local", "sync-deferred", "acknowledged", "rejected", "superseded", "tail-changed"]
         return ([String(first)] + pieces.dropFirst().prefix(24).compactMap { flags.contains(String($0)) ? String($0) : field($0) }).joined(separator: " ")
     }
     public static func exportedLine(_ raw: Substring, now: Double? = nil) -> String? {

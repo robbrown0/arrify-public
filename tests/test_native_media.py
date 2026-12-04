@@ -367,12 +367,66 @@ class NativeMediaHTTPTests(unittest.TestCase):
                 'transition_id':'native-next-1','expected_current':1,'expected_next':2}
         status, advanced = self.api('playback', body)
         self.assertEqual(status, 200); self.assertEqual(advanced['current_track_id'], 2)
+        self.assertEqual(advanced['last_transition_id'], 'native-next-1')
+        status, refreshed = self.api('playback')
+        self.assertEqual(status, 200)
+        self.assertEqual(refreshed['last_transition_id'], 'native-next-1')
+        self.assertEqual(refreshed['play_id'], advanced['play_id'])
         self.assertEqual(self.api('playback', body)[1]['current_track_id'], 2)
         self.assertEqual(self.api('playback', {'action':'pause','device_id':'a'*32,'expected_revision':0})[0], 409)
         _, heartbeat = self.api('playback', {'action':'heartbeat','device_id':'a'*32,
             'owner_epoch':advanced['owner_epoch'],'expected_current':2,'intent':advanced['intent'],
             'position':1,'duration':100,'observed':'playing','report_seq':1})
         self.assertTrue(heartbeat['partial']); self.assertIsNone(heartbeat['upcoming_track_ids'])
+        self.assertIsNone(heartbeat['last_transition_id'])
+
+    def test_rejected_next_has_no_receipt_when_remote_play_selects_same_optimistic_target(self):
+        _, state = self.api('playback')
+        self.assertIsNone(state['last_transition_id'])
+        pending = {'action':'next','device_id':'a'*32,'owner_epoch':state['owner_epoch'],
+                   'expected_revision':state['queue_revision'],'automatic':True,
+                   'transition_id':'uncommitted-local-next','expected_current':1,'expected_next':2}
+        code, selected = self.api('playback', {'action':'play','ids':[2,3],'device_id':'b'*32,
+                                              'expected_revision':state['queue_revision']})
+        self.assertEqual(code, 200)
+        # A remote Play can have the same owner, track and numeric play ID as
+        # the cached transition projected on-device, without committing it.
+        self.assertEqual(selected['owner_device_id'], state['owner_device_id'])
+        self.assertEqual(selected['current_track_id'], 2)
+        self.assertEqual(selected['play_id'], state['play_id'] + 1)
+        self.assertEqual(self.api('playback', pending)[0], 409)
+        code, current = self.api('playback')
+        self.assertEqual(code, 200)
+        self.assertEqual(current['current_track_id'], 2)
+        self.assertEqual(current['play_id'], selected['play_id'])
+        self.assertIsNone(current['last_transition_id'])
+        self.assertNotIn('last_transition', self.p.load(self.uid))
+
+    def test_newer_remote_next_replaces_lost_ack_receipt_without_duplicate_advancement(self):
+        _, state = self.api('playback')
+        pending = {'action':'next','device_id':'a'*32,'owner_epoch':state['owner_epoch'],
+                   'expected_revision':state['queue_revision'],'automatic':True,
+                   'transition_id':'local-ack-lost','expected_current':1,'expected_next':2}
+        code, committed = self.api('playback', pending)
+        self.assertEqual(code, 200)
+        self.assertEqual(committed['last_transition_id'], pending['transition_id'])
+        # Model a lost response: before the original client can reconcile, a
+        # remote controller advances the same playback owner once more.
+        code, advanced = self.api('playback', {'action':'next','device_id':'b'*32,
+            'expected_revision':committed['queue_revision'],'expected_current':2,'expected_next':3,
+            'transition_id':'newer-remote-next'})
+        self.assertEqual(code, 200)
+        self.assertEqual(advanced['current_track_id'], 3)
+        self.assertEqual(advanced['last_transition_id'], 'newer-remote-next')
+        self.assertEqual(advanced['play_id'], committed['play_id'] + 1)
+        before = self.p.load(self.uid)
+        self.assertEqual(self.api('playback', pending)[0], 409)
+        self.assertEqual(self.p.load(self.uid), before)
+        code, current = self.api('playback')
+        self.assertEqual(code, 200)
+        self.assertEqual(current['last_transition_id'], 'newer-remote-next')
+        self.assertEqual(current['current_track_id'], 3)
+        self.assertEqual(current['queue_revision'], advanced['queue_revision'])
 
     def test_native_queue_controls_preserve_current_song_and_validate_repeat(self):
         _, state = self.api('playback')

@@ -52,6 +52,35 @@ final class PlaybackPermissionTests: XCTestCase {
         XCTAssertFalse(permission.allowsPlayback(ownsOutput: true, serverPlaying: true, mediaReady: false))
         XCTAssertFalse(permission.allowsPlayback(ownsOutput: true, serverPlaying: false, mediaReady: true))
     }
+    func testReconciliationBlocksWithoutManufacturingUserPause() {
+        var permission = PlaybackPermission(); permission.userPlay()
+        permission.beginReconciliation()
+        XCTAssertFalse(permission.needsUserResume)
+        XCTAssertFalse(permission.allowsPlayback(ownsOutput: true, serverPlaying: true, mediaReady: true))
+        permission.userPlayAfterSessionActivation()
+        XCTAssertFalse(permission.allowsPlayback(ownsOutput: true, serverPlaying: true, mediaReady: true))
+        permission.finishReconciliation(confirmed: true)
+        XCTAssertTrue(permission.allowsPlayback(ownsOutput: true, serverPlaying: true, mediaReady: true))
+    }
+    func testReconciliationCannotUndoPauseOrDeniedSystemResumption() {
+        for interruption in [false, true] {
+            var permission = PlaybackPermission(); permission.userPlay(); permission.beginReconciliation()
+            if interruption {
+                permission.interruptionBegan(wasPlaying: true, ownsOutput: true)
+                permission.interruptionEnded(shouldResume: false)
+            } else { permission.userPause() }
+            permission.finishReconciliation(confirmed: true)
+            XCTAssertFalse(permission.allowsPlayback(ownsOutput: true, serverPlaying: true, mediaReady: true))
+        }
+    }
+    func testUnconfirmedReconciliationRequiresANewExplicitPlay() {
+        var permission = PlaybackPermission(); permission.userPlay(); permission.beginReconciliation()
+        permission.finishReconciliation(confirmed: false)
+        XCTAssertFalse(permission.allowsPlayback(ownsOutput: true, serverPlaying: true, mediaReady: true))
+        permission.userPlayAfterSessionActivation()
+        permission.finishReconciliation(confirmed: false) // A duplicate completion cannot revoke new intent.
+        XCTAssertTrue(permission.allowsPlayback(ownsOutput: true, serverPlaying: true, mediaReady: true))
+    }
 }
 
 extension PlaybackPermissionTests {
