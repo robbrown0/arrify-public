@@ -7,7 +7,7 @@ concurrency:
   group: ui-stability-probe-${{ github.ref }}
   cancel-in-progress: false
 jobs:
-  focused-ipad-evidence:
+  focused-ipad-share-evidence:
     runs-on: xcode-27
     timeout-minutes: 40
     env:
@@ -23,12 +23,12 @@ jobs:
         run: |
           DEVICE=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(x["udid"] for group in d["devices"].values() for x in group if x["name"].startswith("iPad")))')
           xcrun simctl bootstatus "$DEVICE" -b
-      - name: Exercise all affected paging and sharing cases twice without retry-on-failure
+      - name: Exercise diagnostics sharing twice without retry-on-failure
         run: |
           DEVICE=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(x["udid"] for group in d["devices"].values() for x in group if x["name"].startswith("iPad")))')
           mkdir -p build
           set -o pipefail
-          xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator -resultBundlePath build/iPadFocusedTests.xcresult -only-testing:ArrifyUITests/LaunchTests/testSongsInitialFailureAndVisiblePageRetry -only-testing:ArrifyUITests/LaunchTests/testAlbumsSelectDistinctItemsAndVisiblePageRetry -only-testing:ArrifyUITests/LaunchTests/testArtistsSelectDistinctItemsAndVisiblePageRetry -only-testing:ArrifyUITests/LaunchTests/testLargeQueueLoadsEveryOccurrenceAtVisiblePageBoundaries -only-testing:ArrifyUITests/PlaybackDiagnosticsUITests/testDiagnosticsShareSheetSurvivesPlaybackAndLayoutUpdates -test-iterations 2 CODE_SIGNING_ALLOWED=NO -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 900 test | tee build/ui-test.log
+          xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator -resultBundlePath build/iPadFocusedTests.xcresult -only-testing:ArrifyUITests/PlaybackDiagnosticsUITests/testDiagnosticsShareSheetSurvivesPlaybackAndLayoutUpdates -test-iterations 2 CODE_SIGNING_ALLOWED=NO -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 900 test | tee build/ui-test.log
       - name: Export evidence
         if: always()
         run: |
