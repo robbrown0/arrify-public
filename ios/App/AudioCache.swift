@@ -16,7 +16,10 @@ import ArrifyCore
     private(set) var plan = PredictiveCachePlan()
     private var cellularPrefetch = false
     private var coverageItems: [MediaItem] = []
+    // Current manifest priority followed by retained files from older windows.
+    // A shorter manifest changes download eligibility, not completed-file lifetime.
     private var order: [Int] = []
+    private static let maximumEntries = 64
     private let freeSpace: () -> Int64?
     private static var didPrune = false
     private var generation = UUID()
@@ -133,7 +136,7 @@ import ArrifyCore
         else { try? FileManager.default.removeItem(at: entry.url); bypassedFiles.remove(entry.url) }
     }
     /// A playback failure doesn't prove damaged bytes. Bypass this instance for
-    /// recovery, retain it while installed, and let normal window eviction retire it.
+    /// recovery, retain it while installed, and let capacity pressure retire it.
     func bypass(_ id: Int, matching url: URL) {
         guard files[id]?.url == url else { return }
         bypassedFiles.insert(url)
@@ -171,10 +174,12 @@ import ArrifyCore
         let preferred = ids ?? []
         var seen: Set<Int> = []
         let ordered = (preferred.compactMap { id in manifest.items.first { $0.trackId == id } } + manifest.items).filter { seen.insert($0.trackId).inserted }
-        order = ordered.map(\.trackId); coverageItems = ordered
-        let wanted = Set(order)
+        let requested = ordered.map(\.trackId)
+        let wanted = Set(requested)
+        order = requested + order.filter { !wanted.contains($0) && files[$0] != nil }
+        coverageItems = ordered
         var window: [MediaItem] = [], covered = 0.0
-        for item in ordered.prefix(plan.windowCount) {
+        for item in ordered.prefix(min(Self.maximumEntries, max(0, plan.windowCount))) {
             // Unknown durations never create fictitious minutes. Byte limits
             // still bound fill and preparation when metadata is incomplete.
             if let target = plan.targetSeconds, covered >= target { break }
@@ -186,7 +191,9 @@ import ArrifyCore
         let wantedKeys = Set(window.map { key($0) })
         wantedDownloadKeys = wantedKeys
         if let active = activeDownload, !wantedKeys.contains(active.key) { active.task.cancel() }
-        for id in Array(files.keys) where !wanted.contains(id) {
+        // An installed item that leaves the queue keeps its existing retirement
+        // lifetime. Other complete files remain reusable until capacity is needed.
+        for id in Array(files.keys) where !wanted.contains(id) && protectedFiles.contains(files[id]!.url) {
             if let old = files.removeValue(forKey: id) { retire(old) }
         }
         trimToBudget()
@@ -233,7 +240,8 @@ import ArrifyCore
                         guard self.downloadIsCurrent(epoch: epoch, key: cacheKey, token: token) else { return }
                         guard let http = response as? HTTPURLResponse, http.statusCode == 200,
                               (try FileManager.default.attributesOfItem(atPath: temporary.path)[.size] as? NSNumber)?.intValue == size else { throw APIError.invalidResponse }
-                        guard self.downloadedBytes + size <= self.plan.byteLimit else {
+                        guard self.downloadedBytes + size <= self.plan.byteLimit,
+                              self.files.count + self.retiredFiles.count < Self.maximumEntries else {
                             self.update(item.trackId, state: "budget"); return
                         }
                         // The temporary file is already on disk; require the
@@ -271,8 +279,44 @@ import ArrifyCore
             !Task.isCancelled && plan.allowDownloads && !startupPending
     }
     private func canDownload(bytes: Int, id: Int) -> Bool {
-        guard downloadedBytes + bytes <= plan.byteLimit else { update(id, state: "budget"); return false }
-        guard let available = freeSpace(), available - Int64(bytes) >= 128 * 1024 * 1024 else {
+        guard bytes <= plan.byteLimit else { update(id, state: "budget"); return false }
+        guard var available = freeSpace() else {
+            update(id, state: "storage-full"); PlaybackDiagnostics.event("cache-deferred reason=storage"); return false
+        }
+        let reserve = Int64(128 * 1024 * 1024) + Int64(bytes)
+        // Admit in queue order. Old unrequested files are last in `order` and
+        // leave first; only later-priority requested files may then be reclaimed.
+        // Never evict a nearer ready song merely to download a farther one.
+        if let index = order.firstIndex(of: id) {
+            let candidates = order.dropFirst(index + 1).reversed().compactMap { candidate -> (Int, Entry)? in
+                guard let entry = files[candidate], !protectedFiles.contains(entry.url) else { return nil }
+                return (candidate, entry)
+            }
+            let reclaimable = candidates.reduce(0) { $0 + $1.1.bytes }
+            // Do not discard usable music if even reclaiming every eligible
+            // file cannot admit this item alongside protected/nearer content.
+            guard downloadedBytes - reclaimable + bytes <= plan.byteLimit,
+                  files.count + retiredFiles.count - candidates.count < Self.maximumEntries else {
+                update(id, state: "budget"); return false
+            }
+            guard available + Int64(reclaimable) >= reserve else {
+                update(id, state: "storage-full"); return false
+            }
+            for (candidate, entry) in candidates {
+                if downloadedBytes + bytes <= plan.byteLimit,
+                   files.count + retiredFiles.count < Self.maximumEntries,
+                   available >= reserve { break }
+                files.removeValue(forKey: candidate); retire(entry)
+                update(candidate, state: "budget")
+                guard let remaining = freeSpace() else {
+                    update(id, state: "storage-full"); return false
+                }
+                available = remaining
+            }
+        }
+        guard downloadedBytes + bytes <= plan.byteLimit,
+              files.count + retiredFiles.count < Self.maximumEntries else { update(id, state: "budget"); return false }
+        guard available >= reserve else {
             update(id, state: "storage-full"); PlaybackDiagnostics.event("cache-deferred reason=storage"); return false
         }
         return true
