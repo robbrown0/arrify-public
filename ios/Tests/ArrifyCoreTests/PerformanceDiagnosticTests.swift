@@ -11,6 +11,9 @@ final class PerformanceDiagnosticTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(PlaybackDiagnosticSanitizer.event("network-path interface=wifi expensive=false ssid=secret"), "network-path interface=wifi expensive=false")
         XCTAssertEqual(PlaybackDiagnosticSanitizer.event("cache-bypassed reason=playback-failure"), "cache-bypassed reason=playback-failure")
         XCTAssertEqual(PlaybackDiagnosticSanitizer.event("activation-finish ms=5"), "activation-finish ms=5")
+        XCTAssertEqual(PlaybackDiagnosticSanitizer.event("item-ended position=18 duration=20 recovering=true title=private"), "item-ended position=18 duration=20 recovering=true")
+        XCTAssertEqual(PlaybackDiagnosticSanitizer.event("remote-controls-connect-failed reason=network--1001 endpoint=private"), "remote-controls-connect-failed reason=network--1001")
+        XCTAssertEqual(PlaybackDiagnosticSanitizer.event("item-failed \(fields)"), "item-failed \(fields)")
     }
     func testFrequentStateTransitionsRetainCrashEvidence() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

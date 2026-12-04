@@ -32,7 +32,9 @@ import AVFoundation
         let key="\(discovery.kind):\(discovery.sessionId)"
         if self.owner != owner || epoch != state.ownerEpoch || contentKey != key { await stopCurrent() }
         guard token==generation, !Task.isCancelled, UIApplication.shared.applicationState == .active else { return }
-        let signature="\(key):\(state.currentTrackId ?? 0):\(state.playing):\(state.playId):\(state.seekIntent)"
+        // A receiver name can arrive after route negotiation without a track or
+        // transport change. Do not defer that update until the periodic refresh.
+        let signature="\(key):\(state.currentTrackId ?? 0):\(state.playing):\(state.playId):\(state.seekIntent):\(state.output ?? "")"
         guard session == nil || signature != lastSignature || Date().timeIntervalSince(lastUpdate)>30 else { return }
         if let id, let session {
             do {

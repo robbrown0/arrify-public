@@ -236,7 +236,7 @@ import Network
         }
         observe(AVPlayerItem.failedToPlayToEndTimeNotification) { owner, note in
             if note.itemId == owner.player.currentItem.map(ObjectIdentifier.init) {
-                PlaybackDiagnostics.event("item-failed code=\(note.errorCode ?? 0) domain=\(note.errorDomain)")
+                PlaybackDiagnostics.event("item-failed \(note.errorFields)")
                 owner.recoverServerRoute()
             }
         }
@@ -252,6 +252,11 @@ import Network
                   owner.loadedKey != nil, owner.loadedKey != owner.completedKey,
                   ended == owner.state?.currentTrackId, !owner.endedInFlight,
                   owner.permission.allowsPlayback(ownsOutput: owner.ownsOutput, serverPlaying: owner.state?.playing == true, mediaReady: true) else { return }
+            // Record the accepted end before cancellation, so logs distinguish an
+            // end causing recovery cancellation from cancellation causing an end.
+            if let item = owner.player.currentItem {
+                PlaybackDiagnostics.event("item-ended position=\(item.currentTime().seconds) duration=\(item.duration.seconds) recovering=\(owner.recovering)")
+            }
             owner.cancelRecovery()
             owner.controlRevision += 1
             owner.completedKey = owner.loadedKey
@@ -1689,8 +1694,7 @@ import Network
 private struct PlaybackFailure: Error {}
 
 private struct AudioNotice: Sendable {
-    let errorCode: Int?
-    let errorDomain: String
+    let errorFields: String
     let itemId: ObjectIdentifier?
     let interruptionType: UInt?
     let interruptionOptions: UInt?
@@ -1698,9 +1702,8 @@ private struct AudioNotice: Sendable {
     let previousOutputs: [RoutePortDetails]?
     init(_ note: Notification) {
         let error = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? NSError
-        errorCode = error?.code
         // Never log localized descriptions, URLs or arbitrary userInfo.
-        errorDomain = [NSURLErrorDomain, AVFoundationErrorDomain, NSOSStatusErrorDomain].contains(error?.domain ?? "") ? error!.domain : "unknown"
+        errorFields = DiagnosticError.fields(error)
         itemId = (note.object as? AVPlayerItem).map(ObjectIdentifier.init)
         interruptionType = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
         interruptionOptions = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt

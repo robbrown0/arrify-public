@@ -562,6 +562,35 @@ extension NowPlayingArtworkTests {
 }
 
 extension NowPlayingArtworkTests {
+    @MainActor func testLateRouteNameRefreshesWithoutActivationAndRemoteLabelKeepsOwnerName() async throws {
+        let session = NamedOutputSession()
+        let transport = RestoredOwnerTransport()
+        let api = APIClient(transport: transport, store: UITestStore())
+        try await api.login(endpoint: "https://fixture.invalid", username: "fixture", password: "fixture", deviceName: "Test")
+        let coordinator = PlaybackCoordinator(api: api, audioSession: session)
+        defer { coordinator.stop() }
+        session.name = "AirPlay"
+        coordinator.outputSelectionChanged()
+        XCTAssertEqual(coordinator.outputName, "AirPlay")
+        try await Task.sleep(for: .milliseconds(700))
+        session.name = "Living Room"
+        for _ in 0..<70 where coordinator.outputName != "Living Room" {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertEqual(coordinator.outputName, "Living Room", "A late route name must refresh without another picker tap")
+        await transport.setOwner("other-device")
+        var remote = try await api.state(); remote.output = "Kitchen"
+        coordinator.state = remote
+        coordinator.refreshOutput()
+        XCTAssertTrue(coordinator.hasOtherOutput)
+        XCTAssertEqual(coordinator.displayOutputName, "Kitchen", "A controller must use the owner's reported output")
+        coordinator.state = nil
+        session.name = "AirPlay"
+        coordinator.outputSelectionChanged()
+        XCTAssertEqual(coordinator.displayOutputName, "AirPlay", "Do not retain a previous receiver's name")
+        XCTAssertEqual(session.activations, 0)
+        XCTAssertNil(coordinator.player.currentItem)
+    }
     @MainActor func testOutputRefreshPreservesReportedNamesWithoutChangingPlayback() {
         let session = NamedOutputSession()
         let coordinator = PlaybackCoordinator(api: APIClient(transport: RestoredOwnerTransport(), store: UITestStore()), audioSession: session)

@@ -45,6 +45,7 @@ query, when available, would not prove that MetricKit captured no crashes.
 | Error/network evidence | Many failures had only a numeric code; cache duration mixed transfer and scheduling | Allowlisted domains and one underlying error; anonymous command sequence, queue time, slow URLSession transaction timings/bytes, and network interface class; capture event time before the writer queue |
 | Release symbols | Successful archives were ephemeral, including after later upload failure | Private archive checkpoint before export, exact exported UUID comparison before upload, persistent private release assets and a macOS symbolication workflow |
 | Diagnostics sharing | User explicitly reports the iOS destination share sheet disappearing; its presenter lived in a conditional Form row | Keep presentation and a fixed report identity at screen scope, configure the activity controller once, prevent concurrent prepare/delete work; use iPad popover and compact modal adaptation |
+| Receiver-label updates | Native remote update signature omitted the owner's output label | Include label changes so they do not wait for the periodic refresh; retain fresh verification before reading remote attributes |
 
 These are source-level defects or hardening opportunities supported by code review.
 Their presence is **not proof** that they caused the reported crashes or every long
@@ -53,6 +54,11 @@ established, and no content checksum is claimed.
 The share-sheet dismissal has not yet been reproduced on the user's device. Moving
 its presenter out of a recyclable row is a targeted candidate fix, not a confirmed
 explanation of the OS dismissal. No timer or scene callback dismisses the new sheet.
+Accepted end notifications now log position/duration and recovery state **before**
+recovery cancellation. That ordering matters when investigating whether completion
+caused cancellation. Failed-item notifications retain sanitized underlying error
+codes. The sanitizer now admits the existing remote connection-failure event,
+which previously disappeared because its fixed event name was absent.
 
 ## Latest export timing analysis
 
@@ -129,6 +135,35 @@ backend timing, range-request results, interface counters and client task metric
 before changing infrastructure. Private endpoint-specific collection commands and
 operator access blockers belong in the private handoff, not this repository.
 
+## In-app controls and speaker names
+
+The current code already uses `AVRoutePickerView` and `MPVolumeView` on both
+phones and tablets. The current Apple documentation continues to describe these
+public interfaces; no replacement in-app volume control was established by this
+review. The newer Now Playing framework publishes app-supplied device metadata
+and command handlers. Its `MediaDevice.name` does not discover an AirPlay receiver.
+The reviewed iOS 27/27.2 release notes do not promise richer selected-speaker getters
+or a fix for the reported delayed volume response. UIKit margin changes are not
+proof of an audio-routing defect.
+
+The name path is `AVAudioSession.currentRoute.outputs[].portName` →
+`SystemPlaybackAudioSession.outputName` → `SelectedOutputNames.display` → local
+`displayOutputName`. Selected nonempty names are preserved. Owner heartbeats carry
+`output` through the server (bounded to 80 characters) to controller labels and
+remote-session attributes. The newer remote-session update filter omitted changes
+to that label; the candidate corrects that omission. Tests cover a name arriving
+after the first route read, controller/owner name separation, generic fallback
+replacement and preservation through an authorized server read.
+
+This does **not** establish that iOS only returned a generic name in the user's
+case. Capture the selected ports, local label and owner-published label on the
+actual iPhone/iPad and receiver, before/during/after route negotiation. Existing
+internal route diagnostics support explicit local capture; names/port IDs in that
+separate capture are private and must not enter the sanitized playback export or
+public issue. Other apps' presentation is not evidence of their API implementation;
+no claim is made that they use private interfaces. The delayed Control Center icon
+change is a useful observation, not a definitive cause of the volume problem.
+
 ## Review and validation
 
 A second source review checked cancellation across awaits, pause priority, retired
@@ -154,8 +189,9 @@ Local validation at drafting:
 - Full core suite cannot be certified on Linux: CryptoKit is unavailable, and a
   separate portability attempt encountered Linux XCTest's synchronous MainActor
   discovery cast failure in an existing test. Repository tests were not removed.
-- macOS/iPhone/iPad qualification is still running. Its final result for the exact
-  candidate source must be recorded before release. A portable subset is not a
+- Initial candidate iPhone/iPad app jobs passed (216 app tests per device); native
+  UI jobs are still running. Sharing/label follow-ups require their own exact-source
+  qualification before release. A portable subset is not a
   substitute for native checks.
 
 Added native regressions cover superseded selections, pause while a selection is
@@ -206,6 +242,11 @@ for storage setup, exact symbolication procedure and its separate readiness gate
 - [Apple: symbolication and exact dSYM matching](https://developer.apple.com/documentation/xcode/adding-identifiable-symbol-names-to-a-crash-report)
 - [Apple: TestFlight crash-feedback log API](https://developer.apple.com/documentation/appstoreconnectapi/get-v1-betafeedbackcrashsubmissions-_id_-crashlog)
 - [Apple: audio interruption lifecycle](https://developer.apple.com/documentation/avfaudio/handling-audio-interruptions)
+- [Apple: public system volume control](https://developer.apple.com/documentation/mediaplayer/mpvolumeview)
+- [Apple: route picker and callbacks](https://developer.apple.com/documentation/avkit/avroutepickerviewdelegate)
+- [Apple: selected port names](https://developer.apple.com/documentation/avfaudio/avaudiosessionportdescription/portname)
+- [Apple: app-supplied remote device metadata](https://developer.apple.com/documentation/nowplaying/remotemediasessionrepresentable)
+- [Apple: iOS/iPadOS 27.2 release notes](https://developer.apple.com/documentation/ios-ipados-release-notes/ios-ipados-27_2-release-notes)
 - [Apple: URLSession task metrics](https://developer.apple.com/documentation/foundation/urlsessiontaskmetrics)
 - [Apple: system activity controller and device-specific presentation](https://developer.apple.com/documentation/uikit/uiactivityviewcontroller)
 - [Apple: stable item-driven popover presentation](https://developer.apple.com/documentation/swiftui/view/popover(item:attachmentanchor:arrowedge:content:))
