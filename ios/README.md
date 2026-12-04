@@ -20,6 +20,8 @@ in [RELEASE-DIAGNOSTICS.md](RELEASE-DIAGNOSTICS.md) (candidate setup and validat
 
 Open `Arrify.xcodeproj`, scheme `Arrify`. CI uses Xcode 27.1 on the xcode-27 runner;
 recorded compiler/SDK versions and artifacts accompany every qualification run.
+See [parallel UI qualification](CI-QUALIFICATION.md) for the complete device matrix,
+duration-balanced shards, coverage receipts and recovery of an individual failed job.
 
 ```
 cd ios

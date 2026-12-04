@@ -110,6 +110,9 @@ on its own runner. Source discovery fails on unsupported declarations, and the
 runtime audit checks every selected method, the executed count and zero failures.
 All six app/UI matrix jobs must pass before the signing/upload job is eligible.
 
+This paragraph records the November 28 layout. The later four-shard layout and
+historical-result verification are described in ios/CI-QUALIFICATION.md.
+
 Validation and deployment
 Four new server regressions were run before the implementation in an isolated
 runtime: stale membership and metadata-only grant replacement failed; the new

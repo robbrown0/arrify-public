@@ -1,10 +1,10 @@
 name: iOS prototype
 on:
   pull_request:
-    paths: ['ios/**', '.github/workflows/ios*.yml']
+    paths: ['ios/**', 'tools/ui_test_results.py', '.github/workflows/ios*.yml']
   push:
     branches: ['main']
-    paths: ['ios/**', '.github/workflows/ios*.yml']
+    paths: ['ios/**', 'tools/ui_test_results.py', '.github/workflows/ios*.yml']
   workflow_dispatch:
     inputs:
       carplay_only:
@@ -71,9 +71,11 @@ jobs:
       matrix:
         device: ${{ fromJSON((inputs.ipad_only || inputs.volume_alignment_only) && '["iPad"]' || '["iPhone","iPad"]') }}
         suite: ${{ fromJSON((inputs.album_grid_only || inputs.book_ui_only || inputs.book_shelf_recovery_only) && '["ui"]' || (inputs.carplay_only || inputs.book_artwork_only || inputs.music_startup_only || inputs.book_controls_only || inputs.book_paging_only || inputs.volume_alignment_only || inputs.navigation_refresh_only || inputs.read_recovery_only || inputs.audiobooks_only) && '["targeted"]' || '["app","ui"]') }}
-        shard: ${{ fromJSON((inputs.carplay_only || inputs.book_artwork_only || inputs.album_grid_only || inputs.book_ui_only || inputs.book_shelf_recovery_only || inputs.music_startup_only || inputs.book_controls_only || inputs.book_paging_only || inputs.volume_alignment_only || inputs.navigation_refresh_only || inputs.read_recovery_only || inputs.audiobooks_only) && '["all"]' || '["0","1"]') }}
+        shard: ${{ fromJSON((inputs.carplay_only || inputs.book_artwork_only || inputs.album_grid_only || inputs.book_ui_only || inputs.book_shelf_recovery_only || inputs.music_startup_only || inputs.book_controls_only || inputs.book_paging_only || inputs.volume_alignment_only || inputs.navigation_refresh_only || inputs.read_recovery_only || inputs.audiobooks_only) && '["all"]' || '["0","1","2","3"]') }}
         exclude:
           - { suite: app, shard: '1' }
+          - { suite: app, shard: '2' }
+          - { suite: app, shard: '3' }
     runs-on: xcode-27
     timeout-minutes: 60
     env:
@@ -138,7 +140,7 @@ jobs:
           ONLY_TESTS=(-only-testing:ArrifyUITests)
           mkdir -p build
           if [ "$UI_SHARD" != "all" ]; then
-            python3 ios/tools/ui_test_shards.py --shard "$UI_SHARD" > build/ui-test-selection.txt
+            python3 ios/tools/ui_test_shards.py --count 4 --device "$DEVICE_FAMILY" --shard "$UI_SHARD" > build/ui-test-selection.txt
             ONLY_TESTS=()
             while IFS= read -r flag; do ONLY_TESTS+=("$flag"); done < build/ui-test-selection.txt
           fi
@@ -181,7 +183,7 @@ jobs:
           set -o pipefail
           xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator -resultBundlePath "build/${DEVICE_FAMILY}Tests.xcresult" "${ONLY_TESTS[@]}" CODE_SIGNING_ALLOWED=NO -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 900 test | tee build/ui-test.log
           if [ "$UI_SHARD" != "all" ]; then
-            python3 ios/tools/ui_test_shards.py --shard "$UI_SHARD" --audit-log build/ui-test.log
+            python3 ios/tools/ui_test_shards.py --count 4 --device "$DEVICE_FAMILY" --shard "$UI_SHARD" --audit-log build/ui-test.log --receipt build/ui-test-receipt.json
           fi
       - name: Export test screenshots
         if: always() && matrix.suite != 'app'
@@ -195,11 +197,12 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: arrify-prototype-${{ github.sha }}-${{ matrix.device }}-${{ matrix.suite }}-${{ matrix.shard }}
+          name: arrify-prototype-${{ github.sha }}-${{ matrix.device }}-${{ matrix.suite }}-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
           path: |
             build/screenshots
             build/*Tests.xcresult
             build/ui-test-selection.txt
+            build/ui-test-receipt.json
             build/ui-test.log
             build/simulator/Build/Products/Debug-iphonesimulator/Arrify.app
           retention-days: 7

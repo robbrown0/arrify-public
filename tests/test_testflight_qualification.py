@@ -1,9 +1,14 @@
 import copy
+import json
+from pathlib import Path
 import subprocess
+import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
 from tools.testflight_qualification import QualificationError, github_api, verify
+from tools.ui_test_results import IPHONE_SKIPS
 
 
 class TestFlightQualificationTests(unittest.TestCase):
@@ -189,6 +194,135 @@ class TestFlightQualificationTests(unittest.TestCase):
         with patch('tools.testflight_qualification.subprocess.check_output', side_effect=rejection) as command:
             with self.assertRaises(subprocess.CalledProcessError): github_api(self.repo, 'actions/runs/1')
         self.assertEqual(command.call_count, 1)
+
+    def four_shards(self):
+        self.inventory = sorted([f'Cases/testCase{i:02d}' for i in range(45)] + list(IPHONE_SKIPS))
+        native = [self.jobs[index] for index in (0, 3, 6)]  # Original app jobs and aggregate gate.
+        self.ui_jobs = {}
+        for device in ('iPhone', 'iPad'):
+            for shard in range(4):
+                job = dict(id=100 + len(self.ui_jobs), name=f'qualify ({device}, ui, {shard})',
+                           status='completed', conclusion='success')
+                self.ui_jobs[(device, shard)] = job
+                native.append(job)
+                self.write_four_shard_log(device, shard, self.inventory[shard::4])
+        self.data['actions/runs/1/jobs?per_page=100'] = {'jobs': native}
+
+    def write_four_shard_log(self, device, shard, selected, inventory=None):
+        selected = sorted(selected)
+        inventory = self.inventory if inventory is None else sorted(inventory)
+        skipped = sorted(IPHONE_SKIPS.intersection(selected)) if device == 'iPhone' else []
+        log = '2026-11-29T00:00:00Z ' + self.checkout + '\n'
+        for name in selected:
+            status = 'skipped' if name in skipped else 'passed'
+            log += f"Test Case '-[ArrifyUITests.{name.replace('/', ' ')}]' {status} (1.0 seconds).\n"
+        log += f'Executed {len(selected)} tests, with {len(skipped)} tests skipped and 0 failures (0 unexpected)\n** TEST SUCCEEDED **\n'
+        value = dict(version=1,device=device,shard=shard,count=4,inventory=inventory,selected=selected,skipped=skipped)
+        log += 'UI shard receipt: ' + json.dumps(value, sort_keys=True) + '\n'
+        log += f'UI coverage verified: {len(selected)}/{len(inventory)} methods in shard {shard+1}/4\n'
+        self.logs[self.ui_jobs[(device, shard)]['id']] = log
+
+    def test_four_shards_qualify_complete_runtime_corpus_on_both_devices(self):
+        self.four_shards()
+        result = self.check()
+        self.assertEqual(len(result['jobs']), 12)
+        self.assertEqual(len([j for j in result['jobs'] if ', ui,' in j['name']]), 8)
+
+    def test_worker_absolute_file_import_from_unrelated_directory_in_isolated_python(self):
+        # The worker uses spec_from_file_location, not a tools package import,
+        # and its private cwd does not contain this checkout or sibling modules.
+        verifier = Path(__file__).resolve().parents[1] / 'tools/testflight_qualification.py'
+        program = '''
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location('qualification', sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+fixture = json.load(sys.stdin)
+def get(path):
+    if path.startswith('git/commits/'):
+        return {'tree': {'sha': fixture['trees'][path.split('/')[-1]]}}
+    return fixture['data'][path]
+result = module.verify(fixture['repo'], fixture['source'], 1, 2, get,
+                       lambda job: fixture['logs'][str(job)])
+print(len(result['jobs']))
+'''
+        for count in (2, 4):
+            if count == 4:
+                self.four_shards()
+            payload = dict(repo=self.repo, source=self.source, data=self.data,
+                           logs=self.logs, trees=self.trees)
+            with self.subTest(shards=count), tempfile.TemporaryDirectory() as unrelated:
+                result = subprocess.run([sys.executable, '-I', '-B', '-c', program, str(verifier)],
+                    cwd=unrelated, input=json.dumps(payload), text=True, capture_output=True, check=True)
+                self.assertEqual(result.stdout.strip(), '8' if count == 2 else '12')
+
+    def test_four_shard_partial_layout_cannot_fall_back_to_legacy(self):
+        self.four_shards()
+        original = self.data['actions/runs/1/jobs?per_page=100']['jobs']
+        for jobs in (original[:-1], original[:-1] + [original[0]],
+                     [j for j in original if not any(j['name'].endswith(f'ui, {i})') for i in (2, 3))]):
+            self.data['actions/runs/1/jobs?per_page=100']['jobs'] = jobs
+            with self.assertRaises(QualificationError): self.check()
+
+    def test_four_shard_receipt_is_mandatory_and_identity_is_exact(self):
+        self.four_shards()
+        job = self.ui_jobs[('iPad', 0)]['id']
+        original = self.logs[job]
+        receipt_line = next(line for line in original.splitlines() if line.startswith('UI shard receipt: '))
+        for bad in ('', receipt_line + '\n' + receipt_line,
+                    receipt_line.replace('"count": 4', '"count": 2'),
+                    receipt_line.replace('"shard": 0', '"shard": 1'),
+                    receipt_line.replace('"device": "iPad"', '"device": "iPhone"'),
+                    receipt_line.replace('"version": 1', '"version": true')):
+            with self.subTest(receipt=bad):
+                self.logs[job] = original.replace(receipt_line, bad)
+                with self.assertRaises(QualificationError): self.check()
+
+    def test_four_shard_rejects_duplicate_and_omitted_runtime_identities_even_with_correct_counts(self):
+        self.four_shards()
+        second = self.inventory[1::4]
+        second[0] = self.inventory[0]
+        self.write_four_shard_log('iPad', 1, second)
+        with self.assertRaisesRegex(QualificationError, 'omit or duplicate'): self.check()
+
+    def test_four_shard_rejects_inconsistent_corpus_between_devices(self):
+        self.four_shards()
+        other = [name.replace('Cases/testCase00', 'Cases/testChanged') for name in self.inventory]
+        for shard in range(4):
+            self.write_four_shard_log('iPad', shard, other[shard::4], inventory=other)
+        with self.assertRaisesRegex(QualificationError, 'disagree'): self.check()
+
+    def test_four_shard_rejects_started_only_and_failed_then_passed_evidence(self):
+        self.four_shards()
+        job = self.ui_jobs[('iPad', 0)]['id']
+        original = self.logs[job]
+        method = self.inventory[0].replace('/', ' ')
+        for log in (original.replace("' passed", "' started"),
+                    original + f"Test Case '-[ArrifyUITests.{method}]' failed (1.0 seconds).\n"):
+            self.logs[job] = log
+            with self.assertRaises(QualificationError): self.check()
+
+    def test_four_shard_rejects_wrong_skip_name_even_when_summary_count_matches(self):
+        self.four_shards()
+        shard = next(i for i in range(4) if set(self.inventory[i::4]) & IPHONE_SKIPS)
+        job = self.ui_jobs[('iPhone', shard)]['id']
+        original = self.logs[job]
+        skipped = next(name for name in self.inventory[shard::4] if name in IPHONE_SKIPS)
+        passed = next(name for name in self.inventory[shard::4] if name not in IPHONE_SKIPS)
+        self.logs[job] = original.replace(f"{skipped.replace('/', ' ')}]' skipped", f"{skipped.replace('/', ' ')}]' passed").replace(
+            f"{passed.replace('/', ' ')}]' passed", f"{passed.replace('/', ' ')}]' skipped")
+        with self.assertRaises(QualificationError): self.check()
+
+    def test_four_shard_still_rejects_failed_job_wrong_tree_and_missing_baseline(self):
+        self.four_shards()
+        self.ui_jobs[('iPhone', 3)]['conclusion'] = 'failure'
+        with self.assertRaises(QualificationError): self.check()
+        self.ui_jobs[('iPhone', 3)]['conclusion'] = 'success'
+        self.trees[self.checkout] = 'd' * 40
+        with self.assertRaises(QualificationError): self.check()
+        self.trees[self.checkout] = self.tree
+        self.data['actions/runs/2/jobs?per_page=100']['jobs'] = self.jobs[7:8]
+        with self.assertRaises(QualificationError): self.check()
 
 
 if __name__ == '__main__':
