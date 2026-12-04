@@ -68,6 +68,11 @@ jobs:
         env:
           SOURCE_SHA: ${{ inputs.source_sha }}
         run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+      - name: Download verified source receipt for private retention
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_NUMBER: ${{ inputs.build_number }}
+        run: gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "qualified-source-$BUILD_NUMBER-$GITHUB_RUN_ATTEMPT" --dir build
       - name: Sign and upload TestFlight build
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
@@ -75,6 +80,8 @@ jobs:
           ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
           BUILD_NUMBER: ${{ inputs.build_number }}
           INTERNAL_ONLY: ${{ inputs.internal_only }}
+          RELEASE_DIAGNOSTICS_REPOSITORY: ${{ vars.RELEASE_DIAGNOSTICS_REPOSITORY }}
+          RELEASE_DIAGNOSTICS_TOKEN: ${{ secrets.RELEASE_DIAGNOSTICS_TOKEN }}
         run: bash ios/tools/testflight.sh
       - name: Assign processed build to internal groups only
         if: inputs.internal_only

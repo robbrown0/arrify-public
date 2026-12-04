@@ -7,6 +7,8 @@ umask 077
 : "${ASC_PRIVATE_KEY:?Missing ASC_PRIVATE_KEY}"
 : "${RUNNER_TEMP:?This script runs on the disposable Apple CI runner}"
 : "${BUILD_NUMBER:?Missing BUILD_NUMBER}"
+: "${RELEASE_DIAGNOSTICS_REPOSITORY:?Missing private diagnostics destination}"
+: "${RELEASE_DIAGNOSTICS_TOKEN:?Missing scoped private diagnostics credential}"
 [[ "$BUILD_NUMBER" =~ ^[1-9][0-9]*$ ]] || { echo "Invalid build number" >&2; exit 1; }
 SIGNING_DIR=$(mktemp -d "$RUNNER_TEMP/arrify-signing.XXXXXX")
 KEYCHAIN_PATH="$SIGNING_DIR/signing.keychain-db"
@@ -37,6 +39,10 @@ security list-keychains -d user -s "$KEYCHAIN_PATH"
 xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -configuration Release \
   -destination 'generic/platform=iOS' -archivePath build/Arrify.xcarchive \
   CURRENT_PROJECT_VERSION="$BUILD_NUMBER" CODE_SIGNING_ALLOWED=NO archive
+# Preserve symbols immediately: a later export, signing audit, or Apple upload
+# failure must not strand the only exact symbols on an ephemeral runner.
+python3 ios/tools/release_diagnostics.py --archive build/Arrify.xcarchive \
+  --qualification build/qualified-source.json --output build/private-release-diagnostics
 bash ios/tools/prepare_entitlements.sh build/Arrify.xcarchive/Products/Applications/Arrify.app ios/App/Arrify.entitlements
 xcodebuild -exportArchive -archivePath build/Arrify.xcarchive \
   -exportPath build/TestFlight -exportOptionsPlist "$SIGNING_DIR/ExportOptions.plist" \
@@ -101,6 +107,9 @@ assert profile.get('application-identifier')==remote['application-identifier']
 assert group in profile.get('keychain-access-groups',[]) or 'VW3VH2HPTV.*' in profile.get('keychain-access-groups',[])
 print('Verified signed remote extension and shared scoped-grant capability.')
 PYREMOTE
+python3 ios/tools/release_diagnostics.py --archive build/Arrify.xcarchive \
+  --exported-app "$VERIFY_DIR/Payload/Arrify.app" \
+  --qualification build/qualified-source.json --output build/private-release-diagnostics
 cp "$SIGNING_DIR/AuthKey.p8" "$SIGNING_DIR/AuthKey_${ASC_KEY_ID}.p8"
 export API_PRIVATE_KEYS_DIR="$SIGNING_DIR"
 xcrun altool --upload-app --type ios --file "$IPA_PATH" --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID"
