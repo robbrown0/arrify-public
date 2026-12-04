@@ -783,24 +783,29 @@ private actor RemoteLifecycleTransport: HTTPTransport {
             var failResponse = false
             if request.httpMethod == "POST" {
                 let input = try JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any] ?? [:]
+                // Decode Sendable scalars before Boolean autoclosures capture them.
+                let device = input["device_id"] as? String
+                let expectedRevision = input["expected_revision"] as? Int
+                let requestedEpoch = input["owner_epoch"] as? Int
+                let takeoverIfInactive = input["takeover_if_inactive"] as? Bool == true
+                let automatic = input["automatic"] as? Bool ?? false
                 if let action = input["action"] as? String {
                     commands.append(action)
-                    if action == "queue_jump", input["expected_revision"] as? Int != revision {
+                    if action == "queue_jump", expectedRevision != revision {
                         return HTTPResult(status: 409, data: Data())
                     }
                     holdResponse = heldCommand == action
                     if holdResponse { heldCommand = nil; failResponse = heldCommandFails }
                     if action == "takeover" || (["play", "resume"].contains(action) &&
-                       (owner == nil || (owner != input["device_id"] as? String &&
-                        input["takeover_if_inactive"] as? Bool == true && (!playing || ownerActive == false)))) {
-                        owner = input["device_id"] as? String; epoch += 1
+                       (owner == nil || (owner != device &&
+                        takeoverIfInactive && (!playing || ownerActive == false)))) {
+                        owner = device; epoch += 1
                     }
                     if action == "pause" {
-                        let automatic = input["automatic"] as? Bool ?? false
                         pauses.append(automatic)
                         if automatic {
-                            let valid = input["device_id"] as? String == owner &&
-                                input["owner_epoch"] as? Int == epoch && input["expected_revision"] as? Int == revision
+                            let valid = device == owner &&
+                                requestedEpoch == epoch && expectedRevision == revision
                             automaticPauseFences.append(valid)
                             if !valid { return HTTPResult(status: 409, data: Data()) }
                         }
