@@ -47,23 +47,63 @@ final class PlaybackDiagnosticsUITests: XCTestCase {
         @MainActor func shareAction(_ label: String) -> XCUIElement {
             app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", label)).firstMatch
         }
-        @MainActor func assertChooserRemainsOpen(for duration: TimeInterval) {
-            // Re-query the native actions on each observation: rotation can rebuild
-            // the system process's accessibility subtree independently of the app.
+        var observationCount = 0
+        var observationNotes: [String] = []
+        let observationsStarted = ProcessInfo.processInfo.systemUptime
+        @MainActor func chooserFrames() -> [CGRect]? {
+            let started = ProcessInfo.processInfo.systemUptime
+            observationCount += 1
+            var outcome = "snapshot-error"
+            defer {
+                if observationNotes.count < 40 {
+                    observationNotes.append(String(format: "sample=%d t=%.3fs duration=%.3fs %@", observationCount,
+                                                   started - observationsStarted,
+                                                   ProcessInfo.processInfo.systemUptime - started, outcome))
+                }
+            }
+            // All labels and frames come from one public snapshot. Repeated live
+            // exists/frame queries can consume the readiness interval themselves.
+            guard let snapshot = try? app.snapshot() else { return nil }
+            let entries = UITestHierarchy.entries(in: snapshot)
+            func action(_ label: String) -> UITestHierarchy.Entry? {
+                let matches = entries.filter { $0.snapshot.label == label }
+                return matches.first { $0.snapshot.elementType == .cell || $0.snapshot.elementType == .button } ?? matches.first
+            }
+            guard let save = action("Save to Files"), let copy = action("Copy") else {
+                outcome = "native-action-missing"
+                return nil
+            }
+            // Geometry is needed for rotation readiness. Persistence still
+            // requires only the original two native action memberships.
+            let frames = [snapshot.frame, save.snapshot.frame, copy.snapshot.frame]
+            outcome = "app=\(frames[0]) save=\(frames[1]) copy=\(frames[2])"
+            return frames
+        }
+        @MainActor func attachObservations(_ phase: String) {
+            let attachment = XCTAttachment(string: "observations=\(observationCount)\n" + observationNotes.joined(separator: "\n"))
+            attachment.name = "Diagnostic chooser \(phase) observations"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+        @MainActor func assertChooserRemainsOpen(for duration: TimeInterval, phase: String) {
+            // A fresh coherent snapshot must retain BOTH actual native actions.
+            // An unavailable snapshot cannot establish continued presentation.
             let disappeared = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-                !shareAction("Save to Files").exists || !shareAction("Copy").exists
+                chooserFrames() == nil
             }, object: nil)
             disappeared.isInverted = true
-            XCTAssertEqual(XCTWaiter.wait(for: [disappeared], timeout: duration), .completed,
+            let result = XCTWaiter.wait(for: [disappeared], timeout: duration)
+            let finalFrames = chooserFrames()
+            attachObservations(phase)
+            XCTAssertEqual(result, .completed,
                            "Both native destination actions must remain available while choosing")
-            XCTAssertTrue(shareAction("Save to Files").exists)
-            XCTAssertTrue(shareAction("Copy").exists)
+            XCTAssertNotNil(finalFrames, "Both native destination actions must remain available at the end")
         }
         XCTAssertTrue(shareAction("Save to Files").waitForExistence(timeout: 10))
         XCTAssertTrue(shareAction("Copy").exists)
         // Do not select a destination or transmit any report. A spontaneous
         // dismissal during the user's decision interval is the reported defect.
-        assertChooserRemainsOpen(for: 10)
+        assertChooserRemainsOpen(for: 10, phase: "portrait")
         XCUIDevice.shared.orientation = .landscapeLeft
         // Existence alone can succeed on the pre-rotation accessibility snapshot.
         // Start the decision interval only after landscape and native action layout
@@ -74,16 +114,11 @@ final class PlaybackDiagnosticsUITests: XCTestCase {
         var previousFrames: [CGRect] = []
         var unchangedSince = ProcessInfo.processInfo.systemUptime
         let landscapeReady = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-            let appFrame = app.frame
-            let save = shareAction("Save to Files")
-            let copy = shareAction("Copy")
-            guard appFrame.width > appFrame.height,
-                  save.exists, copy.exists else {
+            guard let frames = chooserFrames(), !frames[0].isEmpty, frames[0].width > frames[0].height else {
                 previousFrames = []
                 return false
             }
-            let frames = [appFrame, save.frame, copy.frame]
-            guard frames.dropFirst().allSatisfy({ !$0.isEmpty && (!expectsVisibleActions || appFrame.contains($0)) }) else {
+            guard frames.dropFirst().allSatisfy({ !$0.isEmpty && (!expectsVisibleActions || frames[0].contains($0)) }) else {
                 previousFrames = []
                 return false
             }
@@ -92,12 +127,13 @@ final class PlaybackDiagnosticsUITests: XCTestCase {
                 unchangedSince = ProcessInfo.processInfo.systemUptime
                 return false
             }
-            return ProcessInfo.processInfo.systemUptime - unchangedSince >= 1 &&
-                (!expectsVisibleActions || (save.isHittable && copy.isHittable))
+            return ProcessInfo.processInfo.systemUptime - unchangedSince >= 1
         }, object: nil)
-        XCTAssertEqual(XCTWaiter.wait(for: [landscapeReady], timeout: 5), .completed,
+        let readiness = XCTWaiter.wait(for: [landscapeReady], timeout: 5)
+        attachObservations("landscape readiness")
+        XCTAssertEqual(readiness, .completed,
                        "Landscape layout and both native destination actions must settle")
-        assertChooserRemainsOpen(for: 5)
+        assertChooserRemainsOpen(for: 5, phase: "landscape")
         let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         shot.name = "Diagnostics sharing remains open during playback"; shot.lifetime = .keepAlways; add(shot)
     }
