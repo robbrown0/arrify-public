@@ -1,9 +1,9 @@
-name: Verify Arrify CarPlay provisioning
+name: Verify Arrify capability provisioning
 on:
   workflow_dispatch:
     inputs:
       refresh:
-        description: Create a replacement only for an existing profile missing CarPlay; preserve originals
+        description: Refresh existing profiles for required Arrify capabilities; preserve originals
         type: boolean
         default: false
 permissions:
@@ -15,8 +15,10 @@ jobs:
   profiles:
     if: github.ref == 'refs/heads/main'
     environment: testflight
-    runs-on: ubuntu-24.04
+    runs-on: xcode-27
     timeout-minutes: 10
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - name: Check profile scope guards

@@ -450,8 +450,8 @@ struct CacheStatusView: View {
     @Bindable var cache: AudioCache
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("\(ByteCountFormatter.string(fromByteCount: Int64(cache.downloadedBytes), countStyle: .file)) cached").font(.headline)
-            ForEach(Array(cache.items.enumerated()), id: \.element.id) { offset, item in
+            Text("\(ByteCountFormatter.string(fromByteCount: Int64(cache.downloadedBytes), countStyle: .memory)) cached").font(.headline)
+            ForEach(Array(cache.items.prefix(4).enumerated()), id: \.element.id) { offset, item in
                 HStack {
                     Text(offset == 0 ? "Current song" : "Next \(offset)")
                     Spacer()
@@ -459,7 +459,10 @@ struct CacheStatusView: View {
                     if item.state == "ready" { Image(systemName: "checkmark.circle.fill").foregroundStyle(.green) }
                 }.font(.subheadline)
             }
-            Text("Temporary read-ahead for the current song and next three, up to 512 MB total and 256 MB per song. Cleared on sign-out. Downloads may use cellular data.").font(.footnote).foregroundStyle(.secondary)
+            if cache.items.count > 4 {
+                Text("\(cache.items.dropFirst(4).filter { $0.state == "ready" }.count) more songs ready ahead").font(.footnote)
+            }
+            Text("Temporary music for smoother listening. Your cache size, connection, and data preferences control how much is saved. Downloaded audiobooks are stored separately.").font(.footnote).foregroundStyle(.secondary)
         }.accessibilityIdentifier("cacheStatus")
     }
 }

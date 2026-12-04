@@ -5,6 +5,181 @@ import ArrifyCore
 @testable import Arrify
 
 final class AudiobookSessionTests: XCTestCase {
+    @MainActor private func lifecycleBook(audio: any PlaybackAudioSession) async throws -> (AudiobookStore, PlaybackCoordinator, BookSessionTransport, URL) {
+        let transport = BookSessionTransport()
+        let api = APIClient(transport: transport, store: UITestStore())
+        try await api.login(endpoint: "https://fixture.invalid", username: "fixture", password: "fixture", deviceName: "Test")
+        let music = PlaybackCoordinator(api: api, audioSession: UITestAudioSession())
+        await transport.owner(music.deviceId)
+        let file = try UITestAudiobookAudio.make()
+        let books = AudiobookStore(api: api, music: music, audioSession: audio, localMedia: { _, _ in file })
+        let automatic = books.automaticDownloads
+        books.automaticDownloads = false
+        defer { books.automaticDownloads = automatic }
+        await books.restore()
+        books.play(try await api.audiobook("book-one"), startingAt: 20)
+        for _ in 0..<500 where !books.playing { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(books.playing, books.message ?? "Book did not start")
+        return (books, music, transport, file)
+    }
+
+    @MainActor func testModernBookRecommendationResumesWithoutLegacyEndAndPreservesPlayer() async throws {
+        let audio = BookSessionAudio()
+        let (books, music, transport, file) = try await lifecycleBook(audio: audio)
+        defer { books.clear(); music.stop(); try? FileManager.default.removeItem(at: file) }
+        let player = try XCTUnwrap(books.systemSession.session.players.first)
+        books.handleAudioSessionLifecycle(.inactive(.system))
+        books.handleAudioSessionLifecycle(.inactive(.system))
+        let position = books.position, activations = audio.activationAttempts
+        books.handleAudioSessionLifecycle(.active)
+        XCTAssertFalse(books.playing)
+        XCTAssertEqual(audio.activationAttempts, activations)
+        books.handleAudioSessionLifecycle(.resumption(shouldResume: true))
+        for _ in 0..<500 where !books.playing { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(books.playing, books.message ?? "Modern resume failed")
+        XCTAssertGreaterThanOrEqual(books.position, position - 0.05)
+        XCTAssertTrue(books.systemSession.session.players.first === player)
+        XCTAssertEqual(audio.activationAttempts, activations + 1)
+        let begins = await transport.beginRequests
+        XCTAssertEqual(begins, 1, "System consent does not begin another ownership session")
+    }
+
+    @MainActor func testPendingBookStartCannotOutliveInactiveSessionAndDeniedRecommendation() async throws {
+        for source in [AudioSessionLifecycleEvent.Deactivation.system, .unknown] {
+            let audio = BookSessionAudio()
+            let (books, music, transport, file) = try await lifecycleBook(audio:audio)
+            let automatic = books.automaticDownloads
+            books.automaticDownloads = false
+            defer { books.automaticDownloads = automatic; books.clear(); music.stop(); try? FileManager.default.removeItem(at:file) }
+            let book = try XCTUnwrap(books.book)
+            books.stopForMusic()
+            let activations = audio.activationAttempts, begins = await transport.beginRequests
+            await transport.holdBeginResponse()
+            books.play(book,startingAt:35)
+            for _ in 0..<500 {
+                if await transport.beginWaiting { break }
+                try await Task.sleep(for:.milliseconds(10))
+            }
+            let waiting = await transport.beginWaiting
+            XCTAssertTrue(waiting)
+            XCTAssertTrue(books.preparing); XCTAssertFalse(books.active)
+            books.handleAudioSessionLifecycle(.inactive(source))
+            books.handleAudioSessionLifecycle(.resumption(shouldResume:false))
+            XCTAssertFalse(books.preparing); XCTAssertFalse(books.showsPauseControl)
+            await transport.releaseBeginResponse()
+            try await Task.sleep(for:.milliseconds(150))
+            XCTAssertFalse(books.active); XCTAssertFalse(books.playing)
+            XCTAssertEqual(audio.activationAttempts,activations,"A stale ownership response cannot activate audio")
+            let cancelledBegins = await transport.beginRequests
+            XCTAssertEqual(cancelledBegins,begins+1,"A system event cannot acquire another lease")
+
+            books.play(book,startingAt:35)
+            for _ in 0..<500 where !books.playing { try await Task.sleep(for:.milliseconds(10)) }
+            XCTAssertTrue(books.playing,books.message ?? "An explicit retry should remain available")
+            XCTAssertGreaterThanOrEqual(books.position,34.95)
+            XCTAssertEqual(audio.activationAttempts,activations+1)
+        }
+    }
+
+    @MainActor func testModernBookRecommendationCannotOverridePauseDepartureHandoffOrDenial() async throws {
+        for action in ["pause", "departure", "music", "signout", "denied", "unknown"] {
+            let audio = BookSessionAudio()
+            let (books, music, _, file) = try await lifecycleBook(audio: audio)
+            defer { books.clear(); music.stop(); try? FileManager.default.removeItem(at: file) }
+            books.handleAudioSessionLifecycle(.inactive(.system))
+            let activations = audio.activationAttempts
+            switch action {
+            case "pause": books.pause()
+            case "departure":
+                NotificationCenter.default.post(name: AVAudioSession.routeChangeNotification, object: nil,
+                    userInfo: [AVAudioSessionRouteChangeReasonKey: AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue])
+            case "music": books.stopForMusic()
+            case "signout": books.clear()
+            case "denied": books.handleAudioSessionLifecycle(.resumption(shouldResume: false))
+            default: books.handleAudioSessionLifecycle(.inactive(.unknown))
+            }
+            books.handleAudioSessionLifecycle(.active)
+            books.handleAudioSessionLifecycle(.resumption(shouldResume: true))
+            try await Task.sleep(for: .milliseconds(150))
+            XCTAssertFalse(books.playing, action)
+            XCTAssertFalse(books.showsPauseControl, action)
+            XCTAssertEqual(audio.activationAttempts, activations, action)
+        }
+    }
+
+    @MainActor func testModernBookRecommendationCannotTakeOverMovedLease() async throws {
+        let audio = BookSessionAudio()
+        let (books, music, transport, file) = try await lifecycleBook(audio: audio)
+        defer { books.clear(); music.stop(); try? FileManager.default.removeItem(at: file) }
+        books.handleAudioSessionLifecycle(.inactive(.system))
+        let activations = audio.activationAttempts
+        await transport.moveLease()
+        books.handleAudioSessionLifecycle(.resumption(shouldResume: true))
+        for _ in 0..<500 where books.preparing { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertFalse(books.playing)
+        XCTAssertEqual(audio.activationAttempts, activations)
+        let begins = await transport.beginRequests
+        XCTAssertEqual(begins, 1, "Only explicit user playback may claim a new lease")
+    }
+
+    @MainActor func testExplicitBookResumeAfterMissingRecommendationRequiresSuccessfulActivation() async throws {
+        let audio = BookSessionAudio()
+        let (books, music, transport, file) = try await lifecycleBook(audio: audio)
+        defer { books.clear(); music.stop(); try? FileManager.default.removeItem(at: file) }
+        books.handleAudioSessionLifecycle(.inactive(.system))
+        audio.rejectActivation = true
+        let activations = audio.activationAttempts
+        books.resume()
+        for _ in 0..<500 where books.preparing { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertFalse(books.playing)
+        XCTAssertEqual(audio.activationAttempts, activations + 1)
+        audio.rejectActivation = false
+        books.resume()
+        for _ in 0..<500 where !books.playing { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(books.playing, books.message ?? "Explicit resume could not clear the missing recommendation")
+        // A late denial belongs to the old interruption, not this explicit play.
+        books.handleAudioSessionLifecycle(.resumption(shouldResume: false))
+        XCTAssertTrue(books.playing)
+        let begins = await transport.beginRequests
+        XCTAssertEqual(begins, 1)
+    }
+
+    @MainActor func testModernBookResumeActivationCannotOutliveNewInterruptionOrPause() async throws {
+        for action in ["interruption", "pause", "music"] {
+            let audio = LifecycleAudioSession()
+            let (books, music, _, file) = try await lifecycleBook(audio: audio)
+            defer { audio.release(); books.clear(); music.stop(); try? FileManager.default.removeItem(at: file) }
+            books.handleAudioSessionLifecycle(.inactive(.system))
+            audio.hold = true
+            books.handleAudioSessionLifecycle(.resumption(shouldResume: true))
+            for _ in 0..<500 where !audio.waiting { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertTrue(audio.waiting, action)
+            if action == "interruption" { books.handleAudioSessionLifecycle(.inactive(.system)) }
+            else if action == "pause" { books.pause() }
+            else { books.stopForMusic() }
+            audio.release()
+            try await Task.sleep(for: .milliseconds(150))
+            XCTAssertFalse(books.playing, action)
+            XCTAssertFalse(books.showsPauseControl, action)
+        }
+    }
+
+    @MainActor func testRepeatedInactiveFencesExplicitBookActivation() async throws {
+        let audio = LifecycleAudioSession()
+        let (books, music, _, file) = try await lifecycleBook(audio: audio)
+        defer { audio.release(); books.clear(); music.stop(); try? FileManager.default.removeItem(at: file) }
+        books.handleAudioSessionLifecycle(.inactive(.system))
+        audio.hold = true
+        books.resume() // Explicit recovery while the old interruption has no end.
+        for _ in 0..<500 where !audio.waiting { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(audio.waiting)
+        books.handleAudioSessionLifecycle(.inactive(.system))
+        audio.release()
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertFalse(books.playing)
+        XCTAssertFalse(books.showsPauseControl)
+    }
+
     @MainActor func testInvalidatedActivationSettlesCurrentBookAndWaitsForExplicitRetry() async throws {
         guard #available(iOS 27.0, *) else { return }
         for event in ["route", "inactive", "user-pause"] {
@@ -668,6 +843,11 @@ private final class HeldBookActivation: @unchecked Sendable {
 private actor BookSessionTransport: HTTPTransport {
     private(set) var progressRequests = 0
     private(set) var beginRequests = 0
+    private var holdBegin = false
+    private var beginWaiter: CheckedContinuation<Void,Never>?
+    var beginWaiting: Bool { beginWaiter != nil }
+    func holdBeginResponse() { holdBegin = true }
+    func releaseBeginResponse() { holdBegin = false; beginWaiter?.resume(); beginWaiter = nil }
     private(set) var offlinePositions: [Double] = []
     private var holdLibrary = false
     private var libraryWaiting = false
@@ -684,6 +864,8 @@ private actor BookSessionTransport: HTTPTransport {
     private var rejectProgress = false
     private var rejectEdition = false
     private var source = "fixture"
+    private var stateLease = String(repeating: "a", count: 43)
+    func moveLease() { stateLease = String(repeating: "b", count: 43) }
     func rejectEditionOnBegin() { rejectEdition = true }
     func conflictProgress() { rejectProgress = true }
     private var holdRead = false
@@ -704,7 +886,12 @@ private actor BookSessionTransport: HTTPTransport {
             return HTTPResult(status:200,data:try JSONSerialization.data(withJSONObject:["access_token":"fixture","refresh_token":"fixture","expires_in":3600,"refresh_expires_in":86400,"session_id":session]))
         }
         guard path.hasPrefix("/api/v1/audiobooks/") else { return try await base.send(request) }
-        if path.hasSuffix("/play") { beginRequests += 1 }
+        if path.hasSuffix("/play") {
+            beginRequests += 1
+            // Deliberately return even if the caller cancels: the production
+            // generation fence must reject an already-sent ownership response.
+            if holdBegin { await withCheckedContinuation { beginWaiter = $0 } }
+        }
         if path.hasSuffix("/play"), rejectEdition {
             rejectEdition = false; source = "new-edition"
             return HTTPResult(status:409,data:Data(#"{"error":{"code":"audiobook_edition_changed","message":"This audiobook changed."}}"#.utf8))
@@ -738,7 +925,7 @@ private actor BookSessionTransport: HTTPTransport {
         else if path.hasSuffix("/status") { object = ["enabled":true,"preferences":preferences] }
         else if path.hasSuffix("/continue") { object = ["items":[]] }
         else if path.hasSuffix("/play") { object = ["book":book,"position":0,"lease":String(repeating:"a",count:43),"revision":1,"preferences":preferences,"music_epoch":1,"music_intent":1] }
-        else if path.hasSuffix("/state") { object = ["active":true,"book_id":"book-one","lease":String(repeating:"a",count:43),"position":0,"preferences":preferences,"queue":[]] }
+        else if path.hasSuffix("/state") { object = ["active":true,"book_id":"book-one","lease":stateLease,"position":0,"preferences":preferences,"queue":[]] }
         else { object = ["saved":true,"pending":false,"active":true,"remote_stamp":0] }
         return HTTPResult(status:200,data:try JSONSerialization.data(withJSONObject:object))
     }

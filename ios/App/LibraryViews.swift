@@ -943,7 +943,7 @@ struct DetailScreen: View {
                                 .accessibilityHint(shuffled ? (model.playback.sourceShowsPause(item.source) ? "Turn shuffle off" : "Resume shuffled playback") : "Start this collection in shuffle mode")
                                 .accessibilityIdentifier("shuffleCollection")
                         }
-                    }.disabled(item.trackCount == 0 || model.playback.sourceActionPending)
+                    }.disabled(item.trackCount == 0 || model.playback.isSourceActionPending(item.source))
                 }.frame(maxWidth: .infinity).padding(.vertical)
             }.listRowBackground(Color.clear)
             Section {

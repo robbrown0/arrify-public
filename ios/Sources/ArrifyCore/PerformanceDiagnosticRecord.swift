@@ -4,7 +4,7 @@ import CoreFoundation
 /// A closed vocabulary: no media, account, device, network or credential identifiers.
 public struct DiagnosticContext: Codable, Equatable, Sendable {
     public enum Mode: String, Codable, Sendable { case idle, localMusic, localAudiobook, remoteController }
-    public enum Phase: String, Codable, Sendable { case idle, preparing, playing, paused, recovering }
+    public enum Phase: String, Codable, Sendable { case idle, preparing, buffering, playing, paused, recovering }
     public enum Visibility: String, Codable, Sendable { case foreground, background }
     public enum Route: String, Codable, Sendable { case none, local, airPlay }
     public var mode: Mode
@@ -36,8 +36,22 @@ public struct PerformanceDiagnosticRecord: Codable, Sendable {
     public struct Frame: Codable, Sendable {
         public let binaryUUID: UUID
         public let offset: UInt64
-        public init(binaryUUID: UUID, offset: UInt64) { self.binaryUUID = binaryUUID; self.offset = offset }
+        public let thread: Int?
+        public let depth: Int?
+        public let parent: Int?
+        public let attributed: Bool?
+        public init(binaryUUID: UUID, offset: UInt64, thread: Int? = nil, depth: Int? = nil, parent: Int? = nil, attributed: Bool? = nil) {
+            self.binaryUUID = binaryUUID; self.offset = offset
+            self.thread = thread.flatMap { (0..<128).contains($0) ? $0 : nil }
+            self.depth = depth.flatMap { (0..<32).contains($0) ? $0 : nil }
+            self.parent = parent.flatMap { (0..<64).contains($0) ? $0 : nil }
+            self.attributed = attributed
+        }
     }
+    public enum Process: String, Codable, Sendable { case application, remoteExtension, liveActivityExtension, unknown }
+    public let process: Process?
+    public let build: String?
+    public let version: String?
     public let kind: Kind
     public let collectedStart: Double
     public let collectedEnd: Double
@@ -47,11 +61,21 @@ public struct PerformanceDiagnosticRecord: Codable, Sendable {
     public let frames: [Frame]
     public static let measurementNames: Set<String> = ["cpuSeconds", "peakMemoryBytes", "hangSeconds", "sampledSeconds", "writtenBytes", "launchSeconds", "signal", "exceptionType", "watchdog", "memoryTerminations", "abnormalTerminations", "crashCount", "hangCount"]
     public init(kind: Kind, start: Double, end: Double, receivedAt: Double = Date().timeIntervalSince1970,
-                measurements: [String: Double] = [:], states: [String: String] = [:], frames: [Frame] = []) {
+                measurements: [String: Double] = [:], states: [String: String] = [:], frames: [Frame] = [],
+                process: Process? = nil, build: String? = nil, version: String? = nil) {
         self.kind = kind; collectedStart = start; collectedEnd = end; self.receivedAt = receivedAt
         self.measurements = measurements.filter { Self.measurementNames.contains($0.key) && $0.value.isFinite && $0.value >= 0 && $0.value <= 1e16 }
         self.states = DiagnosticContext.sanitizeLabels(states)
-        self.frames = Array(frames.prefix(64))
+        self.frames = frames.prefix(64).enumerated().map { index, frame in
+            Frame(binaryUUID: frame.binaryUUID, offset: frame.offset, thread: frame.thread, depth: frame.depth,
+                  parent: frame.parent.flatMap { $0 < index ? $0 : nil }, attributed: frame.attributed)
+        }
+        self.process = process
+        func numericVersion(_ value: String?) -> String? {
+            guard let value, !value.isEmpty, value.count <= 32, value.utf8.allSatisfy({ (48...57).contains($0) || $0 == 46 }) else { return nil }
+            return value
+        }
+        self.build = numericVersion(build); self.version = numericVersion(version)
     }
     /// Revalidate persisted records on read/export, including retention and clock bounds.
     public func sanitized(now: Double) -> Self? {
@@ -59,7 +83,7 @@ public struct PerformanceDiagnosticRecord: Codable, Sendable {
               collectedStart <= collectedEnd, collectedEnd <= receivedAt + 300,
               receivedAt <= now + 300, receivedAt >= now - 7 * 86400 else { return nil }
         return Self(kind: kind, start: collectedStart, end: collectedEnd, receivedAt: receivedAt,
-                    measurements: measurements, states: states, frames: frames)
+                    measurements: measurements, states: states, frames: frames, process: process, build: build, version: version)
     }
 }
 
@@ -82,10 +106,15 @@ public actor PerformanceDiagnosticArchive {
     public func append(_ record: PerformanceDiagnosticRecord) {
         guard let safe = record.sanitized(now: now()) else { return }
         var records = read(); records.append(safe)
-        records = Array(records.suffix(Self.maximumRecords))
+        func discardOldest() {
+            // Frequent foreground transitions must not immediately evict crash evidence.
+            let index = records.firstIndex { $0.kind == .stateTransition || $0.kind == .dailyMetrics } ?? 0
+            records.remove(at: index)
+        }
+        while records.count > Self.maximumRecords { discardOldest() }
         while let data = try? JSONEncoder().encode(records) {
             if data.count <= Self.maximumBytes { persist(data); return }
-            guard !records.isEmpty else { return }; records.removeFirst()
+            guard !records.isEmpty else { return }; discardOldest()
         }
     }
     private func persist(_ data: Data) {

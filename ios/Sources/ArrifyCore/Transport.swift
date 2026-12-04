@@ -11,9 +11,22 @@ public struct HTTPResult: Sendable {
 }
 public protocol HTTPTransport: Sendable {
     func send(_ request: URLRequest) async throws -> HTTPResult
+    func send(_ request: URLRequest, multipath: RequestMultipathPolicy) async throws -> HTTPResult
     func listeningEvents(_ request: URLRequest, changed: @escaping @Sendable () async -> Void) async throws
 }
 private final class RejectRedirects: NSObject, URLSessionTaskDelegate, Sendable {
+    let diagnostic: (@Sendable (String) -> Void)?
+    let source: String
+    let policy: RequestMultipathPolicy
+    init(source: String = "api", policy: RequestMultipathPolicy = .none, diagnostic: (@Sendable (String) -> Void)? = nil) {
+        self.source = source; self.policy = policy; self.diagnostic = diagnostic
+    }
+    #if !canImport(FoundationNetworking)
+    func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+        guard let diagnostic else { return }
+        for event in NetworkDiagnosticMetrics.events(task: task, metrics: metrics, source: source, configured: policy) { diagnostic(event) }
+    }
+    #endif
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
         completionHandler(nil)
@@ -22,25 +35,45 @@ private final class RejectRedirects: NSObject, URLSessionTaskDelegate, Sendable 
 public final class SessionTransport: HTTPTransport, Sendable {
     private let session: URLSession
     private let images: URLSession
-    public init() {
+    private let commands: URLSession
+    private let multipathEnabled: @Sendable () -> Bool
+    public init(diagnostic: (@Sendable (String) -> Void)? = nil, multipathEnabled: (@Sendable () -> Bool)? = nil) {
+        // Foundation is available on the macOS contract-test host too, but its
+        // multipathServiceType configuration API is iOS-only. Unsupported hosts
+        // keep the ordinary transport and truthful configured-policy diagnostics.
+        #if os(iOS) && !targetEnvironment(macCatalyst)
+        self.multipathEnabled = multipathEnabled ?? { false }
+        let commandPolicy: RequestMultipathPolicy = multipathEnabled == nil ? .none : .interactive
+        #else
+        self.multipathEnabled = { false }
+        let commandPolicy: RequestMultipathPolicy = .none
+        #endif
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil; config.httpCookieStorage = nil; config.httpShouldSetCookies = false
         config.timeoutIntervalForRequest = 20; config.timeoutIntervalForResource = 30
-        session = URLSession(configuration: config, delegate: RejectRedirects(), delegateQueue: nil)
+        session = URLSession(configuration: config, delegate: RejectRedirects(diagnostic: diagnostic), delegateQueue: nil)
+        #if os(iOS) && !targetEnvironment(macCatalyst)
+        if commandPolicy == .interactive { config.multipathServiceType = .interactive }
+        #endif
+        commands = URLSession(configuration: config, delegate: RejectRedirects(policy: commandPolicy, diagnostic: diagnostic), delegateQueue: nil)
         let artwork = URLSessionConfiguration.ephemeral
         artwork.urlCache = nil; artwork.httpCookieStorage = nil; artwork.httpShouldSetCookies = false
         artwork.timeoutIntervalForRequest = 5; artwork.timeoutIntervalForResource = 8
         artwork.httpMaximumConnectionsPerHost = 3
-        images = URLSession(configuration: artwork, delegate: RejectRedirects(), delegateQueue: nil)
+        images = URLSession(configuration: artwork, delegate: RejectRedirects(source: "artwork", diagnostic: diagnostic), delegateQueue: nil)
     }
     static func isArtwork(_ path: String) -> Bool {
         path.hasPrefix("/api/v1/artwork/") || path.hasPrefix("/api/v1/artist-artwork/") || path.hasPrefix("/api/v1/audiobooks/cover/") || path == "/api/v1/branding/icon" || path == "/api/v1/branding"
     }
     public func send(_ request: URLRequest) async throws -> HTTPResult {
+        try await send(request, multipath: .none)
+    }
+    public func send(_ request: URLRequest, multipath: RequestMultipathPolicy) async throws -> HTTPResult {
         let artwork = Self.isArtwork(request.url?.path ?? "")
         var request = request
         if artwork { request.timeoutInterval = 5; request.networkServiceType = .background }
-        let (data, response) = try await (artwork ? images : session).data(for: request)
+        let selected = artwork ? images : multipath == .interactive && multipathEnabled() ? commands : session
+        let (data, response) = try await selected.data(for: request)
         guard let response = response as? HTTPURLResponse else { throw APIError.invalidResponse }
         return HTTPResult(status: response.statusCode, data: data, retryAfterSeconds: response.value(forHTTPHeaderField: "Retry-After").flatMap(Double.init))
     }
@@ -72,7 +105,7 @@ public final class SessionTransport: HTTPTransport, Sendable {
         }
         #endif
     }
-    deinit { session.invalidateAndCancel(); images.invalidateAndCancel() }
+    deinit { session.invalidateAndCancel(); images.invalidateAndCancel(); commands.invalidateAndCancel() }
 }
 public protocol CredentialStore: Sendable {
     func load() async throws -> Credential?
@@ -81,6 +114,7 @@ public protocol CredentialStore: Sendable {
 }
 
 public extension HTTPTransport {
+    func send(_ request: URLRequest, multipath: RequestMultipathPolicy) async throws -> HTTPResult { try await send(request) }
     func listeningEvents(_ request: URLRequest, changed: @escaping @Sendable () async -> Void) async throws {
         throw APIError.unsupportedServer
     }

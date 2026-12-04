@@ -173,7 +173,9 @@ public actor APIClient {
         do {
             var request = try Self.request(endpoint: endpoint, path: path, method: method, body: body, token: saved.tokens.accessToken)
             if foreground { request.setValue("1", forHTTPHeaderField: "X-Arrify-Foreground") }
-            let result = try await transport.send(request)
+            let policy = MultipathPolicy.eligible(endpoint.url, publicAddress: saved.endpoint, homeAddress: saved.homeEndpoint)
+                ? MultipathPolicy.command(path: path, method: method) : .none
+            let result = try await transport.send(request, multipath: policy)
             let providerFailure = Self.audiobookProviderFailure(path, result)
             if !SessionTransport.isArtwork(URL(string:path)?.path ?? path) {
                 await router.observed(endpoint, seconds: providerFailure ? 0 : Date().timeIntervalSince(started), statusCode: providerFailure ? 200 : result.status)
@@ -478,9 +480,12 @@ public actor APIClient {
     public func command(_ command: PlaybackCommand) async throws -> PlaybackState {
         try await call("/api/v1/native/playback", method: "POST", body: Self.encoder().encode(command))
     }
-    public func manifest(deviceId: String, epoch: Int, profile: String, retry: Bool = false) async throws -> Manifest {
-        struct Input: Encodable { let deviceId: String; let ownerEpoch: Int; let profile: String; let retry: Bool }
-        return try await call("/api/v1/native/playback/manifest", method: "POST", body: Self.encoder().encode(Input(deviceId: deviceId, ownerEpoch: epoch, profile: profile, retry: retry)))
+    public func manifest(deviceId: String, epoch: Int, profile: String, retry: Bool = false, windowCount: Int = 4) async throws -> Manifest {
+        struct Input: Encodable { let deviceId: String; let ownerEpoch: Int; let profile: String; let retry: Bool; let windowCount: Int }
+        return try await call("/api/v1/native/playback/manifest", method: "POST", body: Self.encoder().encode(Input(deviceId: deviceId, ownerEpoch: epoch, profile: profile, retry: retry, windowCount: min(64, max(4, windowCount)))))
+    }
+    public func permitsMediaMultipath(_ url: URL) -> Bool {
+        MultipathPolicy.eligible(url, publicAddress: credential?.endpoint, homeAddress: credential?.homeEndpoint)
     }
     public func track(_ id: Int) async throws -> Track {
         struct Result: Decodable, Sendable { let track: Track }

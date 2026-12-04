@@ -49,6 +49,18 @@ class RemoteMediaTests(unittest.TestCase):
             with self.assertRaises(NativeError): self.remote.dispatch(self.grant,data)
         with self.assertRaises(NativeError): self.remote.create(self.uid,self.login['access_token'],dict(id='bad',owner_device_id='player',owner_epoch=3,nonce='fake',proof='fake'))
 
+    def test_verified_read_preserves_changed_owner_output_without_track_change(self):
+        self.bind()
+        self.state['listening']['output']='AirPlay'
+        first=self.remote.dispatch(self.grant,dict(action='read',**self.proof('status')))
+        self.state['listening']['output']='Living Room'
+        second=self.remote.dispatch(self.grant,dict(action='read',**self.proof('status')))
+        self.assertEqual(first['destination'],'AirPlay')
+        self.assertEqual(second['destination'],'Living Room')
+        self.assertEqual(first['trackID'],second['trackID'])
+        self.assertEqual(first['owner'],second['owner'])
+        self.assertEqual(first['epoch'],second['epoch'])
+
     def test_revocation_expiry_and_owner_epoch_fence_extension(self):
         self.bind()
         self.state['listening']['epoch']=4

@@ -1,8 +1,88 @@
 import XCTest
 import UIKit
+
+@MainActor enum UITestHierarchy {
+    struct Entry {
+        let snapshot: any XCUIElementSnapshot
+        let ancestors: [any XCUIElementSnapshot]
+    }
+    static func entries(in root: any XCUIElementSnapshot) -> [Entry] {
+        var result: [Entry] = []
+        func visit(_ node: any XCUIElementSnapshot, ancestors: [any XCUIElementSnapshot]) {
+            result.append(Entry(snapshot: node, ancestors: ancestors))
+            for child in node.children { visit(child, ancestors: ancestors + [node]) }
+        }
+        visit(root, ancestors: [])
+        return result
+    }
+}
+
 final class LaunchTests: XCTestCase {
     override func setUpWithError() throws {
         continueAfterFailure = false
+    }
+    private struct VisibleRowFrames: Equatable {
+        let row: CGRect
+        let list: CGRect
+        let window: CGRect
+        var fullyVisible: Bool { !row.isEmpty && list.contains(row) && window.contains(row) }
+    }
+    private struct VisibleRowObservation {
+        let matches: Int
+        let frames: VisibleRowFrames?
+        let status: String
+    }
+    @MainActor private func visibleRowObservation(_ identifier: String, in snapshot: any XCUIElementSnapshot) -> VisibleRowObservation {
+        let matches = UITestHierarchy.entries(in: snapshot).filter {
+            $0.snapshot.elementType == .button && $0.snapshot.identifier == identifier
+        }
+        guard matches.count == 1, let entry = matches.first else {
+            return VisibleRowObservation(matches: matches.count, frames: nil, status: "target-count")
+        }
+        guard let list = entry.ancestors.reversed().first(where: {
+            $0.elementType == .collectionView || ($0.elementType == .scrollView && $0.identifier == "albumGridScroll")
+        }), let window = entry.ancestors.reversed().first(where: { $0.elementType == .window }) else {
+            return VisibleRowObservation(matches: 1, frames: nil, status: "missing-container")
+        }
+        let frames = VisibleRowFrames(row: entry.snapshot.frame, list: list.frame, window: window.frame)
+        return VisibleRowObservation(matches: 1, frames: frames, status: frames.fullyVisible ? "visible" : "outside-or-empty")
+    }
+    @MainActor private func waitForVisibleRowToSettle(_ identifier: String, in app: XCUIApplication) -> Bool {
+        var previous: VisibleRowFrames?
+        var samples = 0
+        var stableSince = ProcessInfo.processInfo.systemUptime
+        let started = stableSince
+        var observations: [String] = []
+        let settled = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            let captureStarted = ProcessInfo.processInfo.systemUptime
+            let observation: VisibleRowObservation
+            do {
+                // One public capture supplies all geometry. Attribute reads on
+                // its descendant snapshots do not make separate AX round trips.
+                observation = self.visibleRowObservation(identifier, in: try app.snapshot())
+            } catch {
+                observation = VisibleRowObservation(matches: 0, frames: nil, status: "capture-error")
+            }
+            let now = ProcessInfo.processInfo.systemUptime
+            if let frames = observation.frames, frames.fullyVisible {
+                if frames == previous { samples += 1 }
+                else { previous = frames; samples = 1; stableSince = now }
+            } else {
+                previous = nil; samples = 0; stableSince = now
+            }
+            let geometry = observation.frames.map { "row=\($0.row) list=\($0.list) window=\($0.window)" } ?? "frames=unavailable"
+            observations.append(String(format: "observation=%d elapsed=%.3f capture=%.3f samples=%d stable=%.3f matches=%d status=%@ ",
+                observations.count + 1, now - started, now - captureStarted, samples, now - stableSince, observation.matches, observation.status) + geometry)
+            return samples >= 3 && now - stableSince >= 1
+        }, object: nil)
+        let completed = XCTWaiter.wait(for: [settled], timeout: 5) == .completed
+        let report = "Row settling \(identifier), completed=\(completed)\n" + observations.joined(separator: "\n")
+        print(report)
+        if !completed {
+            let attachment = XCTAttachment(string: report)
+            attachment.name = "Row settling observations"; attachment.lifetime = .keepAlways; add(attachment)
+        }
+        return completed
     }
     @MainActor func testAudiobookShelfRecoversAndKeepsKnownBooksDuringOutage() {
         let app = XCUIApplication()
@@ -520,9 +600,8 @@ final class LaunchTests: XCTestCase {
         app.buttons[section].firstMatch.tap()
         XCTAssertTrue(app.buttons["Retry"].waitForExistence(timeout: 10))
         app.buttons["Retry"].tap()
-        func row(_ id: Int) -> XCUIElement {
-            app.buttons[section == "Songs" ? "songRow-\(id)" : "catalogEntry-\(section.lowercased()):\(id)"]
-        }
+        func rowIdentifier(_ id: Int) -> String { section == "Songs" ? "songRow-\(id)" : "catalogEntry-\(section.lowercased()):\(id)" }
+        func row(_ id: Int) -> XCUIElement { app.buttons[rowIdentifier(id)] }
         let first = row(1)
         XCTAssertTrue(first.waitForExistence(timeout: 10))
         // A prefetched footer must not drain the next page before the user scrolls.
@@ -577,14 +656,24 @@ final class LaunchTests: XCTestCase {
         let next = row(51)
         XCTAssertTrue(next.waitForExistence(timeout: 10), "Retry must resume the failed page, not reset to page one")
         let last = row(120)
+        let lastIdentifier = rowIdentifier(120)
+        // A fast fling can expose a newly inserted row before XCTest can
+        // compute its activation point. Use geometry only to stop scrolling;
+        // retain the interaction assertion after consecutive stable snapshots.
         for _ in 0..<55 {
-            if last.exists && last.isHittable { break }
+            if let snapshot = try? app.snapshot(), visibleRowObservation(lastIdentifier, in: snapshot).frames?.fullyVisible == true { break }
             list.swipeUp(velocity: .fast)
         }
+        XCTAssertTrue(waitForVisibleRowToSettle(lastIdentifier, in: app), "The final item must settle fully inside the list and window")
         XCTAssertTrue(last.isHittable, "Continuous paging must reach the final item")
         let screenshot = XCTAttachment(screenshot: app.screenshot())
         screenshot.name = "\(section) final catalog page"; screenshot.lifetime = .keepAlways; add(screenshot)
         XCTAssertFalse(app.buttons["Retry"].exists)
+        if section == "Artists" {
+            last.tap()
+            XCTAssertTrue(app.navigationBars["Catalog Artist 120"].waitForExistence(timeout: 10))
+            XCTAssertTrue(app.buttons["catalogEntry-albums:120"].waitForExistence(timeout: 10), "The final artist must open its own albums")
+        }
     }
     @MainActor func testLongSongsListCentersCurrentAndManualBrowsingSuspendsFollowing() {
         let app = XCUIApplication()
@@ -1365,10 +1454,12 @@ extension LaunchTests {
         let first = app.buttons["queueEntry-0"], last = app.buttons["queueEntry-249"]
         XCTAssertTrue(first.waitForExistence(timeout: 15))
         XCTAssertFalse(last.exists, "Opening the queue must not drain its remaining pages")
+        let list = app.collectionViews.firstMatch
         for _ in 0..<60 {
-            if last.exists && last.isHittable { break }
-            app.collectionViews.firstMatch.swipeUp(velocity: .fast)
+            if let snapshot = try? app.snapshot(), visibleRowObservation("queueEntry-249", in: snapshot).frames?.fullyVisible == true { break }
+            list.swipeUp(velocity: .fast)
         }
+        XCTAssertTrue(waitForVisibleRowToSettle("queueEntry-249", in: app), "The final queue occurrence must settle fully inside the list and window")
         XCTAssertTrue(last.isHittable, "Repeated songs must retain distinct queue occurrences across pages")
         XCTAssertFalse(app.buttons["Retry"].exists)
     }

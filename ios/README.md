@@ -1,5 +1,8 @@
 > Current product and release status: [reconciled state](../docs/CURRENT-STATE.md). Older prototype/design and candidate sections below are historical where they conflict with that dated evidence.
 
+Candidate 0.4.0 stability work: [adaptive cache, Wireless Insights and Multipath](NETWORK-RESILIENCE.md).
+These changes are under review and are not a statement of TestFlight availability.
+
 # Arrify listening prototype
 
 Native CarPlay shipped in build 61. The artwork/reconnect follow-up, signing
@@ -9,6 +12,9 @@ Native SwiftUI iPhone/iPad app, iOS 18+, in the Arrify repository. `ArrifyCore`
 contains Sendable API DTOs, HTTPS transport, rotating session handling and playback
 intent policy. The app owns one main-actor AVPlayer coordinator, independently of
 view lifetimes. No third-party Swift dependencies.
+
+Private archive/dSYM retention and disposable-runner symbolication are documented
+in [RELEASE-DIAGNOSTICS.md](RELEASE-DIAGNOSTICS.md) (candidate setup and validation required).
 
 ## Build and test
 
@@ -376,8 +382,9 @@ this release does not silently downgrade original audio.
 
 ### Artwork and queue controls
 
-Audio read-ahead covers the current song plus three upcoming songs within the existing
-512 MB total / 256 MB per-file budget. Artwork is fetched independently for that window,
+The distributed build 62 baseline covers current plus three upcoming songs within
+512 MB total / 256 MB per file. The 0.4.0 candidate adds a bounded adaptive window
+and Off/256 MiB/512 MiB/1 GiB slider; see [network resilience](NETWORK-RESILIENCE.md). Artwork is fetched independently for that window,
 uses the same account-scoped store as browsing and the full-screen player, and persists
 at up to 2048 pixels in the 100 MB, 24-hour artwork cache. Artwork failures never gate audio.
 Shuffle is server-authoritative: on randomizes remaining songs; off restores their
@@ -402,7 +409,7 @@ physical-device verification.
 TestFlight export writes `build/bundle-size.txt` with IPA bytes, uncompressed payload
 bytes, file count, and the largest 20 files. The workflow preserves it alongside test
 results. These are pre-App-Store measurements, not thinned download/install sizes.
-Audio (512 MB maximum) and artwork (100 MB maximum) caches are separate from app
+Audio (user-selected candidate limit, 512 MB in build 62) and artwork (100 MB maximum) caches are separate from app
 binary size. No third-party Swift package dependencies are currently included.
 
 For volume verification, compare the untouched thumb position with a small drag

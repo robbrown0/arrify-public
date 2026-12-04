@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Audit/refresh only Arrify's existing iOS profiles. Never revoke profiles or keys."""
+"""Audit/refresh Arrify's existing iOS capability profiles; never revoke assets.
+
+The historical filename remains the operator entry point. CarPlay, Multipath,
+Wireless Insights, production/development push and scoped Keychain permissions
+must all survive a refresh of the existing App ID.
+"""
 import argparse
 import base64
 import datetime as dt
@@ -15,6 +20,11 @@ from testflight_beta_review import API, request, signing_token
 BUNDLE = 'com.robnets.arrify'
 TEAM = 'VW3VH2HPTV'
 ENTITLEMENT = 'com.apple.developer.carplay-audio'
+CAPABILITIES = {
+    'carPlayAudio': ENTITLEMENT,
+    'multipath': 'com.apple.developer.networking.multipath',
+    'wirelessInsights': 'com.apple.developer.wireless-insights.service-predictions',
+}
 TYPES = ('IOS_APP_DEVELOPMENT', 'IOS_APP_STORE')
 
 
@@ -29,15 +39,20 @@ def decode_profile(content):
 
 def facts(profile, decoded, digest):
     ent = decoded.get('Entitlements', {})
-    if ent.get('application-identifier') != TEAM + '.' + BUNDLE or TEAM not in decoded.get('TeamIdentifier', []):
+    if (ent.get('application-identifier') != TEAM + '.' + BUNDLE
+            or ent.get('com.apple.developer.team-identifier') != TEAM
+            or TEAM not in decoded.get('TeamIdentifier', [])):
         raise ValueError('Unexpected profile application/team identity')
     expires = decoded['ExpirationDate'].replace(tzinfo=dt.timezone.utc)
     return {'profileID': profile['id'], 'type': profile['attributes']['profileType'],
             'state': profile['attributes']['profileState'], 'expires': expires.isoformat(),
             'unexpired': expires > dt.datetime.now(dt.timezone.utc),
-            'carPlayAudio': ent.get(ENTITLEMENT) is True,
+            **{label: ent.get(key) is True for label, key in CAPABILITIES.items()},
             'pushEnvironment': ent.get('aps-environment'),
             'development': ent.get('get-task-allow') is True,
+            'deviceScopeValid': (bool(decoded.get('ProvisionedDevices'))
+                if profile['attributes']['profileType'] == TYPES[0]
+                else 'ProvisionedDevices' not in decoded and decoded.get('ProvisionsAllDevices') is not True),
             'controlKeychainAllowed': all(any(fnmatch.fnmatchcase(group, pattern) for pattern in ent.get('keychain-access-groups', []))
                 for group in (TEAM + '.' + BUNDLE, TEAM + '.' + BUNDLE + '.remote-controls')),
             'sha256': digest}
@@ -52,20 +67,25 @@ def replacement_payload(bundle_id, old, certificates, devices, stamp):
     if kind == TYPES[0]:
         relationships['devices'] = {'data': [{'type': 'devices', 'id': d['id']} for d in devices]}
     return {'data': {'type': 'profiles', 'attributes': {
-        'name': f'Arrify CarPlay {kind} {stamp}', 'profileType': kind}, 'relationships': relationships}}
+        'name': f'Arrify Capabilities {kind} {stamp}', 'profileType': kind}, 'relationships': relationships}}
 
 
 def usable(value):
     development = value['type'] == TYPES[0]
-    return (value['carPlayAudio'] and value['unexpired'] and value['state'] == 'ACTIVE'
+    return (all(value[label] for label in CAPABILITIES) and value['unexpired'] and value['state'] == 'ACTIVE'
             and value['development'] == development and value['controlKeychainAllowed']
+            and value['deviceScopeValid']
             and value['pushEnvironment'] == ('development' if development else 'production'))
 
 
 def audit(api, refresh=False, decode=decode_profile, checkpoint=lambda report: None):
     def listing(path):
         values = []
+        seen = set()
         while path:
+            if path in seen:
+                raise ValueError('Repeated Apple pagination page')
+            seen.add(path)
             result = api(path); values.extend(result['data'])
             next_url = result.get('links', {}).get('next')
             if next_url:
@@ -75,12 +95,18 @@ def audit(api, refresh=False, decode=decode_profile, checkpoint=lambda report: N
                 path = url.path + ('?' + url.query if url.query else '')
             else: path = None
         return values
-    candidates = listing('/v1/bundleIds?' + urlencode({'filter[identifier]': BUNDLE, 'limit': 200}))
+    candidates = listing('/v1/bundleIds?' + urlencode({
+        'filter[identifier]': BUNDLE, 'fields[bundleIds]': 'identifier,platform,seedId', 'limit': 200}))
     apps = [item for item in candidates if item['attributes']['identifier'] == BUNDLE]
     if len(apps) != 1:
         raise ValueError(f'Expected the exact existing Arrify App ID (matches={len(apps)}, returned={len(candidates)})')
+    attributes = apps[0]['attributes']
+    if attributes.get('platform') not in ('IOS', 'UNIVERSAL') or attributes.get('seedId') != TEAM:
+        raise ValueError('Unexpected existing Arrify App ID platform/signing prefix')
     bundle = apps[0]['id']
     report = {'bundleID': BUNDLE, 'checkedAt': dt.datetime.now(dt.timezone.utc).isoformat(),
+              'platform': attributes['platform'], 'exactMatches': len(apps),
+              'requiredEntitlements': list(CAPABILITIES.values()),
               'profiles': [], 'createdProfiles': [], 'missingTypes': [], 'complete': False}
     profiles = listing(f'/v1/bundleIds/{bundle}/profiles?' + urlencode({
         'limit': 200, 'fields[profiles]': 'profileType,profileState,profileContent,expirationDate'}))

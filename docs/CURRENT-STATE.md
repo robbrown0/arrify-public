@@ -8,6 +8,16 @@ Build 62 (0.3.0), source `d078ab8`, was merged through PR115; PR117 corrected th
 
 Production and review containers were running at the check time on the immutable images recorded by the build 62 deployment receipts. Private image identifiers, backups, configuration and operational paths remain in the private evidence directory. Demo follow-up records four books, including two imported public-domain classics, verified at 02:44 UTC; physical playback of those recordings remains unverified.
 
+## Unreleased stability candidate
+
+The active 0.4.0 proposal adds targeted playback lifecycle/correctness fixes,
+private release diagnostic retention, selective Multipath and advisory Wireless
+Insights, and a bounded duration-aware music cache with a size slider. It has no
+allocated build and has not changed the distribution evidence above. See the
+[stability report](PLAYBACK-STABILITY-20261204.md) and
+[network capability inventory](../ios/NETWORK-RESILIENCE.md). Final independent
+reviews, exact-source qualification, signing and physical acceptance are pending.
+
 ## Product and architecture
 
 | Area | Implemented and merged capability | Evidence and limits |

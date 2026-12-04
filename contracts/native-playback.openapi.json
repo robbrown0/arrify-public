@@ -839,6 +839,13 @@
           },
           "retry": {
             "type": "boolean"
+          },
+          "window_count": {
+            "type": "integer",
+            "minimum": 4,
+            "maximum": 64,
+            "default": 4,
+            "description": "Maximum current-plus-upcoming queue positions for bounded predictive caching. Omit for the legacy four-item window."
           }
         },
         "required": [
@@ -874,7 +881,8 @@
           "duration_seconds": {
             "type": "number",
             "minimum": 0,
-            "nullable": true
+            "nullable": true,
+            "description": "Parser-confirmed finite seconds for this source revision, or null while unknown. Unknown duration must not count as cached coverage."
           },
           "mime_type": {
             "type": "string",
@@ -934,11 +942,26 @@
             "items": {
               "$ref": "#/components/schemas/MediaItem"
             },
-            "maxItems": 4
+            "maxItems": 64
           },
           "retry_after_seconds": {
             "type": "integer",
             "minimum": 0
+          },
+          "window_count": {
+            "type": "integer",
+            "minimum": 4,
+            "maximum": 64,
+            "description": "Supported requested bound, including the current item. Older servers omit this field and return the legacy window."
+          },
+          "queue_track_ids": {
+            "type": "array",
+            "maxItems": 64,
+            "items": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "description": "Ordered current-plus-upcoming positions for this owner epoch and queue revision, preserving duplicate occurrences. Unlike items, this is not deduplicated. Older servers omit it."
           }
         },
         "required": [

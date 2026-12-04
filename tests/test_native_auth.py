@@ -65,12 +65,21 @@ class NativeAuthTests(unittest.TestCase):
         with self.assertRaises(PermissionError): self.a.identity(results[0]['access_token'], 'native')
 
     def test_recovery_is_bounded_and_does_not_extend_access_expiration(self):
-        first = self.login(); now = __import__('time').time()
-        second = self.service.refresh(first['refresh_token'], 'a' * 32)
+        # The recovery window starts at issuance, not before the refresh call.
+        # Freeze issuance so an integer-second crossing cannot shorten this test's age.
+        now = 1_800_000_000
+        with patch('time.time', return_value=now):
+            first = self.login()
+            second = self.service.refresh(first['refresh_token'], 'a' * 32)
         with patch('time.time', return_value=now + 4000):
             recovered = self.service.refresh(first['refresh_token'], 'a' * 32)
             self.assertEqual(recovered['expires_in'], 0)
             self.assertEqual(recovered['refresh_token'], second['refresh_token'])
+        with patch('time.time', return_value=now + 86400):
+            recovered = self.service.refresh(first['refresh_token'], 'a' * 32)
+            self.assertEqual(recovered['expires_in'], 0)
+            self.assertEqual(recovered['refresh_token'], second['refresh_token'])
+            self.assertEqual(recovered['access_token'], second['access_token'])
         with patch('time.time', return_value=now + 86401):
             with self.assertRaises(NativeError): self.service.refresh(first['refresh_token'], 'a' * 32)
 

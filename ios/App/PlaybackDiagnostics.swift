@@ -42,8 +42,9 @@ final class DiagnosticWriter: @unchecked Sendable {
             pendingWrites += 1; return true
         }
         guard accepted else { return }
+        let timestamp = Date().timeIntervalSince1970
         queue.async {
-            self.append(event)
+            self.append(event, timestamp: timestamp)
             self.pendingLock.withLock { self.pendingWrites -= 1 }
         }
     }
@@ -62,7 +63,7 @@ final class DiagnosticWriter: @unchecked Sendable {
             if clean != old { try? Data(clean.utf8).write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]) }
         }
     }
-    private func append(_ event: String) {
+    private func append(_ event: String, timestamp: Double = Date().timeIntervalSince1970) {
         guard let event = PlaybackDiagnosticSanitizer.event(event) else { return }
         prune()
         do {
@@ -72,7 +73,7 @@ final class DiagnosticWriter: @unchecked Sendable {
             try excluded.setResourceValues(values)
             let current = directory.appendingPathComponent("current.txt")
             let previous = directory.appendingPathComponent("previous.txt")
-            let bytes = Data((String(format: "%.3f", Date().timeIntervalSince1970) + " " + event.prefix(240) + "\n").utf8)
+            let bytes = Data((String(format: "%.3f", timestamp) + " " + event.prefix(512) + "\n").utf8)
             let size = (try? current.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
             if size + bytes.count > limit {
                 try? FileManager.default.removeItem(at: previous)
@@ -146,6 +147,8 @@ struct PlaybackDiagnosticsView: View {
     @AppStorage("playbackDiagnostics") private var enabled = false
     @Environment(\.scenePhase) private var phase
     @State private var exportURL: URL?
+    @State private var preparing = false
+    @State private var sharedReport: DiagnosticShareReport?
     @State private var error: String?
     var body: some View {
         Form {
@@ -159,7 +162,10 @@ struct PlaybackDiagnosticsView: View {
             Text("Basic command and recovery events are retained locally. Detailed playback recording is available only in internal development builds. After a problem, prepare and share the report. Logs stay on this device and contain timing and UI events, not song titles, audio, passwords, or server addresses. Events expire after seven days and use at most 256 KB. MetricKit adds up to 256 KB of sanitized performance reports from the last seven days. Remote-control diagnostics add at most 64 coarse events and 16 KB. These reports arrive on Apple’s schedule and are not live monitoring. Nothing is uploaded automatically.")
                 .font(.footnote)
             Button("Prepare diagnostic report") {
+                guard !preparing, sharedReport == nil else { return }
+                preparing = true
                 Task {
+                    defer { preparing = false }
                     do {
                         let url = try await PlaybackDiagnostics.writer.export()
                         let performance = await PerformanceDiagnostics.archive.export()
@@ -172,14 +178,58 @@ struct PlaybackDiagnosticsView: View {
                         exportURL = url; error = nil
                     } catch { self.error = "Could not prepare diagnostics. Please try again." }
                 }
-            }.accessibilityIdentifier("exportPlaybackDiagnostics")
-            if let exportURL { ShareLink("Share diagnostic report", item: exportURL) }
+            }.disabled(preparing || sharedReport != nil).accessibilityIdentifier("exportPlaybackDiagnostics")
+            if let exportURL {
+                Button("Share diagnostic report") { sharedReport = DiagnosticShareReport(url: exportURL) }
+                    .disabled(preparing || sharedReport != nil)
+                    .accessibilityIdentifier("sharePlaybackDiagnostics")
+            }
             Button("Delete diagnostics", role: .destructive) {
+                guard !preparing, sharedReport == nil else { return }
+                preparing = true; exportURL = nil
                 enabled = false
                 PlaybackDiagnostics.configure(active: false)
-                Task { await PlaybackDiagnostics.writer.clear(); await PerformanceDiagnostics.archive.clear(); await RemoteControlDiagnostics.clear(); exportURL = nil }
-            }
+                Task {
+                    defer { preparing = false }
+                    await PlaybackDiagnostics.writer.clear(); await PerformanceDiagnostics.archive.clear(); await RemoteControlDiagnostics.clear()
+                }
+            }.disabled(preparing || sharedReport != nil)
             if let error { Text(error).foregroundStyle(.orange) }
         }.navigationTitle("Playback diagnostics")
+        // A Form row can be recycled during layout/observation updates. Keep the
+        // presentation owner and its immutable item identity on the screen itself.
+        // SwiftUI hosts a popover on iPad and a modal sheet on compact devices.
+        .popover(item: $sharedReport, attachmentAnchor: .point(.topTrailing)) { report in
+            DiagnosticShareSheet(url: report.url) { failed in
+                guard sharedReport?.id == report.id else { return }
+                sharedReport = nil
+                if failed { error = "Could not share diagnostics. The prepared report is still available; please try again." }
+            }
+            .presentationCompactAdaptation(.sheet)
+        }
     }
+}
+
+private struct DiagnosticShareReport: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
+/// Configure once per presentation. Playback and scene updates must not replace
+/// the activity controller or change the file while a destination is being chosen.
+private struct DiagnosticShareSheet: UIViewControllerRepresentable {
+    let url: URL
+    let completion: @MainActor @Sendable (Bool) -> Void
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        let controller = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        controller.view.accessibilityIdentifier = "diagnosticShareSheet"
+        controller.completionWithItemsHandler = { _, _, _, error in
+            let failed = error != nil
+            Task { @MainActor in completion(failed) }
+        }
+        return controller
+    }
+
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }

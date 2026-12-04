@@ -1,0 +1,32 @@
+name: Network resilience SDK inspection
+on:
+  pull_request:
+    paths: ['.github/workflows/network-sdk.yml', 'ios/App/NetworkResilience.swift', 'ios/Sources/ArrifyCore/NetworkResiliencePolicy.swift']
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: xcode-27
+    timeout-minutes: 10
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Inspect installed public networking contracts
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          mkdir -p evidence
+          cp "$SDK/System/Library/Frameworks/WirelessInsights.framework/Modules/WirelessInsights.swiftmodule/arm64e-apple-ios.swiftinterface" evidence/WirelessInsights.swiftinterface
+          cat evidence/WirelessInsights.swiftinterface
+          grep -n -E -C 4 'multipath|Multipath|isCellular|isExpensive|isConstrained|allowsCellular|allowsConstrained|allowsExpensive' "$SDK/System/Library/Frameworks/Foundation.framework/Headers/NSURLSession.h" > evidence/URLSession.txt
+          cat evidence/URLSession.txt
+          grep -n -i -E -C 3 'multipath|cellular|expensive|constrained' "$SDK/System/Library/Frameworks/AVFoundation.framework/Headers/AVAsset.h" > evidence/AVAsset.txt
+          cat evidence/AVAsset.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: network-sdk-contracts
+          path: evidence

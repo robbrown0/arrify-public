@@ -2,6 +2,30 @@ import unittest
 from app.buffer_status import clean_buffer_report
 
 class BufferStatusTests(unittest.TestCase):
+    def test_adaptive_native_window_and_each_selected_capacity(self):
+        import json
+        from pathlib import Path
+        report=json.loads((Path(__file__).resolve().parents[1]/'contracts/fixtures/native-buffer-v2.json').read_text())
+        for limit in (0,256*1024*1024,512*1024*1024,1024*1024*1024):
+            report['limit_bytes']=limit
+            result=clean_buffer_report(report)
+            self.assertIsNotNone(result)
+            self.assertEqual(len(result['items']),64)
+            self.assertEqual(result['limit_bytes'],limit)
+            self.assertEqual(result['downloaded_bytes'],260,'Retained installed files remain visible after Off/shrink')
+        report['items'][0]['state']='storage-full';report['items'][0]['loaded_bytes']=0
+        self.assertEqual(clean_buffer_report(report)['items'][0]['state'],'storage-full')
+
+    def test_adaptive_observations_remain_strictly_bounded(self):
+        report=dict(self.report(),worker_version='ios-cache-v2',storage='disk',limit_bytes=0,resident_bytes=50)
+        self.assertIsNotNone(clean_buffer_report(report))
+        for patch in [{'items':report['items']*65},{'items':report['items']*2},
+                      {'resident_bytes':49},{'resident_bytes':(1024*1024*1024)+1},
+                      {'resident_bytes':float('nan')},{'resident_bytes':True},{'resident_bytes':None},
+                      {'limit_bytes':(1024*1024*1024)+1},{'limit_bytes':96*1024*1024},
+                      {'storage':'memory'}]:
+            with self.subTest(patch=patch):self.assertIsNone(clean_buffer_report(dict(report,**patch)))
+
     def report(self):
         return {'state':'active','items':[{'id':1,'loaded_bytes':50,'total_bytes':100,'state':'downloading','retries':1}],'player_seconds':12,'sample_age_seconds':4,'secret':'never retain'}
     def test_bounded_allowlist_and_recomputed_totals(self):

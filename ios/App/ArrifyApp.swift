@@ -27,9 +27,9 @@ import AVKit
         #if DEBUG
         if ProcessInfo.processInfo.environment["ARRIFY_UI_TESTING"] == "1" {
             api = APIClient(transport: UITestTransport(), store: UITestStore())
-        } else { api = APIClient(store: KeychainStore()) }
+        } else { api = APIClient(transport: SessionTransport(diagnostic: { PlaybackDiagnostics.writer.record($0) }, multipathEnabled: { NetworkResilienceSettings.current.multipath && !ProcessInfo.processInfo.isLowPowerModeEnabled }), store: KeychainStore()) }
         #else
-        api = APIClient(store: KeychainStore())
+        api = APIClient(transport: SessionTransport(diagnostic: { PlaybackDiagnostics.writer.record($0) }, multipathEnabled: { NetworkResilienceSettings.current.multipath && !ProcessInfo.processInfo.isLowPowerModeEnabled }), store: KeychainStore())
         #endif
         }
         #if DEBUG
@@ -58,6 +58,11 @@ import AVKit
         playback.externalControl = { [weak books] action, position in books?.remote(action, position:position) ?? false }
         playback.onHistoryRecorded = { [weak library] in
             library?.scheduleRefresh()
+        }
+        playback.onNetworkPolicy = { [weak books] plan in
+            guard let books else { return }
+            books.downloads.updatePlaybackPriority(book: books.active ? books.book : nil,
+                position: books.position, rate: books.preferences.speed, plan: plan)
         }
         playback.onNetworkAvailable = { [weak self] in
             Task { await self?.recoverReads() }
@@ -186,7 +191,8 @@ import AVKit
         let mode: DiagnosticContext.Mode = !model.signedIn ? .idle : books.active ? .localAudiobook : music.hasOtherOutput ? .remoteController : music.track != nil ? .localMusic : .idle
         let phase: DiagnosticContext.Phase = mode == .idle ? .idle : books.active
             ? (books.preparing ? .preparing : books.recovery != nil ? .recovering : books.playing ? .playing : .paused)
-            : (music.recovering ? .recovering : music.busy ? .preparing : music.showsPauseControl ? .playing : .paused)
+            : mode == .remoteController ? (music.showsPauseControl ? .playing : .paused)
+            : (music.recovering ? .recovering : music.busy ? .preparing : music.playbackProgressConfirmed ? .playing : music.showsPauseControl ? .buffering : .paused)
         // Read only. Never activate the controller's audio session or inspect route names.
         let route: DiagnosticContext.Route = mode == .idle || mode == .remoteController ? .none
             : AVAudioSession.sharedInstance().currentRoute.outputs.contains { $0.portType == .airPlay } ? .airPlay : .local
@@ -209,7 +215,11 @@ import AVKit
                 await AppRuntime.setPhoneActive(scenePhase == .active)
                 await model.restore()
             }
-            .onChange(of: diagnosticContext, initial: true) { PerformanceDiagnostics.update(diagnosticContext) }
+            .onChange(of: diagnosticContext, initial: true) {
+                PerformanceDiagnostics.update(diagnosticContext)
+                model.playback.resilience.executionAllowed(scenePhase == .active || model.playback.isPlaying || model.books.playing)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name.NSProcessInfoPowerStateDidChange)) { _ in model.playback.resilience.refresh() }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in PerformanceDiagnostics.memoryWarning() }
             .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)) { _ in PerformanceDiagnostics.update(diagnosticContext) }
             .onChange(of: scenePhase) {
@@ -413,7 +423,10 @@ struct SettingsView: View {
                     Text("Recently viewed covers are kept on this device, up to 100 MB. They can be reused after signing back into the same account.").font(.footnote)
                     Button("Clear artwork cache") { Task { await model.artwork.clearPersistentCache() } }
                 }
-                Section("Device cache") { CacheStatusView(cache: model.playback.cache) }
+                Section("Device cache") {
+                    NavigationLink("Listening cache") { ListeningCacheSettings(playback: model.playback) }
+                    CacheStatusView(cache: model.playback.cache)
+                }
                 Section("Account") {
                     NavigationLink { DeleteAccountView(model: model, signedIn: true) } label: { Text("Delete account").foregroundStyle(.red) }.accessibilityIdentifier("deleteAccountSettings")
                     Button("Sign out", role: .destructive) { Task { await model.logout() } }

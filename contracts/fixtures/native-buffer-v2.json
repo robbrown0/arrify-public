@@ -1,0 +1,395 @@
+{
+  "state": "active",
+  "storage": "disk",
+  "worker_version": "ios-cache-v2",
+  "limit_bytes": 1073741824,
+  "resident_bytes": 260,
+  "items": [
+    {
+      "id": 1,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 2,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 3,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 4,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 5,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 6,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 7,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 8,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 9,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 10,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 11,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 12,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 13,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 14,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 15,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 16,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 17,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 18,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 19,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 20,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 21,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 22,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 23,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 24,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 25,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 26,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 27,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 28,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 29,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 30,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 31,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 32,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 33,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 34,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 35,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 36,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 37,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 38,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 39,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 40,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 41,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 42,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 43,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 44,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 45,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 46,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 47,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 48,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 49,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 50,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 51,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 52,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 53,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 54,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 55,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 56,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 57,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 58,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 59,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 60,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 61,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 62,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 63,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    },
+    {
+      "id": 64,
+      "loaded_bytes": 4,
+      "total_bytes": 4,
+      "state": "ready"
+    }
+  ],
+  "player_seconds": 12,
+  "sample_age_seconds": 0
+}

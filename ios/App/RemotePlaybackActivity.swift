@@ -48,9 +48,10 @@ import ArrifyCore
     private var lastDiscovery=Date.distantPast
     private var lastLegacyVerification=Date.distantPast
     private var reconciling=false
+    private var restoring=false
     var connecting: Bool { starting || reconciling }
     func retry(state: PlaybackState?, track: Track?, destination: String, ownsOutput: Bool) async {
-        guard !reconciling else { return }
+        guard !reconciling, !restoring else { return }
         lastAttempt = .distantPast; lastDiscovery = .distantPast; error = nil
         await update(state:state,track:track,destination:destination,ownsOutput:ownsOutput)
     }
@@ -116,7 +117,7 @@ import ArrifyCore
         }
     }
     func update(state: PlaybackState?, track: Track?, destination: String, ownsOutput: Bool) async {
-        guard !reconciling else { return }
+        guard !reconciling, !restoring else { return }
         reconciling=true; defer { reconciling=false }
         guard wifiAvailable else { waitingReason = "Connect to Wi-Fi to use remote Lock Screen controls."; error = nil; if active { await stop() }; return }
         guard automatic else { if active { await stop() }; return }
@@ -170,13 +171,28 @@ import ArrifyCore
             return
         }
         if discovery.kind == "audiobook" {
-            if activity != nil { await stop() }
+            if activity != nil {
+                let stopped = await stop()
+                guard stopped == generation, wifiAvailable, automatic, !Task.isCancelled else { return }
+            }
             let book=bookActivity ?? RemoteBookActivity(api:api); bookActivity=book
-            do { try await book.update(discovery); active=book.active; error=nil }
-            catch { await book.stop(); active=false; self.error="Audiobook controls couldn’t reconnect. Open Arrify on both devices." }
+            let token = generation
+            do {
+                try await book.update(discovery)
+                guard token == generation, !Task.isCancelled else { return }
+                active=book.active; error=nil
+            } catch {
+                guard token == generation, !Task.isCancelled else { return }
+                await book.stop()
+                guard token == generation else { return }
+                active=false; self.error="Audiobook controls couldn’t reconnect. Open Arrify on both devices."
+            }
             return
         }
-        if bookActivity?.active == true { await stop() }
+        if bookActivity?.active == true {
+            let stopped = await stop()
+            guard stopped == generation, wifiAvailable, automatic, !Task.isCancelled else { return }
+        }
         guard let track, track.id == state.currentTrackId else {
             waitingReason="Waiting for the current song’s details."; return
         }
@@ -199,7 +215,9 @@ import ArrifyCore
                 guard try await api.verifyLocalPresence(owner:activity.attributes.owner,epoch:activity.attributes.ownerEpoch,nonce:nonce,proof:proof), token==generation else { throw CancellationError() }
                 lastLegacyVerification=verificationStarted
             } catch {
+                guard token == generation, !Task.isCancelled else { return }
                 await activity.update(ActivityContent(state:activity.content.state,staleDate:Date()))
+                guard token == generation else { return }
                 self.error="Remote controls need a fresh local connection. Open Arrify on both devices."; return
             }
         }
@@ -229,10 +247,11 @@ import ArrifyCore
     @discardableResult func stop() async -> UUID {
         let nextGeneration = UUID(); generation = nextGeneration; tokenTask?.cancel(); tokenTask = nil
         thumbnailTask?.cancel(); thumbnailTask = nil; thumbnailID = nil; thumbnail = nil
-        if #available(iOS 27.0, *), let native=nativeControls as? NativeRemoteControls { await native.stop() }
-        await bookActivity?.stop()
         discovery=nil; lastDiscovery = .distantPast; lastLegacyVerification = .distantPast
         let previous = activity; activity = nil; active = false
+        let previousBook = bookActivity
+        if #available(iOS 27.0, *), let native=nativeControls as? NativeRemoteControls { await native.stop() }
+        await previousBook?.stop()
         if let previous {
             await previous.end(nil, dismissalPolicy: .immediate)
             try? await api.stopLiveActivity(id: previous.id)
@@ -240,11 +259,16 @@ import ArrifyCore
         return nextGeneration
     }
     func restoreForSession() async {
+        guard !restoring else { return }
+        restoring=true; defer { restoring=false }
+        let token = await stop()
+        guard token == generation else { return }
         error=nil
         if #available(iOS 27.2.1, *) {
             for old in Activity<PlaybackActivityAttributes>.activities {
                 await old.end(nil,dismissalPolicy:.immediate)
                 try? await api.stopLiveActivity(id:old.id)
+                guard token == generation else { return }
             }
             let native=NativeRemoteControls(api:api); nativeControls=native
             await native.discardRestoredSessions()
@@ -254,7 +278,9 @@ import ArrifyCore
             await NativeRemoteControls(api:api).discardRestoredSessions()
         }
         let scope = try? await api.sessionScope()
+        guard token == generation else { return }
         for old in Activity<PlaybackActivityAttributes>.activities {
+            guard token == generation else { return }
             if wifiAvailable, automatic, old.activityState != .ended, old.activityState != .dismissed, old.attributes.sessionScope == scope, old.content.state.remoteSessionID == nil, activity == nil {
                 activity = old; active = true; observePushToken(old)
             } else {

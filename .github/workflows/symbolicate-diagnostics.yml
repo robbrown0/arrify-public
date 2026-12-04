@@ -1,0 +1,68 @@
+name: Symbolicate private Arrify diagnostics
+on:
+  workflow_dispatch:
+    inputs:
+      symbols_tag:
+        description: Private diagnostics release tag for the exact distributed build
+        required: true
+        type: string
+      report_tag:
+        description: Private release containing sanitized-metrickit.json
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  symbolicate:
+    if: github.ref == 'refs/heads/main'
+    environment: testflight
+    runs-on: xcode-27
+    timeout-minutes: 15
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Download exact private symbols and sanitized report
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_DIAGNOSTICS_TOKEN }}
+          DIAGNOSTICS_REPO: ${{ vars.RELEASE_DIAGNOSTICS_REPOSITORY }}
+          SYMBOLS_TAG: ${{ inputs.symbols_tag }}
+          REPORT_TAG: ${{ inputs.report_tag }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$SYMBOLS_TAG" =~ ^[A-Za-z0-9._-]+$ && "$REPORT_TAG" =~ ^[A-Za-z0-9._-]+$ ]]
+          [[ "$DIAGNOSTICS_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]
+          test "$(gh api "repos/$DIAGNOSTICS_REPO" --jq .private)" = true
+          mkdir -p build/private-symbolication/symbols
+          gh release download "$SYMBOLS_TAG" --repo "$DIAGNOSTICS_REPO" --pattern export-diagnostics.tar.gz --dir build/private-symbolication
+          gh release download "$REPORT_TAG" --repo "$DIAGNOSTICS_REPO" --pattern sanitized-metrickit.json --dir build/private-symbolication
+          python3 - <<'PY'
+          import tarfile
+          with tarfile.open('build/private-symbolication/export-diagnostics.tar.gz') as bundle:
+              bundle.extractall('build/private-symbolication/symbols', filter='data')
+          PY
+      - name: Match UUIDs and symbolicate privately
+        run: python3 ios/tools/symbolicate_diagnostics.py --symbols build/private-symbolication/symbols --report build/private-symbolication/sanitized-metrickit.json --output build/private-symbolication/symbolicated.json
+      - name: Retain private result
+        env:
+          RELEASE_DIAGNOSTICS_REPOSITORY: ${{ vars.RELEASE_DIAGNOSTICS_REPOSITORY }}
+          RELEASE_DIAGNOSTICS_TOKEN: ${{ secrets.RELEASE_DIAGNOSTICS_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json,sys,tarfile
+          from pathlib import Path
+          sys.path.insert(0,'ios/tools')
+          from release_diagnostics import private_upload
+          root=Path('build/private-symbolication')
+          manifest=json.loads((root/'symbols/manifest.json').read_text())
+          manifest['stage']='symbolication'
+          output=root/'symbolicated-diagnostics.tar.gz'
+          with tarfile.open(output,'w:gz') as bundle:
+              bundle.add(root/'symbolicated.json',arcname='symbolicated.json')
+          private_upload(output,manifest)
+          print('Symbolication result retained privately.')
+          PY
+      - name: Remove diagnostic files from ephemeral runner
+        if: always()
+        run: rm -rf build/private-symbolication
