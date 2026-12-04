@@ -110,7 +110,7 @@ final class AudiobookRouteTests: XCTestCase {
 
     @MainActor func testRouteChangesDoNotMutateDormantBookBeforeOrAfterMusicHandoff() async throws {
         try await withFixture { fixture in
-            func assertDormantRouteIsIgnored() {
+            @MainActor func assertDormantRouteIsIgnored() {
                 let invalidations = fixture.audio.invalidations, activations = fixture.audio.activations
                 fixture.audio.usesAirPlay = false
                 for reason in [AVAudioSession.RouteChangeReason.oldDeviceUnavailable, .newDeviceAvailable] {
