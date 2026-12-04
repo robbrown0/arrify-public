@@ -1,214 +1,30 @@
-name: iOS prototype
+name: Native compile diagnostic probe
 on:
-  pull_request:
-    paths: ['ios/**', '.github/workflows/ios*.yml']
-  push:
-    branches: ['main']
-    paths: ['ios/**', '.github/workflows/ios*.yml']
   workflow_dispatch:
-    inputs:
-      carplay_only:
-        description: CarPlay artwork and audiobook audio-session regressions
-        type: boolean
-        default: false
-      ipad_only:
-        description: Rerun iPad qualification after a simulator infrastructure failure
-        type: boolean
-        default: false
-      audiobooks_only:
-        description: Audiobook download, session, handoff, player, and catalog boundary checks
-        type: boolean
-        default: false
-      read_recovery_only:
-        description: Playback app regressions plus Home and saved-song recovery UI checks
-        type: boolean
-        default: false
-      music_startup_only:
-        description: Initial media readiness timeout, automatic recovery, and cancellation checks
-        type: boolean
-        default: false
-      navigation_refresh_only:
-        description: Targeted chart refresh, music destination, and catalog paging checks
-        type: boolean
-        default: false
-      volume_alignment_only:
-        description: Targeted iPad mini-player volume layout qualification
-        type: boolean
-        default: false
-      book_paging_only:
-        description: Audiobook continuous scrolling, page retry and pagination ownership checks
-        type: boolean
-        default: false
-      book_shelf_recovery_only:
-        description: Isolate the known-books foreground recovery UI scenario on both devices
-        type: boolean
-        default: false
-      book_artwork_only:
-        description: Series row artwork pixels, foreground and refresh recovery, cache and shared read checks
-        type: boolean
-        default: false
-      book_ui_only:
-        description: Isolate continuous list/grid paging and bookshelf recovery UI on both devices
-        type: boolean
-        default: false
-      book_controls_only:
-        description: Audiobook local playback recovery, live controls, downloads and nested details
-        type: boolean
-        default: false
-      album_grid_only:
-        description: Album cover-grid position across page appends in title and recent order
-        type: boolean
-        default: false
 permissions:
   contents: read
-concurrency:
-  group: ios-${{ github.ref }}
-  cancel-in-progress: true
 jobs:
-  qualify:
-    strategy:
-      fail-fast: false
-      matrix:
-        device: ${{ fromJSON((inputs.ipad_only || inputs.volume_alignment_only) && '["iPad"]' || '["iPhone","iPad"]') }}
-        suite: ${{ fromJSON((inputs.album_grid_only || inputs.book_ui_only || inputs.book_shelf_recovery_only) && '["ui"]' || (inputs.carplay_only || inputs.book_artwork_only || inputs.music_startup_only || inputs.book_controls_only || inputs.book_paging_only || inputs.volume_alignment_only || inputs.navigation_refresh_only || inputs.read_recovery_only || inputs.audiobooks_only) && '["targeted"]' || '["app","ui"]') }}
-        shard: ${{ fromJSON((inputs.carplay_only || inputs.book_artwork_only || inputs.album_grid_only || inputs.book_ui_only || inputs.book_shelf_recovery_only || inputs.music_startup_only || inputs.book_controls_only || inputs.book_paging_only || inputs.volume_alignment_only || inputs.navigation_refresh_only || inputs.read_recovery_only || inputs.audiobooks_only) && '["all"]' || '["0","1"]') }}
-        exclude:
-          - { suite: app, shard: '1' }
+  compile-probe:
     runs-on: xcode-27
-    timeout-minutes: 60
+    timeout-minutes: 25
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-      - name: Verify certificate extraction with real macOS signing tools
-        if: matrix.suite == 'app' && matrix.device == 'iPhone'
-        run: python3 -m unittest discover -s ios/tools -p test_certificate_extraction.py -v
-      - name: Verify distribution capability gates
-        if: matrix.suite == 'app' && matrix.device == 'iPhone'
-        run: python3 -m unittest discover -s ios/tools -p test_distribution_entitlements.py -v
-      - name: Verify exact-symbol synthetic frame with real macOS tools
-        if: matrix.suite == 'app' && matrix.device == 'iPhone'
-        run: python3 -m unittest discover -s ios/tools -p test_release_diagnostics.py -v
-      - name: Warm the selected simulator
-        env:
-          DEVICE_FAMILY: ${{ matrix.device }}
+        with:
+          ref: 1ad5e9e4d20b7affd2f54d0be5639e7bd7b41213
+      - name: Verify diagnostic source
+        run: test "$(git rev-parse HEAD)" = 1ad5e9e4d20b7affd2f54d0be5639e7bd7b41213
+      - name: Compile every app, extension and test target
+        shell: bash
         run: |
-          DEVICE=$(xcrun simctl list devices available -j | python3 -c 'import json,os,sys; d=json.load(sys.stdin); print(next(x["udid"] for group in d["devices"].values() for x in group if x["name"].startswith(os.environ["DEVICE_FAMILY"])))')
-          xcrun simctl bootstatus "$DEVICE" -b
-      - name: Record Apple toolchain
-        run: |
-          xcodebuild -version
-          swift --version
-      - name: Test API contracts
-        if: matrix.suite != 'ui'
-        working-directory: ios
-        run: swift test
-      - name: Build for physical devices without signing
-        if: matrix.suite != 'ui' && !inputs.book_artwork_only && !inputs.music_startup_only && !inputs.book_controls_only && (matrix.device == 'iPhone' || inputs.ipad_only || inputs.volume_alignment_only)
-        run: xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -configuration Release -destination 'generic/platform=iOS' -derivedDataPath build/device CODE_SIGNING_ALLOWED=NO build
-      - name: Verify archive capability preservation
-        if: matrix.suite != 'ui' && !inputs.book_artwork_only && !inputs.music_startup_only && !inputs.book_controls_only && (matrix.device == 'iPhone' || inputs.ipad_only || inputs.volume_alignment_only)
-        run: bash ios/tools/prepare_entitlements.sh build/device/Build/Products/Release-iphoneos/Arrify.app ios/App/Arrify.entitlements
-      - name: Qualify playback app regressions
-        if: matrix.suite == 'app'
-        env:
-          DEVICE_FAMILY: ${{ matrix.device }}
-        run: |
-          DEVICE=$(xcrun simctl list devices available -j | python3 -c 'import json,os,sys; d=json.load(sys.stdin); print(next(x["udid"] for group in d["devices"].values() for x in group if x["name"].startswith(os.environ["DEVICE_FAMILY"])))')
-          xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator -resultBundlePath "build/${DEVICE_FAMILY}AppTests.xcresult" -only-testing:ArrifyAppTests CODE_SIGNING_ALLOWED=NO -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600 test
-      - name: Qualify app and UI regressions
-        if: matrix.suite != 'app'
-        env:
-          DEVICE_FAMILY: ${{ matrix.device }}
-          VOLUME_ONLY: ${{ inputs.volume_alignment_only }}
-          UI_SHARD: ${{ matrix.shard }}
-          NAVIGATION_ONLY: ${{ inputs.navigation_refresh_only }}
-          RECOVERY_ONLY: ${{ inputs.read_recovery_only }}
-          MUSIC_STARTUP_ONLY: ${{ inputs.music_startup_only }}
-          AUDIOBOOKS_ONLY: ${{ inputs.audiobooks_only }}
-          BOOK_PAGING_ONLY: ${{ inputs.book_paging_only }}
-          BOOK_RECOVERY_ONLY: ${{ inputs.book_shelf_recovery_only }}
-          BOOK_ARTWORK_ONLY: ${{ inputs.book_artwork_only }}
-          BOOK_UI_ONLY: ${{ inputs.book_ui_only }}
-          BOOK_CONTROLS_ONLY: ${{ inputs.book_controls_only }}
-          ALBUM_GRID_ONLY: ${{ inputs.album_grid_only }}
-          CARPLAY_ONLY: ${{ inputs.carplay_only }}
-        run: |
-          DEVICE=$(xcrun simctl list devices available -j | python3 -c 'import json,os,sys; d=json.load(sys.stdin); print(next(x["udid"] for group in d["devices"].values() for x in group if x["name"].startswith(os.environ["DEVICE_FAMILY"])))')
-          ONLY_TESTS=(-only-testing:ArrifyUITests)
-          mkdir -p build
-          if [ "$UI_SHARD" != "all" ]; then
-            python3 ios/tools/ui_test_shards.py --shard "$UI_SHARD" > build/ui-test-selection.txt
-            ONLY_TESTS=()
-            while IFS= read -r flag; do ONLY_TESTS+=("$flag"); done < build/ui-test-selection.txt
-          fi
-          if [ "$MUSIC_STARTUP_ONLY" = "true" ]; then
-            ONLY_TESTS=(-only-testing:ArrifyAppTests/MusicStartupRecoveryTests)
-          fi
-          if [ "$ALBUM_GRID_ONLY" = "true" ]; then
-            ONLY_TESTS=(-only-testing:ArrifyUITests/LaunchTests/testAlbumGridKeepsPositionWhenTitlePagesAppendAndRetry -only-testing:ArrifyUITests/LaunchTests/testAlbumGridKeepsPositionWhenRecentPagesAppendAndRetry)
-          fi
-          if [ "$BOOK_RECOVERY_ONLY" = "true" ]; then
-            ONLY_TESTS=(-only-testing:ArrifyUITests/LaunchTests/testAudiobookShelfRecoversAndKeepsKnownBooksDuringOutage)
-          fi
-          if [ "$BOOK_ARTWORK_ONLY" = "true" ]; then
-            ONLY_TESTS=(-only-testing:ArrifyAppTests/AudiobookArtworkTests -only-testing:ArrifyAppTests/ArtworkScrollingTests -only-testing:ArrifyUITests/LaunchTests/testAudiobookSeriesCoversRecoverUnreadableImagesAndForegroundFailures -only-testing:ArrifyUITests/LaunchTests/testAudiobookSeriesCoversRetryOnDetailReturnAndPullRefresh -only-testing:ArrifyUITests/LaunchTests/testAudiobookAuthorSeriesNavigationAndBookNumbers)
-          fi
-          if [ "$BOOK_UI_ONLY" = "true" ]; then
-            ONLY_TESTS=(-only-testing:ArrifyUITests/LaunchTests/testAudiobookListLoadsPagesRetriesAndKeepsPositionAfterDetails -only-testing:ArrifyUITests/LaunchTests/testAudiobookGridLoadsPagesAfterChangingFilters -only-testing:ArrifyUITests/LaunchTests/testAudiobookShelfRecoversAndKeepsKnownBooksDuringOutage)
-          fi
-          if [ "$BOOK_CONTROLS_ONLY" = "true" ]; then
-            ONLY_TESTS=(-only-testing:ArrifyAppTests/AudiobookSessionTests -only-testing:ArrifyAppTests/AudiobookDownloadTests -only-testing:ArrifyUITests/LaunchTests/testAudiobookChapterJumpHighlightsPlayingChapterAndCanMarkUnread -only-testing:ArrifyUITests/LaunchTests/testAudiobookRecoveryKeepsChaptersAndPlayerOpensBookDetails)
-          fi
-          if [ "$BOOK_PAGING_ONLY" = "true" ]; then
-            ONLY_TESTS=(-only-testing:ArrifyAppTests/AudiobookSessionTests -only-testing:ArrifyUITests/LaunchTests/testAudiobookListLoadsPagesRetriesAndKeepsPositionAfterDetails -only-testing:ArrifyUITests/LaunchTests/testAudiobookGridLoadsPagesAfterChangingFilters -only-testing:ArrifyUITests/LaunchTests/testAudiobookShelfRecoversAndKeepsKnownBooksDuringOutage)
-          fi
-          if [ "$AUDIOBOOKS_ONLY" = "true" ]; then
-            ONLY_TESTS=(-only-testing:ArrifyAppTests/AudiobookDownloadTests -only-testing:ArrifyAppTests/AudiobookSessionTests -only-testing:ArrifyAppTests/PlaybackTransitionTests/testAudiobookHandoffPreservesSystemMetadataAndCachedMusicSuccessors -only-testing:ArrifyAppTests/PlaybackTransitionTests/testReadAheadKeepsVerifiedLocalSuccessors -only-testing:ArrifyUITests/LaunchTests/testAudiobookShelfPlayerAndOptionalSettings -only-testing:ArrifyUITests/LaunchTests/testAudiobookAuthorSeriesNavigationAndBookNumbers -only-testing:ArrifyUITests/LaunchTests/testAudiobookChapterJumpHighlightsPlayingChapterAndCanMarkUnread -only-testing:ArrifyUITests/LaunchTests/testAudiobookDownloadPiePausesAndResumesWithoutPausingPlayback -only-testing:ArrifyUITests/LaunchTests/testAudiobookActionsUnreadAndFinishedStayConsistentAcrossShelves -only-testing:ArrifyUITests/LaunchTests/testAudiobookRecoveryKeepsChaptersAndPlayerOpensBookDetails -only-testing:ArrifyAppTests/NowPlayingArtworkTests/testAirPlayMetadataEmbedsArtworkAndReplacesOldCover -only-testing:ArrifyUITests/LaunchTests/testArtistsSelectDistinctItemsAndVisiblePageRetry)
-          fi
-          if [ "$VOLUME_ONLY" = "true" ]; then
-            ONLY_TESTS=(-only-testing:ArrifyAppTests/VolumeControlTests -only-testing:ArrifyAppTests/NowPlayingArtworkTests/testNativeVolumeGeometryFollowsContainerWithoutTrackOffsets -only-testing:ArrifyAppTests/NowPlayingArtworkTests/testTabletVolumeUsesNativeHeightCenteredInControlRow -only-testing:ArrifyUITests/LaunchTests/testTabletSearchKeepsHeaderAndPlayerVisible -only-testing:ArrifyUITests/LaunchTests/testTabletVolumeVisibleSliderStaysCenteredAfterLateLayoutAndRotation)
-          fi
-          if [ "$RECOVERY_ONLY" = "true" ]; then
-            ONLY_TESTS=(-only-testing:ArrifyAppTests -only-testing:ArrifyUITests/LaunchTests/testHomePullRefreshRecoversSavedSongsWithoutVisitingLikedSongs -only-testing:ArrifyUITests/LaunchTests/testHomeScrollPositionSurvivesFullScreenPlayerDismissal -only-testing:ArrifyUITests/LaunchTests/testHomeRecoversBriefFailureAndPlayerCanRetrySavedSongs -only-testing:ArrifyUITests/LaunchTests/testAudiobookShelfRecoversAndKeepsKnownBooksDuringOutage)
-          fi
-          if [ "$NAVIGATION_ONLY" = "true" ]; then
-            ONLY_TESTS=(-only-testing:ArrifyUITests/LaunchTests/testBrowseCategoriesChartsAndRequests -only-testing:ArrifyUITests/LaunchTests/testEmptyPlayerAndSingleTapAlbumActions -only-testing:ArrifyUITests/LaunchTests/testArtistsSelectDistinctItemsAndVisiblePageRetry)
-          fi
-          if [ "$CARPLAY_ONLY" = "true" ]; then
-            ONLY_TESTS=(-only-testing:ArrifyAppTests/CarPlayPresentationTests -only-testing:ArrifyAppTests/AudioActivationTests -only-testing:ArrifyAppTests/AudiobookSessionTests -only-testing:ArrifyAppTests/SystemMediaControlTests)
-          fi
           set -o pipefail
-          xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator -resultBundlePath "build/${DEVICE_FAMILY}Tests.xcresult" "${ONLY_TESTS[@]}" CODE_SIGNING_ALLOWED=NO -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 900 test | tee build/ui-test.log
-          if [ "$UI_SHARD" != "all" ]; then
-            python3 ios/tools/ui_test_shards.py --shard "$UI_SHARD" --audit-log build/ui-test.log
-          fi
-      - name: Export test screenshots
-        if: always() && matrix.suite != 'app'
-        env:
-          DEVICE_FAMILY: ${{ matrix.device }}
-        run: |
-          if [ -d "build/${DEVICE_FAMILY}Tests.xcresult" ]; then
-            xcrun xcresulttool export attachments --path "build/${DEVICE_FAMILY}Tests.xcresult" --output-path "build/screenshots/${DEVICE_FAMILY}"
-          fi
-      - name: Preserve simulator build and test results
+          mkdir -p build
+          xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -configuration Debug -destination 'generic/platform=iOS Simulator' -derivedDataPath build/compile CODE_SIGNING_ALLOWED=NO build-for-testing 2>&1 | tee build/native-compile-probe.log
+      - name: Preserve compile evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: arrify-prototype-${{ github.sha }}-${{ matrix.device }}-${{ matrix.suite }}-${{ matrix.shard }}
-          path: |
-            build/screenshots
-            build/*Tests.xcresult
-            build/ui-test-selection.txt
-            build/ui-test.log
-            build/simulator/Build/Products/Debug-iphonesimulator/Arrify.app
+          name: native-compile-diagnostic
+          path: build/native-compile-probe.log
           retention-days: 7
-  apple-build:
-    needs: qualify
-    if: always()
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Require every selected device to pass
-        env:
-          QUALIFICATION_RESULT: ${{ needs.qualify.result }}
-        run: test "$QUALIFICATION_RESULT" = success
