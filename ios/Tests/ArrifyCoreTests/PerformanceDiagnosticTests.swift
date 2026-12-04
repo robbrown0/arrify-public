@@ -137,4 +137,25 @@ final class PerformanceDiagnosticTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(PlaybackDiagnosticSanitizer.exportedLine("1000 command-failed", now: 1000 + 7 * 86400), "1000 command-failed\n")
         XCTAssertEqual(PlaybackDiagnosticSanitizer.event("read-recovery-retry reason=network--9223372036854775808"), "read-recovery-retry")
     }
+    func testCachedTransitionRejectionAndReconciliationLabelsSurviveExport() {
+        for event in ["cached-transition rejected status=409", "cached-transition superseded", "cached-transition tail-changed"] {
+            XCTAssertEqual(PlaybackDiagnosticSanitizer.event(event), event)
+            XCTAssertEqual(PlaybackDiagnosticSanitizer.exportedLine(Substring("1000 \(event)")), "1000 \(event)\n")
+        }
+        XCTAssertEqual(PlaybackDiagnosticSanitizer.event("cached-transition rejected status=409 owner=private server-message queue=https://private.example?token=secret"), "cached-transition rejected status=409")
+    }
+    func testAudiobookFailureStagesAndCategoriesRetainOnlyClosedVocabulary() {
+        let stages = ["local-check", "resume-read", "local-open", "progress", "ownership", "begin", "stream-open"]
+        let issues: [AudiobookPlaybackIssue] = [.offline, .temporary, .authentication, .missing, .invalidResponse,
+            .progressPending, .conflict("Private server message"), .editionChanged, .storage, .media]
+        for stage in stages {
+            for issue in issues {
+                let event = "audiobook-start-failed stage=\(stage) reason=\(issue.category) ms=387"
+                XCTAssertEqual(PlaybackDiagnosticSanitizer.event(event), event)
+                XCTAssertEqual(PlaybackDiagnosticSanitizer.exportedLine(Substring("1000 \(event)")), "1000 \(event)\n")
+            }
+        }
+        XCTAssertEqual(PlaybackDiagnosticSanitizer.event("audiobook-start-failed stage=https://private.example?token=secret reason=private-account title=private-book ms=387"), "audiobook-start-failed ms=387")
+        XCTAssertEqual(PlaybackDiagnosticSanitizer.event("audiobook-start-failed stage=local-open-private reason=media-private ms=387"), "audiobook-start-failed ms=387")
+    }
 }

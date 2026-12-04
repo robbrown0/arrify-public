@@ -1426,6 +1426,10 @@ actor CallResumeTransitionTransport: HTTPTransport {
     func removeUpcomingOnAcknowledgement() { removeAcknowledgedUpcoming = true }
     private var immediateTransitions = false
     private var rejectedTransitions = false
+    private var conflictingAuthority: (current: Int, revision: Int, owner: String?, playing: Bool, committed: Bool)?
+    func conflictNextWithAuthority(current: Int, revision: Int, owner: String? = nil, playing: Bool = true, committed: Bool = true) {
+        conflictingAuthority = (current, revision, owner, playing, committed)
+    }
     func setWindowSize(_ value: Int) { windowSize = value }
     func allowTransitionsImmediately() { immediateTransitions = true }
     func rejectTransitions() { rejectedTransitions = true }
@@ -1480,6 +1484,7 @@ actor CallResumeTransitionTransport: HTTPTransport {
             "server_time": revision, "queue_revision": revision, "owner_device_id": owner,
             "owner_epoch": 1, "intent": revision, "playing": playing, "observed": "playing",
             "seek_target_seconds": 0, "seek_intent": current, "play_id": current,
+            "last_transition_id": lastTransition as Any? ?? NSNull(),
             "context": context.map { ["kind": $0.kind, "id": $0.id, "name": "Fixture collection"] } as Any? ?? NSNull(),
             "shuffle": shuffled,
             "upcoming_track_ids": upcoming ?? (removeAcknowledgedUpcoming && nextCommits > 0 ? [] : current < windowSize ? Array((current + 1)...min(windowSize, rollingWindow ? current + 3 : windowSize)) : [])
@@ -1504,6 +1509,13 @@ actor CallResumeTransitionTransport: HTTPTransport {
                     let expectedRevision = value["expected_revision"] as? Int
                     let expectedEpoch = value["owner_epoch"] as? Int
                     if expectedCurrent != current || expectedRevision != revision || expectedEpoch != 1 {
+                        return HTTPResult(status: 409, data: Data("{\"error\":{\"code\":\"playback_changed\",\"message\":\"Playback changed\"}}".utf8))
+                    }
+                    if let authority = conflictingAuthority {
+                        conflictingAuthority = nil
+                        current = authority.current; revision = authority.revision; playing = authority.playing
+                        if authority.committed { lastTransition = value["transition_id"] as? String }
+                        if let device = authority.owner { owner = device }
                         return HTTPResult(status: 409, data: Data("{\"error\":{\"code\":\"playback_changed\",\"message\":\"Playback changed\"}}".utf8))
                     }
                     if rejectedTransitions { return HTTPResult(status: 409, data: Data("{\"error\":{\"code\":\"playback_changed\",\"message\":\"Output changed\"}}".utf8)) }

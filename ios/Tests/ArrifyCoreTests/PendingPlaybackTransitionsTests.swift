@@ -32,4 +32,35 @@ final class PendingPlaybackTransitionsTests: XCTestCase {
         command = next(2,3,revision:2); command.action = "pause"
         XCTAssertNil(state.applyingPendingTransitions([command]))
     }
+    private func authority(_ changes: [String: Any] = [:]) throws -> PlaybackState {
+        let encoder = JSONEncoder(); encoder.keyEncodingStrategy = .convertToSnakeCase
+        var value = try XCTUnwrap(JSONSerialization.jsonObject(with: encoder.encode(acknowledged())) as? [String: Any])
+        value["last_transition_id"] = "pending-transition"
+        for (key, item) in changes { value[key] = item }
+        let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try decoder.decode(PlaybackState.self, from: JSONSerialization.data(withJSONObject: value))
+    }
+    func testFullReadCanConfirmCurrentOrStrictlyNewerSameOwnerPlay() throws {
+        let projected = try acknowledged()
+        XCTAssertTrue(try authority().confirmsCachedPlayback(projected, deviceId: "device", transitionId: "pending-transition"))
+        XCTAssertTrue(try authority(["queue_revision": 3, "intent": 3]).confirmsCachedPlayback(projected, deviceId: "device", transitionId: "pending-transition"))
+        XCTAssertTrue(try authority(["current_track_id": 3, "play_id": 3, "queue_revision": 3, "intent": 3]).confirmsCachedPlayback(projected, deviceId: "device", transitionId: "pending-transition"))
+    }
+    func testPartialStalePausedAndChangedOwnershipCannotAuthorizeResume() throws {
+        let projected = try acknowledged()
+        let changes: [[String: Any]] = [
+            ["last_transition_id": NSNull()], ["last_transition_id": "different-transition"], ["partial": true], ["playing": false], ["owner_device_id": "other"], ["owner_epoch": 2],
+            ["queue_revision": 1], ["intent": 1], ["play_id": 1], ["current_track_id": NSNull()],
+            ["current_track_id": 3], ["current_track_id": 3, "play_id": 3],
+            ["current_track_id": 3, "play_id": 3, "queue_revision": 3]
+        ]
+        for change in changes {
+            XCTAssertFalse(try authority(change).confirmsCachedPlayback(projected, deviceId: "device", transitionId: "pending-transition"), "\(change)")
+        }
+    }
+    func testAuthorityMustCatchUpWithEntireLocalJournal() throws {
+        let projected = try XCTUnwrap(acknowledged().applyingPendingTransitions([next(2,3,revision:2), next(3,4,revision:3)]))
+        XCTAssertFalse(try authority(["current_track_id": 3, "play_id": 3, "queue_revision": 3, "intent": 3]).confirmsCachedPlayback(projected, deviceId: "device", transitionId: "pending-transition"))
+        XCTAssertTrue(try authority(["current_track_id": 4, "play_id": 4, "queue_revision": 4, "intent": 4]).confirmsCachedPlayback(projected, deviceId: "device", transitionId: "pending-transition"))
+    }
 }
