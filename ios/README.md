@@ -10,6 +10,9 @@ contains Sendable API DTOs, HTTPS transport, rotating session handling and playb
 intent policy. The app owns one main-actor AVPlayer coordinator, independently of
 view lifetimes. No third-party Swift dependencies.
 
+Private archive/dSYM retention and disposable-runner symbolication are documented
+in [RELEASE-DIAGNOSTICS.md](RELEASE-DIAGNOSTICS.md) (candidate setup and validation required).
+
 ## Build and test
 
 Open `Arrify.xcodeproj`, scheme `Arrify`. CI uses Xcode 27.1 on the xcode-27 runner;

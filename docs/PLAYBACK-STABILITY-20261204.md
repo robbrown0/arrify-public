@@ -1,0 +1,194 @@
+# Playback stability investigation — 4 December 2026
+
+**Candidate changes, not a shipped fix.** Baseline: `af13970168b55c7bce82f0640cdb82dd05258b0b`
+(PR118). Build 62 is the last distribution established by the retained release
+receipts; these changes have no allocated build number. See [current state](CURRENT-STATE.md).
+
+## Evidence and limits
+
+The newly supplied export covers `1796349944.918`–`1796351113.006`
+(4 December 02:05:44–02:25:13 UTC; 3 December 21:05–21:25 EST).
+It contains event records and coarse state transitions, **no crash reports**, and
+an empty remote-control diagnostic array. It cannot establish a remote-session
+crash cause. A subsequently shared Library link did not expose readable contents;
+that file has not been inspected.
+
+The requested crashes at `1796348810.012` and `1796349090.819` predate this export.
+The original binary UUIDs, frame offsets, exception backtraces and process details
+are absent from the available material. SIGABRT alone cannot identify an assertion,
+Objective-C exception, concurrency trap, or originating process. The two crashes
+remain separate unresolved incidents. Neither is claimed fixed or symbolicated.
+
+Build 62's retained public Actions artifacts contain a size receipt and a qualified
+source receipt, not symbols or an archive. The checked private repository had no
+release assets or Actions artifacts. No exact archive/dSYM was found in the local
+release evidence inspected. Rebuilding its source would not recover matching
+symbols. Apple may have processed the symbols uploaded by the existing workflow;
+its crash-feedback API is supported, but the live query could not run because the
+operator's saved GitHub CLI authentication returned HTTP 401. An empty feedback
+query, when available, would not prove that MetricKit captured no crashes.
+
+## Findings and targeted changes
+
+| Area | Evidence / conclusion | Candidate remediation |
+| --- | --- | --- |
+| End notifications | Original checks used track identity but did not require the notification's item to be the installed current item; an end task waiting on another command could outlive stop | Require exact current-item identity, reject an already completed playback key, cancel/fence end work by session and completion generation |
+| Rapid selection | All selections waited on the same serializer; existing selection token only controlled UI | Check selection generation before a queued operation sends or applies a response; supersede unsent selections, preserve Next/Previous semantics and pause priority |
+| Cached media lifetime | Recovery invalidated a local file even for an unclassified playback stall, while AVFoundation could still reference it | Bypass that cache instance for recovery; retain installed files through eviction/replacement; delete retired files after references are released; include them in the disk budget |
+| Duplicate interruptions | A second begin notification replaced the pre-interruption resume intent with the already-paused state | Make begin idempotent for music and books; explicit pause and no-resume recommendations still win |
+| Native remote lifecycle | MainActor code awaited update/primary/end and could reenter teardown | Serialize mutations, invalidate queued updates by generation, drain cleanup even if its caller was cancelled; fence restoration and older fallback callbacks |
+| Background preparation | Reconciliation could acquire a preparation assertion while local playback permission was disabled | Acquire only for permitted, requested playback; keep existing preparation deadlines |
+| Music-to-book handoff | Music prefetch could continue after the audiobook took over | Cancel predictive music network work and artwork prefetch while retaining completed files and the music queue |
+| Offline music journal | Failed acknowledgements were retried by the watchdog every approximately three seconds and also by reconciliation | One in-flight journal sender, bounded exponential backoff with jitter after failure; successful acknowledgement and network restoration reset delay; retain exact idempotency IDs |
+| Diagnostic phase | The log marked `playing` on item readiness, before progression | Distinguish local buffering/requested playback from confirmed progression; remote reported state remains separate |
+| Crash evidence retention | Routine state records shared a FIFO with crash records; stacks were flattened | Keep thread/depth/parent attribution for modern reports, process category and numeric build/version; evict routine records first within the same seven-day/256-record/256-KB bounds |
+| Error/network evidence | Many failures had only a numeric code; cache duration mixed transfer and scheduling | Allowlisted domains and one underlying error; anonymous command sequence, queue time, slow URLSession transaction timings/bytes, and network interface class; capture event time before the writer queue |
+| Release symbols | Successful archives were ephemeral, including after later upload failure | Private archive checkpoint before export, exact exported UUID comparison before upload, persistent private release assets and a macOS symbolication workflow |
+
+These are source-level defects or hardening opportunities supported by code review.
+Their presence is **not proof** that they caused the reported crashes or every long
+startup. No readiness or progress timeout was increased. No cache corruption was
+established, and no content checksum is claimed.
+
+## Latest export timing analysis
+
+| Observation | Samples / result |
+| --- | --- |
+| Cached local transition execution | 6 samples: 1–11 ms, median 2.5 ms |
+| Cached transition to progress confirmation | 6 samples: 0.951–2.002 s, median about 1.089 s |
+| Cached transition acknowledgement | One took 11.323 s while progress was confirmed after 0.971 s |
+| Completed uncached navigation | 3 samples: 2.812, 5.551 and 9.131 s |
+| Item-ready portion of those uncached starts | 811, 1,679 and 735 ms respectively |
+| Last Previous operation | Item ready after 2,329 ms; no progress confirmation; recovery starts, then an audio interruption cancels it and the route becomes local |
+
+At `1796350894.794`, the item was ready but navigation did not confirm progress
+until `1796350900.810`. Readiness is not proof of audible playback. The later
+interruption cancellation is consistent with honoring the system interruption;
+it is not a demonstrated unexpected track advance.
+
+The two starts for a 171,796,139-byte predictive download occur across navigation.
+They may be cancelled/replaced prefetch work. Equal byte counts do not identify the
+same asset. New cancellation categories help distinguish this without logging
+track IDs. Download wall time is not measured link throughput. This small sample
+does not support useful p95/p99 estimates or before/after improvement claims.
+The 20–48-second starts and 1,406,354-ms command mentioned in the request are not
+present in this export; their original sequences remain necessary for attribution.
+
+## Architecture and remaining investigation
+
+- Keep the local cached transition journal and asynchronous acknowledgement.
+  Commands with ambiguous results retain existing idempotency rules; generic
+  mutating commands are not replayed automatically.
+- Existing book synchronization uses `AudiobookSyncGate`, durable checkpoints,
+  acknowledgement sequence checks and retry scheduling. Frequent `newer-local`
+  changes can mean local progress advanced during a request; they are not proof of
+  overlapping writers. No book synchronization rewrite was justified.
+- Music cache already deduplicates in-flight keys, verifies expected file size,
+  and publishes a completed temporary file by move. Persistent book downloads
+  have separate storage and progress semantics. Metadata/edition hashes are not
+  audio-content integrity checks. Neither media decoding nor AirPlay compatibility
+  is established by length checks alone.
+- Ownership, same-account/network proof, 90-second verification expiry, scoped
+  grants, APNs transport selection, local offline books and extension credential
+  isolation remain unchanged. The native remote path remains gated at 27.2.1;
+  supported older systems retain their existing Live Activity fallback.
+- Modern audio lifecycle notifications were verified against Apple's current
+  documentation and the retained Xcode 27.1 SDK headers: active/inactive/resumption
+  APIs are available on iOS/iPadOS 27. Existing code invalidates activation state on
+  inactivity; it still uses the legacy interruption path for playback policy.
+  A full migration should replace that path on supported systems, not observe both
+  as competing interruption signals. It is not included without native and
+  physical acceptance; explicit user pauses must remain authoritative.
+- Repeated activation/preparation requests are now more observable and an inactive
+  preparation assertion is avoided. Memory/CPU totals alone do not establish a
+  leak. Instruments, long-duration observer/timer/retained-item measurements and
+  on-device battery profiling have not been performed.
+- The original track-end/recovery incidents and cached `-11800` incident need
+  their item identity, position, underlying error and buffer/access-log evidence.
+  AVPlayer access/error log attribution and full active-versus-suspended operation
+  accounting remain incomplete; the new URLSession metrics do not measure every
+  AVFoundation-managed media request.
+
+## Infrastructure evidence
+
+A read-only tunnel probe at investigation time returned all three replies,
+44.8–56.3 ms RTT. The local WireGuard MTU was 1420 and the current peer handshake
+was recent. Interface error counters were cumulative and cannot date an incident.
+The retained journal records the earlier operator-requested tunnel restart; no
+restart, firewall, MTU, proxy, deployment or routing change was made here.
+
+The selected production container log window returned no access/error entries.
+No VPS proxy request traces, historical TCP retransmission samples, storage latency
+traces or controlled transfer measurements were available. These observations
+cannot locate the original bottleneck. Collect synchronized proxy upstream timing,
+backend timing, range-request results, interface counters and client task metrics
+before changing infrastructure. Private endpoint-specific collection commands and
+operator access blockers belong in the private handoff, not this repository.
+
+## Review and validation
+
+A second source review checked cancellation across awaits, pause priority, retired
+file lifetime, generation checks, diagnostic sanitization, archive-before-upload
+ordering, and UUID matching. It caught and corrected an optional file-URL mismatch,
+a Swift error-summary redeclaration, cancellation-sensitive teardown, and stale
+fallback restoration callbacks. This is not a claim that the code is bug-free.
+
+Local validation at drafting:
+
+- Web regressions: 193 passed.
+- Focused portable Swift tests: 15 passed (interruption intent, diagnostic privacy,
+  retention/hierarchy and serialized remote operations).
+- Python iOS tooling: 14 tests, 13 passed and one existing macOS-only certificate
+  test skipped on Linux; all eight new retention/symbolication tests passed.
+- Swift syntax parse of changed app sources passed; this is not SDK type checking.
+- Full core suite cannot be certified on Linux: CryptoKit is unavailable, and a
+  separate portability attempt encountered Linux XCTest's synchronous MainActor
+  discovery cast failure in an existing test. Repository tests were not removed.
+- Full server suite and macOS/iPhone/iPad qualification status must be recorded in
+  the PR before release. A portable subset is not a substitute for native checks.
+
+Added native regressions cover superseded selections, pause while a selection is
+waiting, duplicate end notifications, inactive reconciliation assertions and
+installed cache-file lifetime. The lost-ack regression retains its exactly-once
+assertions and now allows the intentionally introduced bounded retry delay.
+Existing network-loss, >60-second acknowledgement, cache truncation/deduplication,
+owner transfer, recovery, offline book, authentication and command isolation tests
+remain required. No production network impairment was applied. A controlled
+lab/fixture matrix must additionally cover packet loss, low bandwidth, resets,
+outages, cellular handoffs and suspension.
+
+## Physical acceptance and release readiness
+
+**Not release-ready until native qualification and required hardware checks pass.**
+No new physical AirPlay, Bluetooth, CarPlay, older-OS, memory or energy tests were
+performed. Previous user-reported CarPlay success remains historical evidence.
+
+Use the candidate on an iPhone and iPad, recording build, OS and wall-clock times:
+
+1. Cached/uncached starts; fast selections; Next/Previous; pause while a request is
+   blocked; queue transition with >60-second backend acknowledgement delay.
+2. Extended lock/suspension; calls/Siri/navigation; explicit pause during an
+   interruption; AirPlay receiver/group changes; Bluetooth departure/return.
+3. Pause book, stop car, unplug, return after a longer stop with XM playing,
+   reconnect wired CarPlay and explicitly resume; confirm speaker takeover.
+4. Owner/account changes, remote teardown/reconnect, Wi-Fi departure/return and
+   other apps' audio. Controls must not activate audio on a remote controller.
+5. Downloaded books offline, intentional backward seeks and reconnect progress;
+   music prefetch stops during book playback and returns when appropriate.
+6. Repeated cycles with memory/energy instruments; inspect sanitized logs and
+   symbol retention before broader distribution.
+
+No server migration is required by this candidate. No production deployment,
+new build allocation, TestFlight upload or distribution is performed. Follow the
+existing reviewed-source qualification/signing process after these gates. Revert
+the candidate commits before release to back out app changes; do not delete
+retained private symbols. See [private release diagnostics](../ios/RELEASE-DIAGNOSTICS.md)
+for storage setup, exact symbolication procedure and its separate readiness gate.
+
+## Authoritative references (checked 4 December 2026 UTC)
+
+- [Apple: symbolication and exact dSYM matching](https://developer.apple.com/documentation/xcode/adding-identifiable-symbol-names-to-a-crash-report)
+- [Apple: TestFlight crash-feedback log API](https://developer.apple.com/documentation/appstoreconnectapi/get-v1-betafeedbackcrashsubmissions-_id_-crashlog)
+- [Apple: audio interruption lifecycle](https://developer.apple.com/documentation/avfaudio/handling-audio-interruptions)
+- [Apple: URLSession task metrics](https://developer.apple.com/documentation/foundation/urlsessiontaskmetrics)
+- [GitHub: release assets and authenticated access](https://docs.github.com/en/rest/releases/assets)
