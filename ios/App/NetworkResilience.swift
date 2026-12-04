@@ -2,7 +2,7 @@ import Foundation
 import Observation
 import UIKit
 import ArrifyCore
-#if canImport(WirelessInsights)
+#if canImport(WirelessInsights) && !targetEnvironment(macCatalyst) && !targetEnvironment(simulator)
 import WirelessInsights
 #endif
 

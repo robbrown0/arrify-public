@@ -38,15 +38,24 @@ public final class SessionTransport: HTTPTransport, Sendable {
     private let commands: URLSession
     private let multipathEnabled: @Sendable () -> Bool
     public init(diagnostic: (@Sendable (String) -> Void)? = nil, multipathEnabled: (@Sendable () -> Bool)? = nil) {
+        // Foundation is available on the macOS contract-test host too, but its
+        // multipathServiceType configuration API is iOS-only. Unsupported hosts
+        // keep the ordinary transport and truthful configured-policy diagnostics.
+        #if os(iOS) && !targetEnvironment(macCatalyst)
         self.multipathEnabled = multipathEnabled ?? { false }
+        let commandPolicy: RequestMultipathPolicy = multipathEnabled == nil ? .none : .interactive
+        #else
+        self.multipathEnabled = { false }
+        let commandPolicy: RequestMultipathPolicy = .none
+        #endif
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil; config.httpCookieStorage = nil; config.httpShouldSetCookies = false
         config.timeoutIntervalForRequest = 20; config.timeoutIntervalForResource = 30
         session = URLSession(configuration: config, delegate: RejectRedirects(diagnostic: diagnostic), delegateQueue: nil)
-        #if !canImport(FoundationNetworking)
-        if multipathEnabled != nil { config.multipathServiceType = .interactive }
+        #if os(iOS) && !targetEnvironment(macCatalyst)
+        if commandPolicy == .interactive { config.multipathServiceType = .interactive }
         #endif
-        commands = URLSession(configuration: config, delegate: RejectRedirects(policy: .interactive, diagnostic: diagnostic), delegateQueue: nil)
+        commands = URLSession(configuration: config, delegate: RejectRedirects(policy: commandPolicy, diagnostic: diagnostic), delegateQueue: nil)
         let artwork = URLSessionConfiguration.ephemeral
         artwork.urlCache = nil; artwork.httpCookieStorage = nil; artwork.httpShouldSetCookies = false
         artwork.timeoutIntervalForRequest = 5; artwork.timeoutIntervalForResource = 8
