@@ -1,8 +1,25 @@
 #!/usr/bin/env python3
 """Partition every XCTest UI method and audit the methods that actually ran."""
 import argparse
+import json
+import math
 from pathlib import Path
 import re
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
+from ui_test_results import audit_results
+
+TIMINGS = Path(__file__).with_name('ui_test_durations.json')
+
+
+def load_weights(path: Path = TIMINGS) -> dict[str, float]:
+    values = json.loads(path.read_text())
+    if (not isinstance(values, dict) or any(not re.fullmatch(r'\w+/test\w+', name)
+            or type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds <= 0
+            for name, seconds in values.items())):
+        raise ValueError('UI timing estimates must be positive finite seconds by method')
+    return values
 
 
 def discover(root: Path) -> list[str]:
@@ -22,10 +39,20 @@ def discover(root: Path) -> list[str]:
     return sorted(tests)
 
 
-def select(tests: list[str], shard: int, count: int) -> list[str]:
-    if not 0 <= shard < count or count > len(tests):
+def select(tests: list[str], shard: int, count: int, weights=None) -> list[str]:
+    if not 0 <= shard < count or count > len(tests) or len(tests) != len(set(tests)):
         raise ValueError("Invalid or empty UI shard")
-    return tests[shard::count]
+    if count == 2:
+        return tests[shard::count]  # Preserve the historical layout for explicit callers.
+    weights = load_weights() if weights is None else weights
+    partitions, totals = [[] for _ in range(count)], [0.0] * count
+    capacity = math.ceil(len(tests) / count)
+    for name in sorted(tests, key=lambda name: (-weights.get(name, 120), name)):
+        index = min((i for i in range(count) if len(partitions[i]) < capacity),
+                    key=lambda i: (totals[i], len(partitions[i]), i))
+        partitions[index].append(name)
+        totals[index] += weights.get(name, 120)
+    return sorted(partitions[shard])
 
 
 def audit(log: str, expected: list[str]) -> None:
@@ -42,16 +69,29 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1] / "UITests")
     parser.add_argument("--shard", type=int, required=True)
-    parser.add_argument("--count", type=int, default=2)
+    parser.add_argument("--count", type=int, choices=(2, 4), default=4)
+    parser.add_argument("--device", choices=("iPhone", "iPad"))
     parser.add_argument("--audit-log", type=Path)
+    parser.add_argument("--receipt", type=Path)
     args = parser.parse_args()
+    if args.receipt and (not args.audit_log or args.count != 4):
+        parser.error('--receipt requires a four-shard runtime audit')
     tests = discover(args.root)
     shards = [select(tests, i, args.count) for i in range(args.count)]
     if sorted(test for part in shards for test in part) != tests:
         raise ValueError("UI partition omitted or duplicated a test")
     selected = select(tests, args.shard, args.count)
     if args.audit_log:
-        audit(args.audit_log.read_text(errors="replace"), selected)
+        log = args.audit_log.read_text(errors="replace")
+        if args.count == 4:
+            skipped = audit_results(log, selected, args.device)
+            receipt = dict(version=1, device=args.device, shard=args.shard, count=args.count,
+                           inventory=tests, selected=selected, skipped=skipped)
+            if args.receipt:
+                args.receipt.write_text(json.dumps(receipt, sort_keys=True, indent=2) + '\n')
+            print('UI shard receipt: ' + json.dumps(receipt, sort_keys=True))
+        else:
+            audit(log, selected)
         print(f"UI coverage verified: {len(selected)}/{len(tests)} methods in shard {args.shard+1}/{args.count}")
     else:
         for test in selected:
