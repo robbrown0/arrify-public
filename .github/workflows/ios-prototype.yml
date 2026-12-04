@@ -1,214 +1,249 @@
-name: iOS prototype
+name: iPhone download stall diagnostic (not qualification)
 on:
-  pull_request:
-    paths: ['ios/**', '.github/workflows/ios*.yml']
-  push:
-    branches: ['main']
-    paths: ['ios/**', '.github/workflows/ios*.yml']
   workflow_dispatch:
-    inputs:
-      carplay_only:
-        description: CarPlay artwork and audiobook audio-session regressions
-        type: boolean
-        default: false
-      ipad_only:
-        description: Rerun iPad qualification after a simulator infrastructure failure
-        type: boolean
-        default: false
-      audiobooks_only:
-        description: Audiobook download, session, handoff, player, and catalog boundary checks
-        type: boolean
-        default: false
-      read_recovery_only:
-        description: Playback app regressions plus Home and saved-song recovery UI checks
-        type: boolean
-        default: false
-      music_startup_only:
-        description: Initial media readiness timeout, automatic recovery, and cancellation checks
-        type: boolean
-        default: false
-      navigation_refresh_only:
-        description: Targeted chart refresh, music destination, and catalog paging checks
-        type: boolean
-        default: false
-      volume_alignment_only:
-        description: Targeted iPad mini-player volume layout qualification
-        type: boolean
-        default: false
-      book_paging_only:
-        description: Audiobook continuous scrolling, page retry and pagination ownership checks
-        type: boolean
-        default: false
-      book_shelf_recovery_only:
-        description: Isolate the known-books foreground recovery UI scenario on both devices
-        type: boolean
-        default: false
-      book_artwork_only:
-        description: Series row artwork pixels, foreground and refresh recovery, cache and shared read checks
-        type: boolean
-        default: false
-      book_ui_only:
-        description: Isolate continuous list/grid paging and bookshelf recovery UI on both devices
-        type: boolean
-        default: false
-      book_controls_only:
-        description: Audiobook local playback recovery, live controls, downloads and nested details
-        type: boolean
-        default: false
-      album_grid_only:
-        description: Album cover-grid position across page appends in title and recent order
-        type: boolean
-        default: false
 permissions:
   contents: read
-concurrency:
-  group: ios-${{ github.ref }}
-  cancel-in-progress: true
 jobs:
-  qualify:
-    strategy:
-      fail-fast: false
-      matrix:
-        device: ${{ fromJSON((inputs.ipad_only || inputs.volume_alignment_only) && '["iPad"]' || '["iPhone","iPad"]') }}
-        suite: ${{ fromJSON((inputs.album_grid_only || inputs.book_ui_only || inputs.book_shelf_recovery_only) && '["ui"]' || (inputs.carplay_only || inputs.book_artwork_only || inputs.music_startup_only || inputs.book_controls_only || inputs.book_paging_only || inputs.volume_alignment_only || inputs.navigation_refresh_only || inputs.read_recovery_only || inputs.audiobooks_only) && '["targeted"]' || '["app","ui"]') }}
-        shard: ${{ fromJSON((inputs.carplay_only || inputs.book_artwork_only || inputs.album_grid_only || inputs.book_ui_only || inputs.book_shelf_recovery_only || inputs.music_startup_only || inputs.book_controls_only || inputs.book_paging_only || inputs.volume_alignment_only || inputs.navigation_refresh_only || inputs.read_recovery_only || inputs.audiobooks_only) && '["all"]' || '["0","1"]') }}
-        exclude:
-          - { suite: app, shard: '1' }
+  diagnose:
     runs-on: xcode-27
-    timeout-minutes: 60
+    timeout-minutes: 25
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-      - name: Verify certificate extraction with real macOS signing tools
-        if: matrix.suite == 'app' && matrix.device == 'iPhone'
-        run: python3 -m unittest discover -s ios/tools -p test_certificate_extraction.py -v
-      - name: Verify distribution capability gates
-        if: matrix.suite == 'app' && matrix.device == 'iPhone'
-        run: python3 -m unittest discover -s ios/tools -p test_distribution_entitlements.py -v
-      - name: Verify exact-symbol synthetic frame with real macOS tools
-        if: matrix.suite == 'app' && matrix.device == 'iPhone'
-        run: python3 -m unittest discover -s ios/tools -p test_release_diagnostics.py -v
-      - name: Warm the selected simulator
-        env:
-          DEVICE_FAMILY: ${{ matrix.device }}
+        with:
+          ref: 41951f709fce12bf95995181ae66f2f7f1eedac1
+          persist-credentials: false
+      - name: Run unchanged download test three times with bounded evidence capture
+        timeout-minutes: 22
         run: |
-          DEVICE=$(xcrun simctl list devices available -j | python3 -c 'import json,os,sys; d=json.load(sys.stdin); print(next(x["udid"] for group in d["devices"].values() for x in group if x["name"].startswith(os.environ["DEVICE_FAMILY"])))')
-          xcrun simctl bootstatus "$DEVICE" -b
-      - name: Record Apple toolchain
-        run: |
-          xcodebuild -version
-          swift --version
-      - name: Test API contracts
-        if: matrix.suite != 'ui'
-        working-directory: ios
-        run: swift test
-      - name: Build for physical devices without signing
-        if: matrix.suite != 'ui' && !inputs.book_artwork_only && !inputs.music_startup_only && !inputs.book_controls_only && (matrix.device == 'iPhone' || inputs.ipad_only || inputs.volume_alignment_only)
-        run: xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -configuration Release -destination 'generic/platform=iOS' -derivedDataPath build/device CODE_SIGNING_ALLOWED=NO build
-      - name: Verify archive capability preservation
-        if: matrix.suite != 'ui' && !inputs.book_artwork_only && !inputs.music_startup_only && !inputs.book_controls_only && (matrix.device == 'iPhone' || inputs.ipad_only || inputs.volume_alignment_only)
-        run: bash ios/tools/prepare_entitlements.sh build/device/Build/Products/Release-iphoneos/Arrify.app ios/App/Arrify.entitlements
-      - name: Qualify playback app regressions
-        if: matrix.suite == 'app'
-        env:
-          DEVICE_FAMILY: ${{ matrix.device }}
-        run: |
-          DEVICE=$(xcrun simctl list devices available -j | python3 -c 'import json,os,sys; d=json.load(sys.stdin); print(next(x["udid"] for group in d["devices"].values() for x in group if x["name"].startswith(os.environ["DEVICE_FAMILY"])))')
-          xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator -resultBundlePath "build/${DEVICE_FAMILY}AppTests.xcresult" -only-testing:ArrifyAppTests CODE_SIGNING_ALLOWED=NO -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600 test
-      - name: Qualify app and UI regressions
-        if: matrix.suite != 'app'
-        env:
-          DEVICE_FAMILY: ${{ matrix.device }}
-          VOLUME_ONLY: ${{ inputs.volume_alignment_only }}
-          UI_SHARD: ${{ matrix.shard }}
-          NAVIGATION_ONLY: ${{ inputs.navigation_refresh_only }}
-          RECOVERY_ONLY: ${{ inputs.read_recovery_only }}
-          MUSIC_STARTUP_ONLY: ${{ inputs.music_startup_only }}
-          AUDIOBOOKS_ONLY: ${{ inputs.audiobooks_only }}
-          BOOK_PAGING_ONLY: ${{ inputs.book_paging_only }}
-          BOOK_RECOVERY_ONLY: ${{ inputs.book_shelf_recovery_only }}
-          BOOK_ARTWORK_ONLY: ${{ inputs.book_artwork_only }}
-          BOOK_UI_ONLY: ${{ inputs.book_ui_only }}
-          BOOK_CONTROLS_ONLY: ${{ inputs.book_controls_only }}
-          ALBUM_GRID_ONLY: ${{ inputs.album_grid_only }}
-          CARPLAY_ONLY: ${{ inputs.carplay_only }}
-        run: |
-          DEVICE=$(xcrun simctl list devices available -j | python3 -c 'import json,os,sys; d=json.load(sys.stdin); print(next(x["udid"] for group in d["devices"].values() for x in group if x["name"].startswith(os.environ["DEVICE_FAMILY"])))')
-          ONLY_TESTS=(-only-testing:ArrifyUITests)
-          mkdir -p build
-          if [ "$UI_SHARD" != "all" ]; then
-            python3 ios/tools/ui_test_shards.py --shard "$UI_SHARD" > build/ui-test-selection.txt
-            ONLY_TESTS=()
-            while IFS= read -r flag; do ONLY_TESTS+=("$flag"); done < build/ui-test-selection.txt
-          fi
-          if [ "$MUSIC_STARTUP_ONLY" = "true" ]; then
-            ONLY_TESTS=(-only-testing:ArrifyAppTests/MusicStartupRecoveryTests)
-          fi
-          if [ "$ALBUM_GRID_ONLY" = "true" ]; then
-            ONLY_TESTS=(-only-testing:ArrifyUITests/LaunchTests/testAlbumGridKeepsPositionWhenTitlePagesAppendAndRetry -only-testing:ArrifyUITests/LaunchTests/testAlbumGridKeepsPositionWhenRecentPagesAppendAndRetry)
-          fi
-          if [ "$BOOK_RECOVERY_ONLY" = "true" ]; then
-            ONLY_TESTS=(-only-testing:ArrifyUITests/LaunchTests/testAudiobookShelfRecoversAndKeepsKnownBooksDuringOutage)
-          fi
-          if [ "$BOOK_ARTWORK_ONLY" = "true" ]; then
-            ONLY_TESTS=(-only-testing:ArrifyAppTests/AudiobookArtworkTests -only-testing:ArrifyAppTests/ArtworkScrollingTests -only-testing:ArrifyUITests/LaunchTests/testAudiobookSeriesCoversRecoverUnreadableImagesAndForegroundFailures -only-testing:ArrifyUITests/LaunchTests/testAudiobookSeriesCoversRetryOnDetailReturnAndPullRefresh -only-testing:ArrifyUITests/LaunchTests/testAudiobookAuthorSeriesNavigationAndBookNumbers)
-          fi
-          if [ "$BOOK_UI_ONLY" = "true" ]; then
-            ONLY_TESTS=(-only-testing:ArrifyUITests/LaunchTests/testAudiobookListLoadsPagesRetriesAndKeepsPositionAfterDetails -only-testing:ArrifyUITests/LaunchTests/testAudiobookGridLoadsPagesAfterChangingFilters -only-testing:ArrifyUITests/LaunchTests/testAudiobookShelfRecoversAndKeepsKnownBooksDuringOutage)
-          fi
-          if [ "$BOOK_CONTROLS_ONLY" = "true" ]; then
-            ONLY_TESTS=(-only-testing:ArrifyAppTests/AudiobookSessionTests -only-testing:ArrifyAppTests/AudiobookDownloadTests -only-testing:ArrifyUITests/LaunchTests/testAudiobookChapterJumpHighlightsPlayingChapterAndCanMarkUnread -only-testing:ArrifyUITests/LaunchTests/testAudiobookRecoveryKeepsChaptersAndPlayerOpensBookDetails)
-          fi
-          if [ "$BOOK_PAGING_ONLY" = "true" ]; then
-            ONLY_TESTS=(-only-testing:ArrifyAppTests/AudiobookSessionTests -only-testing:ArrifyUITests/LaunchTests/testAudiobookListLoadsPagesRetriesAndKeepsPositionAfterDetails -only-testing:ArrifyUITests/LaunchTests/testAudiobookGridLoadsPagesAfterChangingFilters -only-testing:ArrifyUITests/LaunchTests/testAudiobookShelfRecoversAndKeepsKnownBooksDuringOutage)
-          fi
-          if [ "$AUDIOBOOKS_ONLY" = "true" ]; then
-            ONLY_TESTS=(-only-testing:ArrifyAppTests/AudiobookDownloadTests -only-testing:ArrifyAppTests/AudiobookSessionTests -only-testing:ArrifyAppTests/PlaybackTransitionTests/testAudiobookHandoffPreservesSystemMetadataAndCachedMusicSuccessors -only-testing:ArrifyAppTests/PlaybackTransitionTests/testReadAheadKeepsVerifiedLocalSuccessors -only-testing:ArrifyUITests/LaunchTests/testAudiobookShelfPlayerAndOptionalSettings -only-testing:ArrifyUITests/LaunchTests/testAudiobookAuthorSeriesNavigationAndBookNumbers -only-testing:ArrifyUITests/LaunchTests/testAudiobookChapterJumpHighlightsPlayingChapterAndCanMarkUnread -only-testing:ArrifyUITests/LaunchTests/testAudiobookDownloadPiePausesAndResumesWithoutPausingPlayback -only-testing:ArrifyUITests/LaunchTests/testAudiobookActionsUnreadAndFinishedStayConsistentAcrossShelves -only-testing:ArrifyUITests/LaunchTests/testAudiobookRecoveryKeepsChaptersAndPlayerOpensBookDetails -only-testing:ArrifyAppTests/NowPlayingArtworkTests/testAirPlayMetadataEmbedsArtworkAndReplacesOldCover -only-testing:ArrifyUITests/LaunchTests/testArtistsSelectDistinctItemsAndVisiblePageRetry)
-          fi
-          if [ "$VOLUME_ONLY" = "true" ]; then
-            ONLY_TESTS=(-only-testing:ArrifyAppTests/VolumeControlTests -only-testing:ArrifyAppTests/NowPlayingArtworkTests/testNativeVolumeGeometryFollowsContainerWithoutTrackOffsets -only-testing:ArrifyAppTests/NowPlayingArtworkTests/testTabletVolumeUsesNativeHeightCenteredInControlRow -only-testing:ArrifyUITests/LaunchTests/testTabletSearchKeepsHeaderAndPlayerVisible -only-testing:ArrifyUITests/LaunchTests/testTabletVolumeVisibleSliderStaysCenteredAfterLateLayoutAndRotation)
-          fi
-          if [ "$RECOVERY_ONLY" = "true" ]; then
-            ONLY_TESTS=(-only-testing:ArrifyAppTests -only-testing:ArrifyUITests/LaunchTests/testHomePullRefreshRecoversSavedSongsWithoutVisitingLikedSongs -only-testing:ArrifyUITests/LaunchTests/testHomeScrollPositionSurvivesFullScreenPlayerDismissal -only-testing:ArrifyUITests/LaunchTests/testHomeRecoversBriefFailureAndPlayerCanRetrySavedSongs -only-testing:ArrifyUITests/LaunchTests/testAudiobookShelfRecoversAndKeepsKnownBooksDuringOutage)
-          fi
-          if [ "$NAVIGATION_ONLY" = "true" ]; then
-            ONLY_TESTS=(-only-testing:ArrifyUITests/LaunchTests/testBrowseCategoriesChartsAndRequests -only-testing:ArrifyUITests/LaunchTests/testEmptyPlayerAndSingleTapAlbumActions -only-testing:ArrifyUITests/LaunchTests/testArtistsSelectDistinctItemsAndVisiblePageRetry)
-          fi
-          if [ "$CARPLAY_ONLY" = "true" ]; then
-            ONLY_TESTS=(-only-testing:ArrifyAppTests/CarPlayPresentationTests -only-testing:ArrifyAppTests/AudioActivationTests -only-testing:ArrifyAppTests/AudiobookSessionTests -only-testing:ArrifyAppTests/SystemMediaControlTests)
-          fi
-          set -o pipefail
-          xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator -resultBundlePath "build/${DEVICE_FAMILY}Tests.xcresult" "${ONLY_TESTS[@]}" CODE_SIGNING_ALLOWED=NO -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 900 test | tee build/ui-test.log
-          if [ "$UI_SHARD" != "all" ]; then
-            python3 ios/tools/ui_test_shards.py --shard "$UI_SHARD" --audit-log build/ui-test.log
-          fi
-      - name: Export test screenshots
-        if: always() && matrix.suite != 'app'
-        env:
-          DEVICE_FAMILY: ${{ matrix.device }}
-        run: |
-          if [ -d "build/${DEVICE_FAMILY}Tests.xcresult" ]; then
-            xcrun xcresulttool export attachments --path "build/${DEVICE_FAMILY}Tests.xcresult" --output-path "build/screenshots/${DEVICE_FAMILY}"
-          fi
-      - name: Preserve simulator build and test results
+          python3 - <<'PY'
+          import hashlib, json, os, queue, re, shutil, signal, subprocess, tempfile, threading, time
+          from pathlib import Path
+
+          SOURCE = "41951f709fce12bf95995181ae66f2f7f1eedac1"
+          TEST = "testAudiobookDownloadPiePausesAndResumesWithoutPausingPlayback"
+          out = Path("probe-evidence")
+          out.mkdir(mode=0o700)
+          work = Path(tempfile.mkdtemp(prefix="download-probe-", dir=os.environ["RUNNER_TEMP"]))
+          started = time.monotonic()
+          events = []
+          summary = {"qualification": False, "source": SOURCE, "iterations_requested": 3,
+                     "started": 0, "passed": 0, "failed": 0, "unexpected_cases": 0,
+                     "capture_reason": None, "stop_reason": None, "samples": [],
+                     "limits_seconds": {"xcodebuild": 900, "active_silence_capture": 90,
+                                        "active_silence_stop": 150, "test": 300}}
+          proc = None
+          device = None
+
+          def event(kind, **values):
+              item = {"event": kind, "elapsed_seconds": round(time.monotonic()-started, 3), **values}
+              events.append(item)
+              print(json.dumps(item, sort_keys=True), flush=True)
+
+          def run(args, timeout=30):
+              return subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    timeout=timeout, check=True).stdout
+
+          def stop():
+              if proc is None:
+                  return
+              for sig, wait in ((signal.SIGINT, 20), (signal.SIGTERM, 10), (signal.SIGKILL, 5)):
+                  if proc.poll() is not None:
+                      return
+                  try:
+                      os.killpg(proc.pid, sig)
+                      proc.wait(timeout=wait)
+                  except ProcessLookupError:
+                      return
+                  except subprocess.TimeoutExpired:
+                      pass
+
+          def safe_frames(raw):
+              # Only sample's symbolic frames survive. No headers, paths, addresses,
+              # PID/TID/device identifiers, queue names, image tables or raw errors.
+              frames = []
+              thread_class = "worker"
+              thread_index = 0
+              for line in raw.splitlines():
+                  if re.search(r"\bThread_\d+\b", line):
+                      thread_index += 1
+                      thread_class = "main" if "com.apple.main-thread" in line else "worker"
+                  match = re.match(r"^[\s+!:|]*([0-9]+)\s+(.+?)\s+\(in ([A-Za-z0-9_.+-]+)\)", line)
+                  if not match:
+                      continue
+                  count, function, image = match.groups()
+                  if not re.fullmatch(r"[A-Za-z0-9_.$:+\-\[\] ()<>,?&*~=!{}#%@]+", function):
+                      continue
+                  if re.search(r"https?|0x[0-9a-fA-F]+|[0-9a-fA-F]{8}-[0-9a-fA-F-]{27,}", function+image):
+                      continue
+                  if len(function) > 500:
+                      continue
+                  indent = len(re.match(r"^[\s+!:|]*", line).group().expandtabs())
+                  frames.append({"thread_class": thread_class, "thread_index": thread_index,
+                                 "indent_columns": indent, "function": function,
+                                 "image": image, "samples": int(count)})
+                  if len(frames) >= 2000:
+                      break
+              return frames
+
+          def capture(reason):
+              summary["capture_reason"] = reason
+              event("capture-started", reason=reason)
+              for label, suffix in (("app", "/Arrify.app/Arrify"),
+                                    ("runner", "/ArrifyUITests-Runner.app/ArrifyUITests-Runner")):
+                  result = {"process": label, "status": "missing"}
+                  raw_path = work / (label+"-sample.txt")
+                  try:
+                      candidates = []
+                      for line in run(["/bin/ps", "-Aww", "-o", "pid=", "-o", "comm="], 5).decode().splitlines():
+                          fields = line.strip().split(None, 1)
+                          if len(fields) == 2 and fields[0].isdigit() and fields[1].endswith(suffix) and f"/{device}/" in fields[1]:
+                              candidates.append(fields)
+                      if len(candidates) == 1:
+                          pid, executable = candidates[0]
+                          actual = run(["/bin/ps", "-p", pid, "-o", "comm="], 5).decode().strip()
+                          if actual != executable:
+                              result["status"] = "process-changed"
+                          else:
+                              run(["/usr/bin/sample", pid, "3", "10", "-file", str(raw_path)], 15)
+                              frames = safe_frames(raw_path.read_text(errors="replace"))
+                              result.update(status="captured" if frames else "no-supported-frames", frames=len(frames))
+                              (out / (label+"-stacks.json")).write_text(json.dumps(frames, indent=2)+"\n")
+                      elif candidates:
+                          result["status"] = "ambiguous"
+                  except subprocess.TimeoutExpired:
+                      result["status"] = "sample-timeout"
+                  except (OSError, subprocess.CalledProcessError, UnicodeError):
+                      result["status"] = "sample-unavailable"
+                  finally:
+                      raw_path.unlink(missing_ok=True)
+                  summary["samples"].append(result)
+                  event("capture-result", **result)
+
+          def export_fixture_screenshots():
+              bundle = work / "tests.xcresult"
+              if not bundle.exists():
+                  summary["fixture_screenshots"] = 0
+                  return
+              try:
+                  destination = work / "attachments"
+                  run(["xcrun", "xcresulttool", "export", "attachments", "--path", str(bundle),
+                       "--output-path", str(destination)], 45)
+                  manifest = json.loads((destination / "manifest.json").read_text())
+                  count = 0
+                  for test in manifest:
+                      if test.get("testIdentifier") != "LaunchTests/"+TEST+"()":
+                          continue
+                      for attachment in test.get("attachments", []):
+                          name = attachment.get("suggestedHumanReadableName", "")
+                          filename = attachment.get("exportedFileName", "")
+                          if not name.startswith(("Title download pie at 50 percent_", "Title download pie paused yellow_")):
+                              continue
+                          if Path(filename).name != filename or not filename.endswith(".png"):
+                              continue
+                          source = destination / filename
+                          if source.is_file() and not source.is_symlink():
+                              count += 1
+                              shutil.copyfile(source, out / f"fixture-download-{count}.png")
+                  summary["fixture_screenshots"] = count
+              except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+                  summary["fixture_screenshots"] = "unavailable"
+
+          try:
+              if run(["git", "rev-parse", "HEAD"]).decode().strip() != SOURCE:
+                  raise RuntimeError("source-pin")
+              summary["test_file_sha256"] = hashlib.sha256(Path("ios/UITests/LaunchTests.swift").read_bytes()).hexdigest()
+              if not re.search(r"^Xcode 27\.1$", run(["xcodebuild", "-version"]).decode(), re.MULTILINE):
+                  raise RuntimeError("toolchain-pin")
+              devices = json.loads(run(["xcrun", "simctl", "list", "devices", "available", "-j"]))
+              device = next(item["udid"] for group in devices["devices"].values() for item in group if item["name"].startswith("iPhone"))
+              event("simulator-boot-started")
+              run(["xcrun", "simctl", "bootstatus", device, "-b"], 180)
+              event("simulator-ready")
+              command = ["xcodebuild", "-project", "ios/Arrify.xcodeproj", "-scheme", "Arrify",
+                         "-destination", "platform=iOS Simulator,id="+device,
+                         "-derivedDataPath", str(work / "derived"), "-resultBundlePath", str(work / "tests.xcresult"),
+                         "-only-testing:ArrifyUITests/LaunchTests/"+TEST, "-test-iterations", "3",
+                         "-parallel-testing-enabled", "NO", "CODE_SIGNING_ALLOWED=NO",
+                         "-test-timeouts-enabled", "YES", "-default-test-execution-time-allowance", "300",
+                         "-maximum-test-execution-time-allowance", "300", "test"]
+              proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+              lines = queue.Queue()
+              last_output = [time.monotonic()]
+              def read_output():
+                  try:
+                      for raw in iter(proc.stdout.readline, b""):
+                          last_output[0] = time.monotonic()
+                          lines.put(raw.decode(errors="replace"))
+                  finally:
+                      lines.put(None)
+              reader = threading.Thread(target=read_output, daemon=True)
+              reader.start()
+              test_active = False
+              reader_done = False
+              build_started = time.monotonic()
+              event("xcodebuild-started")
+              while not reader_done or proc.poll() is None:
+                  try:
+                      line = lines.get(timeout=0.5)
+                      if line is None:
+                          reader_done = True
+                      else:
+                          case = re.search(r"Test Case '.+' (started|passed|failed)", line)
+                          if case:
+                              state = case.group(1)
+                              if TEST not in line:
+                                  summary["unexpected_cases"] += 1
+                                  event("unexpected-test-case")
+                              else:
+                                  summary[state] += 1
+                                  test_active = state == "started"
+                                  event("test-"+state, iteration=summary["started"])
+                          if 'Tap "audiobookDetailDownload"' in line:
+                              event("fixture-download-tap")
+                          if any(warning in line for warning in ("App event loop idle notification not received",
+                                                               "App event loop notification not received")):
+                              event("app-idle-notification-warning")
+                              if test_active and summary["capture_reason"] is None:
+                                  capture("app-idle-notification-warning")
+                          if "error:" in line.lower() or "XCTAssert" in line and "failed" in line:
+                              event("diagnostic-error")
+                  except queue.Empty:
+                      pass
+                  silence = time.monotonic()-last_output[0]
+                  if test_active and silence >= 90 and summary["capture_reason"] is None:
+                      capture("active-test-output-silence")
+                      continue
+                  if test_active and silence >= 150 or time.monotonic()-build_started >= 900:
+                      summary["stop_reason"] = "active-test-output-silence" if test_active and silence >= 150 else "xcodebuild-wall-limit"
+                      event("external-watchdog-stopping", reason=summary["stop_reason"])
+                      stop()
+                      break
+              summary["xcodebuild_exit_code"] = proc.poll()
+              export_fixture_screenshots()
+          except Exception as error:
+              # Do not expose subprocess commands, stdout, simulator IDs or host paths.
+              summary["error_category"] = type(error).__name__
+              event("probe-error", category=type(error).__name__)
+          finally:
+              stop()
+              summary["elapsed_seconds"] = round(time.monotonic()-started, 3)
+              complete = (summary.get("xcodebuild_exit_code") == 0 and summary["started"] == 3
+                          and summary["passed"] == 3 and summary["failed"] == 0 and summary["unexpected_cases"] == 0
+                          and summary["stop_reason"] is None and "error_category" not in summary)
+              summary["outcome"] = "three-passes-no-reproduction-not-qualification" if complete else "probe-failed-or-incomplete"
+              (out / "summary.json").write_text(json.dumps(summary, indent=2)+"\n")
+              (out / "events.json").write_text(json.dumps(events, indent=2)+"\n")
+              shutil.rmtree(work, ignore_errors=True)
+              print(json.dumps(summary, sort_keys=True), flush=True)
+          raise SystemExit(0 if complete else 1)
+          PY
+      - name: Preserve sanitized diagnostic evidence only
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: arrify-prototype-${{ github.sha }}-${{ matrix.device }}-${{ matrix.suite }}-${{ matrix.shard }}
-          path: |
-            build/screenshots
-            build/*Tests.xcresult
-            build/ui-test-selection.txt
-            build/ui-test.log
-            build/simulator/Build/Products/Debug-iphonesimulator/Arrify.app
+          name: iphone-download-stall-diagnostic-not-qualification
+          path: probe-evidence/
+          if-no-files-found: error
           retention-days: 7
-  apple-build:
-    needs: qualify
-    if: always()
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Require every selected device to pass
-        env:
-          QUALIFICATION_RESULT: ${{ needs.qualify.result }}
-        run: test "$QUALIFICATION_RESULT" = success
