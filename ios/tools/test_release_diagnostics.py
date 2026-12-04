@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import subprocess
 import sys
 import tarfile
@@ -105,7 +106,7 @@ class RetentionTests(unittest.TestCase):
             symbolication.validate_archived_main(self.app / 'Arrify', symbols)
         atos = [call.args[0] for call in command.call_args_list if call.args[0][1] == 'atos']
         self.assertEqual(len(atos), 1)
-        self.assertEqual(atos[0][-5:], ['-arch', 'arm64', '-l', '0', '0x4020'])
+        self.assertEqual(atos[0][-4:], ['-arch', 'arm64', '-offset', '0x4020'])
 
     def test_known_frame_rejects_hex_wrong_function_wrong_image_and_empty_resolution(self):
         symbols, _ = self.exported_symbols()
@@ -272,6 +273,29 @@ class NativeSymbolicationTests(unittest.TestCase):
             manifest = dict(source=SOURCE, build='999', version='0.4.0', exportedUUIDs={'Arrify': rows},
                 symbolUUIDs={relative: retention.uuids(dwarf)}, files={relative: hashlib.sha256(dwarf.read_bytes()).hexdigest()})
             (symbols / 'manifest.json').write_text(json.dumps(manifest))
+            # Only this generated C fixture is diagnostic output. Never log
+            # symbols/addresses from an archive or a user's crash report here.
+            for arch, _ in rows:
+                names = subprocess.check_output(['xcrun', 'nm', '-arch', arch, '-n', str(dwarf)], text=True, stderr=subprocess.PIPE)
+                matches = re.findall(r'^([0-9a-fA-F]+)\s+[Tt]\s+_main\s*$', names, re.M)
+                self.assertEqual(len(matches), 1)
+                address = int(matches[0], 16)
+                commands = subprocess.check_output(['xcrun', 'otool', '-arch', arch, '-l', str(binary)], text=True, stderr=subprocess.PIPE)
+                bases = re.findall(r'(?m)^\s*segname __TEXT\s*\n\s*vmaddr (0x[0-9a-fA-F]+)\s*$', commands)
+                self.assertEqual(len(bases), 1)
+                base = int(bases[0], 16)
+                results = {}
+                for mode, arguments in [('binary-offset', ['-offset', hex(address - base)]),
+                                        ('explicit-load-address', ['-l', hex(base), hex(address)]),
+                                        ('old-zero-load-address', ['-l', '0', hex(address - base)])]:
+                    result = subprocess.run(['xcrun', 'atos', '-o', str(dwarf), '-arch', arch, *arguments],
+                                            text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                    results[mode] = {'exit': result.returncode, 'output': result.stdout.strip().replace(str(root), '<fixture>')[:1000]}
+                print(json.dumps({'syntheticToolFixtureOnly': True, 'architecture': arch,
+                                  'knownSymbol': 'main', 'offset': address - base, 'results': results}), flush=True)
+                self.assertEqual(results['binary-offset']['exit'], 0)
+                self.assertEqual(results['explicit-load-address']['exit'], 0)
+                self.assertEqual(results['binary-offset']['output'], results['explicit-load-address']['output'])
             proof = symbolication.validate_archived_main(binary, symbols)
             self.assertFalse(proof['realCrash'])
             self.assertEqual(len(proof['frames']), len(rows))
