@@ -44,19 +44,60 @@ final class PlaybackDiagnosticsUITests: XCTestCase {
         // This runtime exposes the chooser's contents from a system process,
         // without the identifier assigned to the activity controller's root view.
         // Observe real destination actions, not an app-owned presentation shell.
-        let saveToFiles = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Save to Files")).firstMatch
-        let copy = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Copy")).firstMatch
-        XCTAssertTrue(saveToFiles.waitForExistence(timeout: 10))
-        XCTAssertTrue(copy.exists)
+        @MainActor func shareAction(_ label: String) -> XCUIElement {
+            app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", label)).firstMatch
+        }
+        @MainActor func assertChooserRemainsOpen(for duration: TimeInterval) {
+            // Re-query the native actions on each observation: rotation can rebuild
+            // the system process's accessibility subtree independently of the app.
+            let disappeared = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                !shareAction("Save to Files").exists || !shareAction("Copy").exists
+            }, object: nil)
+            disappeared.isInverted = true
+            XCTAssertEqual(XCTWaiter.wait(for: [disappeared], timeout: duration), .completed,
+                           "Both native destination actions must remain available while choosing")
+            XCTAssertTrue(shareAction("Save to Files").exists)
+            XCTAssertTrue(shareAction("Copy").exists)
+        }
+        XCTAssertTrue(shareAction("Save to Files").waitForExistence(timeout: 10))
+        XCTAssertTrue(shareAction("Copy").exists)
         // Do not select a destination or transmit any report. A spontaneous
         // dismissal during the user's decision interval is the reported defect.
-        XCTAssertFalse(saveToFiles.waitForNonExistence(timeout: 10))
-        XCTAssertTrue(copy.exists)
+        assertChooserRemainsOpen(for: 10)
         XCUIDevice.shared.orientation = .landscapeLeft
-        XCTAssertTrue(saveToFiles.waitForExistence(timeout: 5))
-        XCTAssertTrue(copy.exists)
-        XCTAssertFalse(saveToFiles.waitForNonExistence(timeout: 5))
-        XCTAssertTrue(copy.exists)
+        // Existence alone can succeed on the pre-rotation accessibility snapshot.
+        // Start the decision interval only after landscape and native action layout
+        // settle, within the same five-second readiness allowance.
+        // The iPad popover exposes both actions onscreen. A compact phone sheet
+        // may scroll, so its actions need stable geometry, not simultaneous visibility.
+        let expectsVisibleActions = UIDevice.current.userInterfaceIdiom == .pad
+        var previousFrames: [CGRect] = []
+        var unchangedSince = ProcessInfo.processInfo.systemUptime
+        let landscapeReady = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            let appFrame = app.frame
+            let save = shareAction("Save to Files")
+            let copy = shareAction("Copy")
+            guard appFrame.width > appFrame.height,
+                  save.exists, copy.exists else {
+                previousFrames = []
+                return false
+            }
+            let frames = [appFrame, save.frame, copy.frame]
+            guard frames.dropFirst().allSatisfy({ !$0.isEmpty && (!expectsVisibleActions || appFrame.contains($0)) }) else {
+                previousFrames = []
+                return false
+            }
+            guard frames == previousFrames else {
+                previousFrames = frames
+                unchangedSince = ProcessInfo.processInfo.systemUptime
+                return false
+            }
+            return ProcessInfo.processInfo.systemUptime - unchangedSince >= 1 &&
+                (!expectsVisibleActions || (save.isHittable && copy.isHittable))
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [landscapeReady], timeout: 5), .completed,
+                       "Landscape layout and both native destination actions must settle")
+        assertChooserRemainsOpen(for: 5)
         let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         shot.name = "Diagnostics sharing remains open during playback"; shot.lifetime = .keepAlways; add(shot)
     }

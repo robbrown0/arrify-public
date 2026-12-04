@@ -4,6 +4,35 @@ final class LaunchTests: XCTestCase {
     override func setUpWithError() throws {
         continueAfterFailure = false
     }
+    private struct VisibleRowFrames: Equatable {
+        let row: CGRect
+        let list: CGRect
+        let window: CGRect
+    }
+    @MainActor private func visibleRowFrames(_ row: XCUIElement, in list: XCUIElement, window: XCUIElement) -> VisibleRowFrames? {
+        guard row.exists else { return nil }
+        let frames = VisibleRowFrames(row: row.frame, list: list.frame, window: window.frame)
+        guard !frames.row.isEmpty, frames.list.contains(frames.row), frames.window.contains(frames.row) else { return nil }
+        return frames
+    }
+    @MainActor private func waitForVisibleRowToSettle(_ row: XCUIElement, in list: XCUIElement, window: XCUIElement) -> Bool {
+        var previous: VisibleRowFrames?
+        var samples = 0
+        var stableSince = ProcessInfo.processInfo.systemUptime
+        let settled = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            guard let frames = self.visibleRowFrames(row, in: list, window: window) else {
+                previous = nil; samples = 0
+                return false
+            }
+            if frames == previous { samples += 1 }
+            else {
+                previous = frames; samples = 1
+                stableSince = ProcessInfo.processInfo.systemUptime
+            }
+            return samples >= 3 && ProcessInfo.processInfo.systemUptime - stableSince >= 1
+        }, object: nil)
+        return XCTWaiter.wait(for: [settled], timeout: 5) == .completed
+    }
     @MainActor func testAudiobookShelfRecoversAndKeepsKnownBooksDuringOutage() {
         let app = XCUIApplication()
         app.launchEnvironment["ARRIFY_UI_TESTING"] = "1"
@@ -577,14 +606,24 @@ final class LaunchTests: XCTestCase {
         let next = row(51)
         XCTAssertTrue(next.waitForExistence(timeout: 10), "Retry must resume the failed page, not reset to page one")
         let last = row(120)
+        let window = app.windows.firstMatch
+        // A fast fling can expose a newly inserted row before XCTest can
+        // compute its activation point. Use geometry only to stop scrolling;
+        // retain the interaction assertion after consecutive stable snapshots.
         for _ in 0..<55 {
-            if last.exists && last.isHittable { break }
+            if visibleRowFrames(last, in: list, window: window) != nil { break }
             list.swipeUp(velocity: .fast)
         }
+        XCTAssertTrue(waitForVisibleRowToSettle(last, in: list, window: window), "The final item must settle fully inside the list and window")
         XCTAssertTrue(last.isHittable, "Continuous paging must reach the final item")
         let screenshot = XCTAttachment(screenshot: app.screenshot())
         screenshot.name = "\(section) final catalog page"; screenshot.lifetime = .keepAlways; add(screenshot)
         XCTAssertFalse(app.buttons["Retry"].exists)
+        if section == "Artists" {
+            last.tap()
+            XCTAssertTrue(app.navigationBars["Catalog Artist 120"].waitForExistence(timeout: 10))
+            XCTAssertTrue(app.buttons["catalogEntry-albums:120"].waitForExistence(timeout: 10), "The final artist must open its own albums")
+        }
     }
     @MainActor func testLongSongsListCentersCurrentAndManualBrowsingSuspendsFollowing() {
         let app = XCUIApplication()
@@ -1365,10 +1404,13 @@ extension LaunchTests {
         let first = app.buttons["queueEntry-0"], last = app.buttons["queueEntry-249"]
         XCTAssertTrue(first.waitForExistence(timeout: 15))
         XCTAssertFalse(last.exists, "Opening the queue must not drain its remaining pages")
+        let list = app.collectionViews.firstMatch
+        let window = app.windows.firstMatch
         for _ in 0..<60 {
-            if last.exists && last.isHittable { break }
-            app.collectionViews.firstMatch.swipeUp(velocity: .fast)
+            if visibleRowFrames(last, in: list, window: window) != nil { break }
+            list.swipeUp(velocity: .fast)
         }
+        XCTAssertTrue(waitForVisibleRowToSettle(last, in: list, window: window), "The final queue occurrence must settle fully inside the list and window")
         XCTAssertTrue(last.isHittable, "Repeated songs must retain distinct queue occurrences across pages")
         XCTAssertFalse(app.buttons["Retry"].exists)
     }
