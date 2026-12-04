@@ -21,9 +21,9 @@ jobs:
           mkdir -p evidence
           cp "$SDK/System/Library/Frameworks/WirelessInsights.framework/Modules/WirelessInsights.swiftmodule/arm64e-apple-ios.swiftinterface" evidence/WirelessInsights.swiftinterface
           cat evidence/WirelessInsights.swiftinterface
-          rg -n -C 4 'multipath|Multipath|isCellular|isExpensive|isConstrained|allowsCellular|allowsConstrained|allowsExpensive' "$SDK/System/Library/Frameworks/Foundation.framework/Headers/NSURLSession.h" > evidence/URLSession.txt
+          grep -n -E -C 4 'multipath|Multipath|isCellular|isExpensive|isConstrained|allowsCellular|allowsConstrained|allowsExpensive' "$SDK/System/Library/Frameworks/Foundation.framework/Headers/NSURLSession.h" > evidence/URLSession.txt
           cat evidence/URLSession.txt
-          rg -n -i -C 3 'multipath|cellular|expensive|constrained' "$SDK/System/Library/Frameworks/AVFoundation.framework/Headers/AVAsset.h" > evidence/AVAsset.txt
+          grep -n -i -E -C 3 'multipath|cellular|expensive|constrained' "$SDK/System/Library/Frameworks/AVFoundation.framework/Headers/AVAsset.h" > evidence/AVAsset.txt
           cat evidence/AVAsset.txt
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()

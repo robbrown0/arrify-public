@@ -12,6 +12,10 @@ import CryptoKit
         var remoteStamp: Double?
         var finished: Bool?
         var latestBook: Audiobook? = nil
+        // A policy change must never turn a user's Pause into a resumed transfer.
+        // Optional fields keep existing on-disk records decodable.
+        var userPaused: Bool? = nil
+        var networkDeferred: Bool? = nil
         var book: Audiobook {
             var value = manifest.book
             if let lastPosition {
@@ -31,6 +35,12 @@ import CryptoKit
     private(set) var working: Set<String> = []
     private(set) var errors: [String: String] = [:]
     private var transferProgress: [String: (Int64, Int64)] = [:]
+    private var priorityBook: Audiobook?
+    private var priorityPosition = 0.0
+    private var priorityRate = 1.0
+    private var deferNonessential = false
+    private var deferredTask: Task<Void, Never>?
+    private var deferredGeneration = UUID()
     private(set) var revision = 0
     init(api: APIClient, configuration: @escaping @MainActor (String) -> URLSessionConfiguration = { URLSessionConfiguration.background(withIdentifier:$0) }) {
         self.api = api; self.configuration = configuration
@@ -41,6 +51,8 @@ import CryptoKit
         let directory = URL.applicationSupportDirectory.appending(path:"Audiobooks/" + key)
         if root == directory { return }
         session?.invalidateAndCancel(); epoch = UUID(); let ticket = epoch
+        deferredTask?.cancel(); deferredTask = nil; deferredGeneration = UUID()
+        if root != nil { priorityBook = nil }
         root = directory; records = [:]; editionReads = [:]; errors = [:]; working = []; transferProgress = [:]
         do {
             try FileManager.default.createDirectory(at:directory, withIntermediateDirectories:true,
@@ -65,7 +77,10 @@ import CryptoKit
                     // pie. A resumed task replaces it with observed transfer data.
                     if error == nil { self.transferProgress.removeValue(forKey:book) }
                     self.revision += 1
-                    if error == nil { await self.schedule(book) }
+                    if error == nil {
+                        await self.schedule(book)
+                        await self.resumeNextDeferred()
+                    }
                 }
             }
             delegate = handler
@@ -73,6 +88,9 @@ import CryptoKit
             config.sessionSendsLaunchEvents = true; config.isDiscretionary = false
             config.waitsForConnectivity = true; config.httpMaximumConnectionsPerHost = 2
             config.timeoutIntervalForResource = 3600; config.httpCookieStorage = nil; config.urlCache = nil
+            // Keep durable system-managed downloads on their established transport.
+            // Foreground Multipath configuration does not apply to this session.
+            config.multipathServiceType = .none
             let queue = OperationQueue(); queue.maxConcurrentOperationCount = 1
             let value = URLSession(configuration:config, delegate:handler, delegateQueue:queue); session = value
             let tasks = await value.allTasks
@@ -120,6 +138,10 @@ import CryptoKit
         return latest
     }
     func complete(_ book: Audiobook) -> Bool { !needsUpdate(book) && complete(book.id) }
+    func isDeferred(_ id: String) -> Bool {
+        records[id]?.networkDeferred == true && records[id]?.userPaused != true &&
+            !working.contains(id) && errors[id] == nil
+    }
     func completedParts(_ id: String) -> Int {
         guard let book = records[id]?.manifest.book else { return 0 }
         return book.parts?.filter { file(book, part:$0) != nil }.count ?? 0
@@ -136,12 +158,82 @@ import CryptoKit
         let current = (progress?.1 ?? 0) > 0 ? Double(progress?.0 ?? 0)/Double(progress!.1) : 0
         return min(0.99,(Double(completedParts(id))+current)/Double(parts.count))
     }
+    /// Advisory scheduling only. No new book, manifest/grant request, playback
+    /// command, or cancellation is caused by a prediction. Music cache Off is
+    /// intentionally independent of an already requested permanent book download.
+    func updatePlaybackPriority(book: Audiobook?, position: Double, rate: Double, plan: PredictiveCachePlan) {
+        if let book, position.isFinite, position >= 0, rate.isFinite, rate > 0 {
+            priorityBook = book; priorityPosition = position; priorityRate = rate
+        } else { priorityBook = nil; priorityPosition = 0; priorityRate = 1 }
+        // Music prefetch eligibility (including the default cellular opt-out)
+        // does not change a user's permanent-book data policy. Only an actual
+        // prediction temporarily gives current listening priority over other books.
+        deferNonessential = plan.deferNonessential && [.preparing, .degraded].contains(plan.mode)
+        guard deferredTask == nil, working.isEmpty, records.contains(where: { id, record in
+            record.networkDeferred == true && record.userPaused != true && errors[id] == nil &&
+            (!deferNonessential || id == priorityDownloadID)
+        }) else { return }
+        let ticket = epoch, generation = UUID(); deferredGeneration = generation
+        deferredTask = Task { [weak self] in
+            guard let self else { return }
+            defer { if self.deferredGeneration == generation { self.deferredTask = nil } }
+            guard self.epoch == ticket, !Task.isCancelled else { return }
+            await self.resumeNextDeferred()
+        }
+    }
+    func clearPlaybackPriority() {
+        // A music handoff can leave the network plan unchanged. Retain that
+        // advice, but stop exempting the departed book from its scheduling rule.
+        priorityBook = nil; priorityPosition = 0; priorityRate = 1
+    }
+    /// Only contiguous complete files of the selected edition count as playable
+    /// coverage. A gap, partial download or malformed duration ends the estimate.
+    var playbackCoverageSeconds: Double {
+        guard let book = priorityBook, let saved = records[book.id]?.manifest.book,
+              AudiobookEdition.matches(saved, book), let parts = saved.parts else { return 0 }
+        var cursor = priorityPosition
+        let start = cursor
+        for part in parts.sorted(by: { $0.start < $1.start }) {
+            guard part.start.isFinite, part.duration.isFinite, part.duration > 0,
+                  (part.start + part.duration).isFinite else { return 0 }
+            let end = part.start + part.duration
+            if end <= cursor { continue }
+            guard part.start <= cursor + 0.05, file(saved, part: part) != nil else { break }
+            cursor = end
+        }
+        return max(0, cursor - start) / priorityRate
+    }
+    private var priorityDownloadID: String? {
+        guard let book = priorityBook, let saved = records[book.id]?.manifest.book,
+              AudiobookEdition.matches(saved, book) else { return nil }
+        return book.id
+    }
+    private func resumeNextDeferred() async {
+        // Existing in-flight parts finish normally. Resume at most one deferred
+        // book after a completion, so recovery does not launch a request burst.
+        guard working.isEmpty, !Task.isCancelled else { return }
+        let ids = records.keys.sorted { first, second in
+            let firstPreferred = first == priorityDownloadID, secondPreferred = second == priorityDownloadID
+            if firstPreferred != secondPreferred { return firstPreferred }
+            return first < second
+        }
+        guard let id = ids.first(where: { id in
+            records[id]?.networkDeferred == true && records[id]?.userPaused != true && errors[id] == nil &&
+            (!deferNonessential || id == priorityDownloadID)
+        }) else { return }
+        await schedule(id)
+    }
     private func persist(_ id: String) throws {
         guard let root, let record = records[id] else { return }
         try JSONEncoder().encode(record).write(to:root.appending(path:id + ".json"), options:[.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
     func download(_ id: String) async {
         await configure(); guard root != nil else { return }
+        // Deferred work is already requested. Its visible Pause action remains
+        // available, and repeated calls must not refresh the same grant in a loop.
+        if isDeferred(id), let saved = records[id], !needsUpdate(latestBook(for:saved.book)) {
+            await schedule(id); return
+        }
         let ticket = epoch
         do {
             let manifest = try await api.audiobookDownload(id)
@@ -169,7 +261,8 @@ import CryptoKit
                 }
             }
             records[id] = Record(manifest:manifest, addresses:urls, transferId:old?.transferId ?? UUID().uuidString.lowercased(),
-                lastPosition:old?.lastPosition, remoteStamp:old?.remoteStamp, finished:old?.finished, latestBook:manifest.book); errors[id] = nil
+                lastPosition:old?.lastPosition, remoteStamp:old?.remoteStamp, finished:old?.finished,
+                latestBook:manifest.book, userPaused:false, networkDeferred:false); errors[id] = nil
             editionReads[id] = Date()
             try persist(id); await schedule(id)
         } catch where RequestCancellation.matches(error) {} catch {
@@ -177,14 +270,30 @@ import CryptoKit
         }
     }
     private func schedule(_ id: String) async {
-        guard !working.contains(id), let record = records[id], let session, let root else { return }
-        guard let part = record.manifest.book.parts?.first(where:{ file(record.manifest.book, part:$0) == nil }) else { revision += 1; return }
-        guard part.index < record.addresses.count, let url = URL(string:record.addresses[part.index]) else { return }
+        guard !working.contains(id), errors[id] == nil, let record = records[id], record.userPaused != true,
+              let session, let root else { return }
+        var parts = record.manifest.book.parts ?? []
+        if let book = priorityBook, book.id == id, AudiobookEdition.matches(book, record.manifest.book) {
+            // Finish currently requested work, then favor the current/next parts
+            // over earlier missing chapters. Opaque resume files stay untouched.
+            let future = parts.filter { $0.start.isFinite && $0.duration.isFinite && $0.start + $0.duration > priorityPosition }
+            let futureIDs = Set(future.map(\.index))
+            let earlier = parts.filter { !futureIDs.contains($0.index) }
+            parts = future + earlier
+        }
+        guard let part = parts.first(where:{ file(record.manifest.book, part:$0) == nil }) else {
+            records[id]?.networkDeferred = false; try? persist(id); revision += 1; return
+        }
+        if deferNonessential && id != priorityDownloadID {
+            records[id]?.networkDeferred = true; try? persist(id); revision += 1; return
+        }
+        guard record.addresses.indices.contains(part.index), let url = URL(string:record.addresses[part.index]) else { return }
         do {
             try FileManager.default.createDirectory(at:root.appending(path:id + "/" + record.transferId), withIntermediateDirectories:true,
                 attributes:[.protectionKey:FileProtectionType.completeUntilFirstUserAuthentication])
             let name = id + "/" + record.transferId + "/" + partName(part)
             let resume = root.appending(path:name + ".resume")
+            records[id]?.networkDeferred = false; try persist(id)
             let task: URLSessionDownloadTask
             if let data = try? Data(contentsOf:resume) { task = session.downloadTask(withResumeData:data) }
             else { task = session.downloadTask(with:url) }
@@ -193,6 +302,7 @@ import CryptoKit
         } catch { errors[id] = "Download paused. Check available device storage." }
     }
     func pause(_ id: String) async {
+        records[id]?.userPaused = true; records[id]?.networkDeferred = false; try? persist(id)
         guard let session, let root else { return }
         let ticket = epoch
         for task in await session.allTasks where task.taskDescription?.hasPrefix(id + "/") == true {
@@ -214,6 +324,7 @@ import CryptoKit
         try? FileManager.default.removeItem(at:root.appending(path:id)); try? FileManager.default.removeItem(at:root.appending(path:id + ".json")); revision += 1
     }
     func clear() {
+        deferredGeneration = UUID(); deferredTask?.cancel(); deferredTask = nil; priorityBook = nil
         epoch = UUID(); delegate?.invalidate(); session?.invalidateAndCancel(); session = nil; delegate = nil
         if let root { try? FileManager.default.removeItem(at:root) }
         root = nil; records = [:]; editionReads = [:]; working = []; errors = [:]; transferProgress = [:]; revision += 1

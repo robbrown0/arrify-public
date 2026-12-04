@@ -170,12 +170,15 @@ public struct MediaItem: Codable, Sendable {
     public let urlExpires: Int?
     public let sizeBytes: Int?
     public let mimeType: String?
+    public var durationSeconds: Double? = nil
 }
 public struct Manifest: Codable, Sendable {
     public let ownerEpoch: Int
     public let queueRevision: Int
     public let items: [MediaItem]
     public let retryAfterSeconds: Int
+    public var windowCount: Int? = nil
+    public var queueTrackIds: [Int]? = nil
 }
 public enum APIError: Error, LocalizedError, Sendable {
     case invalidEndpoint, serverChanged, unsupportedServer, signInRequired, invalidResponse
@@ -246,12 +249,18 @@ public struct BufferEntry: Codable, Sendable, Identifiable {
 public struct BufferReport: Encodable, Sendable {
     public let state = "active"
     public let storage = "disk"
-    public let workerVersion = "ios-cache-v1"
-    public let limitBytes = 512 * 1024 * 1024
+    public let workerVersion = "ios-cache-v2"
+    public var limitBytes: Int
+    /// Includes installed files retained while a smaller/Off budget takes effect.
+    public var residentBytes: Int
     public var items: [BufferEntry]
     public var playerSeconds: Int
     public let sampleAgeSeconds = 0
-    public init(items: [BufferEntry], playerSeconds: Int) { self.items = items; self.playerSeconds = playerSeconds }
+    public init(items: [BufferEntry], playerSeconds: Int, limitBytes: Int = 512 * 1024 * 1024, residentBytes: Int? = nil) {
+        self.items = Array(items.prefix(64)); self.playerSeconds = playerSeconds
+        self.limitBytes = limitBytes
+        self.residentBytes = residentBytes ?? self.items.reduce(0) { $0 + $1.loadedBytes }
+    }
 }
 
 /// URLSession uses NSURLErrorCancelled, while Swift tasks use CancellationError.

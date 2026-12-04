@@ -322,3 +322,44 @@ for storage setup, exact symbolication procedure and its separate readiness gate
 - [Apple: system activity controller and device-specific presentation](https://developer.apple.com/documentation/uikit/uiactivityviewcontroller)
 - [Apple: stable item-driven popover presentation](https://developer.apple.com/documentation/swiftui/view/popover(item:attachmentanchor:arrowedge:content:))
 - [GitHub: release assets and authenticated access](https://docs.github.com/en/rest/releases/assets)
+
+
+## 0.4.0 network resilience addition (candidate)
+
+The user expanded this initiative to include independently switchable Multipath
+and Wireless Insights, a stepped cache-size slider, healthy-bandwidth cache fill,
+and fast/fluid navigation acceptance. These additions do not replace the P0 crash
+investigation, earlier correctness fixes or original privacy/ownership constraints.
+See [network architecture, bounds, acceptance and rollback](../ios/NETWORK-RESILIENCE.md).
+
+Local implementation checks: 33 portable policy/sanitizer/gate tests passed (a
+limited Linux harness, not full native qualification); all 30 targeted native-media
+server tests passed. New native cache, subscription, expanded-offline-queue and
+book-download tests await the final macOS run. The user requests two independent
+final code reviews after implementation, followed by targeted finding regressions
+and then the complete exact-source suite. No signing, release or physical result
+is inferred from those development checks.
+
+Prepared release notes: smarter bounded read-ahead with user-selected storage;
+verified ready-ahead minutes; selective network handover and cellular prediction
+support; protected cache resizing; longer authorized cached queues; prioritization
+of already requested book parts; and the earlier lifecycle/recovery, privacy,
+sharing and release-symbol hardening. New source, existing modifications and
+expanded cache resource behavior all require the same review depth.
+
+Two independent source reviews completed against frozen commit `78df689` and
+requested changes. Their concrete findings covered cross-generation speculative
+download concurrency, queued-file protection during cache resizing, interruption
+during pending audiobook startup, departed-book download priority, accidental
+coupling of permanent downloads to music cellular preferences, and the expanded
+cache telemetry contract. The candidate includes corrections and targeted
+regressions. Both reviewers cross-checked the corrections and the final collection
+Resume/Shuffle source-identity race without additional blocking findings.
+Full qualification of the corrected source remains pending. These findings do
+not establish the causes of the historical SIGABRTs.
+
+Speed acceptance also covers actual collection Play/Shuffle wrappers, latest
+unsent selection across sections, and independently held speculative work for
+each source-start test. Simulator logs separate command completion and media
+progress observations. No physical tap-to-audio performance or production
+before/after improvement is claimed from these tests.

@@ -1,8 +1,10 @@
 """Bounded native media preparation and session-family scoped capabilities."""
 import base64
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 import hmac
 import json
+import math
 import os
 import threading
 import time
@@ -14,10 +16,15 @@ from .native_auth import NativeError
 from .media_identity import source_revision
 from .media_type import original_mime
 from .native_library import track as track_metadata
+from tinytag import TinyTag, TinyTagException
 
 
 class NativeMedia:
     TTL = 3600
+    DEFAULT_WINDOW = 4
+    MAX_WINDOW = 64
+    MAX_DURATION_JOBS = 4
+    MAX_DURATIONS = 128
 
     def __init__(self, server, now=time.time):
         self.s, self.a, self.now = server, server.accounts, now
@@ -25,16 +32,66 @@ class NativeMedia:
         self.slot = threading.BoundedSemaphore(1)
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='native-prepare')
         self.jobs = {}
+        # Reading headers from a slow media mount must not block a manifest or
+        # open dozens of files concurrently. Unknown duration is not coverage.
+        self.duration_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='native-duration')
+        self.duration_jobs = {}
+        self.durations = OrderedDict()
 
     def close(self):
         self.pool.shutdown(wait=True, cancel_futures=True)
+        self.duration_pool.shutdown(wait=True, cancel_futures=True)
 
-    def window(self, uid: int, device: str, epoch: int) -> list:
+    def queue_window(self, uid: int, device: str, epoch: int, count: int = DEFAULT_WINDOW) -> list:
+        if type(count) is not int or not self.DEFAULT_WINDOW <= count <= self.MAX_WINDOW:
+            raise NativeError(400, 'invalid_request', 'Choose a playback window between 4 and 64 items.')
         state = self.s.player.load(uid)
         listening = state.get('listening', {})
         if listening.get('owner') != device or listening.get('epoch') != epoch or not device:
             raise NativeError(409, 'output_changed', 'Playback belongs to another output.')
-        return list(dict.fromkeys([state.get('current')] + state.get('upcoming', [])[:3]))
+        return [tid for tid in [state.get('current')] + state.get('upcoming', [])[:count - 1] if tid is not None]
+
+    def window(self, uid: int, device: str, epoch: int, count: int = DEFAULT_WINDOW) -> list:
+        return list(dict.fromkeys(self.queue_window(uid, device, epoch, count)))
+
+    def duration(self, filename, revision):
+        """Return only parser-confirmed seconds; schedule bounded work on a miss.
+
+        The representation revision includes inode, size, mtime and ctime. A
+        failed parse is cached too, so malformed media cannot cause retry churn.
+        No full-file decode, ffprobe subprocess or account data is involved.
+        """
+        with self.lock:
+            if revision in self.durations:
+                self.durations.move_to_end(revision)
+                return self.durations[revision]
+            if revision in self.duration_jobs or len(self.duration_jobs) >= self.MAX_DURATION_JOBS:
+                return None
+
+            def read():
+                duration = None
+                try:
+                    value = TinyTag.get(filename, image=False, tags=False, duration=True).duration
+                    if not isinstance(value, bool) and value is not None:
+                        value = float(value)
+                        if math.isfinite(value) and 0 < value <= 86400 and source_revision(filename) == revision:
+                            duration = value
+                except (OSError, TinyTagException, ValueError, TypeError, OverflowError):
+                    pass
+                finally:
+                    with self.lock:
+                        self.duration_jobs.pop(revision, None)
+                        self.durations[revision] = duration
+                        self.durations.move_to_end(revision)
+                        while len(self.durations) > self.MAX_DURATIONS:
+                            self.durations.popitem(last=False)
+
+            try:
+                self.duration_jobs[revision] = self.duration_pool.submit(read)
+            except RuntimeError:
+                # Shutdown races never make a media request fail.
+                pass
+            return None
 
     def family(self, uid: int, access: str):
         row = self.a.db.execute('''SELECT f.id,f.expires FROM native_access n
@@ -49,9 +106,13 @@ class NativeMedia:
     def encode(value):
         return base64.urlsafe_b64encode(value).rstrip(b'=').decode('ascii')
 
-    def grant(self, uid, family, expires, tid, device, epoch, profile, revision):
+    def grant(self, uid, family, expires, tid, device, epoch, profile, revision, window_count=DEFAULT_WINDOW):
         claims = {'v': 2, 'u': uid, 'f': family, 't': tid, 'd': device,
                   'e': epoch, 'p': profile, 'r': revision, 'x': expires}
+        # Existing links retain their four-item scope. The client cannot widen
+        # this bound through URL parameters: the extended bound is signed.
+        if window_count != self.DEFAULT_WINDOW:
+            claims['w'] = window_count
         body = self.encode(json.dumps(claims, sort_keys=True, separators=(',', ':')).encode())
         return body + '.' + self.encode(hmac.digest(self.s.stream_grants.key, body.encode(), 'sha256'))
 
@@ -73,7 +134,7 @@ class NativeMedia:
                     JOIN sessions s ON s.digest=f.anchor JOIN users u ON u.id=f.user_id
                     WHERE f.id=? AND f.user_id=? AND s.expires>? AND u.approved=1
                     AND u.frozen=0 AND u.deleted_at=0''', (c['f'], c['u'], int(self.now()))).fetchone()
-                if not row or tid not in self.window(c['u'], c['d'], c['e']): raise ValueError()
+                if not row or tid not in self.window(c['u'], c['d'], c['e'], c.get('w', self.DEFAULT_WINDOW)): raise ValueError()
             _, filename = self.s.library.music._track_file(tid)
             if source_revision(filename, file_stat) != c['r']: raise ValueError()
             return {'id': c['u']}
@@ -115,13 +176,15 @@ class NativeMedia:
     def manifest(self, uid: int, access: str, data: dict) -> dict:
         device, epoch = data.get('device_id'), data.get('owner_epoch')
         profile = data.get('profile', 'original')
+        window_count = data.get('window_count', self.DEFAULT_WINDOW)
         if not isinstance(device, str) or type(epoch) is not int or profile not in ('original', 'aac', 'mp3'):
             raise NativeError(400, 'invalid_request', 'Provide the output device, epoch and a supported profile.')
         if data.get('level', 'off') != 'off':
             raise NativeError(400, 'unsupported_profile', 'Native preparation currently supports leveling off.')
         with self.a.lock:
             family = self.family(uid, access)
-            ids = self.window(uid, device, epoch)
+            queue_ids = self.queue_window(uid, device, epoch, window_count)
+            ids = list(dict.fromkeys(queue_ids))
             queue_revision = self.s.player.load(uid).get('listening', {}).get('revision', 0)
         expires = min(int(self.now()) + self.TTL, family['expires'])
         items = []
@@ -137,15 +200,16 @@ class NativeMedia:
                 if size is not None and size <= 0: raise ValueError('Empty audio')
                 url = None
                 if state == 'ready':
-                    token = self.grant(uid, family['id'], expires, tid, device, epoch, profile, revision)
+                    token = self.grant(uid, family['id'], expires, tid, device, epoch, profile, revision, window_count)
                     url = '/api/v1/stream/' + str(tid) + '?' + urlencode({'native_grant': token,
                         'device_id': device, 'owner_epoch': epoch, 'profile': profile, 'level': 'off'})
                 items.append({'track_id': tid, 'source_revision': revision, 'profile': profile,
-                    'state': state, 'duration_seconds': None, 'mime_type': mime, 'size_bytes': size, 'url': url,
+                    'state': state, 'duration_seconds': self.duration(filename, revision), 'mime_type': mime, 'size_bytes': size, 'url': url,
                     'url_expires': expires if url else None, 'range_supported': True,
                     'track': track_metadata({**dict(row), 'id': tid, 'artwork': '/api/v1/artwork/' + str(tid)})})
             except (OSError, ValueError, CatalogError):
                 items.append({'track_id': tid, 'state': 'unavailable', 'source_revision': None,
                     'profile': profile, 'duration_seconds': None, 'mime_type': None, 'size_bytes': None,
                     'url': None, 'url_expires': None, 'range_supported': False})
-        return {'device_id': device, 'owner_epoch': epoch, 'queue_revision': queue_revision, 'items': items, 'retry_after_seconds': 2}
+        return {'device_id': device, 'owner_epoch': epoch, 'queue_revision': queue_revision, 'items': items,
+                'retry_after_seconds': 2, 'window_count': window_count, 'queue_track_ids': queue_ids}

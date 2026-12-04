@@ -44,6 +44,43 @@ final class AudiobookSessionTests: XCTestCase {
         XCTAssertEqual(begins, 1, "System consent does not begin another ownership session")
     }
 
+    @MainActor func testPendingBookStartCannotOutliveInactiveSessionAndDeniedRecommendation() async throws {
+        for source in [AudioSessionLifecycleEvent.Deactivation.system, .unknown] {
+            let audio = BookSessionAudio()
+            let (books, music, transport, file) = try await lifecycleBook(audio:audio)
+            let automatic = books.automaticDownloads
+            books.automaticDownloads = false
+            defer { books.automaticDownloads = automatic; books.clear(); music.stop(); try? FileManager.default.removeItem(at:file) }
+            let book = try XCTUnwrap(books.book)
+            books.stopForMusic()
+            let activations = audio.activationAttempts, begins = await transport.beginRequests
+            await transport.holdBeginResponse()
+            books.play(book,startingAt:35)
+            for _ in 0..<500 {
+                if await transport.beginWaiting { break }
+                try await Task.sleep(for:.milliseconds(10))
+            }
+            let waiting = await transport.beginWaiting
+            XCTAssertTrue(waiting)
+            XCTAssertTrue(books.preparing); XCTAssertFalse(books.active)
+            books.handleAudioSessionLifecycle(.inactive(source))
+            books.handleAudioSessionLifecycle(.resumption(shouldResume:false))
+            XCTAssertFalse(books.preparing); XCTAssertFalse(books.showsPauseControl)
+            await transport.releaseBeginResponse()
+            try await Task.sleep(for:.milliseconds(150))
+            XCTAssertFalse(books.active); XCTAssertFalse(books.playing)
+            XCTAssertEqual(audio.activationAttempts,activations,"A stale ownership response cannot activate audio")
+            let cancelledBegins = await transport.beginRequests
+            XCTAssertEqual(cancelledBegins,begins+1,"A system event cannot acquire another lease")
+
+            books.play(book,startingAt:35)
+            for _ in 0..<500 where !books.playing { try await Task.sleep(for:.milliseconds(10)) }
+            XCTAssertTrue(books.playing,books.message ?? "An explicit retry should remain available")
+            XCTAssertGreaterThanOrEqual(books.position,34.95)
+            XCTAssertEqual(audio.activationAttempts,activations+1)
+        }
+    }
+
     @MainActor func testModernBookRecommendationCannotOverridePauseDepartureHandoffOrDenial() async throws {
         for action in ["pause", "departure", "music", "signout", "denied", "unknown"] {
             let audio = BookSessionAudio()
@@ -806,6 +843,11 @@ private final class HeldBookActivation: @unchecked Sendable {
 private actor BookSessionTransport: HTTPTransport {
     private(set) var progressRequests = 0
     private(set) var beginRequests = 0
+    private var holdBegin = false
+    private var beginWaiter: CheckedContinuation<Void,Never>?
+    var beginWaiting: Bool { beginWaiter != nil }
+    func holdBeginResponse() { holdBegin = true }
+    func releaseBeginResponse() { holdBegin = false; beginWaiter?.resume(); beginWaiter = nil }
     private(set) var offlinePositions: [Double] = []
     private var holdLibrary = false
     private var libraryWaiting = false
@@ -844,7 +886,12 @@ private actor BookSessionTransport: HTTPTransport {
             return HTTPResult(status:200,data:try JSONSerialization.data(withJSONObject:["access_token":"fixture","refresh_token":"fixture","expires_in":3600,"refresh_expires_in":86400,"session_id":session]))
         }
         guard path.hasPrefix("/api/v1/audiobooks/") else { return try await base.send(request) }
-        if path.hasSuffix("/play") { beginRequests += 1 }
+        if path.hasSuffix("/play") {
+            beginRequests += 1
+            // Deliberately return even if the caller cancels: the production
+            // generation fence must reject an already-sent ownership response.
+            if holdBegin { await withCheckedContinuation { beginWaiter = $0 } }
+        }
         if path.hasSuffix("/play"), rejectEdition {
             rejectEdition = false; source = "new-edition"
             return HTTPResult(status:409,data:Data(#"{"error":{"code":"audiobook_edition_changed","message":"This audiobook changed."}}"#.utf8))

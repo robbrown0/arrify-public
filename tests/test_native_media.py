@@ -48,6 +48,71 @@ class NativeMediaHTTPTests(unittest.TestCase):
         self.cmd('remove',index=2)
         self.assertEqual(self.raw(fourth)[0],403)
 
+    def test_expanded_window_is_bounded_queue_scoped_and_revoked_when_removed(self):
+        self.lib.tracks.update({i: {'id': i, 'title': 'Fixture', 'artist': '', 'album': ''} for i in range(30, 71)})
+        self.cmd('play', ids=list(range(1, 71)))
+        code, manifest = self.manifest(window_count=64)
+        self.assertEqual(code, 200)
+        self.assertEqual(manifest['window_count'], 64)
+        self.assertEqual([x['track_id'] for x in manifest['items']], list(range(1, 65)))
+        self.assertEqual(manifest['queue_track_ids'], list(range(1, 65)))
+        last = manifest['items'][-1]['url']
+        self.assertEqual(self.raw(last)[0], 200)
+        self.assertEqual(self.raw(last.replace('/stream/64', '/stream/65'))[0], 403)
+        self.cmd('remove', index=62)
+        self.assertEqual(self.raw(last)[0], 403)
+        # Expanding a preparation window never changes what is currently playing.
+        self.assertEqual(self.state['current'], 1)
+
+    def test_legacy_grant_cannot_be_widened_by_request_parameters(self):
+        self.cmd('play', ids=[1, 2, 3, 4, 5, 6, 7])
+        _, legacy = self.manifest()
+        _, expanded = self.manifest(window_count=7)
+        old = legacy['items'][3]['url']
+        new = expanded['items'][3]['url']
+        token = parse_qs(urlparse(old).query)['native_grant'][0]
+        body = token.split('.')[0]
+        self.assertNotIn('w', json.loads(base64.urlsafe_b64decode(body + '=' * (-len(body) % 4))))
+        self.cmd('reorder', **{'from': 2, 'to': 4})
+        self.assertEqual(self.raw(old + '&window_count=64')[0], 403)
+        self.assertEqual(self.raw(new)[0], 200)
+        # The extended grant remains bound to this owner and existing family.
+        self.cmd('takeover', device_id='b' * 32)
+        self.assertEqual(self.raw(new)[0], 403)
+
+    def test_expanded_window_rejects_invalid_bounds_and_deduplicates_assets(self):
+        for value in [0, 3, 65, -1, True, 4.0, '64', None]:
+            with self.subTest(window_count=value):
+                self.assertEqual(self.manifest(window_count=value)[0], 400)
+        self.cmd('play', ids=[1, 2, 2, 3, 4, 5])
+        _, legacy = self.manifest()
+        self.assertEqual(legacy['window_count'], 4)
+        self.assertEqual([x['track_id'] for x in legacy['items']], [1, 2, 3])
+        self.assertEqual(legacy['queue_track_ids'], [1, 2, 2, 3])
+        _, expanded = self.manifest(window_count=6)
+        self.assertEqual([x['track_id'] for x in expanded['items']], [1, 2, 3, 4, 5])
+        self.assertEqual(expanded['queue_track_ids'], [1, 2, 2, 3, 4, 5])
+
+    def test_expanded_grant_scope_is_signed_and_rechecks_account_and_source(self):
+        from urllib.parse import urlencode
+        self.cmd('play', ids=[1, 2, 3, 4, 5])
+        _, manifest = self.manifest(window_count=5)
+        url = manifest['items'][-1]['url']
+        query = parse_qs(urlparse(url).query)
+        body, signature = query['native_grant'][0].split('.')
+        claims = json.loads(base64.urlsafe_b64decode(body + '=' * (-len(body) % 4)))
+        self.assertEqual(claims['w'], 5)
+        claims['w'] = 64
+        query['native_grant'] = [NativeMedia.encode(json.dumps(claims).encode()) + '.' + signature]
+        tampered = urlparse(url).path + '?' + urlencode({k: v[0] for k, v in query.items()})
+        self.assertEqual(self.raw(tampered)[0], 403)
+        self.a.db.execute('UPDATE users SET frozen=1 WHERE id=1')
+        self.assertEqual(self.raw(url)[0], 403)
+        self.a.db.execute('UPDATE users SET frozen=0 WHERE id=1')
+        self.assertEqual(self.raw(url)[0], 200)
+        self.audio.write_bytes(b'replaced-media')
+        self.assertEqual(self.raw(url)[0], 403)
+
     def manifest(self, profile='original', token=None, **data):
         c = http.client.HTTPConnection('127.0.0.1', self.s.server_port, timeout=5)
         body = {'device_id':'a'*32,'owner_epoch':self.state['listening']['epoch'],'profile':profile, **data}
@@ -229,6 +294,22 @@ class NativeMediaHTTPTests(unittest.TestCase):
         self.assertEqual(status['buffer']['storage'],'disk')
         self.assertEqual(status['buffer']['worker_version'],'ios-cache-v1')
 
+    def test_adaptive_native_cache_report_reaches_listening_status_for_all_sizes(self):
+        from pathlib import Path
+        report=json.loads((Path(__file__).resolve().parents[1]/'contracts/fixtures/native-buffer-v2.json').read_text())
+        _,state=self.api('playback')
+        for sequence,limit in enumerate((0,256<<20,512<<20,1024<<20),start=1):
+            report['limit_bytes']=limit
+            code,_=self.api('playback',{'action':'heartbeat','device_id':'a'*32,
+                'owner_epoch':state['owner_epoch'],'expected_current':1,'intent':state['intent'],
+                'position':sequence,'duration':100,'observed':'playing','report_seq':sequence,'buffer':report})
+            self.assertEqual(code,200)
+            status=json.loads(self.a.db.execute('SELECT status FROM listening_status WHERE user_id=?',(self.uid,)).fetchone()[0])
+            self.assertEqual(status['buffer']['worker_version'],'ios-cache-v2')
+            self.assertEqual(status['buffer']['limit_bytes'],limit)
+            self.assertEqual(status['buffer']['downloaded_bytes'],260)
+            self.assertEqual(len(status['buffer']['items']),64)
+
     def test_native_events_and_remote_commands_share_web_owner(self):
         from app.listening_events import ListeningEvents
         self.s.listening_events = ListeningEvents()
@@ -400,3 +481,102 @@ class NativeMediaHTTPTests(unittest.TestCase):
         verify=dict(action='verify',activity_id='local-check',owner_device_id='b'*32,owner_epoch=epoch,nonce=challenge['nonce'],proof=proof)
         self.assertEqual(request('live-activity',verify,remote['access_token']), (200,{'controls_available':True}))
         self.assertEqual(request('live-activity',verify,remote['access_token']), (200,{'controls_available':False}))
+
+
+class NativeDurationTests(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.media = NativeMedia(SimpleNamespace(accounts=None))
+        self.addCleanup(self.media.close)
+
+    def wait_reads(self):
+        with self.media.lock:
+            pending = list(self.media.duration_jobs.values())
+        for job in pending:
+            job.result(timeout=3)
+
+    def test_confirmed_duration_coalesces_reads_and_source_replacement_remeasures(self):
+        import wave
+        from app.media_identity import source_revision
+        from tinytag import TinyTag
+        path = Path(self.tmp.name) / 'audio.wav'
+        def write(seconds):
+            with wave.open(str(path), 'wb') as out:
+                out.setnchannels(1); out.setsampwidth(2); out.setframerate(8000)
+                out.writeframes(b'\x00\x00' * (8000 * seconds))
+        write(1)
+        revision = source_revision(path)
+        with patch('app.native_media.TinyTag.get', wraps=TinyTag.get) as read:
+            for _ in range(20):
+                self.media.duration(str(path), revision)
+            self.wait_reads()
+            self.assertAlmostEqual(self.media.duration(str(path), revision), 1.0, places=3)
+            self.assertEqual(read.call_count, 1)
+            write(2)
+            changed = source_revision(path)
+            self.assertNotEqual(changed, revision)
+            self.assertIsNone(self.media.duration(str(path), changed))
+            self.wait_reads()
+            self.assertAlmostEqual(self.media.duration(str(path), changed), 2.0, places=3)
+            self.assertEqual(read.call_count, 2)
+
+    def test_large_window_cannot_queue_unbounded_metadata_work(self):
+        gate = threading.Event()
+        with patch('app.native_media.TinyTag.get', side_effect=lambda *a, **k: (gate.wait(3), SimpleNamespace(duration=None))[1]) as read:
+            try:
+                for index in range(64):
+                    self.assertIsNone(self.media.duration('/unused', str(index)))
+                with self.media.lock:
+                    self.assertEqual(len(self.media.duration_jobs), 4)
+                self.assertLessEqual(read.call_count, 1)
+            finally:
+                gate.set()
+                self.wait_reads()
+            self.assertEqual(read.call_count, 4)
+
+    def test_bad_duration_is_not_reported_as_coverage_or_retried(self):
+        from app.media_identity import source_revision
+        path = Path(self.tmp.name) / 'audio.mp3'
+        path.write_bytes(b'not audio')
+        for value in [None, 0, -10, float('nan'), float('inf'), True, 86401]:
+            with self.subTest(value=value):
+                path.write_bytes(path.read_bytes() + b'x')
+                revision = source_revision(path)
+                with patch('app.native_media.TinyTag.get', return_value=SimpleNamespace(duration=value)) as read:
+                    self.assertIsNone(self.media.duration(str(path), revision))
+                    self.wait_reads()
+                    self.assertIsNone(self.media.duration(str(path), revision))
+                    self.assertEqual(read.call_count, 1)
+
+    def test_replaced_source_cannot_publish_stale_duration(self):
+        from app.media_identity import source_revision
+        path = Path(self.tmp.name) / 'audio.mp3'
+        path.write_bytes(b'initial')
+        revision = source_revision(path)
+        entered = threading.Event(); gate = threading.Event()
+        def delayed(*args, **kwargs):
+            entered.set(); gate.wait(3)
+            return SimpleNamespace(duration=120)
+        with patch('app.native_media.TinyTag.get', side_effect=delayed) as read:
+            try:
+                self.assertIsNone(self.media.duration(str(path), revision))
+                self.assertTrue(entered.wait(2))
+                path.write_bytes(b'replaced')
+            finally:
+                gate.set()
+                self.wait_reads()
+            self.assertIsNone(self.media.duration(str(path), revision))
+            self.assertEqual(read.call_count, 1)
+
+    def test_duration_history_is_bounded_and_shutdown_does_not_submit_more_work(self):
+        with patch('app.native_media.TinyTag.get', return_value=SimpleNamespace(duration=None)):
+            for index in range(self.media.MAX_DURATIONS + 3):
+                self.media.duration('/unused', str(index))
+                self.wait_reads()
+        self.assertEqual(len(self.media.durations), self.media.MAX_DURATIONS)
+        self.assertNotIn('0', self.media.durations)
+        self.media.close()
+        self.assertIsNone(self.media.duration('/unused', 'after-close'))
+        self.assertFalse(self.media.duration_jobs)

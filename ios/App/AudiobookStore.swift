@@ -366,7 +366,10 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
         }
     }
     func handleAudioSessionLifecycle(_ event: AudioSessionLifecycleEvent) {
-        guard active else { return }
+        // A new explicit start already owns local playback intent while its
+        // ownership/manifest read is pending, before install() makes it active.
+        // Invalidate that ticket too; a late reply must not bypass a system stop.
+        guard active || (preparing && explicitActivationGeneration == generation) else { return }
         switch event {
         case .active:
             PlaybackDiagnostics.event("audio-session-active kind=audiobook")
@@ -1301,6 +1304,7 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
         systemArtwork = nil; receiverArtwork = nil
         conflict = false; recovery = nil; recoveryBook = nil; recoveryCheckpoint = nil; message = nil
         player.replaceCurrentItem(with:nil); audioSession.invalidate()
+        downloads.clearPlaybackPriority()
     }
     func clear() {
         localRestoreTask?.cancel(); localRestoreTask=nil; localRestoreReady=false
@@ -1455,6 +1459,8 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
         commands.nextTrackCommand.isEnabled = false; commands.previousTrackCommand.isEnabled = false
     }
     private func publish() {
+        downloads.updatePlaybackPriority(book: active ? book : nil, position: position,
+            rate: preferences.speed, plan: music?.resilience.plan ?? PredictiveCachePlan())
         guard active, let book else { return }
         player.currentItem?.externalMetadata = ReceiverMetadata.make(title:book.title, artist:book.author,
             album:chapter?.title ?? "Audiobook", artwork:receiverArtwork)

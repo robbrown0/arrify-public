@@ -19,4 +19,10 @@ fi
 codesign --force --sign - --generate-entitlement-der "$APP_PATH/PlugIns/ArrifyLiveActivity.appex"
 codesign --force --sign - --generate-entitlement-der --entitlements "$CAPABILITY_DIR/remote.plist" "$APP_PATH/Extensions/ArrifyRemoteMedia.appex"
 codesign --force --sign - --generate-entitlement-der --entitlements "$CAPABILITY_DIR/app.plist" "$APP_PATH"
-codesign --display --entitlements - --xml "$APP_PATH" 2>/dev/null | python3 -c 'import plistlib,sys; value=plistlib.loads(sys.stdin.buffer.read()); assert value.get("aps-environment") == "development", "Archive lost requested push entitlement"; assert value.get("com.apple.developer.carplay-audio") is True, "Archive lost requested CarPlay Audio entitlement"'
+codesign --display --entitlements - --xml "$APP_PATH" 2>/dev/null | python3 -c '
+import plistlib,sys
+value=plistlib.loads(sys.stdin.buffer.read())
+assert value.get("aps-environment") == "development", "Archive lost requested push entitlement"
+for key in ("com.apple.developer.carplay-audio", "com.apple.developer.networking.multipath", "com.apple.developer.wireless-insights.service-predictions"):
+    assert value.get(key) is True, "Archive lost requested capability: " + key
+'

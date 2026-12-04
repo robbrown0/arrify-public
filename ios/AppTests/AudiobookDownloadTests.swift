@@ -4,6 +4,212 @@ import ArrifyCore
 @testable import Arrify
 
 final class AudiobookDownloadTests: XCTestCase {
+    @MainActor func testPredictionDoesNotCreateAnUnrequestedBookDownload() async throws {
+        let (api, downloads, transport, probe) = try await makeAdvisoryDownloads()
+        defer { downloads.clear(); AdvisoryBookProtocol.registry.remove(probe.key) }
+        let book = try await api.audiobook("book-one")
+        downloads.updatePlaybackPriority(book:book,position:150,rate:2,
+            plan:PredictiveCachePlan(mode:.preparing,targetSeconds:1800,deferNonessential:true))
+        await Task.yield()
+        XCTAssertTrue(downloads.records.isEmpty); XCTAssertTrue(probe.requests.isEmpty)
+        let count = await transport.downloadRequests
+        XCTAssertEqual(count,0); XCTAssertEqual(downloads.playbackCoverageSeconds,0)
+        await downloads.download("book-one")
+        for _ in 0..<300 where !downloads.complete("book-one") { try await Task.sleep(for:.milliseconds(10)) }
+        XCTAssertTrue(downloads.complete("book-one"))
+        XCTAssertEqual(probe.requests,[1,2,0],"A later explicit request retains the advisory current-part priority")
+    }
+
+    @MainActor func testPredictionPrioritizesCurrentPartOfAnExistingRequestedBook() async throws {
+        let (_, downloads, _, probe) = try await makeAdvisoryDownloads(hold:true)
+        defer { downloads.clear(); AdvisoryBookProtocol.registry.remove(probe.key) }
+        let plan = PredictiveCachePlan(mode:.preparing,targetSeconds:900,deferNonessential:true)
+        downloads.updatePlaybackPriority(book:nil,position:0,rate:1,plan:plan)
+        await downloads.download("book-one"); await downloads.download("book-two")
+        XCTAssertTrue(probe.requests.isEmpty); XCTAssertTrue(downloads.working.isEmpty)
+        let book = try XCTUnwrap(downloads.records["book-two"]?.book)
+        downloads.updatePlaybackPriority(book:book,position:150,rate:2,plan:plan)
+        for _ in 0..<200 where probe.requests.isEmpty { try await Task.sleep(for:.milliseconds(10)) }
+        XCTAssertEqual(probe.requests,[1],"A requested book should fetch the current missing part before earlier chapters")
+        XCTAssertEqual(downloads.working,["book-two"])
+        XCTAssertEqual(downloads.records["book-one"]?.networkDeferred,true)
+        XCTAssertEqual(downloads.playbackCoverageSeconds,0,"A partial part is not verified offline coverage")
+    }
+
+    @MainActor func testPolicyClearDrainsOneDeferredBookAndPreservesUserPauseAcrossRestore() async throws {
+        let (api, downloads, _, probe) = try await makeAdvisoryDownloads(hold:true)
+        defer { downloads.clear(); AdvisoryBookProtocol.registry.remove(probe.key) }
+        downloads.updatePlaybackPriority(book:nil,position:0,rate:1,
+            plan:PredictiveCachePlan(mode:.degraded,deferNonessential:true))
+        await downloads.download("book-one"); await downloads.download("book-two")
+        await downloads.pause("book-one")
+        downloads.updatePlaybackPriority(book:nil,position:0,rate:1,plan:PredictiveCachePlan())
+        for _ in 0..<200 where probe.requests.isEmpty { try await Task.sleep(for:.milliseconds(10)) }
+        XCTAssertEqual(downloads.working,["book-two"]); XCTAssertEqual(probe.requests,[0])
+        XCTAssertEqual(downloads.records["book-one"]?.userPaused,true)
+        let restored = AudiobookDownloads(api:api,configuration:Self.advisoryConfiguration(probe))
+        defer { restored.clear() }
+        await restored.configure()
+        XCTAssertEqual(restored.records["book-one"]?.userPaused,true)
+        restored.updatePlaybackPriority(book:restored.records["book-one"]?.book,position:0,rate:1,plan:PredictiveCachePlan())
+        await Task.yield()
+        XCTAssertFalse(restored.working.contains("book-one")); XCTAssertEqual(probe.requests,[0])
+    }
+
+    @MainActor func testPolicyRecoveryDoesNotStartEveryDeferredDownloadAtOnce() async throws {
+        let (_, downloads, _, probe) = try await makeAdvisoryDownloads(hold:true)
+        defer { downloads.clear(); AdvisoryBookProtocol.registry.remove(probe.key) }
+        downloads.updatePlaybackPriority(book:nil,position:0,rate:1,
+            plan:PredictiveCachePlan(mode:.degraded,deferNonessential:true))
+        await downloads.download("book-one"); await downloads.download("book-two")
+        for _ in 0..<10 { downloads.updatePlaybackPriority(book:nil,position:0,rate:1,plan:PredictiveCachePlan()) }
+        for _ in 0..<200 where probe.requests.isEmpty { try await Task.sleep(for:.milliseconds(10)) }
+        XCTAssertEqual(probe.requests.count,1); XCTAssertEqual(downloads.working.count,1)
+        XCTAssertEqual(downloads.records.values.filter { $0.networkDeferred == true }.count,1)
+    }
+
+    @MainActor func testPredictionDoesNotCancelAnInFlightPartOrResetPartialProgress() async throws {
+        let (_, downloads, _, probe) = try await makeAdvisoryDownloads(hold:true)
+        defer { downloads.clear(); AdvisoryBookProtocol.registry.remove(probe.key) }
+        await downloads.download("book-one")
+        for _ in 0..<200 where downloads.fraction("book-one") == 0 { try await Task.sleep(for:.milliseconds(10)) }
+        let before = downloads.fraction("book-one")
+        XCTAssertGreaterThan(before,0)
+        downloads.updatePlaybackPriority(book:nil,position:0,rate:1,
+            plan:PredictiveCachePlan(mode:.degraded,deferNonessential:true))
+        await Task.yield()
+        XCTAssertEqual(downloads.fraction("book-one"),before)
+        XCTAssertEqual(probe.requests,[0]); XCTAssertEqual(probe.stopped,0)
+        XCTAssertTrue(downloads.working.contains("book-one"))
+    }
+
+    @MainActor func testOrdinaryCellularMusicRestrictionStillAllowsExplicitBookDownloadAndResume() async throws {
+        let (_, downloads, transport, probe) = try await makeAdvisoryDownloads(hold:true)
+        defer { downloads.clear(); AdvisoryBookProtocol.registry.remove(probe.key) }
+        var policy = NetworkResiliencePolicy()
+        let plan = policy.plan(options:NetworkResilienceOptions(),path:ResiliencePath(.cellular,expensive:true),
+            lowPower:false,lowBattery:false,now:Date())
+        XCTAssertEqual(plan.mode,.restricted); XCTAssertFalse(plan.allowDownloads)
+        downloads.updatePlaybackPriority(book:nil,position:0,rate:1,plan:plan)
+        await downloads.download("book-one")
+        for _ in 0..<200 where downloads.fraction("book-one") == 0 { try await Task.sleep(for:.milliseconds(10)) }
+        XCTAssertEqual(probe.requests,[0]); XCTAssertTrue(downloads.working.contains("book-one"))
+        XCTAssertFalse(downloads.isDeferred("book-one"))
+        await downloads.pause("book-one")
+        for _ in 0..<200 where downloads.errors["book-one"] == nil { try await Task.sleep(for:.milliseconds(10)) }
+        XCTAssertEqual(downloads.records["book-one"]?.userPaused,true)
+        downloads.updatePlaybackPriority(book:nil,position:0,rate:1,plan:plan)
+        await Task.yield()
+        XCTAssertFalse(downloads.working.contains("book-one"),"A policy refresh must retain the user's Pause")
+        await downloads.download("book-one")
+        for _ in 0..<200 where probe.requests.count < 2 { try await Task.sleep(for:.milliseconds(10)) }
+        XCTAssertEqual(probe.requests,[0,0]); XCTAssertTrue(downloads.working.contains("book-one"))
+        XCTAssertFalse(downloads.isDeferred("book-one"))
+        let manifests = await transport.downloadRequests
+        XCTAssertEqual(manifests,2)
+    }
+
+    @MainActor func testExplicitDownloadAndResumeExposePredictionDeferralWithoutRepeatedManifestReads() async throws {
+        let (_, downloads, transport, probe) = try await makeAdvisoryDownloads(hold:true)
+        defer { downloads.clear(); AdvisoryBookProtocol.registry.remove(probe.key) }
+        var policy = NetworkResiliencePolicy()
+        let now = Date()
+        policy.replacePredictions([NetworkPrediction(start:now.addingTimeInterval(60),duration:180,
+            impact:.high,confidence:.high)],at:now)
+        let plan = policy.plan(options:NetworkResilienceOptions(),path:ResiliencePath(.wifi),
+            lowPower:false,lowBattery:false,now:now)
+        XCTAssertEqual(plan.mode,.preparing)
+        downloads.updatePlaybackPriority(book:nil,position:0,rate:1,plan:plan)
+        await downloads.download("book-one")
+        XCTAssertTrue(downloads.isDeferred("book-one")); XCTAssertNil(downloads.errors["book-one"])
+        for _ in 0..<3 { await downloads.download("book-one") }
+        let initialManifests = await transport.downloadRequests
+        XCTAssertEqual(initialManifests,1); XCTAssertTrue(probe.requests.isEmpty)
+        await downloads.pause("book-one")
+        XCTAssertFalse(downloads.isDeferred("book-one")); XCTAssertEqual(downloads.records["book-one"]?.userPaused,true)
+        await downloads.download("book-one")
+        XCTAssertTrue(downloads.isDeferred("book-one")); XCTAssertEqual(downloads.records["book-one"]?.userPaused,false)
+        XCTAssertTrue(probe.requests.isEmpty)
+        downloads.updatePlaybackPriority(book:nil,position:0,rate:1,plan:PredictiveCachePlan())
+        for _ in 0..<200 where probe.requests.isEmpty { try await Task.sleep(for:.milliseconds(10)) }
+        XCTAssertEqual(probe.requests,[0]); XCTAssertFalse(downloads.isDeferred("book-one"))
+        XCTAssertTrue(downloads.working.contains("book-one"))
+        let resumedManifests = await transport.downloadRequests
+        XCTAssertEqual(resumedManifests,2,"Prediction withdrawal resumes saved requested work without another grant read")
+    }
+
+    @MainActor func testMusicHandoffClearsBookDownloadPriorityWithoutAPolicyChange() async throws {
+        let (api, downloads, _, probe) = try await makeAdvisoryDownloads(hold:true)
+        let music = PlaybackCoordinator(api:api,audioSession:UITestAudioSession())
+        let books = AudiobookStore(api:api,music:music,audioSession:DownloadPlaybackAudio(),downloads:downloads)
+        defer { books.clear(); music.stop(); AdvisoryBookProtocol.registry.remove(probe.key) }
+        let book = try await api.audiobook("book-one")
+        let plan = PredictiveCachePlan(mode:.preparing,targetSeconds:900,deferNonessential:true)
+        // Install the same priority that book publication supplies, then cross
+        // the real store handoff boundary while a requested part is in flight.
+        downloads.updatePlaybackPriority(book:book,position:150,rate:1,plan:plan)
+        await downloads.download(book.id)
+        for _ in 0..<200 where downloads.fraction(book.id) == 0 { try await Task.sleep(for:.milliseconds(10)) }
+        XCTAssertEqual(probe.requests,[1]); XCTAssertTrue(downloads.working.contains(book.id))
+        books.stopForMusic()
+        XCTAssertEqual(probe.stopped,0,"A handoff must leave the in-flight part intact")
+        probe.finishHeldTransfers()
+        for _ in 0..<200 where !downloads.isDeferred(book.id) { try await Task.sleep(for:.milliseconds(10)) }
+        XCTAssertEqual(downloads.completedParts(book.id),1)
+        XCTAssertTrue(downloads.isDeferred(book.id)); XCTAssertTrue(downloads.working.isEmpty)
+        XCTAssertEqual(probe.requests,[1],"The departed book must not keep starting parts under unchanged advice")
+        XCTAssertEqual(downloads.playbackCoverageSeconds,0)
+        XCTAssertEqual(downloads.records[book.id]?.userPaused,false,"Deferral is separate from a user Pause")
+    }
+
+    @MainActor func testBookCoverageUsesRateAndCompleteContiguousPartsAndMusicOffKeepsBooks() async throws {
+        let (_, downloads, _, probe) = try await makeAdvisoryDownloads()
+        defer { downloads.clear(); AdvisoryBookProtocol.registry.remove(probe.key) }
+        let off = PredictiveCachePlan(mode:.off,byteLimit:0,windowCount:0,allowDownloads:false)
+        downloads.updatePlaybackPriority(book:nil,position:0,rate:1,plan:off)
+        await downloads.download("book-one")
+        for _ in 0..<300 where !downloads.complete("book-one") { try await Task.sleep(for:.milliseconds(10)) }
+        XCTAssertTrue(downloads.complete("book-one"),"Music cache Off must not disable requested permanent books")
+        let book = try XCTUnwrap(downloads.records["book-one"]?.book)
+        downloads.updatePlaybackPriority(book:book,position:150,rate:2,plan:off)
+        XCTAssertEqual(downloads.playbackCoverageSeconds,105,accuracy:0.001)
+        let parts = try XCTUnwrap(book.parts)
+        let last = try XCTUnwrap(downloads.file(book,part:parts[2]))
+        let resume = last.appendingPathExtension("resume")
+        try Data("opaque-saved-resume-fixture".utf8).write(to:resume)
+        try FileManager.default.removeItem(at:last)
+        XCTAssertEqual(downloads.playbackCoverageSeconds,45,accuracy:0.001)
+        downloads.updatePlaybackPriority(book:book,position:150,rate:1,plan:PredictiveCachePlan())
+        XCTAssertEqual(downloads.playbackCoverageSeconds,90,accuracy:0.001)
+        XCTAssertTrue(FileManager.default.fileExists(atPath:resume.path),"Advisory changes must not discard resume data")
+        let current = try XCTUnwrap(downloads.file(book,part:parts[1]))
+        try Data([0]).write(to:current)
+        XCTAssertEqual(downloads.playbackCoverageSeconds,0,"A truncated current part must end playable coverage")
+        var object = try XCTUnwrap(try JSONSerialization.jsonObject(with:JSONEncoder().encode(book)) as? [String:Any])
+        object["audioRevision"] = "different-edition"
+        let changed = try JSONDecoder().decode(Audiobook.self,from:JSONSerialization.data(withJSONObject:object))
+        downloads.updatePlaybackPriority(book:changed,position:0,rate:1,plan:off)
+        XCTAssertEqual(downloads.playbackCoverageSeconds,0,"Never advertise saved parts of another edition")
+        downloads.updatePlaybackPriority(book:book,position:150,rate:.nan,plan:off)
+        XCTAssertEqual(downloads.playbackCoverageSeconds,0)
+    }
+
+    @MainActor private func makeAdvisoryDownloads(hold: Bool = false) async throws -> (APIClient,AudiobookDownloads,AdvisoryBookTransport,AdvisoryBookProbe) {
+        let transport = AdvisoryBookTransport()
+        let api = APIClient(transport:transport,store:UITestStore())
+        try await api.login(endpoint:"https://book-download.invalid",username:"fixture",password:"fixture",deviceName:"Test")
+        let probe = AdvisoryBookProbe(hold:hold); AdvisoryBookProtocol.registry.add(probe)
+        return (api,AudiobookDownloads(api:api,configuration:Self.advisoryConfiguration(probe)),transport,probe)
+    }
+    private static func advisoryConfiguration(_ probe: AdvisoryBookProbe) -> @MainActor (String) -> URLSessionConfiguration {
+        { _ in
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [AdvisoryBookProtocol.self]
+            config.httpAdditionalHeaders = ["X-Advisory-Fixture":probe.key]
+            return config
+        }
+    }
+
     @MainActor func testPausingPartialDownloadKeepsItsProgressAndCanResume() async throws {
         let api = APIClient(transport:DownloadContractTransport(fail:false,holdTransfer:true),store:UITestStore())
         try await api.login(endpoint:"https://book-download.invalid",username:"fixture",password:"fixture",deviceName:"Test")
@@ -721,6 +927,88 @@ private actor DownloadContractTransport: HTTPTransport {
         else { object = ["ok":true] }
         return HTTPResult(status:200,data:try JSONSerialization.data(withJSONObject:object))
     }
+}
+
+private actor AdvisoryBookTransport: HTTPTransport {
+    private let base = DownloadContractTransport(fail:false)
+    private(set) var downloadRequests = 0
+    func send(_ request: URLRequest) async throws -> HTTPResult {
+        let result = try await base.send(request)
+        guard let path = request.url?.path,
+              path.hasSuffix("/audiobooks/download") || path.contains("/audiobooks/book/") else { return result }
+        let isDownload = path.hasSuffix("/download")
+        if isDownload { downloadRequests += 1 }
+        let input = request.httpBody.flatMap { try? JSONSerialization.jsonObject(with:$0) as? [String:Any] }
+        let id = input?["book_id"] as? String ?? request.url?.lastPathComponent ?? "book-one"
+        var object = try XCTUnwrap(try JSONSerialization.jsonObject(with:result.data) as? [String:Any])
+        var book = isDownload ? try XCTUnwrap(object["book"] as? [String:Any]) : object
+        let lease = String(repeating:"a",count:43)
+        book["id"] = id; book["duration"] = 360
+        book["parts"] = (0..<3).map { index -> [String:Any] in
+            ["index":index,"start":index*120,"duration":120,"size_bytes":BookAudioProtocol.audio.count,
+             "mime":"audio/wav","url":"/api/v1/audiobooks/stream/"+lease+"/"+String(index)]
+        }
+        if isDownload { object["book"] = book } else { object = book }
+        return HTTPResult(status:result.status,data:try JSONSerialization.data(withJSONObject:object))
+    }
+}
+
+private final class AdvisoryBookProbe: @unchecked Sendable {
+    let key = UUID().uuidString
+    let hold: Bool
+    private let lock = NSLock()
+    private var requested: [Int] = []
+    private var stoppedCount = 0
+    private var finishers: [UUID:@Sendable () -> Void] = [:]
+    init(hold: Bool) { self.hold = hold }
+    var requests: [Int] { lock.lock(); defer { lock.unlock() }; return requested }
+    var stopped: Int { lock.lock(); defer { lock.unlock() }; return stoppedCount }
+    func started(_ index: Int) { lock.lock(); defer { lock.unlock() }; requested.append(index) }
+    func stop() { lock.lock(); defer { lock.unlock() }; stoppedCount += 1 }
+    func holdTransfer(_ id: UUID, finish: @escaping @Sendable () -> Void) { lock.lock(); defer { lock.unlock() }; finishers[id] = finish }
+    func cancel(_ id: UUID) { lock.lock(); defer { lock.unlock() }; finishers[id] = nil }
+    func finishHeldTransfers() {
+        lock.lock(); let callbacks = Array(finishers.values); finishers.removeAll(); lock.unlock()
+        for finish in callbacks { finish() }
+    }
+}
+
+private final class AdvisoryBookRegistry: @unchecked Sendable {
+    private let lock = NSLock()
+    private var probes: [String:AdvisoryBookProbe] = [:]
+    func add(_ probe: AdvisoryBookProbe) { lock.lock(); defer { lock.unlock() }; probes[probe.key] = probe }
+    func remove(_ key: String) { lock.lock(); defer { lock.unlock() }; probes.removeValue(forKey:key) }
+    func probe(_ key: String) -> AdvisoryBookProbe? { lock.lock(); defer { lock.unlock() }; return probes[key] }
+}
+
+private final class AdvisoryBookProtocol: URLProtocol, @unchecked Sendable {
+    static let registry = AdvisoryBookRegistry()
+    private var probe: AdvisoryBookProbe?
+    private let transfer = UUID()
+    override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "book-download.invalid" }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        guard let url = request.url,
+              let key = request.value(forHTTPHeaderField:"X-Advisory-Fixture"),
+              let probe = Self.registry.probe(key), let index = Int(url.lastPathComponent) else {
+            client?.urlProtocol(self,didFailWithError:URLError(.badURL)); return
+        }
+        self.probe = probe; probe.started(index)
+        let bytes = BookAudioProtocol.audio
+        let response = HTTPURLResponse(url:url,statusCode:200,httpVersion:"HTTP/1.1",
+            headerFields:["Content-Type":"audio/wav","Content-Length":String(bytes.count)])!
+        client?.urlProtocol(self,didReceive:response,cacheStoragePolicy:.notAllowed)
+        if probe.hold {
+            probe.holdTransfer(transfer) { [weak self] in
+                guard let self else { return }
+                self.client?.urlProtocol(self,didLoad:Data(bytes.suffix(bytes.count-bytes.count/2)))
+                self.client?.urlProtocolDidFinishLoading(self)
+            }
+        }
+        client?.urlProtocol(self,didLoad:probe.hold ? Data(bytes.prefix(bytes.count/2)) : bytes)
+        if !probe.hold { client?.urlProtocolDidFinishLoading(self) }
+    }
+    override func stopLoading() { probe?.cancel(transfer); probe?.stop() }
 }
 
 /// Real URLSession download delegates receive deterministic audio and HTTP errors.

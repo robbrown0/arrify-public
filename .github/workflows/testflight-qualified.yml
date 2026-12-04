@@ -90,7 +90,7 @@ jobs:
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
           BUILD_NUMBER: ${{ inputs.build_number }}
-          APP_VERSION: '0.3.0'
+          APP_VERSION: '0.4.0'
         run: python3 tools/testflight_internal.py
       - name: Preserve size report
         if: always()

@@ -41,14 +41,22 @@ final class PlaybackDiagnosticsUITests: XCTestCase {
         XCTAssertTrue(prepare.isHittable); prepare.tap()
         let share = app.buttons["sharePlaybackDiagnostics"]
         XCTAssertTrue(share.waitForExistence(timeout: 10)); share.tap()
-        let sheet = app.descendants(matching: .any)["diagnosticShareSheet"].firstMatch
-        XCTAssertTrue(sheet.waitForExistence(timeout: 10))
+        // This runtime exposes the chooser's contents from a system process,
+        // without the identifier assigned to the activity controller's root view.
+        // Observe real destination actions, not an app-owned presentation shell.
+        let saveToFiles = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Save to Files")).firstMatch
+        let copy = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Copy")).firstMatch
+        XCTAssertTrue(saveToFiles.waitForExistence(timeout: 10))
+        XCTAssertTrue(copy.exists)
         // Do not select a destination or transmit any report. A spontaneous
         // dismissal during the user's decision interval is the reported defect.
-        XCTAssertFalse(sheet.waitForNonExistence(timeout: 10))
+        XCTAssertFalse(saveToFiles.waitForNonExistence(timeout: 10))
+        XCTAssertTrue(copy.exists)
         XCUIDevice.shared.orientation = .landscapeLeft
-        XCTAssertTrue(sheet.waitForExistence(timeout: 5))
-        XCTAssertFalse(sheet.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(saveToFiles.waitForExistence(timeout: 5))
+        XCTAssertTrue(copy.exists)
+        XCTAssertFalse(saveToFiles.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(copy.exists)
         let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         shot.name = "Diagnostics sharing remains open during playback"; shot.lifetime = .keepAlways; add(shot)
     }

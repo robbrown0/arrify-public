@@ -143,7 +143,7 @@ final class PlaybackTransitionTests: XCTestCase {
         executionTimeAllowance = 60
     }
 
-    @MainActor func fixture(cachedNext: Bool = false, windowSize: Int = 2, queueSize: Int? = nil, downloadProbe: StartupCacheProbe? = nil, makePlayerItem: @escaping (URL) -> AVPlayerItem = { AVPlayerItem(url: $0) }, onHistoryRecorded: (@MainActor () -> Void)? = nil, audioSession: any PlaybackAudioSession = UITestAudioSession(), backgroundTasks: any PlaybackBackgroundTasks = SystemPlaybackBackgroundTasks(), audioLifecycle: AudioSessionLifecycleObservation.Mode = .automatic) async throws -> (PlaybackCoordinator, CallResumeTransitionTransport) {
+    @MainActor func fixture(cachedNext: Bool = false, windowSize: Int = 2, queueSize: Int? = nil, extendedCache: Bool = false, downloadProbe: StartupCacheProbe? = nil, makePlayerItem: @escaping (URL) -> AVPlayerItem = { AVPlayerItem(url: $0) }, onHistoryRecorded: (@MainActor () -> Void)? = nil, audioSession: any PlaybackAudioSession = UITestAudioSession(), backgroundTasks: any PlaybackBackgroundTasks = SystemPlaybackBackgroundTasks(), audioLifecycle: AudioSessionLifecycleObservation.Mode = .automatic) async throws -> (PlaybackCoordinator, CallResumeTransitionTransport) {
         let transport = CallResumeTransitionTransport()
         let api = APIClient(transport: transport, store: UITestStore())
         try await api.login(endpoint: "https://fixture.invalid", username: "fixture", password: "fixture", deviceName: "Test")
@@ -152,12 +152,14 @@ final class PlaybackTransitionTests: XCTestCase {
         await transport.setSize(bytes.count)
         await transport.setWindowSize(queueSize ?? windowSize)
         if queueSize != nil { await transport.useRollingWindow() }
+        if extendedCache { await transport.useExtendedManifest() }
         let cache = AudioCache(download: { url in
             if let downloadProbe { return try await downloadProbe.download(url, bytes: bytes) }
             let target = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
             try bytes.write(to: target)
             return (target, HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
         })
+        if extendedCache { cache.configure(PredictiveCachePlan(mode: .fill, windowCount: 64), cellular: false) }
         var initialItem: AVPlayerItem?, arranging = true
         let coordinator = PlaybackCoordinator(api: api, audioSession: audioSession, cache: cache, backgroundTasks: backgroundTasks, audioLifecycle: audioLifecycle, makePlayerItem: { url in
             let item = makePlayerItem(url)
@@ -166,7 +168,7 @@ final class PlaybackTransitionTests: XCTestCase {
         })
         coordinator.onHistoryRecorded = onHistoryRecorded
         await transport.setOwner(coordinator.deviceId)
-        let manifest = try await api.manifest(deviceId: coordinator.deviceId, epoch: 1, profile: "original")
+        let manifest = try await api.manifest(deviceId: coordinator.deviceId, epoch: 1, profile: "original", windowCount: extendedCache ? 64 : 4)
         await cache.fill(manifest, api: api)
         for media in manifest.items {
             let file = try XCTUnwrap(cache.file(for:media))
@@ -1389,6 +1391,18 @@ private final class SilentMediaConnection: @unchecked Sendable {
 
 actor CallResumeTransitionTransport: HTTPTransport {
     private(set) var selectedTracks: [Int] = []
+    private(set) var selectedSources: [LibrarySource] = []
+    private(set) var genericSourceCommands: [(String, LibrarySource?)] = []
+    private var context: LibrarySource?
+    private var shuffled = false
+    private var holdSelectionResponse = false
+    private var selectionWaiter: CheckedContinuation<Void, Never>?
+    var selectionResponseWaiting: Bool { selectionWaiter != nil }
+    func holdCommittedSelection() { holdSelectionResponse = true }
+    func releaseCommittedSelection() { holdSelectionResponse = false; selectionWaiter?.resume(); selectionWaiter = nil }
+    func setContext(_ source: LibrarySource, playing: Bool, shuffled: Bool = false) {
+        context = source; self.playing = playing; self.shuffled = shuffled
+    }
     struct Observation: Sendable { let current: Int; let observed: String; let afterNext: Bool }
     private let fallback = UITestTransport()
     private(set) var capabilityRequests = 0
@@ -1405,6 +1419,8 @@ actor CallResumeTransitionTransport: HTTPTransport {
     private var current = 1
     private var windowSize = 2
     private var rollingWindow = false
+    private var extendedManifest = false
+    func useExtendedManifest() { extendedManifest = true }
     private var removeAcknowledgedUpcoming = false
     func useRollingWindow() { rollingWindow = true }
     func removeUpcomingOnAcknowledgement() { removeAcknowledgedUpcoming = true }
@@ -1462,6 +1478,8 @@ actor CallResumeTransitionTransport: HTTPTransport {
             "server_time": revision, "queue_revision": revision, "owner_device_id": owner,
             "owner_epoch": 1, "intent": revision, "playing": playing, "observed": "playing",
             "seek_target_seconds": 0, "seek_intent": current, "play_id": current,
+            "context": context.map { ["kind": $0.kind, "id": $0.id, "name": "Fixture collection"] } as Any? ?? NSNull(),
+            "shuffle": shuffled,
             "upcoming_track_ids": removeAcknowledgedUpcoming && nextCommits > 0 ? [] : current < windowSize ? Array((current + 1)...min(windowSize, rollingWindow ? current + 3 : windowSize)) : []
         ] as [String: Any]))
     }
@@ -1473,6 +1491,7 @@ actor CallResumeTransitionTransport: HTTPTransport {
                let value = try JSONSerialization.jsonObject(with: body) as? [String: Any] {
                 let action = value["action"] as? String
                 if action == "resume" { resumeRequests += 1 }
+                if let action, ["resume", "shuffle"].contains(action) { genericSourceCommands.append((action, context)) }
                 if action == "next" {
                     nextRequests += 1
                     if let id = value["transition_id"] as? String {
@@ -1493,9 +1512,17 @@ actor CallResumeTransitionTransport: HTTPTransport {
                     current = value["expected_next"] as? Int ?? 2; revision += 1; nextCommits += 1
                     lastTransition = value["transition_id"] as? String
                     if loseNextAck { loseNextAck = false; throw URLError(.networkConnectionLost) }
-                } else if action == "play", let selected = value["track_id"] as? Int {
-                    selectedTracks.append(selected); current = selected; revision += 1; playing = true
-                } else if action == "pause" { playing = false; revision += 1 }
+                } else if action == "play", value["track_id"] is Int || value["source"] is [String: Any] {
+                    if let source = value["source"] as? [String: Any], let kind = source["kind"] as? String, let id = source["id"] as? String {
+                        let selected = LibrarySource(kind: kind, id: id)
+                        context = selected; selectedSources.append(selected)
+                    }
+                    if let selected = value["track_id"] as? Int { selectedTracks.append(selected); current = selected }
+                    revision += 1; playing = true
+                    if holdSelectionResponse { await withCheckedContinuation { selectionWaiter = $0 } }
+                } else if action == "resume" { playing = true }
+                else if action == "shuffle" { shuffled.toggle(); revision += 1 }
+                else if action == "pause" { playing = false; revision += 1 }
                 else if action == "heartbeat" {
                     observations.append(Observation(current: value["expected_current"] as? Int ?? 0,
                         observed: value["observed"] as? String ?? "", afterNext: current == 2))
@@ -1523,11 +1550,16 @@ actor CallResumeTransitionTransport: HTTPTransport {
                 await withCheckedContinuation { pendingMedia = $0 }
             }
             if failingMedia { throw URLError(.notConnectedToInternet) }
-            return HTTPResult(status: 200, data: try JSONSerialization.data(withJSONObject: [
+            let requested = (request.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any])?["window_count"] as? Int ?? 4
+            let count = extendedManifest ? min(64, max(4, requested)) : 4
+            let ids = Array((rollingWindow ? current : 1)...min(windowSize, rollingWindow ? current + count - 1 : windowSize))
+            var result: [String: Any] = [
                 "owner_epoch": 1, "queue_revision": revision, "retry_after_seconds": 1,
-                "items": Array((rollingWindow ? current : 1)...min(windowSize, rollingWindow ? current + 3 : windowSize)).map { ["track_id": $0, "profile": "original", "state": "ready",
-                    "url": "/api/v1/stream/\($0)", "mime_type": "audio/wav", "size_bytes": size, "source_revision": "fixture"] as [String: Any] }
-            ] as [String: Any]))
+                "items": ids.map { ["track_id": $0, "profile": "original", "state": "ready",
+                    "url": "/api/v1/stream/\($0)", "mime_type": "audio/wav", "size_bytes": size, "source_revision": "fixture", "duration_seconds": 180] as [String: Any] }
+            ]
+            if extendedManifest { result["window_count"] = count; result["queue_track_ids"] = ids }
+            return HTTPResult(status: 200, data: try JSONSerialization.data(withJSONObject: result))
         }
         if path == "/api/v1/tracks/2", holdMetadata {
             holdMetadata = false; metadataWaiting = true

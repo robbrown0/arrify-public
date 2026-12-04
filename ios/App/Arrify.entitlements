@@ -11,5 +11,9 @@
 	</array>
 	<key>com.apple.developer.carplay-audio</key>
 	<true/>
+	<key>com.apple.developer.networking.multipath</key>
+	<true/>
+	<key>com.apple.developer.wireless-insights.service-predictions</key>
+	<true/>
 </dict>
 </plist>

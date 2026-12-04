@@ -11,3 +11,12 @@ test('failed read-ahead has an explicit retry reason without rendering arbitrary
  report.items[0].failure_reason='<script>bad</script>';
  assert.doesNotMatch(ctx.window.ArrifyBufferStatus.markup(report),/<script>/);
 });
+test('adaptive native report shows retained usage after Off and bounds the expanded detail list',()=>{
+ const ctx={window:{}};vm.runInNewContext(fs.readFileSync('web/buffer-status.js','utf8'),ctx);
+ const report=JSON.parse(fs.readFileSync('contracts/fixtures/native-buffer-v2.json','utf8'));report.limit_bytes=0;
+ const markup=ctx.window.ArrifyBufferStatus.markup(report);
+ assert.match(markup,/Music cache is off/);assert.match(markup,/Installed audio is retained/);
+ assert.match(markup,/Showing the first 4 of 64 cache items/);
+ assert.equal((markup.match(/<progress /g)||[]).length,4);
+ assert.doesNotMatch(markup,/NaN|Infinity/);
+});

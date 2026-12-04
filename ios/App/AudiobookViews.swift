@@ -276,6 +276,9 @@ struct AudiobookDetail: View {
                     Text(book.title).font(.largeTitle.bold()).frame(maxWidth:.infinity,alignment:.leading)
                     AudiobookDownloadControl(books:model.books,book:book,identifier:"audiobookDetailDownload").id(book.id)
                 }.padding(.trailing,8)
+                if model.books.downloads.isDeferred(book.id) {
+                    AudiobookDownloadStatus(downloads:model.books.downloads,book:book)
+                }
                 if let authors = book.authors, !authors.isEmpty {
                     ForEach(authors) { author in NavigationLink(author.name) { AudiobookScopedShelf(model:model, name:author.name, library:book.libraryId, author:author.id) }.font(.title3) }
                 } else { Text(book.author).font(.title3).foregroundStyle(.secondary) }
@@ -377,6 +380,9 @@ struct AudiobookPlayer: View {
                                 }.buttonStyle(.plain).accessibilityHint("Open book details").accessibilityIdentifier("audiobookPlayerTitle")
                                 AudiobookDownloadControl(books:model.books,book:book,identifier:"audiobookPlayerDownload").id(book.id)
                             }.padding(.trailing,8)
+                            if model.books.downloads.isDeferred(book.id) {
+                                AudiobookDownloadStatus(downloads:model.books.downloads,book:book)
+                            }
                             if let chapter = model.books.chapter { Text(chapter.title).foregroundStyle(.secondary) }
                         }.frame(maxWidth:.infinity, alignment:.leading)
                         Slider(value:Binding(get:{ seeking ?? model.books.position }, set:{ seeking = $0 }), in:0...max(1,book.duration)) { editing in
@@ -530,6 +536,7 @@ private struct AudiobookDownloadStatus: View {
             if downloads.needsUpdate(book) { Label(downloads.complete(book.id) ? "Downloaded · Update available" : "Update available",systemImage:"arrow.triangle.2.circlepath").foregroundStyle(.secondary) }
             else if downloads.complete(book) { Label("Downloaded", systemImage:"checkmark.circle.fill").foregroundStyle(.green) }
             else if downloads.working.contains(book.id) { Text("Downloading · \(Int(downloads.fraction(book.id)*100))%") }
+            else if downloads.isDeferred(book.id) { Label("Waiting to protect listening", systemImage:"clock") }
             else if downloads.records[book.id] != nil { Label("Download paused", systemImage:"pause.circle") }
         }.font(.caption)
     }
@@ -545,16 +552,17 @@ private struct AudiobookDownloadControl: View {
         let book = downloads.latestBook(for:self.book)
         let update = downloads.needsUpdate(book)
         let complete = downloads.complete(book), working = downloads.working.contains(book.id) && !update
+        let deferred = downloads.isDeferred(book.id) && !update
         let progress = update ? 0 : downloads.fraction(book.id), paused = downloads.records[book.id] != nil && !working && !complete && !update
-        let action = update ? "Update download" : working ? "Pause download" : paused ? "Resume download" : "Download"
-        let status = pendingAction ?? (update ? (downloads.complete(book.id) ? "Saved offline · Update available" : "A newer version is available") : working ? "Downloading · \(Int(progress*100))%" : paused ? "Paused · \(Int(progress*100))%" : "Listen offline")
+        let action = update ? "Update download" : working || deferred ? "Pause download" : paused ? "Resume download" : "Download"
+        let status = pendingAction ?? (update ? (downloads.complete(book.id) ? "Saved offline · Update available" : "A newer version is available") : deferred ? "Waiting to protect listening" : working ? "Downloading · \(Int(progress*100))%" : paused ? "Paused · \(Int(progress*100))%" : "Listen offline")
         Group {
             if complete {
                 circle(complete:true,paused:false,progress:1).frame(width:44,height:44)
                     .accessibilityElement(children:.ignore).accessibilityLabel("Downloaded").accessibilityValue("Available offline")
             } else {
                 Button {
-                    let shouldPause = downloads.working.contains(book.id) && !downloads.needsUpdate(book)
+                    let shouldPause = (downloads.working.contains(book.id) || downloads.isDeferred(book.id)) && !downloads.needsUpdate(book)
                     pendingAction = shouldPause ? "Pausing download…" : "Preparing download…"
                     Task {
                         defer { pendingAction = nil }
@@ -565,14 +573,14 @@ private struct AudiobookDownloadControl: View {
                         }
                     }
                 } label: {
-                    circle(complete:false,paused:paused,progress:progress,update:update).frame(width:44,height:44).contentShape(Circle())
+                    circle(complete:false,paused:paused,progress:progress,update:update,deferred:deferred).frame(width:44,height:44).contentShape(Circle())
                 }.buttonStyle(AudiobookDownloadButtonStyle()).disabled(pendingAction != nil)
                     .accessibilityLabel(action).accessibilityValue(status)
             }
         }.accessibilityIdentifier(identifier)
             .alert("Couldn’t update the download",isPresented:Binding(get:{ actionError != nil },set:{ if !$0 { actionError = nil } })) { Button("OK",role:.cancel) {} } message: { Text(actionError ?? "") }
     }
-    private func circle(complete: Bool, paused: Bool, progress: Double, update: Bool = false) -> some View {
+    private func circle(complete: Bool, paused: Bool, progress: Double, update: Bool = false, deferred: Bool = false) -> some View {
         ZStack {
             Circle().fill(complete ? Color.green : Color.primary.opacity(0.12))
             if !complete {
@@ -584,7 +592,7 @@ private struct AudiobookDownloadControl: View {
             } else if pendingAction != nil {
                 ProgressView().controlSize(.small)
             } else {
-                Image(systemName:update ? "arrow.triangle.2.circlepath" : paused ? "pause.fill" : "arrow.down").font(.subheadline.bold()).foregroundStyle(paused ? Color.yellow : Color.green)
+                Image(systemName:update ? "arrow.triangle.2.circlepath" : deferred ? "clock" : paused ? "pause.fill" : "arrow.down").font(.subheadline.bold()).foregroundStyle(paused ? Color.yellow : Color.green)
             }
         }.frame(width:36,height:36).foregroundStyle(.green).accessibilityElement(children:.ignore)
     }
@@ -676,6 +684,9 @@ private struct AudiobookActionsMenu: View {
             Section {
                 if model.books.downloads.needsUpdate(downloadBook) {
                     Button("Update download",systemImage:"arrow.triangle.2.circlepath") { perform { try model.books.preservePlaceBeforeDownload(downloadBook); await model.books.downloads.download(book.id) } }
+                } else if model.books.downloads.isDeferred(book.id) {
+                    Text("Waiting to protect listening")
+                    Button("Pause download",systemImage:"pause.circle") { perform { await model.books.downloads.pause(book.id) } }
                 } else if model.books.downloads.working.contains(book.id) {
                     Button("Pause download",systemImage:"pause.circle") { perform { await model.books.downloads.pause(book.id) } }
                 } else if !model.books.downloads.complete(downloadBook) {
