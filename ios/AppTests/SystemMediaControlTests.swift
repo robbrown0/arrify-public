@@ -5,6 +5,98 @@ import ArrifyCore
 @testable import Arrify
 
 final class SystemMediaControlTests: XCTestCase {
+    @MainActor func testQueuedPlaybackStartsCannotSurviveRouteLossBehindCommittedTakeover() async throws {
+        for action in ["queue_jump", "next", "previous"] {
+            let audio = HeldFirstRouteActivation(); audio.release()
+            let (player, transport) = try await firstStartFixture(audio: audio, ownerKind: "remote")
+            defer { player.stop(); Task { await transport.releaseCommand() } }
+            let oldRevision = try XCTUnwrap(player.state?.queueRevision)
+            await transport.holdNextCommand("takeover")
+            let takeover = Task { await player.send("takeover") }
+            try await waitForCommandReceipt(transport)
+            XCTAssertFalse(player.ownsOutput, "Takeover committed remotely, but the local snapshot still has the old owner")
+            let queued = expectation(description: "Pre-loss \(action) is queued behind Takeover")
+            player.onExplicitMusic = { queued.fulfill() }
+            let start = Task { await player.send(action, index: 1, revision: oldRevision) }
+            await fulfillment(of: [queued], timeout: 3); player.onExplicitMusic = nil
+            XCTAssertNil(player.handleRouteChange(reason: AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue,
+                                                  previousWasAirPlay: true), "No automatic Pause may target the cached remote owner")
+            await transport.releaseCommand(); await takeover.value; await start.value
+            await player.reconcile(report: false)
+            let blocked = await transport.commands, pauses = await transport.pauses
+            XCTAssertEqual(blocked, ["takeover"], "Every pre-loss activation command must stop before activation or POST")
+            XCTAssertTrue(pauses.isEmpty)
+            XCTAssertEqual(audio.activations, 1)
+            XCTAssertEqual(player.player.rate, 0)
+            XCTAssertFalse(player.showsPauseControl)
+            // The fixture really rejects the obsolete revision with 409. The
+            // cancelled queue jump must never get this far and clear permission.
+            if action == "queue_jump" {
+                var stale = PlaybackCommand(action: action, deviceId: player.deviceId)
+                stale.expectedRevision = oldRevision; stale.index = 1
+                do { _ = try await player.api.command(stale); XCTFail("An obsolete queue revision must be rejected") }
+                catch {
+                    guard case APIError.rejected(let status, _, _) = error else { XCTFail("Expected a playback conflict"); throw error }
+                    XCTAssertEqual(status, 409)
+                }
+                await player.reconcile(report: false)
+                XCTAssertFalse(player.showsPauseControl)
+                XCTAssertEqual(player.player.rate, 0)
+            }
+            await player.send(action, index: 1)
+            XCTAssertTrue(player.showsPauseControl, "A genuinely post-loss explicit request remains usable")
+            XCTAssertEqual(audio.activations, 2)
+        }
+    }
+
+    @MainActor func testQueuedSeekDoesNotGrantPlaybackAfterTakeoverRouteLoss() async throws {
+        let audio = HeldFirstRouteActivation(); audio.release()
+        let (player, transport) = try await firstStartFixture(audio: audio, ownerKind: "remote")
+        defer { player.stop(); Task { await transport.releaseCommand() } }
+        await transport.holdNextCommand("takeover")
+        let takeover = Task { await player.send("takeover") }
+        try await waitForCommandReceipt(transport)
+        let queued = expectation(description: "Pre-loss seek waits behind Takeover")
+        player.onExplicitMusic = { queued.fulfill() }
+        let seek = Task { await player.send("seek", seek: 30) }
+        await fulfillment(of: [queued], timeout: 3); player.onExplicitMusic = nil
+        XCTAssertNil(player.handleRouteChange(reason: AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue,
+                                              previousWasAirPlay: true))
+        await transport.releaseCommand(); await takeover.value; await seek.value
+        await player.reconcile(report: false)
+        let commands = await transport.commands
+        XCTAssertEqual(commands, ["takeover", "seek"], "Seeking retains its distinct semantics and is not a new Play")
+        XCTAssertEqual(audio.activations, 1)
+        XCTAssertFalse(player.showsPauseControl)
+        XCTAssertEqual(player.player.rate, 0)
+    }
+
+    @MainActor func testRouteLossBeforeRetryTaskStartsCancelsItsFallbackResume() async throws {
+        let audio = HeldFirstRouteActivation()
+        let (player, transport) = try await firstStartFixture(audio: audio, ownerKind: "local", playing: false)
+        defer { audio.release(); player.stop() }
+        let stale = expectation(description: "Cancelled Retry must not enter Resume"); stale.isInverted = true
+        player.onExplicitMusic = { stale.fulfill() }
+        player.retry()
+        XCTAssertNil(player.handleRouteChange(reason: AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue,
+                                              previousWasAirPlay: true))
+        await fulfillment(of: [stale], timeout: 0.1); player.onExplicitMusic = nil
+        let commands = await transport.commands
+        XCTAssertTrue(commands.isEmpty)
+        XCTAssertEqual(audio.activations, 0)
+        XCTAssertFalse(player.showsPauseControl)
+        player.retry()
+        try await waitForActivation(audio)
+        audio.release()
+        for _ in 0..<300 {
+            if await transport.commands.count == 1, player.showsPauseControl { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let retried = await transport.commands
+        XCTAssertEqual(retried, ["resume"])
+        XCTAssertTrue(player.showsPauseControl)
+    }
+
     @MainActor func testRemoteActiveSnapshotCannotPromoteToLocalAfterRouteLossDuringStateRead() async throws {
         try await assertRemotePromotionCancelled(lossDuringActivation: false)
     }
@@ -693,6 +785,9 @@ private actor RemoteLifecycleTransport: HTTPTransport {
                 let input = try JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any] ?? [:]
                 if let action = input["action"] as? String {
                     commands.append(action)
+                    if action == "queue_jump", input["expected_revision"] as? Int != revision {
+                        return HTTPResult(status: 409, data: Data())
+                    }
                     holdResponse = heldCommand == action
                     if holdResponse { heldCommand = nil; failResponse = heldCommandFails }
                     if action == "takeover" || (["play", "resume"].contains(action) &&
@@ -710,10 +805,11 @@ private actor RemoteLifecycleTransport: HTTPTransport {
                             if !valid { return HTTPResult(status: 409, data: Data()) }
                         }
                     }
-                    if ["pause", "play", "resume", "takeover"].contains(action) {
+                    if ["pause", "play", "resume", "takeover", "queue_jump", "next", "previous"].contains(action) {
                         playing = action != "pause"; intent += 1; revision += 1
                         ownerActive = playing
                     }
+                    if action == "seek" { intent += 1; revision += 1 }
                 }
             } else if holdState {
                 holdState = false

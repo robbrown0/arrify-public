@@ -23,7 +23,7 @@ import ArrifyCore
         var proof: AuthorizedQueueWindow
         let profile: String
         func ids(matching current: PlaybackState) -> [Int]? {
-            guard !current.partial, let verified = proof.expanding(current),
+            guard let verified = proof.expanding(current),
                   let track = current.currentTrackId, let upcoming = current.upcomingTrackIds else { return nil }
             let ids = [track] + (verified.upcomingTrackIds ?? [])
             return ids.starts(with: [track] + upcoming) ? ids : nil
@@ -145,10 +145,14 @@ import ArrifyCore
         return CachedAudioCoverage.seconds(durations: durations, ready: ready, position: position)
     }
     func coverage(state: PlaybackState?, position: Double, currentDuration: Double) -> Double {
-        guard let state, !state.partial, let current = state.currentTrackId else { return 0 }
+        guard let state, let current = state.currentTrackId else { return 0 }
+        let verified = coverageWindow?.ids(matching: state)
+        // A compact heartbeat can preserve an already verified queue through
+        // PlaybackState.merging. It cannot establish a new queue by itself.
+        guard !state.partial || verified != nil else { return 0 }
         let ids: [Int]
         if state.repeatMode == "one" { ids = [current] }
-        else if let verified = coverageWindow?.ids(matching: state) { ids = verified }
+        else if let verified { ids = verified }
         else { ids = [current] + (state.upcomingTrackIds ?? []) }
         return coverage(current: current, position: position, currentDuration: currentDuration, queue: ids)
     }
@@ -161,6 +165,17 @@ import ArrifyCore
     }
     func rememberCoverage(_ manifest: Manifest, state: PlaybackState) {
         updateCoverageMetadata(manifest.items)
+        if state.partial {
+            // Preserve only an existing exact proof after compact-heartbeat
+            // merging; a partial state cannot create or expand authorization.
+            guard let previous = coverageWindow, let ids = previous.ids(matching: state),
+                  manifest.ownerEpoch == state.ownerEpoch, manifest.queueRevision == state.queueRevision,
+                  let prefix = manifest.queueTrackIds, !prefix.isEmpty,
+                  (prefix.count == manifest.windowCount || prefix == ids), ids.starts(with: prefix),
+                  prefix.allSatisfy({ id in manifest.items.contains { $0.trackId == id } }),
+                  manifest.items.allSatisfy({ $0.profile == previous.profile }) else { coverageWindow = nil; return }
+            return
+        }
         guard let proof = AuthorizedQueueWindow(manifest: manifest, state: state),
               let verified = proof.expanding(state),
               let current = verified.currentTrackId, let profile = manifest.items.first?.profile,

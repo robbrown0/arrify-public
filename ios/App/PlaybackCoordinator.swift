@@ -820,13 +820,14 @@ import Network
                 routeLoss.matches(state) && (fresh.map { routeLoss.matches($0) } ?? true)
         }
         guard requestIsCurrent(), routePauseIsCurrent(), !Task.isCancelled else { return }
-        let userPlaybackRequest = !automatic && ["play", "resume", "next", "previous", "takeover", "seek", "queue_jump", "pause"].contains(action)
+        let explicitPlayback = !automatic && ["play", "resume", "takeover", "next", "previous", "queue_jump"].contains(action)
+        let userPlaybackRequest = explicitPlayback || (!automatic && ["seek", "pause"].contains(action))
         if userPlaybackRequest {
             explicitPlaybackIntent = UUID(); routeCancelledStartIntent = nil
             pendingUserPlaybackRequests += 1
         }
         defer { if userPlaybackRequest { pendingUserPlaybackRequests -= 1 } }
-        if !automatic, ["play", "resume", "next", "previous", "takeover", "seek"].contains(action) {
+        if explicitPlayback || (!automatic && action == "seek") {
             onExplicitMusic?(); externalOutput = false
             let commands = systemSession.commands
             commands.nextTrackCommand.isEnabled = true; commands.previousTrackCommand.isEnabled = true
@@ -838,10 +839,10 @@ import Network
             trace("navigation-coalesced")
             return
         }
-        if !automatic, ["play", "resume", "takeover", "next", "previous", "queue_jump"].contains(action),
-           ownsOutput || ["play", "resume", "takeover"].contains(action) {
-            // A fresh GET may turn a cached active remote owner into an inactive
-            // or unassigned output. Fence the possible local start before GET.
+        if explicitPlayback {
+            // Ownership can change while any start waits behind a command or
+            // state read. Use the same classification as activation, never the
+            // cached owner, to fence every possible local start before waiting.
             let token = UUID(); localStart = token; pendingLocalStarts.insert(token)
         }
         defer { if let localStart { pendingLocalStarts.remove(localStart) } }
@@ -866,7 +867,7 @@ import Network
             routeRevision = controlRevision
             publishNowPlaying()
             if commandInFlight, routeLoss == nil { pendingPause = true; return }
-        } else if !automatic && ["play", "resume", "takeover", "next", "previous", "queue_jump", "seek"].contains(action) {
+        } else if explicitPlayback || (!automatic && action == "seek") {
             cancelRecovery()
         }
         var activatedForNavigation = false
@@ -929,7 +930,6 @@ import Network
         if action == "pause" { player.pause(); permission.userPause() }
         let endedTrack = state?.currentTrackId
         let endedPlay = state?.playId
-        let explicitPlayback = !automatic && ["play", "resume", "takeover", "next", "previous", "queue_jump"].contains(action)
         controlRevision += 1
         routeRevision = controlRevision
         let commandRevision = controlRevision
@@ -1065,29 +1065,37 @@ import Network
     }
     func retry() {
         guard !recovering else { return }
-        if !cachedTransitions.isEmpty || cachedSyncTask != nil || cachedReconcileRequired {
-            Task { await send("resume") }; return
-        }
-        if ownsOutput, state?.playing == true, loadedKey != nil, loadedKey != completedKey {
-            let generation = sessionGeneration
-            let revision = controlRevision
-            Task { [weak self] in
-                guard let self else { return }
+        explicitPlaybackIntent = UUID(); routeCancelledStartIntent = nil
+        let generation = sessionGeneration, revision = controlRevision, token = UUID()
+        pendingLocalStarts.insert(token)
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.pendingLocalStarts.remove(token) }
+            @MainActor func isCurrent() -> Bool {
+                self.sessionGeneration == generation && self.controlRevision == revision &&
+                    self.pendingLocalStarts.contains(token) && !Task.isCancelled
+            }
+            // The tap precedes task scheduling. An intervening route loss must
+            // cancel even a fallback Resume that has not entered send yet.
+            guard isCurrent() else { return }
+            if !self.cachedTransitions.isEmpty || self.cachedSyncTask != nil || self.cachedReconcileRequired {
+                await self.send("resume"); return
+            }
+            if self.ownsOutput, self.state?.playing == true, self.loadedKey != nil, self.loadedKey != self.completedKey {
                 do {
                     try await self.audioSession.activate()
-                    guard self.sessionGeneration == generation, self.controlRevision == revision else { return }
+                    guard isCurrent() else { return }
                     if !self.cachedTransitions.isEmpty || self.cachedSyncTask != nil || self.cachedReconcileRequired {
                         await self.send("resume"); return
                     }
                     self.permission.userPlayAfterSessionActivation()
                     self.recoveryUsed = false; self.playbackFailed = false; self.recoverServerRoute()
                 } catch {
-                    guard self.sessionGeneration == generation, self.controlRevision == revision,
-                          !RequestCancellation.matches(error) else { return }
+                    guard isCurrent(), !RequestCancellation.matches(error) else { return }
                     self.message = "Audio output is unavailable. Tap Play to try again."
                 }
-            }
-        } else { retryPreparation = true; Task { await send("resume") } }
+            } else { self.retryPreparation = true; await self.send("resume") }
+        }
     }
     /// Every server state merge must preserve the same witnessed queue window,
     /// or revoke it when the owner, revision or ordered successors no longer match.

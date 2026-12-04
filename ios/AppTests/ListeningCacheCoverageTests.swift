@@ -27,6 +27,15 @@ final class ListeningCacheCoverageTests: XCTestCase {
         let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
         return try decoder.decode(Manifest.self, from: JSONSerialization.data(withJSONObject: result))
     }
+    private func compactHeartbeat(current: Int = 1, revision: Int = 1, epoch: Int = 1, owner: String = "fixture-owner") throws -> PlaybackState {
+        let data = try JSONSerialization.data(withJSONObject: ["partial": true, "current_track_id": current,
+            "position_seconds": 30, "server_time": 10, "queue_revision": revision, "owner_epoch": epoch,
+            "owner_device_id": owner, "intent": revision, "playing": true, "observed": "playing",
+            "seek_target_seconds": 0, "seek_intent": 0, "play_id": 1,
+            "upcoming_track_ids": NSNull(), "context": NSNull(), "shuffle": NSNull(), "repeat_mode": NSNull()])
+        let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try decoder.decode(PlaybackState.self, from: data)
+    }
     @MainActor private func fixture() async throws -> (AudioCache, APIClient) {
         let api = APIClient(transport: UITestTransport(), store: UITestStore())
         try await api.login(endpoint: "https://fixture.invalid", username: "fixture", password: "fixture", deviceName: "Test")
@@ -47,6 +56,64 @@ final class ListeningCacheCoverageTests: XCTestCase {
         XCTAssertEqual(cache.items.count, 27)
         XCTAssertEqual(cache.coverage(state: status, position: 30, currentDuration: 120), 3210)
         XCTAssertEqual(cache.coverage(current: 1, position: 30, currentDuration: 120, queue: [1, 2, 3, 4]), 450)
+    }
+
+    @MainActor func testCompactHeartbeatMergePreservesVerifiedCoverageThroughShortRefresh() async throws {
+        let (cache, api) = try await fixture(); defer { cache.reset() }
+        let expanded = try manifest(Array(1...27)), status = try state()
+        cache.rememberCoverage(expanded, state: status); await cache.fill(expanded, api: api)
+        let heartbeat = try compactHeartbeat()
+        XCTAssertEqual(cache.coverage(state: heartbeat, position: 30, currentDuration: 120), 0,
+                       "An unmerged heartbeat with no queue cannot create display evidence")
+        let merged = PlaybackState.merging(heartbeat, into: status)
+        XCTAssertTrue(merged.partial, "The production merge intentionally retains the compact DTO flag")
+        XCTAssertEqual(merged.upcomingTrackIds, status.upcomingTrackIds)
+        XCTAssertEqual(cache.coverage(state: merged, position: 30, currentDuration: 120), 3210)
+        let short = try manifest([1, 2, 3, 4])
+        cache.rememberCoverage(short, state: merged); await cache.fill(short, api: api)
+        XCTAssertEqual(cache.coverage(state: merged, position: 45, currentDuration: 120), 3195,
+                       "A later UI position refresh keeps the validated full tail after the compact heartbeat")
+        XCTAssertEqual(cache.downloadedBytes, 108)
+        let window = try XCTUnwrap(AuthorizedQueueWindow(manifest: expanded, state: status))
+        let before = try XCTUnwrap(window.expanding(merged))
+        let after = try XCTUnwrap(before.advancingCached(to: 2))
+        cache.witnessedCoverageNext(from: before, to: after)
+        XCTAssertEqual(cache.coverage(state: after, position: 0, currentDuration: 120), 3120)
+    }
+
+    @MainActor func testPartialStateCannotEstablishCoverageOrPreserveChangedQueueProof() async throws {
+        for change in ["owner", "epoch", "revision", "current", "order", "manifest-order", "manifest-revision"] {
+            let (cache, api) = try await fixture(); defer { cache.reset() }
+            let expanded = try manifest(Array(1...27)), status = try state()
+            await cache.fill(expanded, api: api)
+            var partial = PlaybackState.merging(try compactHeartbeat(), into: status)
+            XCTAssertEqual(cache.coverage(state: partial, position: 0, currentDuration: 120), 0,
+                           "Retained files and a partial queue are not a full-manifest proof")
+            cache.rememberCoverage(expanded, state: status)
+            partial = PlaybackState.merging(try compactHeartbeat(current: change == "current" ? 2 : 1,
+                revision: change == "revision" ? 2 : 1, epoch: change == "epoch" ? 2 : 1,
+                owner: change == "owner" ? "other-owner" : "fixture-owner"), into: status)
+            if change == "order" { partial.upcomingTrackIds = [3, 2, 4] }
+            let short = try manifest(change == "manifest-order" ? [1, 3, 2, 4] : [1, 2, 3, 4],
+                                     revision: change == "manifest-revision" ? 2 : 1)
+            cache.rememberCoverage(short, state: partial)
+            XCTAssertEqual(cache.coverage(state: partial, position: 0, currentDuration: 120), 0,
+                           "Changed identity/order must revoke, not expand, partial-state coverage")
+        }
+    }
+
+    @MainActor func testPartialRefreshAtKnownQueueEndRetainsOnlyTheExactVerifiedRemainder() async throws {
+        for ids in [[1, 2, 3], Array(1...27)] {
+            let (cache, api) = try await fixture(); defer { cache.reset() }
+            let expanded = try manifest(ids), status = try state(Array(ids.prefix(4)))
+            cache.rememberCoverage(expanded, state: status); await cache.fill(expanded, api: api)
+            let merged = PlaybackState.merging(try compactHeartbeat(), into: status)
+            let short = try manifest([1, 2, 3])
+            XCTAssertEqual(short.windowCount, 4)
+            cache.rememberCoverage(short, state: merged)
+            XCTAssertEqual(cache.coverage(state: merged, position: 30, currentDuration: 120), ids.count == 3 ? 330 : 0,
+                           "A below-request prefix preserves an exact known queue end, never an inferred shorter queue")
+        }
     }
 
     @MainActor func testShortManifestRetainsVerifiedTailAndResidentDurationMetadata() async throws {
