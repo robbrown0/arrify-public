@@ -749,9 +749,13 @@ class Catalog:
             "WHERE pt.playlist_slug=? AND t.available=1 ORDER BY pt.position", (slug,))]
 
 
-    def radio_pick(self, slug: str, history: list[int]) -> int:
-        """Radio rotation: core songs recur, with song and artist spacing."""
-        tracks=self.channel_tracks(slug)
+    def radio_pick(self, slug: str, history: list[int], *, candidates: list[int] | None = None) -> int:
+        """Radio rotation: core songs recur, with song and artist spacing.
+
+        Bounded batch callers may reuse a channel snapshot while holding lock
+        for the entire batch. Do not retain candidates across catalog changes.
+        """
+        tracks=self.channel_tracks(slug) if candidates is None else candidates
         if not tracks:raise CatalogError("channel has no available songs")
         song_gap=min(12,max(0,len(tracks)-1))
         recent=set(history[-song_gap:]) if song_gap else set()

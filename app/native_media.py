@@ -181,11 +181,26 @@ class NativeMedia:
             raise NativeError(400, 'invalid_request', 'Provide the output device, epoch and a supported profile.')
         if data.get('level', 'off') != 'off':
             raise NativeError(400, 'unsupported_profile', 'Native preparation currently supports leveling off.')
-        with self.a.lock:
+        with self.a.transaction():
             family = self.family(uid, access)
             queue_ids = self.queue_window(uid, device, epoch, window_count)
+            state = self.s.player.load(uid)
+            if state.get('channel') and state.get('current') is not None and len(queue_ids) < window_count:
+                try:
+                    self.s.player.extend_channel(state, window_count - 1)
+                except CatalogError:
+                    # Additional lookahead is optional. A catalog refresh must
+                    # not invalidate the already reserved queue or its grants.
+                    pass
+                else:
+                    if state['upcoming'] != queue_ids[1:]:
+                        # Appending future channel choices preserves revision,
+                        # intent and the existing prefix. A cached Next already
+                        # prepared against that prefix must remain valid.
+                        self.s.player.save(uid, state)
+                        queue_ids = self.queue_window(uid, device, epoch, window_count)
             ids = list(dict.fromkeys(queue_ids))
-            queue_revision = self.s.player.load(uid).get('listening', {}).get('revision', 0)
+            queue_revision = state.get('listening', {}).get('revision', 0)
         expires = min(int(self.now()) + self.TTL, family['expires'])
         items = []
         for tid in ids:

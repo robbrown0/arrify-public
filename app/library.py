@@ -426,12 +426,34 @@ class Player:
         if state.get('station') and state['station'].get('mode')!='mix' and not state['upcoming']:
             chosen=self.lib.radio.pick(state['station'],state['history']+([state['current']] if state['current'] else []))
             if chosen is not None:state['upcoming']=[chosen]
-        if state.get('channel') and len(state['upcoming'])<3:
+        self.extend_channel(state)
+
+    def extend_channel(self, state, count=3):
+        """Reserve a bounded channel tail without changing its existing order.
+
+        Ordinary queue reads only top up to three upcoming songs. An authorized
+        native manifest can request up to 63 upcoming positions for caching;
+        that request does not change the default for later playback commands.
+        Stage all picks before updating state so a catalog failure is atomic.
+        """
+        if type(count) is not int or not 3 <= count <= 63:
+            raise ValueError('Invalid channel preview size.')
+        if state.get('channel') and len(state['upcoming']) < count:
+            upcoming = list(state['upcoming'])
+            history = state['history'] + ([state['current']] if state['current'] else [])
             with self.lib.music.lock:
-                while len(state['upcoming'])<3:
-                    chosen=self.lib.music.radio_pick(state['channel'], state['history'] + ([state['current']] if state['current'] else []) + state['upcoming'])
-                    if chosen is None:break
-                    state['upcoming'].append(chosen)
+                # Extended native lookahead must not query the whole channel
+                # for each reservation. This snapshot is local to the locked
+                # batch; normal rolling previews keep their existing path.
+                candidates = self.lib.music.channel_tracks(state['channel']) if count > 3 else None
+                while len(upcoming) < count:
+                    if candidates is None:
+                        chosen = self.lib.music.radio_pick(state['channel'], history + upcoming)
+                    else:
+                        chosen = self.lib.music.radio_pick(state['channel'], history + upcoming, candidates=candidates)
+                    if chosen is None: break
+                    upcoming.append(chosen)
+            state['upcoming'] = upcoming
 
     def save(self, uid, state):
         self.preview(state)
