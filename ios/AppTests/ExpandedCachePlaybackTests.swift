@@ -176,6 +176,12 @@ extension PlaybackTransitionTests {
         defer { player.stop(); Task { await transport.allowTransitionsImmediately(); await transport.releaseNext() } }
         for _ in 0..<300 where (player.state?.upcomingTrackIds?.count ?? 0) < 11 { try await Task.sleep(for: .milliseconds(20)) }
         XCTAssertEqual(player.state?.upcomingTrackIds?.count, 11)
+        try await settleSourceFixture(player)
+        let beforeHeartbeat = await transport.observations.count
+        await player.reconcile()
+        let afterHeartbeat = await transport.observations.count
+        XCTAssertGreaterThan(afterHeartbeat, beforeHeartbeat, "Exercise a full heartbeat reply before navigating")
+        XCTAssertEqual(player.state?.upcomingTrackIds, Array(2...12), "A matching full heartbeat must retain the authorized extended queue")
         var measurements: [Double] = []
         var progressMeasurements: [Double] = []
         // The real AVPlayer advances using local audio; the first POST remains
@@ -189,7 +195,7 @@ extension PlaybackTransitionTests {
             }
             for _ in 0..<500 where commandMilliseconds == nil { try await Task.sleep(for: .milliseconds(10)) }
             guard let commandMilliseconds else {
-                navigation.cancel(); XCTFail("Cached Next waited for the held server acknowledgement"); return
+                navigation.cancel(); XCTFail("Cached Next to fixture item \(next) waited for the held server acknowledgement; completed command milliseconds: \(measurements)"); return
             }
             measurements.append(commandMilliseconds)
             XCTAssertEqual(player.state?.currentTrackId, next)
@@ -209,6 +215,23 @@ extension PlaybackTransitionTests {
         let commits = await transport.nextCommits
         XCTAssertEqual(commits, 7); XCTAssertEqual(player.state?.currentTrackId, 8)
         XCTAssertEqual(player.state?.upcomingTrackIds, [9,10,11,12])
+    }
+
+    @MainActor func testFullHeartbeatInvalidatesEditedAuthorizedQueue() async throws {
+        let (player, transport) = try await fixture(cachedNext: true, windowSize: 4, queueSize: 12, extendedCache: true)
+        defer { player.stop() }
+        try await settleSourceFixture(player)
+        XCTAssertEqual(player.state?.upcomingTrackIds, Array(2...12))
+        // Retain the files and installed player while preventing a later manifest
+        // from granting a new window during this heartbeat-only regression.
+        var plan = player.cache.plan; plan.allowDownloads = false
+        player.cache.configure(plan, cellular: false)
+        await transport.overrideHeartbeatUpcoming([2,3,99])
+        await player.reconcile()
+        XCTAssertEqual(player.state?.upcomingTrackIds, [2,3,99], "A changed prefix must revoke the manifest's authorization")
+        await transport.overrideHeartbeatUpcoming(nil)
+        await player.reconcile()
+        XCTAssertEqual(player.state?.upcomingTrackIds, [2,3,4], "A later matching prefix cannot revive a revoked window without a new manifest")
     }
 
     @MainActor func testNewPlaybackFromEachSourceDoesNotWaitForPredictiveDownloads() async throws {

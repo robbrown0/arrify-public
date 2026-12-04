@@ -1467,12 +1467,14 @@ actor CallResumeTransitionTransport: HTTPTransport {
     private(set) var pollWaiting = false
     private(set) var nextWaiting = false
     private(set) var observations: [Observation] = []
+    private var heartbeatUpcoming: [Int]?
+    func overrideHeartbeatUpcoming(_ ids: [Int]?) { heartbeatUpcoming = ids }
     func setOwner(_ value: String) { owner = value }
     func setSize(_ value: Int) { size = value }
     func delayPoll() { delayOnePoll = true }
     func releasePoll() { pendingPoll?.resume(); pendingPoll = nil }
     func releaseNext() { pendingNext?.resume(); pendingNext = nil }
-    private func state() throws -> HTTPResult {
+    private func state(upcoming: [Int]? = nil) throws -> HTTPResult {
         HTTPResult(status: 200, data: try JSONSerialization.data(withJSONObject: [
             "partial": false, "current_track_id": current, "position_seconds": positionSeconds,
             "server_time": revision, "queue_revision": revision, "owner_device_id": owner,
@@ -1480,7 +1482,7 @@ actor CallResumeTransitionTransport: HTTPTransport {
             "seek_target_seconds": 0, "seek_intent": current, "play_id": current,
             "context": context.map { ["kind": $0.kind, "id": $0.id, "name": "Fixture collection"] } as Any? ?? NSNull(),
             "shuffle": shuffled,
-            "upcoming_track_ids": removeAcknowledgedUpcoming && nextCommits > 0 ? [] : current < windowSize ? Array((current + 1)...min(windowSize, rollingWindow ? current + 3 : windowSize)) : []
+            "upcoming_track_ids": upcoming ?? (removeAcknowledgedUpcoming && nextCommits > 0 ? [] : current < windowSize ? Array((current + 1)...min(windowSize, rollingWindow ? current + 3 : windowSize)) : [])
         ] as [String: Any]))
     }
     func send(_ request: URLRequest) async throws -> HTTPResult {
@@ -1526,6 +1528,7 @@ actor CallResumeTransitionTransport: HTTPTransport {
                 else if action == "heartbeat" {
                     observations.append(Observation(current: value["expected_current"] as? Int ?? 0,
                         observed: value["observed"] as? String ?? "", afterNext: current == 2))
+                    return try state(upcoming: heartbeatUpcoming)
                 }
             } else if holdAllStateRequests {
                 let old = try state()

@@ -111,6 +111,8 @@ assert profile.get('application-identifier')==remote['application-identifier']
 assert group in profile.get('keychain-access-groups',[]) or 'VW3VH2HPTV.*' in profile.get('keychain-access-groups',[])
 print('Verified signed remote extension and shared scoped-grant capability.')
 PYREMOTE
+# The export checkpoint must also resolve a synthetic known-main offset through
+# the exact archived dSYM and retain its sanitized proof privately before altool.
 python3 ios/tools/release_diagnostics.py --archive build/Arrify.xcarchive \
   --exported-app "$VERIFY_DIR/Payload/Arrify.app" \
   --qualification build/qualified-source.json --output build/private-release-diagnostics

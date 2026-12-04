@@ -19,6 +19,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from symbolicate_diagnostics import validate_archived_main
+
 
 def run(*args):
     return subprocess.check_output(args, text=True, stderr=subprocess.PIPE).strip()
@@ -114,7 +116,9 @@ def package(archive, exported, receipt, destination):
         manifest.update(stage="export", exportedUUIDs=final)
     destination.mkdir(parents=True, exist_ok=True, mode=0o700)
     with tempfile.TemporaryDirectory() as temp:
-        root = Path(temp)
+        # macOS /var/folders may traverse the system /var -> /private/var link.
+        # Canonicalize our freshly created directory, not any supplied symbols.
+        root = Path(temp).resolve()
         # Include only the expected symbol bundle components, never adjacent files.
         for relative in symbols:
             source_file = archive / relative
@@ -130,6 +134,15 @@ def package(archive, exported, receipt, destination):
         manifest["files"] = {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
                              for p in sorted(root.rglob("*")) if p.is_file()}
         (root / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        if exported:
+            # This generated frame proves the exact archived symbols can resolve
+            # a known function. It is explicitly not a crash or build-62 evidence.
+            proof = validate_archived_main(app / info["CFBundleExecutable"], root)
+            proof_path = root / "synthetic-symbolication-proof.json"
+            proof_path.write_text(json.dumps(proof, indent=2) + "\n")
+            manifest["files"][proof_path.name] = hashlib.sha256(proof_path.read_bytes()).hexdigest()
+            manifest["syntheticSymbolicationVerified"] = True
+            (root / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
         output = destination / (manifest["stage"] + "-diagnostics.tar.gz")
         with tarfile.open(output, "w:gz") as bundle:
             for path in sorted(root.iterdir()):
@@ -189,7 +202,8 @@ def private_upload(bundle, manifest):
         existing = request("/releases/" + str(release["id"]) + "/assets?name=" + urllib.parse.quote(bundle.name), bundle.read_bytes(), "application/gzip", uploads=True)
     if not existing or existing.get("digest") != digest or existing.get("size") != bundle.stat().st_size:
         raise ValueError("Private artifact checksum/size not confirmed")
-    return {"stage": manifest["stage"], "build": manifest["build"], "source": manifest["source"], "sha256": digest[7:], "retained": True}
+    return {"stage": manifest["stage"], "build": manifest["build"], "source": manifest["source"], "sha256": digest[7:], "retained": True,
+            "syntheticSymbolicationVerified": manifest.get("syntheticSymbolicationVerified", False)}
 
 
 def main():

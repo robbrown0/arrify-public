@@ -86,6 +86,9 @@ jobs:
       - name: Verify distribution capability gates
         if: matrix.suite == 'app' && matrix.device == 'iPhone'
         run: python3 -m unittest discover -s ios/tools -p test_distribution_entitlements.py -v
+      - name: Verify exact-symbol synthetic frame with real macOS tools
+        if: matrix.suite == 'app' && matrix.device == 'iPhone'
+        run: python3 -m unittest discover -s ios/tools -p test_release_diagnostics.py -v
       - name: Warm the selected simulator
         env:
           DEVICE_FAMILY: ${{ matrix.device }}

@@ -1,7 +1,9 @@
 # Private release diagnostics and symbolication
 
-Candidate workflow changes; configure and exercise the private destination before
-using a release workflow. This does not certify build 62 symbols have been recovered.
+Configure the private destination and protected credential before starting a
+release workflow. The workflow proves actual private access and symbolication
+using its exact archive before Apple upload. Configuration presence alone is not
+that proof. This does not certify build 62 symbols have been recovered.
 See [investigation and validation status](../docs/PLAYBACK-STABILITY-20261204.md).
 
 ## Storage and access
@@ -36,7 +38,27 @@ requires the private destination and credential, and retains two checkpoints:
    binary UUIDs, dSYM UUIDs, qualification results and file hashes.
 2. After export and existing signing/profile/entitlement checks, **before upload**:
    verify each exported app/extension/framework binary UUID against both the archive
-   and its exact dSYM. Retain the export manifest and dSYMs privately.
+   and its exact dSYM. For each exported main-app architecture, resolve a generated
+   known-function offset through the exact archived dSYM. Retain the export manifest,
+   dSYMs and sanitized synthetic validation proof privately, verifying the asset's
+   SHA-256 and size before `altool` can run.
+
+The synthetic check uses `nm -arch ARCH -n` to locate the dSYM's unique `_main`
+text symbol and `otool -arch ARCH -l` to read the archived binary's `__TEXT` base.
+Their difference becomes an image offset. The existing symbolicator rechecks the
+dSYM's file hash and UUID, then uses `atos -l 0 OFFSET`; the result must identify
+`main` in the expected app. Missing/ambiguous symbols, invalid offsets, mismatched
+UUIDs or failed resolution stop the release. The private proof identifies its
+purpose as `synthetic-release-symbolication-validation`, with `realCrash: false`.
+It contains hashes, architecture, UUID, offset and the expected function name;
+it does not retain `atos` source-path output. It is not a collected crash or
+evidence about an older build. No application code runs during this check.
+
+The command choices follow Apple's [symbolication procedure](https://developer.apple.com/documentation/xcode/adding-identifiable-symbol-names-to-a-crash-report)
+and its [nm](https://github.com/apple-oss-distributions/cctools/blob/main/man/nm.1)
+and [otool](https://github.com/apple-oss-distributions/cctools/blob/main/man/otool-classic.1)
+manuals (checked December 4, 2026). The hosted macOS qualification job also exercises these commands on a
+disposable compiled fixture before a release build is allocated.
 
 No IPA, provisioning profile, signing keychain, credentials, environment dump, raw
 log or crash report is packaged. A failed export/upload cannot remove an already
@@ -90,10 +112,14 @@ key, signing changes, certificate revocation or physical Mac is required here.
 
 `python3 -m unittest discover -s ios/tools -p test_release_diagnostics.py -v`
 covers exact matching, rejected mismatches, sanitized bundle contents, symlink/path
-escape rejection, public-destination refusal and checkpoint ordering. These fixture
-tests do not prove a real signed archive was retained. Before release, exercise
-private uploads and a known matched frame on the macOS runner, then inspect the
-archive/export receipts and destination access permissions.
+escape rejection, public-destination refusal, known-frame rejection cases and
+checkpoint ordering. On macOS it additionally compiles a small disposable Mach-O
+fixture and resolves its known main function using real tools; Linux skips only
+that native check. Neither fixture proves a release archive was retained. The
+release's own archive/export checkpoints must establish actual private upload,
+matching hashes and the known-frame proof before Apple upload. Inspect those
+private receipts and destination permissions; never fill an exercised-proof
+receipt from secret metadata or configuration presence.
 
 To back out unreleased changes, revert the retention/workflow commits together and
 restore the previous reviewed workflow. Never delete private assets as part of

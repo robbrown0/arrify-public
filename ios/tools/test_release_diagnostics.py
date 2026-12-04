@@ -3,6 +3,8 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -20,7 +22,7 @@ class RetentionTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()
         self.archive = self.root / 'Arrify.xcarchive'
         self.app = self.archive / 'Products/Applications/Arrify.app'
         self.app.mkdir(parents=True)
@@ -46,8 +48,27 @@ class RetentionTests(unittest.TestCase):
         return '27.1'
 
     def package(self, exported=None):
-        with patch.object(retention, 'run', side_effect=self.command), patch.dict(os.environ, BUILD_NUMBER='62'):
+        with patch.object(retention, 'run', side_effect=self.command), patch.dict(os.environ, BUILD_NUMBER='62'), \
+                patch.object(symbolication.subprocess, 'check_output', side_effect=self.symbol_command):
             return retention.package(self.archive, exported, self.receipt, self.root / 'output')
+
+    def symbol_command(self, args, **kwargs):
+        if args[1] == 'dwarfdump': return f'UUID: {UUID} (arm64) fixture'
+        if args[1] == 'nm': return '0000000100004020 T _main\n0000000100004040 t _other\n'
+        if args[1] == 'otool':
+            return ('fixture:\nLoad command 0\n      cmd LC_SEGMENT_64\n  cmdsize 72\n'
+                    '  segname __PAGEZERO\n   vmaddr 0x0000000000000000\n   vmsize 0x0000000100000000\n'
+                    'Load command 1\n      cmd LC_SEGMENT_64\n  cmdsize 232\n  segname __TEXT\n'
+                    '   vmaddr 0x0000000100000000\n   vmsize 0x0000000000008000\n'
+                    'Section\n  sectname __text\n   segname __TEXT\n')
+        if args[1] == 'atos': return 'main (in Arrify) (private/source/path.swift:12)\n'
+        self.fail('Unexpected symbolication command')
+
+    def exported_symbols(self):
+        bundle, manifest = self.package(self.app)
+        symbols = self.root / 'symbols'
+        with tarfile.open(bundle) as tar: tar.extractall(symbols, filter='data')
+        return symbols, manifest
 
     def test_archive_checkpoint_contains_only_symbols_and_sanitized_metadata(self):
         bundle, manifest = self.package()
@@ -67,6 +88,82 @@ class RetentionTests(unittest.TestCase):
         self.assertEqual(bundle.name, 'export-diagnostics.tar.gz')
         with self.assertRaisesRegex(ValueError, 'dSYM'):
             retention.verify_matches({'Arrify': [('arm64', OTHER)]}, {'Arrify': [('arm64', UUID)]})
+
+    def test_export_retains_synthetic_main_proof_with_exact_offset_and_hash(self):
+        symbols, manifest = self.exported_symbols()
+        proof_path = symbols / 'synthetic-symbolication-proof.json'
+        proof = json.loads(proof_path.read_text())
+        self.assertTrue(manifest['syntheticSymbolicationVerified'])
+        self.assertEqual(proof['purpose'], 'synthetic-release-symbolication-validation')
+        self.assertFalse(proof['realCrash'])
+        self.assertEqual(proof['frames'], [{'architecture': 'arm64', 'binaryUUID': UUID, 'offset': 0x4020,
+            'expectedSymbol': 'main', 'resolved': True, 'symbolSHA256': hashlib.sha256(b'symbols').hexdigest()}])
+        self.assertEqual(manifest['files'][proof_path.name], hashlib.sha256(proof_path.read_bytes()).hexdigest())
+        self.assertNotIn('private/source', proof_path.read_text())
+        self.assertNotIn('crash', proof_path.read_text().lower().replace('realcrash', ''))
+        with patch.object(symbolication.subprocess, 'check_output', side_effect=self.symbol_command) as command:
+            symbolication.validate_archived_main(self.app / 'Arrify', symbols)
+        atos = [call.args[0] for call in command.call_args_list if call.args[0][1] == 'atos']
+        self.assertEqual(len(atos), 1)
+        self.assertEqual(atos[0][-5:], ['-arch', 'arm64', '-l', '0', '0x4020'])
+
+    def test_known_frame_rejects_hex_wrong_function_wrong_image_and_empty_resolution(self):
+        symbols, _ = self.exported_symbols()
+        for answer in ('0x4020', 'other (in Arrify) + 4', 'main (in Other) + 4', '', 'main_suffix (in Arrify)'):
+            def command(args, **kwargs):
+                return answer if args[1] == 'atos' else self.symbol_command(args, **kwargs)
+            with self.subTest(answer=answer), patch.object(symbolication.subprocess, 'check_output', side_effect=command):
+                with self.assertRaisesRegex(ValueError, 'did not resolve'):
+                    symbolication.validate_archived_main(self.app / 'Arrify', symbols)
+
+    def test_known_frame_rejects_missing_ambiguous_or_out_of_range_main(self):
+        symbols, _ = self.exported_symbols()
+        for names in ('0000000100004020 U _main', '0000000100004020 T _other',
+                      '0000000100004020 T _main\n0000000100004030 T _main',
+                      '0000000100008000 T _main', '00000000fffffff0 T _main'):
+            def command(args, **kwargs):
+                return names if args[1] == 'nm' else self.symbol_command(args, **kwargs)
+            with self.subTest(names=names), patch.object(symbolication.subprocess, 'check_output', side_effect=command) as run:
+                with self.assertRaises(ValueError): symbolication.validate_archived_main(self.app / 'Arrify', symbols)
+                self.assertFalse(any(c.args[0][1] == 'atos' for c in run.call_args_list))
+
+    def test_known_frame_rejects_missing_or_duplicate_text_segment(self):
+        symbols, _ = self.exported_symbols()
+        commands = self.symbol_command(['xcrun', 'otool'])
+        for output in (commands.replace('segname __TEXT', 'segname __DATA'), commands + commands):
+            def command(args, **kwargs):
+                return output if args[1] == 'otool' else self.symbol_command(args, **kwargs)
+            with self.subTest(output=output), patch.object(symbolication.subprocess, 'check_output', side_effect=command):
+                with self.assertRaisesRegex(ValueError, 'text segment'):
+                    symbolication.validate_archived_main(self.app / 'Arrify', symbols)
+
+    def test_known_frame_rechecks_archive_uuid_and_symbol_bytes(self):
+        symbols, _ = self.exported_symbols()
+        def command(args, **kwargs):
+            if args[1] == 'dwarfdump' and args[-1] == str(self.app / 'Arrify'):
+                return f'UUID: {OTHER} (arm64) fixture'
+            return self.symbol_command(args, **kwargs)
+        with patch.object(symbolication.subprocess, 'check_output', side_effect=command):
+            with self.assertRaisesRegex(ValueError, 'UUID mismatch'):
+                symbolication.validate_archived_main(self.app / 'Arrify', symbols)
+        def tamper(args, **kwargs):
+            if args[1] == 'nm': Path(args[-1]).write_bytes(b'changed-after-first-verification')
+            return self.symbol_command(args, **kwargs)
+        with patch.object(symbolication.subprocess, 'check_output', side_effect=tamper):
+            with self.assertRaisesRegex(ValueError, 'checksum'):
+                symbolication.validate_archived_main(self.app / 'Arrify', symbols)
+
+    def test_failed_synthetic_proof_stops_export_before_private_upload(self):
+        self.package()  # A previous archive checkpoint remains available.
+        with patch.object(retention, 'run', side_effect=self.command), patch.dict(os.environ, BUILD_NUMBER='62'), \
+                patch.object(retention, 'validate_archived_main', side_effect=ValueError('synthetic rejection')), \
+                patch.object(retention, 'private_upload') as upload, patch('sys.argv', ['release_diagnostics.py',
+                    '--archive', str(self.archive), '--exported-app', str(self.app),
+                    '--qualification', str(self.receipt), '--output', str(self.root / 'output')]):
+            with self.assertRaisesRegex(ValueError, 'synthetic rejection'): retention.main()
+        upload.assert_not_called()
+        self.assertTrue((self.root / 'output/archive-diagnostics.tar.gz').is_file())
+        self.assertFalse((self.root / 'output/export-diagnostics.tar.gz').exists())
 
     def test_export_thinning_keeps_exact_identity_per_executable(self):
         archived = {'Arrify': [('arm64', UUID), ('arm64e', OTHER)]}
@@ -89,6 +186,14 @@ class RetentionTests(unittest.TestCase):
         self.symbol.symlink_to(self.archive / '.env')
         with self.assertRaisesRegex(ValueError, 'symlinks'):
             self.package()
+
+    def test_export_proof_accepts_system_symlink_in_trusted_temporary_directory(self):
+        actual = self.root / 'real-tmp'; actual.mkdir()
+        alias = self.root / 'system-tmp'; alias.symlink_to(actual, target_is_directory=True)
+        with patch.object(retention.tempfile, 'tempdir', str(alias)):
+            bundle, manifest = self.package(self.app)
+        self.assertTrue(manifest['syntheticSymbolicationVerified'])
+        self.assertTrue(bundle.is_file())
 
     def test_public_destination_rejected_before_upload(self):
         class Response:
@@ -134,6 +239,48 @@ class RetentionTests(unittest.TestCase):
         (root / 'manifest.json').write_text(json.dumps({'symbolUUIDs': {'../qualification.json': [['arm64', UUID]]}, 'files': {}}))
         with self.assertRaisesRegex(ValueError, 'path'):
             symbolication.symbolicate(self.receipt, root)
+
+    def test_matching_uuid_does_not_mark_unresolved_atos_text_as_a_symbol(self):
+        symbols, _ = self.exported_symbols()
+        report = self.root / 'unknown-offset.json'
+        report.write_text(json.dumps([{'kind': 'crash', 'frames': [{'binaryUUID': UUID, 'offset': 0}]}]))
+        for answer in ('0x0', '0x0000000000000000 (in Arrify)', '??? (in Arrify)', ''):
+            def command(args, **kwargs):
+                return answer if args[1] == 'atos' else self.symbol_command(args, **kwargs)
+            with self.subTest(answer=answer), patch.object(symbolication.subprocess, 'check_output', side_effect=command):
+                result = symbolication.symbolicate(report, symbols)
+            self.assertFalse(result[0]['frames'][0]['resolved'])
+
+
+@unittest.skipUnless(sys.platform == 'darwin', 'Requires the real macOS symbol tools')
+class NativeSymbolicationTests(unittest.TestCase):
+    def test_real_macho_main_resolves_through_verified_offset_symbolicator(self):
+        # Compile a disposable fixture, never run it or use it as release evidence.
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            source = root / 'fixture.c'; source.write_text('int main(void) { return 0; }\n')
+            binary = root / 'Arrify'
+            subprocess.run(['xcrun', '--sdk', 'macosx', 'clang', '-g', '-O0', str(source), '-o', str(binary)],
+                           check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            symbols = root / 'symbols'; symbols.mkdir()
+            bundle = symbols / 'Arrify.app.dSYM'
+            subprocess.run(['xcrun', 'dsymutil', str(binary), '-o', str(bundle)],
+                           check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            dwarf = bundle / 'Contents/Resources/DWARF/Arrify'
+            relative = str(dwarf.relative_to(symbols))
+            rows = retention.uuids(binary)
+            manifest = dict(source=SOURCE, build='999', version='0.4.0', exportedUUIDs={'Arrify': rows},
+                symbolUUIDs={relative: retention.uuids(dwarf)}, files={relative: hashlib.sha256(dwarf.read_bytes()).hexdigest()})
+            (symbols / 'manifest.json').write_text(json.dumps(manifest))
+            proof = symbolication.validate_archived_main(binary, symbols)
+            self.assertFalse(proof['realCrash'])
+            self.assertEqual(len(proof['frames']), len(rows))
+            self.assertTrue(all(row['resolved'] and row['expectedSymbol'] == 'main' for row in proof['frames']))
+            # A distant address outside this tiny Mach-O has no matching symbol.
+            report = root / 'unknown-offset.json'
+            report.write_text(json.dumps([{'kind': 'crash', 'frames': [{'binaryUUID': rows[0][1], 'offset': 0x7fffffffffffffff}]}]))
+            unknown = symbolication.symbolicate(report, symbols)
+            self.assertFalse(unknown[0]['frames'][0]['resolved'])
 
 
 if __name__ == '__main__': unittest.main()

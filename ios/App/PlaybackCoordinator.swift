@@ -680,7 +680,7 @@ import Network
                 heartbeat.quality = loadedProfile == "original" ? "Original" : loadedProfile.uppercased()
                 let ack = try await api.command(heartbeat)
                 guard generation == sessionGeneration, revision == controlRevision, !endedInFlight, !commandInFlight else { return }
-                state = PlaybackState.merging(ack, into: state)
+                mergeState(ack)
                 if heartbeat.observed == "playing", reportedHistoryKey != loadedKey {
                     reportedHistoryKey = loadedKey; historyRevision += 1; onHistoryRecorded?()
                 }
@@ -883,7 +883,7 @@ import Network
                 trace("command-state-ready")
             }
             guard generation == sessionGeneration, selectionIsCurrent(), !Task.isCancelled else { return }
-            state = PlaybackState.merging(fresh, into: state)
+            mergeState(fresh)
             if let expectedSource, state?.context?.matches(expectedSource) != true {
                 // A previously sent selection may already have committed. Do
                 // not apply this collection's Resume/Shuffle to that new queue,
@@ -991,15 +991,22 @@ import Network
             }
         } else { retryPreparation = true; Task { await send("resume") } }
     }
-    private func apply(_ update: PlaybackState) async {
-        let generation = sessionGeneration
-        let revision = controlRevision
-        let previous = state
+    /// Every server state merge must preserve the same witnessed queue window,
+    /// or revoke it when the owner, revision or ordered successors no longer match.
+    /// If a heartbeat returns full state, it may carry only the normal three
+    /// successors; current servers generally return compact heartbeat replies.
+    private func mergeState(_ update: PlaybackState) {
         state = PlaybackState.merging(update, into: state)
         if let current = state, let window = authorizedQueue {
             if let extended = window.expanding(current) { state = extended }
             else { authorizedQueue = nil }
         }
+    }
+    private func apply(_ update: PlaybackState) async {
+        let generation = sessionGeneration
+        let revision = controlRevision
+        let previous = state
+        mergeState(update)
         guard let metadataState = state else { return }
         onPlaybackState?(metadataState)
         // Music polling still observes ownership, but must not clear a book's
@@ -1563,7 +1570,7 @@ import Network
                               projected.queueRevision == self.state?.queueRevision {
                         // Preserve the audible item while incorporating the newly
                         // authorized tail behind the still-pending local transitions.
-                        self.state = PlaybackState.merging(projected, into: self.state)
+                        self.mergeState(projected)
                         self.aheadTask?.cancel(); self.aheadTask = nil; self.aheadCompletedRevision = nil
                         self.startReadAhead()
                     } else {
