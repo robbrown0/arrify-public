@@ -78,6 +78,52 @@ def usable(value):
             and value['pushEnvironment'] == ('development' if development else 'production'))
 
 
+def profile_certificates(decoded):
+    certificates = decoded.get('DeveloperCertificates')
+    if (not isinstance(certificates, list) or not certificates
+            or any(not isinstance(value, bytes) or not value for value in certificates)
+            or len(set(certificates)) != len(certificates)):
+        raise ValueError('Existing profile has no unambiguous certificate scope')
+    return certificates
+
+
+def distribution_certificate_scope(decoded, listing):
+    """Recover resource IDs only through exact signed-profile certificate bytes."""
+    expected = profile_certificates(decoded)
+    inventory = listing('/v1/certificates?' + urlencode({
+        'filter[certificateType]': 'IOS_DISTRIBUTION,DISTRIBUTION',
+        'fields[certificates]': 'certificateContent,certificateType,expirationDate', 'limit': 200}))
+    by_content = {}
+    for certificate in inventory:
+        attributes = certificate.get('attributes', {})
+        try:
+            content = base64.b64decode(attributes.get('certificateContent', ''), validate=True)
+        except (ValueError, TypeError):
+            raise ValueError('Certificate inventory contains malformed content') from None
+        if not content:
+            raise ValueError('Certificate inventory contains no certificate content')
+        by_content.setdefault(content, []).append(certificate)
+    selected = []
+    for content in expected:
+        matches = by_content.get(content, [])
+        if len(matches) != 1:
+            raise ValueError('Existing profile certificate does not have exactly one inventory match')
+        certificate = matches[0]; attributes = certificate['attributes']
+        try:
+            expires = dt.datetime.fromisoformat(attributes['expirationDate'].replace('Z', '+00:00'))
+        except (KeyError, ValueError, TypeError, AttributeError):
+            raise ValueError('Matched certificate has no valid expiration evidence') from None
+        if (certificate.get('type') != 'certificates'
+                or not isinstance(certificate.get('id'), str) or not certificate['id']
+                or attributes.get('certificateType') not in ('IOS_DISTRIBUTION', 'DISTRIBUTION')
+                or expires.tzinfo is None or expires <= dt.datetime.now(dt.timezone.utc)):
+            raise ValueError('Matched certificate is not an existing unexpired distribution identity')
+        selected.append({'id': certificate['id']})
+    if len({certificate['id'] for certificate in selected}) != len(selected):
+        raise ValueError('Certificate inventory aliases distinct existing certificates')
+    return selected
+
+
 def audit(api, refresh=False, decode=decode_profile, checkpoint=lambda report: None):
     def listing(path):
         values = []
@@ -117,7 +163,7 @@ def audit(api, refresh=False, decode=decode_profile, checkpoint=lambda report: N
     checkpoint(report)
     for kind in TYPES:
         matching = [p for p in profiles if p['attributes']['profileType'] == kind]
-        qualified = False
+        qualified = False; decoded_profiles = {}
         for p in matching:
             # The bundle relationship already supplies Profile resources. Prefer
             # that snapshot; a second detail lookup can race removal or return
@@ -125,6 +171,7 @@ def audit(api, refresh=False, decode=decode_profile, checkpoint=lambda report: N
             if not p['attributes'].get('profileContent'):
                 p = api(f"/v1/profiles/{p['id']}")['data']
             decoded, digest = decode(p['attributes']['profileContent'])
+            decoded_profiles[p['id']] = decoded
             value = facts(p, decoded, digest); report['profiles'].append(value)
             qualified = qualified or usable(value)
         if qualified: continue
@@ -134,7 +181,29 @@ def audit(api, refresh=False, decode=decode_profile, checkpoint=lambda report: N
         # scope. Create a replacement, without deleting the original or creating
         # another signing identity. No retries after an ambiguous POST result.
         old = max(matching, key=lambda p: p['attributes'].get('expirationDate', ''))
-        certs = listing(f"/v1/profiles/{old['id']}/relationships/certificates?limit=200")
+        relationship = f"/v1/profiles/{old['id']}/relationships/certificates"
+        recovered_scope = None
+        try:
+            certs = listing(relationship + '?limit=200')
+        except RuntimeError as error:
+            # Apple's invalid-profile snapshot can remain available while its
+            # certificate relationship returns this exact sanitized GET error.
+            # Never reinterpret authorization/network errors or development scope.
+            if (kind != TYPES[1] or old['attributes']['profileState'] != 'INVALID'
+                    or str(error) != f'GET {relationship}: HTTP 404 NOT_FOUND'):
+                raise
+            checkpoint(report)
+            old_decoded = decoded_profiles[old['id']]
+            old_value = next(value for value in report['profiles'] if value['profileID'] == old['id'])
+            if (not old_value['deviceScopeValid'] or old_value['development']
+                    or old_value['pushEnvironment'] != 'production' or not old_value['controlKeychainAllowed']):
+                raise ValueError('Invalid distribution profile has incompatible existing scope')
+            certs = distribution_certificate_scope(old_decoded, listing)
+            recovered_scope = {'type': kind, 'certificateCount': len(certs),
+                               'exactCertificateInventoryMatches': True, 'deviceScope': 'none',
+                               'createdScopeVerified': False}
+            report.setdefault('scopeRecoveries', []).append(recovered_scope)
+            checkpoint(report)
         devices = listing(f"/v1/profiles/{old['id']}/relationships/devices?limit=200") if kind == TYPES[0] else []
         stamp = dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
         created = api('/v1/profiles', 'POST', replacement_payload(bundle, old, certs, devices, stamp))['data']
@@ -143,6 +212,12 @@ def audit(api, refresh=False, decode=decode_profile, checkpoint=lambda report: N
         if not created['attributes'].get('profileContent'):
             created = api(f"/v1/profiles/{created['id']}")['data']
         decoded, digest = decode(created['attributes']['profileContent'])
+        if recovered_scope is not None:
+            if (created['attributes']['profileType'] != kind
+                    or set(profile_certificates(decoded)) != set(profile_certificates(old_decoded))
+                    or 'ProvisionedDevices' in decoded or decoded.get('ProvisionsAllDevices') is True):
+                raise ValueError('Replacement profile changed the recovered certificate/device scope')
+            recovered_scope['createdScopeVerified'] = True
         value = facts(created, decoded, digest); report['profiles'].append(value)
         if not usable(value):
             report['missingTypes'].append(kind)
