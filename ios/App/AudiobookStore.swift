@@ -350,19 +350,30 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
         }
         notifications.append(NotificationCenter.default.addObserver(forName:AVAudioSession.routeChangeNotification, object:nil, queue:.main) { @Sendable [weak self] note in
             let reason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+            let previousWasAirPlay = (note.userInfo?[AVAudioSessionRouteChangePreviousRouteKey] as? AVAudioSessionRouteDescription)?
+                .outputs.contains { $0.portType == .airPlay } == true
             MainActor.assumeIsolated {
-                guard let self else { return }
-                if reason == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue {
-                    self.audioSession.invalidate(); self.pause()
-                } else if reason == AVAudioSession.RouteChangeReason.newDeviceAvailable.rawValue {
-                    self.audioSession.invalidate()
-                }
+                self?.handleRouteChange(reason:reason, previousWasAirPlay:previousWasAirPlay)
             }
         })
         for name in [AVAudioSession.mediaServicesWereLostNotification, AVAudioSession.mediaServicesWereResetNotification] {
             notifications.append(NotificationCenter.default.addObserver(forName:name, object:nil, queue:.main) { @Sendable [weak self] _ in
                 MainActor.assumeIsolated { guard let self, self.active else { return }; self.pause(); self.resetPlayer(); self.audioSession.invalidate(); self.message = "Audio was reset. Tap Play to continue from your saved place." }
             })
+        }
+    }
+    func handleRouteChange(reason: UInt?, previousWasAirPlay: Bool) {
+        // A local music or remote-control route event must not mutate a dormant
+        // book. An explicit initial start still needs protection before install().
+        guard active || (preparing && explicitActivationGeneration == generation) else { return }
+        // Removing one group member need not remove the audio output. Keep the
+        // current item and intent while AirPlay remains, including pending opens.
+        guard !(previousWasAirPlay && audioSession.usesAirPlay) else { return }
+        if reason == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue {
+            audioSession.invalidate(); pause()
+        } else if reason == AVAudioSession.RouteChangeReason.newDeviceAvailable.rawValue {
+            // Reconnection alone is not permission to resume.
+            audioSession.invalidate()
         }
     }
     func handleAudioSessionLifecycle(_ event: AudioSessionLifecycleEvent) {

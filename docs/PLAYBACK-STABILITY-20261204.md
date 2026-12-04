@@ -135,8 +135,10 @@ source-level hardening or by successful tests without corresponding crash eviden
   is established by length checks alone.
 - Ownership, same-account/network proof, 90-second verification expiry, scoped
   grants, APNs transport selection, local offline books and extension credential
-  isolation remain unchanged. The native remote path remains gated at 27.2.1;
-  supported older systems retain their existing Live Activity fallback.
+  isolation remain unchanged. This original stability snapshot kept the native
+  remote path gated at 27.2.1. The subsequent internal candidate adopts documented
+  27.0 availability with guarded fallback; see [current compatibility status](../ios/REMOTE-COMPATIBILITY.md).
+  Physical iPadOS 27.0.2 qualification remains pending.
 - Modern audio lifecycle notifications were verified against Apple's current
   documentation and the retained Xcode 27.1 SDK headers: active/inactive/resumption
   APIs are available on iOS/iPadOS 27. The user authorized their adoption for the

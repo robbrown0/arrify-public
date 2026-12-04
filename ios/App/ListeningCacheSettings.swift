@@ -6,8 +6,8 @@ struct ListeningCacheSettings: View {
     @State private var selection = 2.0
     @State private var readySeconds = 0.0
     @State private var measuredPosition = 0.0
-    private var coverageKey: String {
-        "\(playback.state?.ownerEpoch ?? 0):\(playback.state?.queueRevision ?? 0):\(Int(max(0, playback.position)) / 15):\(playback.cache.downloadedBytes)"
+    private var coverageKey: AudioCache.CoverageKey {
+        playback.cache.coverageKey(state: playback.state, position: playback.position, currentDuration: playback.duration)
     }
     private let sizes = MusicCacheSize.allCases
     private var selected: MusicCacheSize { sizes[min(sizes.count - 1, max(0, Int(selection.rounded())))] }
@@ -54,9 +54,7 @@ struct ListeningCacheSettings: View {
             // Validate local file sizes outside the SwiftUI render pass. The
             // displayed amount counts down between these bounded snapshots.
             measuredPosition = playback.position
-            readySeconds = playback.cache.coverage(current: playback.state?.currentTrackId,
-                position: measuredPosition, currentDuration: playback.duration,
-                queue: [playback.state?.currentTrackId].compactMap { $0 } + (playback.state?.upcomingTrackIds ?? []))
+            readySeconds = playback.cache.coverage(state: playback.state, position: measuredPosition, currentDuration: playback.duration)
         }
         // VoiceOver adjustments don't always produce a drag-ended callback.
         .onChange(of: selection) { if UIAccessibility.isVoiceOverRunning { commit() } }

@@ -16,6 +16,33 @@ import ArrifyCore
     private(set) var plan = PredictiveCachePlan()
     private var cellularPrefetch = false
     private var coverageItems: [MediaItem] = []
+    private var coverageMetadata: [Int: MediaItem] = [:]
+    private var coverageRevision = UUID()
+    // Display evidence only; this never authorizes playback or a download.
+    private struct CoverageWindow {
+        var proof: AuthorizedQueueWindow
+        let profile: String
+        func ids(matching current: PlaybackState) -> [Int]? {
+            guard !current.partial, let verified = proof.expanding(current),
+                  let track = current.currentTrackId, let upcoming = current.upcomingTrackIds else { return nil }
+            let ids = [track] + (verified.upcomingTrackIds ?? [])
+            return ids.starts(with: [track] + upcoming) ? ids : nil
+        }
+    }
+    private var coverageWindow: CoverageWindow?
+    struct CoverageKey: Hashable {
+        let metadata: UUID
+        let owner: String?
+        let epoch: Int?
+        let revision: Int?
+        let current: Int?
+        let play: Int?
+        let order: [Int]?
+        let repeatMode: String?
+        let positionBucket: Double
+        let duration: Double
+        let bytes: Int
+    }
     // Current manifest priority followed by retained files from older windows.
     // A shorter manifest changes download eligibility, not completed-file lifetime.
     private var order: [Int] = []
@@ -102,16 +129,66 @@ import ArrifyCore
         }
     }
     func coverage(current: Int?, position: Double, currentDuration: Double, queue: [Int]? = nil) -> Double {
-        guard let current, let index = coverageItems.firstIndex(where: { $0.trackId == current }) else { return 0 }
-        let metadata = Dictionary(coverageItems.map { ($0.trackId, $0) }, uniquingKeysWith: { first, _ in first })
-        let ids = queue ?? Array(coverageItems.dropFirst(index).map(\.trackId))
+        guard let current else { return 0 }
+        let ids: [Int]
+        if let queue { ids = queue }
+        else {
+            guard let index = coverageItems.firstIndex(where: { $0.trackId == current }) else { return 0 }
+            ids = Array(coverageItems.dropFirst(index).map(\.trackId))
+        }
         guard ids.first == current else { return 0 }
-        let durations = ids.enumerated().map { index, id in index == 0 && currentDuration.isFinite && currentDuration > 0 ? currentDuration : metadata[id]?.durationSeconds }
+        let durations = ids.enumerated().map { index, id in index == 0 && currentDuration.isFinite && currentDuration > 0 ? currentDuration : coverageMetadata[id]?.durationSeconds }
         let ready = ids.map { id in
-            guard let media = metadata[id], let entry = files[id] else { return false }
+            guard let media = coverageMetadata[id], let entry = files[id] else { return false }
             return entry.key == key(media) && file(for: media) != nil
         }
         return CachedAudioCoverage.seconds(durations: durations, ready: ready, position: position)
+    }
+    func coverage(state: PlaybackState?, position: Double, currentDuration: Double) -> Double {
+        guard let state, !state.partial, let current = state.currentTrackId else { return 0 }
+        let ids: [Int]
+        if state.repeatMode == "one" { ids = [current] }
+        else if let verified = coverageWindow?.ids(matching: state) { ids = verified }
+        else { ids = [current] + (state.upcomingTrackIds ?? []) }
+        return coverage(current: current, position: position, currentDuration: currentDuration, queue: ids)
+    }
+    func coverageKey(state: PlaybackState?, position: Double, currentDuration: Double) -> CoverageKey {
+        CoverageKey(metadata: coverageRevision, owner: state?.ownerDeviceId, epoch: state?.ownerEpoch,
+                    revision: state?.queueRevision, current: state?.currentTrackId, play: state?.playId,
+                    order: state?.upcomingTrackIds, repeatMode: state?.repeatMode,
+                    positionBucket: position.isFinite ? floor(max(0, position) / 15) : 0,
+                    duration: currentDuration.isFinite ? max(0, currentDuration) : 0, bytes: downloadedBytes)
+    }
+    func rememberCoverage(_ manifest: Manifest, state: PlaybackState) {
+        updateCoverageMetadata(manifest.items)
+        guard let proof = AuthorizedQueueWindow(manifest: manifest, state: state),
+              let verified = proof.expanding(state),
+              let current = verified.currentTrackId, let profile = manifest.items.first?.profile,
+              manifest.items.allSatisfy({ $0.profile == profile }) else { coverageWindow = nil; return }
+        let ids = [current] + (verified.upcomingTrackIds ?? [])
+        if let previous = coverageWindow, let previousIDs = previous.ids(matching: state), previous.profile == profile,
+           previousIDs.starts(with: ids), ids.count == manifest.windowCount {
+            // A requested four-item refresh is not evidence that the unchanged
+            // revision's previously verified longer queue has been removed.
+            return
+        }
+        coverageWindow = CoverageWindow(proof: proof, profile: profile)
+    }
+    func witnessedCoverageNext(from before: PlaybackState, to after: PlaybackState) {
+        // Forward only a transition the player actually performed. The same
+        // strict witness used for playback validates epoch/order/revision; file
+        // residence and revision arithmetic alone never extend this display.
+        coverageWindow?.proof.witnessedNext(from: before, to: after)
+    }
+    private func updateCoverageMetadata(_ media: [MediaItem]) {
+        coverageMetadata = coverageMetadata.filter { files[$0.key] != nil }
+        for var item in media.prefix(Self.maximumEntries) {
+            if item.durationSeconds == nil, item.sourceRevision != nil,
+               let previous = coverageMetadata[item.trackId], key(previous) == key(item),
+               previous.sizeBytes == item.sizeBytes { item.durationSeconds = previous.durationSeconds }
+            coverageMetadata[item.trackId] = item
+        }
+        coverageRevision = UUID()
     }
     private func key(_ item: MediaItem) -> String { "\(item.trackId):\(item.sourceRevision ?? ""):\(item.profile)" }
     func file(for item: MediaItem) -> URL? {
@@ -140,6 +217,7 @@ import ArrifyCore
     func bypass(_ id: Int, matching url: URL) {
         guard files[id]?.url == url else { return }
         bypassedFiles.insert(url)
+        coverageRevision = UUID()
         PlaybackDiagnostics.event("cache-bypassed reason=playback-failure")
     }
     func invalidate(_ id: Int, matching url: URL? = nil) {
@@ -151,7 +229,8 @@ import ArrifyCore
         generation = UUID(); fillGeneration = UUID()
         startupPending = false
         activeDownload?.task.cancel(); wantedDownloadKeys = []
-        files = [:]; items = []; coverageItems = []; order = []; protectedFiles = []; retiredFiles = [:]; bypassedFiles = []
+        files = [:]; items = []; coverageItems = []; coverageMetadata = [:]; coverageWindow = nil
+        coverageRevision = UUID(); order = []; protectedFiles = []; retiredFiles = [:]; bypassedFiles = []
         try? FileManager.default.removeItem(at: directory)
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     }
@@ -178,6 +257,7 @@ import ArrifyCore
         let wanted = Set(requested)
         order = requested + order.filter { !wanted.contains($0) && files[$0] != nil }
         coverageItems = ordered
+        updateCoverageMetadata(ordered)
         var window: [MediaItem] = [], covered = 0.0
         for item in ordered.prefix(min(Self.maximumEntries, max(0, plan.windowCount))) {
             // Unknown durations never create fictitious minutes. Byte limits

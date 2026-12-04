@@ -285,6 +285,146 @@ extension ContractTests {
         XCTAssertEqual(request?.value(forHTTPHeaderField: "Authorization"), "Bearer rotated")
         XCTAssertEqual(request?.value(forHTTPHeaderField: "Accept"), "text/event-stream")
     }
+
+    func testListeningStreamPolicyPreservesOrdinaryReadAndMutationDeadlines() async throws {
+        let transport = EventPolicyTransport()
+        let api = APIClient(transport: transport, store: MemoryStore())
+        try await api.login(endpoint: "https://example.com", username: "test", password: "test", deviceName: "test")
+        _ = try await api.catalog(query: "")
+        _ = try await api.command(PlaybackCommand(action: "pause", deviceId: "test-device"))
+        try await api.listeningEvents(changed: {})
+        let requests = await transport.requests
+        let catalog = try XCTUnwrap(requests.first { $0.url?.path == "/api/v1/native/catalog" })
+        let mutation = try XCTUnwrap(requests.first { $0.url?.path == "/api/v1/native/playback" })
+        let events = await transport.eventRequests
+        XCTAssertEqual(catalog.timeoutInterval, 8)
+        XCTAssertEqual(mutation.httpMethod, "POST")
+        XCTAssertEqual(mutation.timeoutInterval, URLRequest(url: try XCTUnwrap(mutation.url)).timeoutInterval)
+        XCTAssertEqual(events.count, 1)
+        XCTAssertEqual(events.first?.timeoutInterval, 25)
+        XCTAssertGreaterThan(ListeningEventPolicy.idleTimeout, 10, "Allow the server's normal keepalive gap")
+        XCTAssertEqual(ListeningEventPolicy.resourceTimeout, 120, "Keep the stream lifetime bounded")
+    }
+
+    func testListeningAuthenticationReconnectPreservesStreamPolicyAndRetryBound() async throws {
+        for acceptsRenewal in [true, false] {
+            let transport = EventPolicyTransport(outcomes: [.unauthorized, acceptsRenewal ? .success : .unauthorized])
+            let store = MemoryStore()
+            let api = APIClient(transport: transport, store: store)
+            try await api.login(endpoint: "https://example.com", username: "test", password: "test", deviceName: "test")
+            do {
+                try await api.listeningEvents(changed: {})
+                XCTAssertTrue(acceptsRenewal)
+            } catch APIError.signInRequired { XCTAssertFalse(acceptsRenewal) }
+            let events = await transport.eventRequests
+            XCTAssertEqual(events.count, 2, "Only the existing single credential renewal may reconnect")
+            XCTAssertTrue(events.allSatisfy { $0.timeoutInterval == 25 })
+            XCTAssertTrue(events.allSatisfy { $0.url?.query == nil && $0.url?.host == "example.com" })
+            XCTAssertTrue(events.allSatisfy { $0.value(forHTTPHeaderField: "Accept") == "text/event-stream" })
+            XCTAssertTrue(events.allSatisfy { $0.value(forHTTPHeaderField: "Authorization") == "Bearer rotated" })
+            let saved = try await store.load()
+            XCTAssertEqual(saved != nil, acceptsRenewal)
+        }
+    }
+
+    func testListeningNetworkFailureIsNotReplayedAndNextConnectionRetainsPolicy() async throws {
+        let transport = EventPolicyTransport(outcomes: [.timeout, .success])
+        let api = APIClient(transport: transport, store: MemoryStore())
+        try await api.login(endpoint: "https://example.com", username: "test", password: "test", deviceName: "test")
+        do { try await api.listeningEvents(changed: {}); XCTFail("Expected the simulated stream failure") }
+        catch let error as URLError { XCTAssertEqual(error.code, .timedOut) }
+        let failedAttempts = await transport.eventRequests
+        XCTAssertEqual(failedAttempts.count, 1, "The API must not add a transport retry loop")
+        try await api.listeningEvents(changed: {})
+        let events = await transport.eventRequests
+        XCTAssertEqual(events.map(\.timeoutInterval), [25, 25])
+    }
+
+    func testListeningCancellationEndsPendingConnectionWithoutReconnectOrNotification() async throws {
+        let transport = EventPolicyTransport(outcomes: [.waitForCancellation])
+        let api = APIClient(transport: transport, store: MemoryStore())
+        let changes = EventChangeCounter()
+        try await api.login(endpoint: "https://example.com", username: "test", password: "test", deviceName: "test")
+        let pending = Task { try await api.listeningEvents { await changes.received() } }
+        defer { pending.cancel() }
+        for _ in 0..<300 {
+            if await !transport.eventRequests.isEmpty { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let attempts = await transport.eventRequests
+        XCTAssertEqual(attempts.count, 1)
+        pending.cancel()
+        do { try await pending.value; XCTFail("Cancellation must propagate") }
+        catch is CancellationError {}
+        let finalAttempts = await transport.eventRequests
+        let notifications = await changes.count
+        XCTAssertEqual(finalAttempts.count, 1)
+        XCTAssertEqual(notifications, 0)
+    }
+
+    func testCancelledListeningConnectCannotOpenAfterSharedCredentialRefresh() async throws {
+        let transport = EventPolicyTransport(holdRefresh: true)
+        let api = APIClient(transport: transport, store: MemoryStore())
+        try await api.login(endpoint: "https://example.com", username: "test", password: "test", deviceName: "test")
+        let pending = Task { try await api.listeningEvents(changed: {}) }
+        defer { pending.cancel(); Task { await transport.releaseRefresh() } }
+        for _ in 0..<300 {
+            if await transport.refreshWaiting { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let waiting = await transport.refreshWaiting
+        XCTAssertTrue(waiting)
+        pending.cancel(); await transport.releaseRefresh()
+        do { try await pending.value; XCTFail("A cancelled subscriber must not open the stream") }
+        catch is CancellationError {}
+        let events = await transport.eventRequests
+        XCTAssertTrue(events.isEmpty)
+        // Credential renewal remains shared; cancelling one subscriber must
+        // not invalidate another ordinary operation's authenticated access.
+        _ = try await api.catalog(query: "")
+    }
+}
+private actor EventChangeCounter {
+    private(set) var count = 0
+    func received() { count += 1 }
+}
+private actor EventPolicyTransport: HTTPTransport {
+    enum Outcome: Sendable { case success, unauthorized, timeout, waitForCancellation }
+    private let base = FakeTransport()
+    private var outcomes: [Outcome]
+    private var holdRefresh: Bool
+    private var refreshContinuation: CheckedContinuation<Void, Never>?
+    private(set) var requests: [URLRequest] = []
+    private(set) var eventRequests: [URLRequest] = []
+    var refreshWaiting: Bool { refreshContinuation != nil }
+    init(outcomes: [Outcome] = [.success], holdRefresh: Bool = false) {
+        self.outcomes = outcomes; self.holdRefresh = holdRefresh
+    }
+    func releaseRefresh() {
+        holdRefresh = false
+        let value = refreshContinuation; refreshContinuation = nil; value?.resume()
+    }
+    func send(_ request: URLRequest) async throws -> HTTPResult {
+        requests.append(request)
+        if request.url?.path.hasSuffix("/refresh") == true, holdRefresh {
+            await withCheckedContinuation { refreshContinuation = $0 }
+        }
+        if request.url?.path == "/api/v1/native/playback" {
+            return HTTPResult(status: 200, data: Data(#"{"partial":false,"current_track_id":1,"position_seconds":0,"server_time":1,"queue_revision":1,"owner_device_id":"test-device","owner_epoch":1,"intent":1,"playing":false,"observed":"paused","seek_target_seconds":0,"seek_intent":0,"play_id":1,"upcoming_track_ids":[]}"#.utf8))
+        }
+        return try await base.send(request)
+    }
+    func listeningEvents(_ request: URLRequest, changed: @escaping @Sendable () async -> Void) async throws {
+        eventRequests.append(request)
+        switch outcomes.isEmpty ? .success : outcomes.removeFirst() {
+        case .success: await changed()
+        case .unauthorized: throw APIError.rejected(status: 401, code: "expired", message: "Fixture renewal")
+        case .timeout: throw URLError(.timedOut)
+        case .waitForCancellation:
+            try await Task.sleep(for: .seconds(60))
+            throw URLError(.timedOut)
+        }
+    }
 }
 private actor EventTransport: HTTPTransport {
     let base = FakeTransport()

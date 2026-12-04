@@ -1,6 +1,6 @@
 # Remote-control presentation compatibility
 
-Reviewed 2026-12-02 UTC. Presentation changes preserve the existing command calls,
+Reviewed 2026-12-04 UTC. Internal candidate; not yet physically qualified on iPadOS 27.0.2. Presentation changes preserve the existing command calls,
 play/skip behavior, ownership authorization and receiver volume authority.
 
 ## Apple release-note review
@@ -26,13 +26,44 @@ margins. No speculative native-margin change was made: adopting inherited margin
 here could introduce a second inset beneath SwiftUI's explicit padding. Validate
 native receiver-backed controls on physical hardware before altering that contract.
 
-## Conservative presentation cutover and legacy lease
+## Native availability, guarded fallback and legacy lease
 
-The user's hardware screenshots identify an iPad Pro 11-inch (2nd generation)
-running 27.0.1 and an iPhone 17 Pro Max running 27.2.1. The app's conservative
-native presentation cutover is 27.2.1, based on the reported working field behavior;
-it is not a claim that Apple's remote-media API was introduced in that patch.
-Earlier versions retain the ActivityKit fallback pending physical-device qualification.
+The earlier release used a conservative 27.2.1 native-presentation cutover after
+user reports of usable native controls on iPhone 27.2.1 and a legacy fallback need
+on a then-reported iPad 27.0.1. That was an application policy, not a documented API
+minimum or a proven OS defect. The user has now confirmed the iPad is on **27.0.2**;
+the historical 27.0.1 report is not current device evidence.
+
+This internal candidate enables the native remote-media path on iOS/iPadOS 27.0+.
+Apple's [RemoteMediaSession](https://developer.apple.com/documentation/nowplaying/remotemediasession),
+[remote extension](https://developer.apple.com/documentation/nowplaying/remotemediasessionextension),
+[media commands](https://developer.apple.com/documentation/nowplaying/mediacommand)
+and [book content](https://developer.apple.com/documentation/nowplaying/bookcontent)
+APIs used by Arrify are available from 27.0. The retained hosted Xcode 27.1 SDK
+interface agrees; no used method requires 27.1 or 27.2.1. Documentation and SDK
+annotations were checked on 2026-12-04. This establishes supported API use, not
+physical presentation reliability or a resolution of the outstanding extension
+crash investigation.
+
+A native framework `internalFailure` during session listing, creation or update
+can select the existing ActivityKit path for that owner/epoch/content session.
+Before fallback, the native operation queue drains, app remote sessions are ended,
+and the system session list must confirm none remain. Cleanup failure fails closed.
+Network/authentication failures, ownership conflicts, expired proof, cancellation
+and invalid attributes do not select fallback. Existing music and audiobook
+fallbacks obtain fresh LAN proof; failed native grants are not reused. The fallback
+stays selected for the content session, avoiding alternating cards on every poll.
+A new owner/content session, automatic-control toggle or network reconnection can
+retry native presentation. Older supported systems retain ActivityKit directly.
+
+Apple's [primary-presentation request](https://developer.apple.com/documentation/nowplaying/remotemediasession/requesttobecomesystemprimary())
+is a foreground request, not a guarantee of Lock Screen visibility. Arrify retains
+its check for other-app audio and does not treat an ordinary lack of primary
+presentation as a reason to create another card. Neither presentation activates
+audio on the controlling device. Apple's
+[27 release notes](https://developer.apple.com/documentation/ios-ipados-release-notes/ios-ipados-27-release-notes)
+include production-APNs requirements for remote-session tokens (186036238) and a
+resolved visibility issue (183641494); neither establishes a 27.2.1 minimum.
 
 Legacy music Live Activities require fresh same-account LAN verification before
 registration. Foreground verification and successful commands renew a 90-second
@@ -100,3 +131,20 @@ keyboard/player dismissal, native volume hit targets and selected-receiver chang
 Keep the sprint's separate suspension, network departure, same-account/same-network,
 remote music/book controls and coexistence-with-other-audio requirements. Simulator
 layout fixtures cannot validate real AirPlay routes or other apps' audio behavior.
+
+## Internal-candidate acceptance still required
+
+New deterministic coordinator tests cover music/book native selection, cleanup
+confirmation before fallback, content-session retry boundaries, fail-closed
+network/authorization/proof errors, cancellation, local takeover, Wi-Fi departure
+and disabling automatic controls while cleanup is suspended. These tests do not
+simulate an actual OS card, APNs delivery or physical LAN discovery. Hosted native
+compilation and test execution remain required before internal distribution.
+
+On the confirmed iPadOS 27.0.2 device, and the supported iPhone, test remote music
+and audiobooks separately: one card with artwork, play/pause/skip or chapter/seek
+actions, foreground-to-lock and extended suspension, explicit takeover, changing
+owners, Wi-Fi departure and return, expiry and fresh reauthorization, and coexistence
+with another app's audio. Confirm no duplicate native/legacy cards and no route
+or volume takeover by the controller. Check an older supported OS still receives
+its existing fallback. No physical pass is recorded for this candidate yet.

@@ -1,11 +1,11 @@
 import Foundation
 
-/// API availability alone does not establish presentation reliability. 27.0.x
-/// keeps the proven ActivityKit path; native presentation was field-observed on
-/// 27.2.1. This policy can advance after the physical compatibility matrix passes.
+/// Native remote APIs are available from iOS/iPadOS 27. The internal candidate
+/// uses that availability with a verified-cleanup legacy fallback for system
+/// presentation failures. Physical compatibility remains a separate release gate.
 public enum RemoteControlPolicy {
     public static func usesNative(major: Int, minor: Int, patch: Int) -> Bool {
-        major > 27 || (major == 27 && (minor > 2 || (minor == 2 && patch >= 1)))
+        major >= 27
     }
     public static func supplementaryMessage(_ message: String?, needsTakeover: Bool) -> String? {
         guard let message else { return nil }

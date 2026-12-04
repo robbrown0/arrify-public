@@ -461,10 +461,13 @@ public actor APIClient {
         return try await call(path)
     }
     public func listeningEvents(changed: @escaping @Sendable () async -> Void) async throws {
+        try Task.checkCancellation()
         let epoch = generation
         var saved = try await access()
         for attempt in 0..<2 {
             var request = try Self.request(endpoint: try await router.selected(), path: "/api/v1/listening/events", token: saved.tokens.accessToken)
+            try Task.checkCancellation()
+            request.timeoutInterval = ListeningEventPolicy.idleTimeout
             request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
             do { try await transport.listeningEvents(request, changed: changed); return }
             catch APIError.rejected(let status, _, _) where status == 401 {

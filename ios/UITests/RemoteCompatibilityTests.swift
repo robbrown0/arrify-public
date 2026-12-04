@@ -44,6 +44,50 @@ final class RemoteCompatibilityTests: XCTestCase {
         }
     }
 
+    @MainActor func testPausedRemoteOwnerOffersExplicitTakeoverInBothPlayers() {
+        verifyInactiveRemoteTakeover(state: "paused")
+    }
+
+    @MainActor func testStaleRemoteOwnerOffersExplicitTakeoverInBothPlayers() {
+        verifyInactiveRemoteTakeover(state: "stale")
+    }
+
+    @MainActor func testRemoteOwnerWithoutCurrentTrackDoesNotOfferTakeover() {
+        let app = openRemoteOwner(largeText: false, playbackState: "no-current")
+        XCTAssertTrue(app.staticTexts["Choose something to play"].waitForExistence(timeout: 15))
+        XCTAssertFalse(app.buttons["takeOverPlayback"].exists)
+        XCTAssertFalse(app.buttons["fullScreenTakeOverPlayback"].exists)
+        XCTAssertFalse(app.staticTexts["Playing on another device"].exists)
+        XCTAssertFalse(app.staticTexts["Playback on another device"].exists)
+    }
+
+    @MainActor private func verifyInactiveRemoteTakeover(state: String) {
+        let app = openRemoteOwner(largeText: false, playbackState: state)
+        let footer = app.buttons["takeOverPlayback"]
+        XCTAssertTrue(footer.waitForExistence(timeout: 15))
+        XCTAssertTrue(footer.isHittable)
+        XCTAssertEqual(app.staticTexts.matching(NSPredicate(format: "label == %@", "Playback on another device")).count, 1)
+        XCTAssertFalse(app.staticTexts["Playing on another device"].exists)
+        let expand = app.buttons["expandPlayer"]
+        XCTAssertTrue(expand.waitForExistence(timeout: 10))
+        expand.tap()
+        let action = app.buttons["fullScreenTakeOverPlayback"]
+        XCTAssertTrue(action.waitForExistence(timeout: 10))
+        let visible = XCTNSPredicateExpectation(predicate: NSPredicate(format: "hittable == true"), object: action)
+        XCTAssertEqual(XCTWaiter.wait(for: [visible], timeout: 10), .completed)
+        XCTAssertTrue(app.staticTexts["Playback on another device"].exists)
+        XCTAssertFalse(app.staticTexts["Playing on another device"].exists)
+        let route = app.descendants(matching: .any)["playerAirPlay"].firstMatch
+        XCTAssertTrue(route.exists); XCTAssertFalse(route.isEnabled)
+        let shot = XCTAttachment(screenshot: app.screenshot())
+        shot.name = "Explicit takeover for \(state) remote owner"; shot.lifetime = .keepAlways; add(shot)
+        action.tap()
+        let transferred = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: action)
+        XCTAssertEqual(XCTWaiter.wait(for: [transferred], timeout: 10), .completed,
+                       "Only the explicit takeover action transfers playback ownership")
+        XCTAssertTrue(route.isEnabled)
+    }
+
     @MainActor private func waitForMiniPlayer(in app: XCUIApplication, orientation: UIDeviceOrientation) {
         // The underlying mini player can exist while its full-screen cover is still
         // dismissing. Wait for both dismissal and the requested rotation's layout
@@ -64,10 +108,11 @@ final class RemoteCompatibilityTests: XCTestCase {
         XCTAssertEqual(result, .completed, "Mini player must be reachable in the requested orientation after dismissal")
     }
 
-    @MainActor private func openRemoteOwner(largeText: Bool) -> XCUIApplication {
+    @MainActor private func openRemoteOwner(largeText: Bool, playbackState: String? = nil) -> XCUIApplication {
         let app = XCUIApplication()
         app.launchEnvironment["ARRIFY_UI_TESTING"] = "1"
         app.launchEnvironment["ARRIFY_UI_REMOTE_OWNER"] = "1"
+        if let playbackState { app.launchEnvironment["ARRIFY_UI_REMOTE_OWNER_STATE"] = playbackState }
         app.launchEnvironment["ARRIFY_UI_LONG_TITLE"] = "1"
         if largeText { app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"] }
         app.launch()
