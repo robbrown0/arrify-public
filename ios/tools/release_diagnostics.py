@@ -54,6 +54,15 @@ def verify_matches(binaries, symbols):
             raise ValueError("Missing exact dSYM UUID for a distributed binary")
 
 
+def verify_export(archived, exported):
+    # Export may thin architecture slices; every distributed slice must still
+    # match the same archived executable, not merely some UUID in the archive.
+    if archived.keys() != exported.keys() or any(
+            not set(map(tuple, rows)).issubset(set(map(tuple, archived[path])))
+            for path, rows in exported.items()):
+        raise ValueError("Exported UUIDs differ from archived UUIDs")
+
+
 def qualification(path, source):
     value = json.loads(path.read_text())
     if value.get("source") != source or not re.fullmatch(r"[0-9a-f]{40}", value.get("tree", "")):
@@ -101,8 +110,7 @@ def package(archive, exported, receipt, destination):
             raise ValueError("Export identity differs from archive")
         final = executables(exported)
         verify_matches(final, symbols)
-        if final != archived:
-            raise ValueError("Exported UUIDs differ from archived UUIDs")
+        verify_export(archived, final)
         manifest.update(stage="export", exportedUUIDs=final)
     destination.mkdir(parents=True, exist_ok=True, mode=0o700)
     with tempfile.TemporaryDirectory() as temp:

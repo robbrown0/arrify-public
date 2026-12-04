@@ -68,6 +68,14 @@ class RetentionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'dSYM'):
             retention.verify_matches({'Arrify': [('arm64', OTHER)]}, {'Arrify': [('arm64', UUID)]})
 
+    def test_export_thinning_keeps_exact_identity_per_executable(self):
+        archived = {'Arrify': [('arm64', UUID), ('arm64e', OTHER)]}
+        retention.verify_export(archived, {'Arrify': [('arm64', UUID)]})
+        with self.assertRaisesRegex(ValueError, 'Exported UUIDs'):
+            retention.verify_export(archived, {'Arrify': [('arm64', OTHER)]})
+        with self.assertRaisesRegex(ValueError, 'Exported UUIDs'):
+            retention.verify_export(archived, {'WrongApp': [('arm64', UUID)]})
+
     def test_wrong_build_and_qualification_source_stop_retention(self):
         self.info['CFBundleVersion'] = '61'
         (self.app / 'Info.plist').write_bytes(plistlib.dumps(self.info))

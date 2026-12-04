@@ -230,7 +230,8 @@ import Network
         watchdogTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(1)) } catch { return }
-                self?.checkPlaybackProgress()
+                guard let self else { return }
+                self.checkPlaybackProgress()
             }
         }
         observe(AVPlayerItem.failedToPlayToEndTimeNotification) { owner, note in
@@ -865,7 +866,7 @@ import Network
                 resumeCheckpoint = max(0, seek); recoveryUsed = false; recoverServerRoute()
             }
         } catch {
-            guard generation == sessionGeneration else { return }
+            guard generation == sessionGeneration, selectionIsCurrent() else { return }
             finishNavigation()
             guard !Task.isCancelled, !RequestCancellation.matches(error) else { return }
             message = error.localizedDescription

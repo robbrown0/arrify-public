@@ -44,11 +44,15 @@ query, when available, would not prove that MetricKit captured no crashes.
 | Crash evidence retention | Routine state records shared a FIFO with crash records; stacks were flattened | Keep thread/depth/parent attribution for modern reports, process category and numeric build/version; evict routine records first within the same seven-day/256-record/256-KB bounds |
 | Error/network evidence | Many failures had only a numeric code; cache duration mixed transfer and scheduling | Allowlisted domains and one underlying error; anonymous command sequence, queue time, slow URLSession transaction timings/bytes, and network interface class; capture event time before the writer queue |
 | Release symbols | Successful archives were ephemeral, including after later upload failure | Private archive checkpoint before export, exact exported UUID comparison before upload, persistent private release assets and a macOS symbolication workflow |
+| Diagnostics sharing | User explicitly reports the iOS destination share sheet disappearing; its presenter lived in a conditional Form row | Keep presentation and a fixed report identity at screen scope, configure the activity controller once, prevent concurrent prepare/delete work; use iPad popover and compact modal adaptation |
 
 These are source-level defects or hardening opportunities supported by code review.
 Their presence is **not proof** that they caused the reported crashes or every long
 startup. No readiness or progress timeout was increased. No cache corruption was
 established, and no content checksum is claimed.
+The share-sheet dismissal has not yet been reproduced on the user's device. Moving
+its presenter out of a recyclable row is a targeted candidate fix, not a confirmed
+explanation of the OS dismissal. No timer or scene callback dismisses the new sheet.
 
 ## Latest export timing analysis
 
@@ -131,26 +135,35 @@ A second source review checked cancellation across awaits, pause priority, retir
 file lifetime, generation checks, diagnostic sanitization, archive-before-upload
 ordering, and UUID matching. It caught and corrected an optional file-URL mismatch,
 a Swift error-summary redeclaration, cancellation-sensitive teardown, and stale
-fallback restoration callbacks. This is not a claim that the code is bug-free.
+fallback restoration callbacks. A further review fenced stale selection errors,
+stopped an orphaned watchdog loop, and allowed export architecture thinning while
+requiring exact UUID identity for every distributed executable slice. The sharing
+change was checked against Apple's activity-controller and presentation guidance.
+This is not a claim that the code is bug-free.
 
 Local validation at drafting:
 
 - Web regressions: 193 passed.
+- Full server regressions: 911 passed in the isolated test container; hosted server
+  and web baseline jobs also passed for the initial candidate source.
 - Focused portable Swift tests: 15 passed (interruption intent, diagnostic privacy,
   retention/hierarchy and serialized remote operations).
-- Python iOS tooling: 14 tests, 13 passed and one existing macOS-only certificate
-  test skipped on Linux; all eight new retention/symbolication tests passed.
+- Python iOS tooling: 15 tests, 14 passed and one existing macOS-only certificate
+  test skipped on Linux; all nine new retention/symbolication tests passed.
 - Swift syntax parse of changed app sources passed; this is not SDK type checking.
 - Full core suite cannot be certified on Linux: CryptoKit is unavailable, and a
   separate portability attempt encountered Linux XCTest's synchronous MainActor
   discovery cast failure in an existing test. Repository tests were not removed.
-- Full server suite and macOS/iPhone/iPad qualification status must be recorded in
-  the PR before release. A portable subset is not a substitute for native checks.
+- macOS/iPhone/iPad qualification is still running. Its final result for the exact
+  candidate source must be recorded before release. A portable subset is not a
+  substitute for native checks.
 
 Added native regressions cover superseded selections, pause while a selection is
 waiting, duplicate end notifications, inactive reconciliation assertions and
 installed cache-file lifetime. The lost-ack regression retains its exactly-once
 assertions and now allows the intentionally introduced bounded retry delay.
+The sharing UI regression keeps the system destination sheet open while a real
+fixture audiobook progresses and the device rotates; it does not send a report.
 Existing network-loss, >60-second acknowledgement, cache truncation/deduplication,
 owner transfer, recovery, offline book, authentication and command isolation tests
 remain required. No production network impairment was applied. A controlled
@@ -177,6 +190,9 @@ Use the candidate on an iPhone and iPad, recording build, OS and wall-clock time
    music prefetch stops during book playback and returns when appropriate.
 6. Repeated cycles with memory/energy instruments; inspect sanitized logs and
    symbol retention before broader distribution.
+7. Prepare diagnostics while music or a book plays, open sharing, wait and rotate,
+   then choose Files or another destination. Confirm the chooser stays open and
+   cancellation/reopening works on both iPhone and iPad. Physical result pending.
 
 No server migration is required by this candidate. No production deployment,
 new build allocation, TestFlight upload or distribution is performed. Follow the
@@ -191,4 +207,6 @@ for storage setup, exact symbolication procedure and its separate readiness gate
 - [Apple: TestFlight crash-feedback log API](https://developer.apple.com/documentation/appstoreconnectapi/get-v1-betafeedbackcrashsubmissions-_id_-crashlog)
 - [Apple: audio interruption lifecycle](https://developer.apple.com/documentation/avfaudio/handling-audio-interruptions)
 - [Apple: URLSession task metrics](https://developer.apple.com/documentation/foundation/urlsessiontaskmetrics)
+- [Apple: system activity controller and device-specific presentation](https://developer.apple.com/documentation/uikit/uiactivityviewcontroller)
+- [Apple: stable item-driven popover presentation](https://developer.apple.com/documentation/swiftui/view/popover(item:attachmentanchor:arrowedge:content:))
 - [GitHub: release assets and authenticated access](https://docs.github.com/en/rest/releases/assets)
