@@ -84,6 +84,40 @@ does not support useful p95/p99 estimates or before/after improvement claims.
 The 20–48-second starts and 1,406,354-ms command mentioned in the request are not
 present in this export; their original sequences remain necessary for attribution.
 
+## Checklist reconciliation
+
+The subsequently supplied remediation checklist substantially restates the original
+scope. It is a secondary summary from another chat, not a replacement for the
+unavailable raw export. Its unchecked boxes do not mean existing implementations
+or candidate fixes must be implemented again. The findings table distinguishes
+source-supported changes from incidents whose causes remain unresolved.
+
+Additional incident details retained for investigation, not independently verified:
+
+| Checklist detail | Relationship to the original scope / evidence needed |
+| --- | --- |
+| Cached transition at `1796341374.065` followed by uncached recovery | Additional example within the cache/recovery audit; needs item identity, position and failure sequence |
+| 20-second command at `1796340804` and 10.704-second command at `1796341412` | Additional command-latency examples; needs queue, request and lifecycle boundaries |
+| Two failures before authentication refresh after inactivity | Covered by authentication/lifecycle audit; needs domains, response status and credential-generation ordering, without credential values |
+| 10.795-second library loading | Additional interactive-loading measurement; needs its start/end and request sequence |
+| Approximately 180-second retry intervals | Covered by network/retry audit; do not equate the configured 180-second cache resource timeout with a retry scheduler without evidence |
+| Recurring remote audiobook disconnections | Specific example within remote-session/music-book isolation; needs original events and session generations |
+| Stalls after progress confirmation and exhausted recovery | Explicit acceptance cases within the original playback audit; confirmation is not a guarantee of uninterrupted future playback |
+| Complete downloadable exports without silent sharing truncation | File export already exists; distinguish intentional bounded retention from destination/chat truncation and the separately reported disappearing share sheet |
+| Balanced UI shards and coverage audits | Explicit reinforcement of existing qualification requirements; preserve them |
+
+The original constraints remain authoritative: same-account/network verification,
+no remote-controller audio activation, no interference with other apps' audio,
+bounded local diagnostics without automatic uploads, and no production deployment
+or release publication by this investigation. The later share-sheet, selected
+speaker-name and delayed volume reports also remain in scope.
+
+Keep the original latency definitions: the 300-ms healthy target concerns command
+acknowledgement, not a newly promised end-to-end selection/startup deadline. Measure
+queue wait, acknowledgement, item readiness and confirmed progression separately.
+Only adequate sample sets support percentile claims. Neither crash is closed by
+source-level hardening or by successful tests without corresponding crash evidence.
+
 ## Architecture and remaining investigation
 
 - Keep the local cached transition journal and asynchronous acknowledgement.
@@ -174,6 +208,11 @@ fallback restoration callbacks. A further review fenced stale selection errors,
 stopped an orphaned watchdog loop, and allowed export architecture thinning while
 requiring exact UUID identity for every distributed executable slice. The sharing
 change was checked against Apple's activity-controller and presentation guidance.
+The review also found that the new cache metrics delegate required explicit session
+invalidation when its owning cache is released. The cache now owns and invalidates
+that session, and an injected downloader no longer creates an unused session.
+Pausing/resetting predictive work preserves the reusable session; its timeouts and
+download policy are unchanged. The API transport already invalidates its sessions.
 This is not a claim that the code is bug-free.
 
 Local validation at drafting:
@@ -189,8 +228,8 @@ Local validation at drafting:
 - Full core suite cannot be certified on Linux: CryptoKit is unavailable, and a
   separate portability attempt encountered Linux XCTest's synchronous MainActor
   discovery cast failure in an existing test. Repository tests were not removed.
-- Initial candidate iPhone/iPad app jobs passed (216 app tests per device); native
-  UI jobs are still running. Sharing/label follow-ups require their own exact-source
+- Initial candidate iPhone/iPad app jobs passed (216 app tests per device); that run
+  was superseded before UI completion. Sharing/label/lifetime follow-ups require exact-source
   qualification before release. A portable subset is not a
   substitute for native checks.
 
@@ -248,6 +287,7 @@ for storage setup, exact symbolication procedure and its separate readiness gate
 - [Apple: app-supplied remote device metadata](https://developer.apple.com/documentation/nowplaying/remotemediasessionrepresentable)
 - [Apple: iOS/iPadOS 27.2 release notes](https://developer.apple.com/documentation/ios-ipados-release-notes/ios-ipados-27_2-release-notes)
 - [Apple: URLSession task metrics](https://developer.apple.com/documentation/foundation/urlsessiontaskmetrics)
+- [Apple: URLSession delegate lifetime and invalidation](https://developer.apple.com/documentation/foundation/urlsession)
 - [Apple: system activity controller and device-specific presentation](https://developer.apple.com/documentation/uikit/uiactivityviewcontroller)
 - [Apple: stable item-driven popover presentation](https://developer.apple.com/documentation/swiftui/view/popover(item:attachmentanchor:arrowedge:content:))
 - [GitHub: release assets and authenticated access](https://docs.github.com/en/rest/releases/assets)

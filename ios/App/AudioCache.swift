@@ -11,6 +11,7 @@ import ArrifyCore
     private var retiredFiles: [URL: Int] = [:]
     private var bypassedFiles: Set<URL> = []
     private let directory: URL
+    private let downloadSession: URLSession?
     private let download: @Sendable (URL) async throws -> (URL, URLResponse)
     private static var didPrune = false
     private var generation = UUID()
@@ -22,11 +23,17 @@ import ArrifyCore
     var downloadedBytes: Int { items.reduce(0) { $0 + $1.loadedBytes } }
     init(download: (@Sendable (URL) async throws -> (URL, URLResponse))? = nil) {
         directory = FileManager.default.temporaryDirectory.appendingPathComponent("arrify-audio-" + UUID().uuidString, isDirectory: true)
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.urlCache = nil; configuration.timeoutIntervalForRequest = 30
-        configuration.timeoutIntervalForResource = 180; configuration.httpMaximumConnectionsPerHost = 1
-        let session = URLSession(configuration: configuration, delegate: CacheMetrics(), delegateQueue: nil)
-        self.download = download ?? { url in try await session.download(from: url) }
+        if let download {
+            downloadSession = nil
+            self.download = download
+        } else {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.urlCache = nil; configuration.timeoutIntervalForRequest = 30
+            configuration.timeoutIntervalForResource = 180; configuration.httpMaximumConnectionsPerHost = 1
+            let session = URLSession(configuration: configuration, delegate: CacheMetrics(), delegateQueue: nil)
+            downloadSession = session
+            self.download = { url in try await session.download(from: url) }
+        }
         // A force-quit may leave disposable files; never retain another session's audio.
         if !Self.didPrune, let old = try? FileManager.default.contentsOfDirectory(at: FileManager.default.temporaryDirectory, includingPropertiesForKeys: nil) {
             for folder in old where folder.lastPathComponent.hasPrefix("arrify-audio-") { try? FileManager.default.removeItem(at: folder) }
@@ -34,6 +41,9 @@ import ArrifyCore
         Self.didPrune = true
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     }
+    // Invalidation releases the metrics delegate and callback resources. Pausing
+    // prefetch only cancels tasks; it must keep this reusable session alive.
+    deinit { downloadSession?.invalidateAndCancel() }
     private func key(_ item: MediaItem) -> String { "\(item.trackId):\(item.sourceRevision ?? ""):\(item.profile)" }
     func file(for item: MediaItem) -> URL? {
         guard let entry = files[item.trackId] else { return nil }
