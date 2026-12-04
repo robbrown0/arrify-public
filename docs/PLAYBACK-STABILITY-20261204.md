@@ -36,6 +36,7 @@ query, when available, would not prove that MetricKit captured no crashes.
 | Rapid selection | All selections waited on the same serializer; existing selection token only controlled UI | Check selection generation before a queued operation sends or applies a response; supersede unsent selections, preserve Next/Previous semantics and pause priority |
 | Cached media lifetime | Recovery invalidated a local file even for an unclassified playback stall, while AVFoundation could still reference it | Bypass that cache instance for recovery; retain installed files through eviction/replacement; delete retired files after references are released; include them in the disk budget |
 | Duplicate interruptions | A second begin notification replaced the pre-interruption resume intent with the already-paused state | Make begin idempotent for music and books; explicit pause and no-resume recommendations still win |
+| Modern audio lifecycle | Apple recommends the iOS 27 deactivation/resumption model to avoid relying on a legacy end notification | Select modern lifecycle notifications on 27+, legacy interruption notifications on 18–26; only an interrupted local intent can consume a resume recommendation |
 | Native remote lifecycle | MainActor code awaited update/primary/end and could reenter teardown | Serialize mutations, invalidate queued updates by generation, drain cleanup even if its caller was cancelled; fence restoration and older fallback callbacks |
 | Background preparation | Reconciliation could acquire a preparation assertion while local playback permission was disabled | Acquire only for permitted, requested playback; keep existing preparation deadlines |
 | Music-to-book handoff | Music prefetch could continue after the audiobook took over | Cancel predictive music network work and artwork prefetch while retaining completed files and the music queue |
@@ -138,11 +139,22 @@ source-level hardening or by successful tests without corresponding crash eviden
   supported older systems retain their existing Live Activity fallback.
 - Modern audio lifecycle notifications were verified against Apple's current
   documentation and the retained Xcode 27.1 SDK headers: active/inactive/resumption
-  APIs are available on iOS/iPadOS 27. Existing code invalidates activation state on
-  inactivity; it still uses the legacy interruption path for playback policy.
-  A full migration should replace that path on supported systems, not observe both
-  as competing interruption signals. It is not included without native and
-  physical acceptance; explicit user pauses must remain authoritative.
+  APIs are available on iOS/iPadOS 27. The user authorized their adoption for the
+  internal candidate. `AudioSessionLifecycleObservation` now selects exactly one
+  interruption family. The existing passive activation-cache invalidator remains;
+  it never issues playback commands. Modern active notifications update coarse
+  diagnostics/output observation, without authorizing playback. App-requested
+  deactivation is distinguished from system interruption; missing/unknown contexts
+  cannot grant resume consent. Legacy handling remains for supported iOS 18–26.
+  A resume recommendation consumes only an interrupted local intent. Explicit
+  pause, receiver departure, sign-out, ownership change and mode handoff retain
+  priority. Cached music resumes without waiting for reconciliation; offline book
+  behavior and existing local-content network fallback are retained. Automatic
+  book resume cannot create a replacement ownership lease. Explicit book resume
+  can clear a missing recommendation only after successful activation, with a
+  generation check against later pauses/interruptions. Existing audio activation
+  still runs through the serialized worker; neither engine nor route picker nor
+  volume control is replaced. Native and physical acceptance remain required.
 - Repeated activation/preparation requests are now more observable and an inactive
   preparation assertion is avoided. Memory/CPU totals alone do not establish a
   leak. Instruments, long-duration observer/timer/retained-item measurements and
@@ -215,12 +227,22 @@ Pausing/resetting predictive work preserves the reusable session; its timeouts a
 download policy are unchanged. The API transport already invalidates its sessions.
 This is not a claim that the code is bug-free.
 
+The modern lifecycle addition received a separate source review before native
+validation. It corrected automatic audiobook takeover on a changed lease, repeated
+inactive events racing explicit activation, and stale interruption state blocking
+an explicit book resume. Twelve native regressions cover exclusive notification
+families, malformed contexts, observer removal, consent without a legacy end,
+backend-independent cached music resume, pause/route/ownership/mode changes, and
+activation completing after cancellation. Apple's context objects are system-only;
+unit tests exercise the normalized decisions and real notification registration,
+not fabricated framework contexts. Real device delivery remains a hardware gate.
+
 Local validation at drafting:
 
 - Web regressions: 193 passed.
 - Full server regressions: 911 passed in the isolated test container; hosted server
   and web baseline jobs also passed for the initial candidate source.
-- Focused portable Swift tests: 15 passed (interruption intent, diagnostic privacy,
+- Focused portable Swift tests: 16 passed (interruption intent, diagnostic privacy,
   retention/hierarchy and serialized remote operations).
 - Python iOS tooling: 15 tests, 14 passed and one existing macOS-only certificate
   test skipped on Linux; all nine new retention/symbolication tests passed.
@@ -268,10 +290,19 @@ Use the candidate on an iPhone and iPad, recording build, OS and wall-clock time
 7. Prepare diagnostics while music or a book plays, open sharing, wait and rotate,
    then choose Files or another destination. Confirm the chooser stays open and
    cancellation/reopening works on both iPhone and iPad. Physical result pending.
+8. On iOS/iPadOS 27+, verify calls/Siri/navigation deliver modern deactivation and
+   resume recommendations without duplicate legacy processing; distinguish app
+   deactivation and system interruption. Repeat with a manual pause, unplugged
+   receiver, changed owner, book/music switch and delayed activation. Verify the
+   legacy path on an older supported device. Neither activation notifications nor
+   a denied resume recommendation may start playback. Capture coarse lifecycle
+   diagnostics without raw system context objects.
 
 No server migration is required by this candidate. No production deployment,
 new build allocation, TestFlight upload or distribution is performed. Follow the
-existing reviewed-source qualification/signing process after these gates. Revert
+existing reviewed-source qualification/signing process after these gates. The user
+requires a consolidated review before any merge/deployment/release; the initial
+distribution, when authorized after that checkpoint, is internal only. Revert
 the candidate commits before release to back out app changes; do not delete
 retained private symbols. See [private release diagnostics](../ios/RELEASE-DIAGNOSTICS.md)
 for storage setup, exact symbolication procedure and its separate readiness gate.

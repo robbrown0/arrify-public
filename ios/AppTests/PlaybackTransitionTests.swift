@@ -143,7 +143,7 @@ final class PlaybackTransitionTests: XCTestCase {
         executionTimeAllowance = 60
     }
 
-    @MainActor func fixture(cachedNext: Bool = false, windowSize: Int = 2, queueSize: Int? = nil, downloadProbe: StartupCacheProbe? = nil, makePlayerItem: @escaping (URL) -> AVPlayerItem = { AVPlayerItem(url: $0) }, onHistoryRecorded: (@MainActor () -> Void)? = nil, audioSession: any PlaybackAudioSession = UITestAudioSession(), backgroundTasks: any PlaybackBackgroundTasks = SystemPlaybackBackgroundTasks()) async throws -> (PlaybackCoordinator, CallResumeTransitionTransport) {
+    @MainActor func fixture(cachedNext: Bool = false, windowSize: Int = 2, queueSize: Int? = nil, downloadProbe: StartupCacheProbe? = nil, makePlayerItem: @escaping (URL) -> AVPlayerItem = { AVPlayerItem(url: $0) }, onHistoryRecorded: (@MainActor () -> Void)? = nil, audioSession: any PlaybackAudioSession = UITestAudioSession(), backgroundTasks: any PlaybackBackgroundTasks = SystemPlaybackBackgroundTasks(), audioLifecycle: AudioSessionLifecycleObservation.Mode = .automatic) async throws -> (PlaybackCoordinator, CallResumeTransitionTransport) {
         let transport = CallResumeTransitionTransport()
         let api = APIClient(transport: transport, store: UITestStore())
         try await api.login(endpoint: "https://fixture.invalid", username: "fixture", password: "fixture", deviceName: "Test")
@@ -159,7 +159,7 @@ final class PlaybackTransitionTests: XCTestCase {
             return (target, HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
         })
         var initialItem: AVPlayerItem?, arranging = true
-        let coordinator = PlaybackCoordinator(api: api, audioSession: audioSession, cache: cache, backgroundTasks: backgroundTasks, makePlayerItem: { url in
+        let coordinator = PlaybackCoordinator(api: api, audioSession: audioSession, cache: cache, backgroundTasks: backgroundTasks, audioLifecycle: audioLifecycle, makePlayerItem: { url in
             let item = makePlayerItem(url)
             if arranging, initialItem == nil { initialItem = item }
             return item
@@ -347,7 +347,7 @@ final class PlaybackTransitionTests: XCTestCase {
     }
 
     @MainActor func testInterruptedCachedNextStartsBeforeDelayedAcknowledgement() async throws {
-        let (player, transport) = try await fixture(cachedNext:true)
+        let (player, transport) = try await fixture(cachedNext:true,audioLifecycle:.legacy)
         defer { player.stop() }
         NotificationCenter.default.post(name:AVAudioSession.interruptionNotification,object:nil,
             userInfo:[AVAudioSessionInterruptionTypeKey:AVAudioSession.InterruptionType.began.rawValue])
@@ -377,7 +377,7 @@ final class PlaybackTransitionTests: XCTestCase {
 
     @MainActor func testPauseAndRapidNextDuringInterruptionActivationCannotAdvance() async throws {
         let session = DelayedActivationSession()
-        let (player,transport) = try await fixture(cachedNext:true,audioSession:session)
+        let (player,transport) = try await fixture(cachedNext:true,audioSession:session,audioLifecycle:.legacy)
         defer { player.stop() }
         NotificationCenter.default.post(name:AVAudioSession.interruptionNotification,object:nil,
             userInfo:[AVAudioSessionInterruptionTypeKey:AVAudioSession.InterruptionType.began.rawValue])
@@ -920,7 +920,7 @@ final class PlaybackTransitionTests: XCTestCase {
     }
 
     @MainActor func testInterruptionReportSurvivesOverlappingPoll() async throws {
-        let (player, transport) = try await fixture()
+        let (player, transport) = try await fixture(audioLifecycle: .legacy)
         defer { player.stop() }
         // Wait for any fixture observation to finish before holding this poll.
         for _ in 0..<500 where player.reconciling { try await Task.sleep(for: .milliseconds(20)) }
@@ -943,7 +943,7 @@ final class PlaybackTransitionTests: XCTestCase {
     }
 
     @MainActor func testCallInterruptionPreservesItemAndDoesNotOverrideUserPause() async throws {
-        let (player, transport) = try await fixture()
+        let (player, transport) = try await fixture(audioLifecycle: .legacy)
         defer { player.stop() }
         let item = try XCTUnwrap(player.player.currentItem)
         NotificationCenter.default.post(name: AVAudioSession.interruptionNotification, object: nil,

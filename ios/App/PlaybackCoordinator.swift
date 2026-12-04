@@ -159,6 +159,7 @@ import Network
     private var seekIntent = -1
     private var heartbeatSequence: HeartbeatSequence
     private var observers: [NSObjectProtocol] = []
+    @ObservationIgnored private var audioLifecycleObservation: AudioSessionLifecycleObservation?
     private var timeObserver: Any?
     @ObservationIgnored private var statusObservation: NSKeyValueObservation?
     @ObservationIgnored private var itemObservation: NSKeyValueObservation?
@@ -206,7 +207,7 @@ import Network
         }
     }
 
-    init(api: APIClient, audioSession: any PlaybackAudioSession = SystemPlaybackAudioSession(), cache: AudioCache? = nil, backgroundTasks: any PlaybackBackgroundTasks = SystemPlaybackBackgroundTasks(), makePlayerItem: @escaping (URL) -> AVPlayerItem = { AVPlayerItem(url: $0) }) {
+    init(api: APIClient, audioSession: any PlaybackAudioSession = SystemPlaybackAudioSession(), cache: AudioCache? = nil, backgroundTasks: any PlaybackBackgroundTasks = SystemPlaybackBackgroundTasks(), audioLifecycle: AudioSessionLifecycleObservation.Mode = .automatic, makePlayerItem: @escaping (URL) -> AVPlayerItem = { AVPlayerItem(url: $0) }) {
         self.makePlayerItem = makePlayerItem
         self.backgroundTasks = backgroundTasks
         self.api = api
@@ -305,31 +306,8 @@ import Network
                 if owner.liveUpdatePending { await owner.reconcile(report: false) }
             }
         }
-        observe(AVAudioSession.interruptionNotification) { owner, note in
-            guard let raw = note.interruptionType,
-                  let kind = AVAudioSession.InterruptionType(rawValue: raw) else { return }
-            if kind == .began {
-                owner.audioSession.invalidate()
-                owner.cancelRecovery()
-                owner.controlRevision += 1
-                owner.permission.interruptionBegan(wasPlaying: owner.state?.playing == true, ownsOutput: owner.ownsOutput)
-                owner.player.pause()
-                PlaybackDiagnostics.event("audio-interruption began")
-                Task { await owner.reconcile() }
-            } else {
-                let rawOptions = note.interruptionOptions ?? 0
-                let shouldResume = AVAudioSession.InterruptionOptions(rawValue: rawOptions).contains(.shouldResume)
-                owner.controlRevision += 1
-                owner.permission.interruptionEnded(shouldResume: shouldResume)
-                owner.resetProgressClock()
-                PlaybackDiagnostics.event("audio-interruption ended resume=\(shouldResume)")
-                Task {
-                    await owner.reconcile()
-                    if shouldResume, owner.resumeCheckpoint != nil {
-                        owner.recoveryUsed = false; owner.recoverServerRoute()
-                    } else { owner.playIfAllowed() }
-                }
-            }
+        audioLifecycleObservation = AudioSessionLifecycleObservation(mode: audioLifecycle) { [weak self] event in
+            self?.handleAudioSessionLifecycle(event)
         }
         observe(UIApplication.didBecomeActiveNotification) { owner, _ in
             owner.outputSelectionChanged(trigger: "foreground")
@@ -359,6 +337,54 @@ import Network
             owner.updateReceiverMetadata()
             owner.publishNowPlaying()
             owner.handleRouteChange(reason: note.routeReason, previousWasAirPlay: note.previousOutputs?.contains { $0.portType == AVAudioSession.Port.airPlay.rawValue } == true)
+        }
+    }
+    func handleAudioSessionLifecycle(_ event: AudioSessionLifecycleEvent) {
+        // A remote controller, dormant music coordinator or restored session must
+        // not claim audio focus in response to another player's lifecycle events.
+        guard ownsOutput, !externalOutput, permission.enabled else { return }
+        switch event {
+        case .active:
+            PlaybackDiagnostics.event("audio-session-active kind=music")
+            refreshOutput(trigger: "session-active")
+            return // Activity is not user intent or permission to resume.
+        case .inactive(let source):
+            audioSession.invalidate()
+            PlaybackDiagnostics.event("audio-session-inactive kind=music source=\(source.rawValue)")
+            if source == .app { return }
+            if source == .unknown {
+                // An unrecognized context cannot grant automatic resumption.
+                permission.userPause()
+            }
+            // Even a repeated inactive signal revokes activation work that a
+            // newer explicit request may have started during the interruption.
+            controlRevision += 1
+            guard !permission.interrupted else { return }
+            cancelRecovery()
+            permission.interruptionBegan(wasPlaying: state?.playing == true, ownsOutput: ownsOutput)
+            player.pause(); finishBackgroundTransition()
+            PlaybackDiagnostics.event("audio-interruption began")
+        case .resumption(let shouldResume):
+            // A duplicate/late recommendation cannot change a newer explicit
+            // play, pause or owner. Only this interrupted local intent is eligible.
+            guard permission.interrupted else { return }
+            controlRevision += 1
+            permission.interruptionEnded(shouldResume: shouldResume)
+            resetProgressClock()
+            PlaybackDiagnostics.event("audio-session-resumption kind=music resume=\(shouldResume)")
+            PlaybackDiagnostics.event("audio-interruption ended resume=\(shouldResume)")
+            if permission.allowsPlayback(ownsOutput: ownsOutput, serverPlaying: state?.playing == true, mediaReady: true) {
+                // Ready local audio must not wait for an unavailable server.
+                if resumeCheckpoint != nil { recoveryUsed = false; recoverServerRoute() }
+                else { playIfAllowed() }
+            }
+        }
+        let session = sessionGeneration
+        Task { [weak self] in
+            guard let self, self.sessionGeneration == session,
+                  !self.externalOutput, self.ownsOutput else { return }
+            // Read the current state; do not replay any captured playback intent.
+            await self.reconcile()
         }
     }
     func foregrounded() async {
@@ -1696,8 +1722,6 @@ private struct PlaybackFailure: Error {}
 private struct AudioNotice: Sendable {
     let errorFields: String
     let itemId: ObjectIdentifier?
-    let interruptionType: UInt?
-    let interruptionOptions: UInt?
     let routeReason: UInt?
     let previousOutputs: [RoutePortDetails]?
     init(_ note: Notification) {
@@ -1705,8 +1729,6 @@ private struct AudioNotice: Sendable {
         // Never log localized descriptions, URLs or arbitrary userInfo.
         errorFields = DiagnosticError.fields(error)
         itemId = (note.object as? AVPlayerItem).map(ObjectIdentifier.init)
-        interruptionType = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
-        interruptionOptions = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt
         routeReason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
         previousOutputs = (note.userInfo?[AVAudioSessionRouteChangePreviousRouteKey] as? AVAudioSessionRouteDescription)?.outputs.map(RoutePortDetails.init)
     }

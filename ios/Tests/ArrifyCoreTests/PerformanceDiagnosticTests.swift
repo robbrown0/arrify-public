@@ -2,6 +2,12 @@ import XCTest
 @testable import ArrifyCore
 
 final class PerformanceDiagnosticTests: XCTestCase, @unchecked Sendable {
+    func testAudioLifecycleDiagnosticsKeepOnlyCoarseContext() {
+        XCTAssertEqual(PlaybackDiagnosticSanitizer.event("audio-session-active kind=music receiver=private"), "audio-session-active kind=music")
+        XCTAssertEqual(PlaybackDiagnosticSanitizer.event("audio-session-inactive kind=audiobook source=system account=private"), "audio-session-inactive kind=audiobook source=system")
+        XCTAssertEqual(PlaybackDiagnosticSanitizer.event("audio-session-resumption kind=audiobook resume=false title=private"), "audio-session-resumption kind=audiobook resume=false")
+        XCTAssertEqual(PlaybackDiagnosticSanitizer.event("audio-session-inactive source=private-reason"), "audio-session-inactive")
+    }
     func testErrorSummaryAllowsCodesButNeverDescriptionsOrUnknownDomains() {
         let underlying = NSError(domain: NSURLErrorDomain, code: -1005, userInfo: [NSURLErrorFailingURLStringErrorKey: "https://secret/token"])
         let error = NSError(domain: "private-server-name", code: 6, userInfo: [NSUnderlyingErrorKey: underlying, NSLocalizedDescriptionKey: "Secret title"])

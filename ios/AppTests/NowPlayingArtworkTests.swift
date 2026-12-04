@@ -151,7 +151,7 @@ final class NowPlayingArtworkTests: XCTestCase {
         let api = APIClient(transport: transport, store: UITestStore())
         try await api.login(endpoint: "https://fixture.invalid", username: "fixture", password: "fixture", deviceName: "Test")
         let audio = TestAudioSession()
-        let coordinator = PlaybackCoordinator(api: api, audioSession: audio)
+        let coordinator = PlaybackCoordinator(api: api, audioSession: audio, audioLifecycle: .legacy)
         await transport.setOwner(coordinator.deviceId)
         await coordinator.reconcile()
         await coordinator.send("resume")

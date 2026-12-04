@@ -158,6 +158,7 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
     private var player: AVPlayer
     private var observer: Any?
     private var notifications: [NSObjectProtocol] = []
+    @ObservationIgnored private var audioLifecycleObservation: AudioSessionLifecycleObservation?
     private var generation = UUID()
     private var accountGeneration = UUID()
     private var operation: Task<Void, Never>?
@@ -187,6 +188,7 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
     private var lastSaved = Date.distantPast
     private var interrupted = false
     private var resumeAfterInterruption = false
+    private var explicitActivationGeneration: UUID?
     private var sleepDeadline: Date?
     private var sleepChapter: Double?
     private var finishing = false
@@ -319,7 +321,7 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
         return AudiobookEdition.matches(checkpoint,fresh)
     }
     func savedPlaces(for id: String) -> [AudiobookSavedPlace] { savedPlaces.filter { $0.checkpoint.bookId == id } }
-    init(api: APIClient, music: PlaybackCoordinator, audioSession: (any PlaybackAudioSession)? = nil, localMedia: ((Audiobook, AudiobookPart) -> URL?)? = nil, downloads: AudiobookDownloads? = nil, player: AVPlayer = AVPlayer()) {
+    init(api: APIClient, music: PlaybackCoordinator, audioSession: (any PlaybackAudioSession)? = nil, localMedia: ((Audiobook, AudiobookPart) -> URL?)? = nil, downloads: AudiobookDownloads? = nil, player: AVPlayer = AVPlayer(), audioLifecycle: AudioSessionLifecycleObservation.Mode = .automatic) {
         self.api = api; self.music = music; self.downloads = downloads ?? AudiobookDownloads(api:api); shelf = AudiobookShelfStore(api:api)
         self.player = player
         self.localMedia = localMedia
@@ -343,21 +345,9 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
                 }
             })
         }
-        notifications.append(NotificationCenter.default.addObserver(forName:AVAudioSession.interruptionNotification, object:nil, queue:.main) { @Sendable [weak self] note in
-            let kind = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
-            let options = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
-            MainActor.assumeIsolated {
-                guard let self, self.active else { return }
-                if kind == AVAudioSession.InterruptionType.began.rawValue {
-                    guard !self.interrupted else { return }
-                    self.resumeAfterInterruption = self.wantsPlayback; self.pause(); self.interrupted = true; self.audioSession.invalidate()
-                } else {
-                    self.interrupted = false
-                    if self.resumeAfterInterruption && AVAudioSession.InterruptionOptions(rawValue:options).contains(.shouldResume) { self.resume() }
-                    self.resumeAfterInterruption = false
-                }
-            }
-        })
+        audioLifecycleObservation = AudioSessionLifecycleObservation(mode: audioLifecycle) { [weak self] event in
+            self?.handleAudioSessionLifecycle(event)
+        }
         notifications.append(NotificationCenter.default.addObserver(forName:AVAudioSession.routeChangeNotification, object:nil, queue:.main) { @Sendable [weak self] note in
             let reason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
             MainActor.assumeIsolated {
@@ -373,6 +363,41 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
             notifications.append(NotificationCenter.default.addObserver(forName:name, object:nil, queue:.main) { @Sendable [weak self] _ in
                 MainActor.assumeIsolated { guard let self, self.active else { return }; self.pause(); self.resetPlayer(); self.audioSession.invalidate(); self.message = "Audio was reset. Tap Play to continue from your saved place." }
             })
+        }
+    }
+    func handleAudioSessionLifecycle(_ event: AudioSessionLifecycleEvent) {
+        guard active else { return }
+        switch event {
+        case .active:
+            PlaybackDiagnostics.event("audio-session-active kind=audiobook")
+            // The shared session may be active for a different player. This
+            // notification does not authorize playback or clear an interruption.
+        case .inactive(let source):
+            audioSession.invalidate()
+            PlaybackDiagnostics.event("audio-session-inactive kind=audiobook source=\(source.rawValue)")
+            guard source != .app else { return }
+            if source == .unknown { resumeAfterInterruption = false }
+            if interrupted {
+                if explicitActivationGeneration != nil {
+                    let earlierIntent = resumeAfterInterruption
+                    pause(); resumeAfterInterruption = earlierIntent
+                }
+                return
+            }
+            let resumeIntent = source == .system && wantsPlayback
+            pause()
+            interrupted = true; resumeAfterInterruption = resumeIntent
+        case .resumption(let shouldResume):
+            guard interrupted else { return }
+            let resumeIntent = shouldResume && resumeAfterInterruption && !conflict && !finishing
+            interrupted = false; resumeAfterInterruption = false
+            PlaybackDiagnostics.event("audio-session-resumption kind=audiobook resume=\(shouldResume)")
+            guard resumeIntent, offline || manifest != nil else { return }
+            let rebuild = recoveryAttempts > 0 || player.status == .failed || player.currentItem?.status == .failed
+            recoveryAttempts = 0
+            // A system recommendation is never permission to take over a lease
+            // that moved to another device. Offline local audio stays offline.
+            resume(rebuildingPlayer: rebuild, explicit: false)
         }
     }
     private func installTimeObserver() {
@@ -588,6 +613,7 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
         let chapterStart = startingAt.map { min(value.duration,max(0,$0)) }
         position = min(value.duration, max(0, chapterStart ?? (restart ? 0 : saved ?? 0)))
         let ticket = UUID(); generation = ticket; preparing = true; message = nil; conflict = false; recovery = nil; recoveryBook = nil; recoveryCheckpoint = nil; presented = true
+        explicitActivationGeneration = ticket
         resolvingRemote = useRemote ? [value.id:ticket] : [:]
         operation = Task { [weak self] in
             guard let self else { return }
@@ -754,21 +780,29 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
         }
         guard seeked, token == generation, !Task.isCancelled else { throw CancellationError() }
         position = target; lastAudioPosition = target; lastAudioProgress = Date(); progressConfirmed = false
-        if wantsPlayback, !interrupted {
+        if wantsPlayback, !interrupted || explicitActivationGeneration == token {
             do { try await audioSession.activate() }
             catch where RequestCancellation.matches(error) {
                 // Route/session invalidation cancels the activation lease without
                 // necessarily cancelling this book operation. Settle only that
                 // still-current request; stale work must not overwrite a pause,
                 // interruption, account change, or newer playback operation.
-                if token == generation, !Task.isCancelled, wantsPlayback, !interrupted {
+                if token == generation, !Task.isCancelled, wantsPlayback,
+                   !interrupted || explicitActivationGeneration == token {
                     pause()
                     message = "Audio output changed. Your place is saved. Tap Play to retry."
                     PlaybackDiagnostics.event("audiobook-activation-invalidated")
                 }
                 throw CancellationError()
             }
-            guard token == generation, !Task.isCancelled, wantsPlayback, !interrupted else { return }
+            guard token == generation, !Task.isCancelled, wantsPlayback else { return }
+            if explicitActivationGeneration == token {
+                // An explicit request can recover a missing recommendation only
+                // after successful activation. A newer interruption cancels token.
+                interrupted = false; resumeAfterInterruption = false
+                explicitActivationGeneration = nil
+            }
+            guard !interrupted else { return }
             preparing = false
             // Readiness and a completed seek do not guarantee buffered audio.
             // Let AVFoundation wait for enough data instead of playing a fragment
@@ -788,6 +822,7 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
     private func pause(capturingPosition: Bool) {
         let hadPlaybackIntent = wantsPlayback || playing || preparing
         if interrupted { resumeAfterInterruption = false }
+        explicitActivationGeneration = nil
         wantsPlayback = false; generation = UUID(); operation?.cancel(); operation = nil; loadingRecovery = false
         player.pause()
         if capturingPosition, hadPlaybackIntent, !preparing, !finishing, let current = currentAudioPosition() { position = current }
@@ -799,7 +834,7 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
         recoveryAttempts = 0
         resume(rebuildingPlayer:rebuild)
     }
-    private func resume(rebuildingPlayer: Bool, expectedLease: String? = nil) {
+    private func resume(rebuildingPlayer: Bool, expectedLease: String? = nil, explicit: Bool = true) {
         guard active, let book, !unreadBooks.contains(book.id) else { return }; message = nil
         if let expectedLease { guard !offline, manifest?.lease == expectedLease else { return } }
         if conflict { presented = true; return }
@@ -813,6 +848,7 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
             && localAvailable
         operation?.cancel()
         wantsPlayback = true; let ticket = UUID(); generation = ticket; preparing = true
+        explicitActivationGeneration = explicit ? ticket : nil
         lastAudioProgress = Date(); recoveryStableSince = nil
         if rebuildingPlayer { resetPlayer() }
         operation = Task { [weak self] in
@@ -835,7 +871,10 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
                         if let expectedLease, !state.active || state.lease != expectedLease {
                             throw AudiobookPlaybackIssue.conflict("Audiobook playback moved. Reconnect remote controls.")
                         }
-                        if !state.active || state.lease != manifest.lease { self.play(book); return }
+                        if !state.active || state.lease != manifest.lease {
+                            guard explicit else { throw AudiobookPlaybackIssue.conflict("Audiobook playback moved. Tap Play to choose where to listen.") }
+                            self.play(book); return
+                        }
                     } catch where RequestCancellation.matches(error) || Task.isCancelled { throw CancellationError() }
                     catch {
                         if expectedLease != nil { throw error }
@@ -943,7 +982,7 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
             pause(); message = "Playback is paused. Your place is saved. Tap Play to try again."; return
         }
         recoveryAttempts += 1; PlaybackDiagnostics.event("audiobook-recovery attempt=\(recoveryAttempts) reason=\(localPause ? "unexpected-local-pause" : "no-progress")")
-        resume(rebuildingPlayer:true)
+        resume(rebuildingPlayer:true, explicit:false)
     }
     private func save(finished: Bool = false) {
         guard active, let book, var value = pending[book.id] else { return }
@@ -1258,6 +1297,7 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
         remoteOwnerTaskGeneration = UUID(); remoteOwnerTask?.cancel(); remoteOwnerTask = nil
         remoteOwnerArtwork = nil
         pause(); systemSession.clear(); active = false; presented = false; book = nil; manifest = nil
+        interrupted = false; resumeAfterInterruption = false
         systemArtwork = nil; receiverArtwork = nil
         conflict = false; recovery = nil; recoveryBook = nil; recoveryCheckpoint = nil; message = nil
         player.replaceCurrentItem(with:nil); audioSession.invalidate()
@@ -1267,6 +1307,7 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
         remoteOwnerTaskGeneration = UUID(); remoteOwnerTask?.cancel(); remoteOwnerTask = nil; remoteOwnerRetry = .distantPast
         remoteOwnerArtwork = nil
         pause(); shelf.clear(); accountGeneration = UUID(); syncGate.reset(); heartbeat?.cancel(); heartbeat = nil
+        interrupted = false; resumeAfterInterruption = false
         maintenance?.cancel(); maintenance = nil
         audioSession.invalidate()
         systemSession.clear()
