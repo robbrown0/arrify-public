@@ -105,6 +105,16 @@ needed. The latest read-only Apple crash query returned no build 64 or 65
 submissions; the older build 62 log endpoint returned not found. An empty query
 result does not demonstrate absence of crashes or close either investigation.
 
+A subsequently supplied **build 65 remote-extension SIGABRT** was collected at
+2026-12-05 05:44:35.788 UTC. Exact privately retained build 65 symbols matched the
+distributed extension UUID and resolved three non-attributed diagnostic-writer
+frames on thread 3. All twenty fault-attributed thread 0 frames remain unresolved.
+This report is distinct from both the build 64 crash and the build 65 memory
+exception below. It occurred about 8.68 hours before the later audio stop; it does
+not explain that stop. Similar stack hierarchy does not establish a common root
+cause or prove the diagnostic writer caused either abort. Original Apple reports
+with faulting system frames remain required.
+
 The newer **build 65** report contains a remote-extension `memoryException` near
 session termination/connect failure. Its sixty-four retained frames have no
 matching application UUIDs in exact build 65 symbols. The sanitized report does
@@ -128,7 +138,9 @@ the subsequent backend correction also passed an independent review and focused 
 | Hosted core/app regressions on `b06ca79` | [47527741925](https://github.com/robbrown0/arrify-public/actions/runs/47527741925): 143 core and 171 app tests passed on each device; iPhone sharing UI passed; iPad sharing UI observation failed as described below |
 | Hosted baseline run on `638772a` | [47522122240](https://github.com/robbrown0/arrify-public/actions/runs/47522122240), passed before the backend correction |
 | Backend artwork, remote, Live Activity and audiobook regressions | 71 passed; seven targeted cases independently rerun and passed |
-| Physical two-device acceptance | Pending |
+| Isolated diagnostic sharing UI on `0b65e51` | [47530002993](https://github.com/robbrown0/arrify-public/actions/runs/47530002993): passed on both devices, one selected UI case each |
+| Later duration-display and interruption-diagnostic additions | Independently reviewed; full hosted compilation/regressions pending |
+| Physical two-device acceptance | Pending; new multi-speaker AirPlay failure retained as unresolved |
 
 The failed UI run exposed an unsigned-simulator diagnostic storage mismatch. The
 sharing scenario now explicitly selects a stateful memory store only under DEBUG,
@@ -142,7 +154,7 @@ landscape snapshots and a screenshot of the open chooser, yet the timed waiter
 reported a deadline failure. The readiness observer now evaluates every started
 snapshot through completion, retaining the five-second sampling deadline,
 one-second stable-geometry requirement and subsequent five-second persistence
-check. The isolated sharing check will validate that correction before full
+check. The isolated sharing check passed on both devices before full
 qualification.
 
 These results do not qualify a later source revision. Update this section with
@@ -177,6 +189,47 @@ rendering, CarPlay, or APNs delivery. A transport metric flag, including one acc
 proof of actual MPTCP negotiation or subflows. No release upload, production infrastructure
 change or beta expansion is authorized by this document.
 
+## Additional physical evidence on December 5
+
+The user's iPad was playing to three AirPlay speakers. At 14:25:34 UTC the report
+records a system-source music audio-session deactivation, then Arrify's
+interruption-began event and a local paused route. An iPhone call at the same time
+is a plausible trigger, not proven causation. No resumption recommendation was
+retained. Explicit resume at 14:29:43 succeeded; AirPlay returned about seven
+seconds later, followed by cached-item stall/recovery. No evidence supports
+forcing automatic resumption over another audio application. The new diagnostic
+snapshot retains only context presence, a fixed deactivation source and numeric
+interruption reason; explicit app deactivation has fixed success/failure records.
+These events pass the actual diagnostic sanitizer, with privacy regression tests.
+Availability is guarded at iOS 27; interruption handling behavior is unchanged.
+
+A screenshot showed elapsed audio continuing while remaining duration was unknown
+and the seek thumb appeared complete. Source confirmed the unknown duration used
+a synthetic one-second range and clamped elapsed playback to its end. The
+presentation now stays neutral and disabled for unknown duration, while elapsed
+time and actual item-completion semantics remain unchanged. Losing duration or
+ownership during a drag cannot emit a stale seek. The retained estimated duration
+and elapsed positions do not establish the source file's actual length or health.
+
+A later channel change completed its command in about 140 ms, item readiness in
+320 ms, and confirmed player-clock progression, while the user heard no audio on
+AirPlay. Switching to the iPad speaker restored sound. A subsequent receiver
+selection failed, then connected on retry; a later stalled item recovered. These
+observations demonstrate that player-clock progression is insufficient to prove
+receiver audibility. The native picker does not expose the rejected receiver's
+negotiation error through Arrify's basic export. Source inspection found no
+confirmed channel-path session deactivation or unnecessary engine reset that
+explains this incident. Do not present the pending candidate as a proven AirPlay
+connection fix. This remains a physical release blocker requiring reproduction
+with output-route evidence and receiver/system diagnostics where available.
+
+Extend acceptance with iPad-to-multiple-AirPlay-speakers playback, an incoming
+call on the controller iPhone, call completion/recommendation or explicit resume,
+source/channel changes while already routed, and receiver failure/reselection.
+Record actual audible output separately from app clock progression and command
+acknowledgement. Reproduce the original missing-card/remote-command cases without
+manual toggling or force-quitting as before.
+
 ## Simulator responsiveness observations
 
 On focused run `47527741925`, seven successive cached transitions executed while
@@ -208,3 +261,5 @@ Checked 2026-12-05:
 - [requestToBecomeSystemPrimary](https://developer.apple.com/documentation/nowplaying/remotemediasession/requesttobecomesystemprimary%28%29): iOS/iPadOS 27.0 availability, foreground requirement, throwing failure, and no guarantee of visible presentation.
 - [timeoutIntervalForResource](https://developer.apple.com/documentation/foundation/urlsessionconfiguration/timeoutintervalforresource): total-resource transfer budget, not an inactivity timer.
 - [Analyzing a crash report](https://developer.apple.com/documentation/xcode/analyzing-a-crash-report): full exception/termination information and faulting backtraces are necessary for causal attribution.
+
+Additional API contract checked 2026-12-05: [deactivation interruption context](https://developer.apple.com/documentation/avfaudio/avaudiosession/deactivationcontext/interruptioncontext) and [interruption reason](https://developer.apple.com/documentation/avfaudio/avaudiosession/interruptioncontext/reason). The nullable context distinguishes missing information from an actual other-application interruption context; it does not identify a caller or another application.
