@@ -52,6 +52,36 @@ struct MiniPlayerView: View {
     }
 }
 
+/// Presentation only: an unknown media length must not look like completion.
+struct PlaybackPositionSlider: View {
+    let timeline: PlaybackTimeline
+    let ownsOutput: Bool
+    @Binding var seeking: Bool
+    @Binding var seekPosition: Double
+    let seek: (Double) -> Void
+
+    var range: ClosedRange<Double> { 0...max(1, timeline.duration ?? 0) }
+    var enabled: Bool { timeline.duration != nil && ownsOutput }
+    var value: Binding<Double> {
+        Binding(get: {
+            guard timeline.duration != nil else { return 0 }
+            let position = seeking ? seekPosition : timeline.position
+            return min(range.upperBound, max(0, position.isFinite ? position : 0))
+        }, set: { seekPosition = $0 })
+    }
+    func editingChanged(_ editing: Bool) {
+        guard enabled else { seeking = false; return }
+        if editing { seekPosition = timeline.position }
+        let target = value.wrappedValue
+        seeking = editing
+        if !editing { seek(target) }
+    }
+    var body: some View {
+        Slider(value: value, in: range, onEditingChanged: editingChanged)
+            .disabled(!enabled).accessibilityLabel("Playback position")
+    }
+}
+
 struct NowPlayingView: View {
     let model: AppModel
     private var playback: PlaybackCoordinator { model.playback }
@@ -132,11 +162,10 @@ struct NowPlayingView: View {
             }
             if let transition = playback.transitionMessage { Text(transition).font(.caption).foregroundStyle(.secondary).accessibilityIdentifier("playbackTransition") }
             VStack(spacing: 4) {
-                Slider(value: Binding(get: { seeking ? seekPosition : min(playback.position, max(1, playback.timeline.duration ?? 0)) }, set: { seekPosition = $0 }), in: 0...max(1, playback.timeline.duration ?? 0)) { editing in
-                    if editing { seekPosition = playback.position }
-                    seeking = editing
-                    if !editing { Task { await playback.send("seek", seek: seekPosition) } }
-                }.disabled(playback.timeline.duration == nil || !playback.ownsOutput).accessibilityLabel("Playback position")
+                PlaybackPositionSlider(timeline: playback.timeline, ownsOutput: playback.ownsOutput,
+                                       seeking: $seeking, seekPosition: $seekPosition) { position in
+                    Task { await playback.send("seek", seek: position) }
+                }
                 HStack {
                     Text(time(seeking ? seekPosition : playback.position)); Spacer()
                     Text(remainingTime)
