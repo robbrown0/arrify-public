@@ -1,5 +1,10 @@
 # Architecture and API
 
+For the current native/web solution and a system drawing, see
+[implemented application architecture](APPLICATION-ARCHITECTURE.md). Historical
+"future iOS" and initial-prototype sections below do not describe the current
+native application's full capabilities.
+
 ```mermaid
 flowchart LR
   Web[Responsive web player] --> API[Arrify /api/v1]

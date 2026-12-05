@@ -1,0 +1,197 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="2000" height="1510" viewBox="0 0 2000 1510">
+<title>Arrify implemented application architecture</title>
+<desc>Native iPhone and iPad playback, web client, Apple system integration, verified network routes, Python backend, storage, optional integrations, and release operations.</desc>
+<rect width="100%" height="100%" fill="#f3f6fb"/>
+<text x="40" y="30" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="41" font-weight="700" fill="#11233e">ARRIFY</text>
+<text x="250" y="42" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="29" font-weight="700" fill="#11233e">Implemented application architecture</text>
+<text x="42" y="94" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="21" font-weight="400" fill="#334155">One account listening state • one playback owner • local audio first • remote controls never start controller audio</text>
+<rect x="40" y="140" width="1120" height="530" rx="15" fill="#e9f0fc" stroke="#d6deeb" stroke-width="2"/>
+<text x="64" y="157" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="23" font-weight="700" fill="#172a48">NATIVE APP  |  iPhone + iPad</text>
+<text x="64" y="189" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#52637c">Swift / SwiftUI • iOS 18+ • one shared app model for phone, tablet and CarPlay</text>
+<rect x="65" y="220" width="690" height="90" rx="15" fill="#ffffff" stroke="#d6deeb" stroke-width="2"/>
+<rect x="65" y="220" width="6" height="90" rx="3" fill="#2563eb"/>
+<text x="83" y="234" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="21" font-weight="700" fill="#172a48">AppModel + SwiftUI screens</text>
+<text x="83" y="266" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="18" font-weight="400" fill="#334155">Browse, search, library, playlists, channels, settings and player</text>
+<rect x="785" y="220" width="350" height="90" rx="15" fill="#ffffff" stroke="#d6deeb" stroke-width="2"/>
+<rect x="785" y="220" width="6" height="90" rx="3" fill="#2563eb"/>
+<text x="803" y="234" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="21" font-weight="700" fill="#172a48">Shared app stores</text>
+<text x="803" y="266" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="18" font-weight="400" fill="#334155">Library • favorites • artwork</text>
+<rect x="65" y="340" width="330" height="130" rx="15" fill="#ffffff" stroke="#d6deeb" stroke-width="2"/>
+<rect x="65" y="340" width="6" height="130" rx="3" fill="#2563eb"/>
+<text x="83" y="354" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="21" font-weight="700" fill="#172a48">Music playback</text>
+<text x="83" y="386" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="18" font-weight="400" fill="#334155">PlaybackCoordinator</text>
+<text x="83" y="411" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="18" font-weight="400" fill="#334155">AVQueuePlayer + recovery</text>
+<text x="83" y="436" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="18" font-weight="400" fill="#334155">Ownership + pending transitions</text>
+<rect x="425" y="340" width="330" height="130" rx="15" fill="#ffffff" stroke="#d6deeb" stroke-width="2"/>
+<rect x="425" y="340" width="6" height="130" rx="3" fill="#2563eb"/>
+<text x="443" y="354" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="21" font-weight="700" fill="#172a48">Audiobook playback</text>
+<text x="443" y="386" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="18" font-weight="400" fill="#334155">AudiobookStore + AVPlayer</text>
+<text x="443" y="411" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="18" font-weight="400" fill="#334155">Chapters, speed, progress</text>
+<text x="443" y="436" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="18" font-weight="400" fill="#334155">Durable local progress + sync</text>
+<rect x="785" y="340" width="350" height="130" rx="15" fill="#ffffff" stroke="#d6deeb" stroke-width="2"/>
+<rect x="785" y="340" width="6" height="130" rx="3" fill="#0f938b"/>
+<text x="803" y="354" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="21" font-weight="700" fill="#172a48">Two separate audio stores</text>
+<text x="803" y="386" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#334155">Music: temporary predictive cache</text>
+<text x="803" y="411" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#334155">Off / 256 MiB / 512 MiB / 1 GiB</text>
+<text x="803" y="436" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#334155">Books: persistent offline downloads</text>
+<rect x="65" y="510" width="330" height="130" rx="15" fill="#ffffff" stroke="#d6deeb" stroke-width="2"/>
+<rect x="65" y="510" width="6" height="130" rx="3" fill="#2563eb"/>
+<text x="83" y="524" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="21" font-weight="700" fill="#172a48">APIClient + ServerRouter</text>
+<text x="83" y="556" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="18" font-weight="400" fill="#334155">Keychain auth + refresh</text>
+<text x="83" y="581" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="18" font-weight="400" fill="#334155">Verified enrolled endpoints</text>
+<text x="83" y="606" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="18" font-weight="400" fill="#334155">Revisions, epochs + cancellation</text>
+<rect x="425" y="510" width="330" height="130" rx="15" fill="#ffffff" stroke="#d6deeb" stroke-width="2"/>
+<rect x="425" y="510" width="6" height="130" rx="3" fill="#b77811"/>
+<text x="443" y="524" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="21" font-weight="700" fill="#172a48">Network resilience</text>
+<text x="443" y="556" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#334155">NWPathMonitor + task metrics</text>
+<text x="443" y="581" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#334155">Wireless Insights: advisory input</text>
+<text x="443" y="606" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#334155">Selective Multipath + cache policy</text>
+<rect x="785" y="510" width="350" height="130" rx="15" fill="#ffffff" stroke="#d6deeb" stroke-width="2"/>
+<rect x="785" y="510" width="6" height="130" rx="3" fill="#64748b"/>
+<text x="803" y="524" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="21" font-weight="700" fill="#172a48">Local diagnostics</text>
+<text x="803" y="556" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#334155">Bounded events + MetricKit</text>
+<text x="803" y="581" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#334155">Remote ring + immutable export</text>
+<text x="803" y="606" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#334155">Explicit sharing; no auto-upload</text>
+<polyline points="230,310 230,340" fill="none" stroke="#2563eb" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="230,340 224.5,330.47372055837116 235.5,330.47372055837116" fill="#2563eb"/>
+<polyline points="590,310 590,340" fill="none" stroke="#2563eb" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="590,340 584.5,330.47372055837116 595.5,330.47372055837116" fill="#2563eb"/>
+<polyline points="755,404 785,404" fill="none" stroke="#0f938b" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="785,404 775.4737205583712,409.5 775.4737205583712,398.5" fill="#0f938b"/>
+<polyline points="590,510 590,482 960,482 960,470" fill="none" stroke="#b77811" stroke-width="3" stroke-linejoin="round" stroke-dasharray="8 6"/>
+<polygon points="960,470 965.5,479.52627944162884 954.5,479.52627944162884" fill="#b77811"/>
+<rect x="1190" y="140" width="770" height="530" rx="15" fill="#e9f5f2" stroke="#d6deeb" stroke-width="2"/>
+<text x="1214" y="157" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="23" font-weight="700" fill="#172a48">APPLE SYSTEM + DEVICE INTEGRATION</text>
+<text x="1214" y="189" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#52637c">System presentation and audio routing remain owned by Apple</text>
+<rect x="1215" y="220" width="335" height="130" rx="15" fill="#ffffff" stroke="#d6deeb" stroke-width="2"/>
+<rect x="1215" y="220" width="6" height="130" rx="3" fill="#0f938b"/>
+<text x="1233" y="234" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="21" font-weight="700" fill="#172a48">Local system controls</text>
+<text x="1233" y="266" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#334155">MediaPlayer Now Playing</text>
+<text x="1233" y="291" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#334155">Lock Screen + remote commands</text>
+<text x="1233" y="316" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#334155">CarPlay shares the app model</text>
+<rect x="1580" y="220" width="355" height="130" rx="15" fill="#ffffff" stroke="#d6deeb" stroke-width="2"/>
+<rect x="1580" y="220" width="6" height="130" rx="3" fill="#0f938b"/>
+<text x="1598" y="234" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="21" font-weight="700" fill="#172a48">Audio session + outputs</text>
+<text x="1598" y="266" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#334155">AVAudioSession lifecycle</text>
+<text x="1598" y="291" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#334155">Speaker • Bluetooth • AirPlay</text>
+<text x="1598" y="316" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#334155">Native route picker + volume</text>
+<rect x="1215" y="395" width="335" height="145" rx="15" fill="#ffffff" stroke="#d6deeb" stroke-width="2"/>
+<rect x="1215" y="395" width="6" height="145" rx="3" fill="#0f938b"/>
+<text x="1233" y="409" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="21" font-weight="700" fill="#172a48">Remote-media extension</text>
+<text x="1233" y="441" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#334155">NowPlaying framework • iOS 27+</text>
+<text x="1233" y="466" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#334155">Scoped grant in shared Keychain</text>
+<text x="1233" y="491" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#334155">Fresh local proof for commands</text>
+<text x="1233" y="516" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#334155">Represents the other device</text>
+<rect x="1580" y="395" width="355" height="145" rx="15" fill="#ffffff" stroke="#d6deeb" stroke-width="2"/>
+<rect x="1580" y="395" width="6" height="145" rx="3" fill="#0f938b"/>
+<text x="1598" y="409" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="21" font-weight="700" fill="#172a48">Legacy remote controls</text>
+<text x="1598" y="441" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#334155">ActivityKit + App Intents</text>
+<text x="1598" y="466" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#334155">Older supported systems</text>
+<text x="1598" y="491" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#334155">Also guarded native fallback</text>
+<text x="1598" y="516" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#334155">No controller audio / keepalive</text>
+<rect x="1215" y="575" width="720" height="65" rx="15" fill="#ffffff" stroke="#d6deeb" stroke-width="2"/>
+<rect x="1215" y="575" width="6" height="65" rx="3" fill="#0f938b"/>
+<text x="1233" y="589" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="21" font-weight="700" fill="#172a48">APNs: server → Apple → remote system presentation</text>
+<polyline points="1382,575 1382,540" fill="none" stroke="#0f938b" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="1382,540 1387.5,549.5262794416288 1376.5,549.5262794416288" fill="#0f938b"/>
+<polyline points="1757,575 1757,540" fill="none" stroke="#0f938b" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="1757,540 1762.5,549.5262794416288 1751.5,549.5262794416288" fill="#0f938b"/>
+<polyline points="1550,285 1580,285" fill="none" stroke="#0f938b" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="1580,285 1570.4737205583713,290.5 1570.4737205583713,279.5" fill="#0f938b"/>
+<polyline points="1160,270 1215,270" fill="none" stroke="#0f938b" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="1215,270 1205.4737205583713,275.5 1205.4737205583713,264.5" fill="#0f938b"/>
+<rect x="40" y="720" width="1920" height="165" rx="15" fill="#edf1f7" stroke="#d6deeb" stroke-width="2"/>
+<text x="64" y="737" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="23" font-weight="700" fill="#172a48">NETWORK ACCESS</text>
+<text x="64" y="769" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#52637c">Control requests and media bytes use authorized routes; local cached audio does not wait for the server</text>
+<rect x="65" y="795" width="270" height="65" rx="15" fill="#ffffff" stroke="#d6deeb" stroke-width="2"/>
+<rect x="65" y="795" width="6" height="65" rx="3" fill="#64748b"/>
+<text x="83" y="809" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="21" font-weight="700" fill="#172a48">Web / PWA client</text>
+<rect x="400" y="795" width="380" height="65" rx="15" fill="#ffffff" stroke="#d6deeb" stroke-width="2"/>
+<rect x="400" y="795" width="6" height="65" rx="3" fill="#2563eb"/>
+<text x="418" y="809" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="21" font-weight="700" fill="#172a48">Verified direct home / LAN</text>
+<rect x="840" y="795" width="350" height="65" rx="15" fill="#ffffff" stroke="#d6deeb" stroke-width="2"/>
+<rect x="840" y="795" width="6" height="65" rx="3" fill="#2563eb"/>
+<text x="858" y="809" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="21" font-weight="700" fill="#172a48">Public HTTPS / VPS Caddy</text>
+<rect x="1250" y="795" width="250" height="65" rx="15" fill="#ffffff" stroke="#d6deeb" stroke-width="2"/>
+<rect x="1250" y="795" width="6" height="65" rx="3" fill="#2563eb"/>
+<text x="1268" y="809" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="21" font-weight="700" fill="#172a48">WireGuard tunnel</text>
+<rect x="1560" y="795" width="375" height="65" rx="15" fill="#ffffff" stroke="#d6deeb" stroke-width="2"/>
+<rect x="1560" y="795" width="6" height="65" rx="3" fill="#2563eb"/>
+<text x="1578" y="809" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="21" font-weight="700" fill="#172a48">Arrify backend HTTP API</text>
+<polyline points="230,640 230,696 590,696 590,795" fill="none" stroke="#2563eb" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="590,795 584.5,785.4737205583712 595.5,785.4737205583712" fill="#2563eb"/>
+<polyline points="590,696 1015,696 1015,795" fill="none" stroke="#2563eb" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="1015,795 1009.5,785.4737205583712 1020.5,785.4737205583712" fill="#2563eb"/>
+<text x="650" y="674" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#2563eb">Configured route policy</text>
+<polyline points="1190,827 1250,827" fill="none" stroke="#2563eb" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="1250,827 1240.4737205583713,832.5 1240.4737205583713,821.5" fill="#2563eb"/>
+<polyline points="1500,827 1560,827" fill="none" stroke="#2563eb" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="1560,827 1550.4737205583713,832.5 1550.4737205583713,821.5" fill="#2563eb"/>
+<polyline points="780,827 810,827 810,876 1747,876 1747,860" fill="none" stroke="#2563eb" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="1747,860 1752.5,869.5262794416288 1741.5,869.5262794416288" fill="#2563eb"/>
+<polyline points="335,827 365,827 365,895 1015,895 1015,860" fill="none" stroke="#64748b" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="1015,860 1020.5,869.5262794416288 1009.5,869.5262794416288" fill="#64748b"/>
+<rect x="40" y="935" width="1120" height="365" rx="15" fill="#eef0fc" stroke="#d6deeb" stroke-width="2"/>
+<text x="64" y="952" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="23" font-weight="700" fill="#172a48">ARRIFY BACKEND  |  Python services</text>
+<text x="64" y="984" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#52637c">One authoritative account/ownership model; bounded workers for expensive media work</text>
+<rect x="65" y="1015" width="330" height="105" rx="15" fill="#ffffff" stroke="#d6deeb" stroke-width="2"/>
+<rect x="65" y="1015" width="6" height="105" rx="3" fill="#6554c0"/>
+<text x="83" y="1029" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="21" font-weight="700" fill="#172a48">Accounts + native auth</text>
+<text x="83" y="1061" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#334155">Sessions, refresh families, grants</text>
+<text x="83" y="1086" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#334155">Authorization + revocation</text>
+<rect x="425" y="1015" width="330" height="105" rx="15" fill="#ffffff" stroke="#d6deeb" stroke-width="2"/>
+<rect x="425" y="1015" width="6" height="105" rx="3" fill="#6554c0"/>
+<text x="443" y="1029" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="21" font-weight="700" fill="#172a48">Listening + queue state</text>
+<text x="443" y="1061" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#334155">Playback owner, epoch, revision</text>
+<text x="443" y="1086" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#334155">Ordered commands + heartbeats</text>
+<rect x="785" y="1015" width="350" height="105" rx="15" fill="#ffffff" stroke="#d6deeb" stroke-width="2"/>
+<rect x="785" y="1015" width="6" height="105" rx="3" fill="#6554c0"/>
+<text x="803" y="1029" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="21" font-weight="700" fill="#172a48">Catalog + library</text>
+<text x="803" y="1061" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#334155">Search, channels, playlists, history</text>
+<text x="803" y="1086" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#334155">Artwork + collection metadata</text>
+<rect x="65" y="1160" width="330" height="105" rx="15" fill="#ffffff" stroke="#d6deeb" stroke-width="2"/>
+<rect x="65" y="1160" width="6" height="105" rx="3" fill="#6554c0"/>
+<text x="83" y="1174" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="21" font-weight="700" fill="#172a48">Remote coordination</text>
+<text x="83" y="1206" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#334155">LAN discovery proofs + sessions</text>
+<text x="83" y="1231" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#334155">Scoped commands + APNs updates</text>
+<rect x="425" y="1160" width="330" height="105" rx="15" fill="#ffffff" stroke="#d6deeb" stroke-width="2"/>
+<rect x="425" y="1160" width="6" height="105" rx="3" fill="#6554c0"/>
+<text x="443" y="1174" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="21" font-weight="700" fill="#172a48">Audiobook service</text>
+<text x="443" y="1206" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#334155">Catalog, leases + progress sync</text>
+<text x="443" y="1231" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#334155">Remote owner command mailbox</text>
+<rect x="785" y="1160" width="350" height="105" rx="15" fill="#ffffff" stroke="#d6deeb" stroke-width="2"/>
+<rect x="785" y="1160" width="6" height="105" rx="3" fill="#6554c0"/>
+<text x="803" y="1174" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="21" font-weight="700" fill="#172a48">Media delivery + workers</text>
+<text x="803" y="1206" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#334155">Manifests, grants + HTTP ranges</text>
+<text x="803" y="1231" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#334155">Bounded render / artwork workers</text>
+<polyline points="1747,885 1747,910 590,910 590,935" fill="none" stroke="#2563eb" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="590,935 584.5,925.4737205583712 595.5,925.4737205583712" fill="#2563eb"/>
+<rect x="1190" y="935" width="770" height="365" rx="15" fill="#f6f0e6" stroke="#d6deeb" stroke-width="2"/>
+<text x="1214" y="952" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="23" font-weight="700" fill="#172a48">STORAGE + EXTERNAL CONTENT</text>
+<text x="1214" y="984" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#52637c">Server data and device downloads have distinct lifetimes</text>
+<rect x="1215" y="1015" width="720" height="65" rx="15" fill="#ffffff" stroke="#d6deeb" stroke-width="2"/>
+<rect x="1215" y="1015" width="6" height="65" rx="3" fill="#b77811"/>
+<text x="1233" y="1029" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="21" font-weight="700" fill="#172a48">SQLite: accounts, sessions, queue, library and progress</text>
+<rect x="1215" y="1105" width="720" height="65" rx="15" fill="#ffffff" stroke="#d6deeb" stroke-width="2"/>
+<rect x="1215" y="1105" width="6" height="65" rx="3" fill="#b77811"/>
+<text x="1233" y="1119" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="21" font-weight="700" fill="#172a48">Read-only NAS media + collection manifests</text>
+<rect x="1215" y="1195" width="720" height="65" rx="15" fill="#ffffff" stroke="#d6deeb" stroke-width="2"/>
+<rect x="1215" y="1195" width="6" height="65" rx="3" fill="#b77811"/>
+<text x="1233" y="1209" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="21" font-weight="700" fill="#172a48">Audiobook provider + bounded server media caches</text>
+<polyline points="1160,1047 1215,1047" fill="none" stroke="#b77811" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="1215,1047 1205.4737205583713,1052.5 1205.4737205583713,1041.5" fill="#b77811"/>
+<polyline points="1160,1137 1215,1137" fill="none" stroke="#b77811" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="1215,1137 1205.4737205583713,1142.5 1205.4737205583713,1131.5" fill="#b77811"/>
+<polyline points="1160,1227 1215,1227" fill="none" stroke="#b77811" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="1215,1227 1205.4737205583713,1232.5 1205.4737205583713,1221.5" fill="#b77811"/>
+<rect x="40" y="1335" width="1120" height="130" rx="15" fill="#edf1f7" stroke="#d6deeb" stroke-width="2"/>
+<text x="64" y="1352" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="23" font-weight="700" fill="#172a48">OPTIONAL INTEGRATIONS</text>
+<text x="64" y="1384" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#52637c">Independent of local-first music playback</text>
+<text x="65" y="1415" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="19" font-weight="400" fill="#334155">Apple Music / Spotify parties   •   private request/acquisition companion   •   external metadata</text>
+<rect x="1190" y="1335" width="770" height="130" rx="15" fill="#edf1f7" stroke="#d6deeb" stroke-width="2"/>
+<text x="1214" y="1352" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="23" font-weight="700" fill="#172a48">BUILD + RELEASE OPERATIONS</text>
+<text x="1214" y="1384" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#52637c">Ephemeral GitHub-hosted macOS runners</text>
+<text x="1215" y="1415" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="19" font-weight="400" fill="#334155">Qualification → signing → TestFlight / App Store</text>
+<text x="1215" y="1443" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#334155">Exact release symbols + UUIDs retained privately</text>
+<text x="42" y="1484" dominant-baseline="text-before-edge" font-family="DejaVu Sans, sans-serif" font-size="16" font-weight="400" fill="#52637c">Source snapshot: stability candidate 338c131 • 2026-12-05 • implemented code ≠ physical qualification or production deployment</text>
+</svg>
