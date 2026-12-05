@@ -1151,7 +1151,7 @@ final class PlaybackDiagnosticsTests: XCTestCase {
     }
 
     #if DEBUG && targetEnvironment(simulator)
-    func testUnsignedDiagnosticFixtureRetainsEventsAndHonorsClear() async {
+    func testUnsignedDiagnosticFixtureRetainsEventsAndHonorsClear() async throws {
         let storage = RemoteDiagnosticMemoryFixture()
         let writer = RemoteControlDiagnosticWriter(read: { storage.read() }, write: { storage.write($0) }, clear: { storage.clear() })
         let initial = await writer.export()
@@ -1161,9 +1161,24 @@ final class PlaybackDiagnosticsTests: XCTestCase {
         XCTAssertEqual(recorded.status, .complete)
         XCTAssertEqual(recorded.count, 1)
         XCTAssertEqual(RemoteDiagnosticRing.decode(recorded.data, now: Date().timeIntervalSince1970).first?.event, .sessionRegistered)
+        let storedBytes = try XCTUnwrap(storage.read().1)
         let reopened = RemoteControlDiagnosticWriter(read: { storage.read() }, write: { storage.write($0) }, clear: { storage.clear() })
         let retained = await reopened.export()
-        XCTAssertEqual(retained.data, recorded.data)
+        XCTAssertEqual(retained.status, .complete)
+        XCTAssertEqual(retained.count, recorded.count)
+        // Collection re-encodes the ring; JSON object key order is not a data
+        // retention contract. Compare every decoded field and separately prove
+        // that reopening/exporting leaves the persisted bytes unchanged.
+        let originalEntries = try JSONDecoder().decode([RemoteDiagnosticRing.Entry].self, from: recorded.data)
+        let retainedEntries = try JSONDecoder().decode([RemoteDiagnosticRing.Entry].self, from: retained.data)
+        XCTAssertEqual(retainedEntries.count, originalEntries.count)
+        for (original, retained) in zip(originalEntries, retainedEntries) {
+            XCTAssertEqual(retained.event, original.event)
+            XCTAssertEqual(retained.timestamp, original.timestamp)
+            XCTAssertEqual(retained.latencyBucket, original.latencyBucket)
+        }
+        XCTAssertEqual(storage.read().0, errSecSuccess)
+        XCTAssertEqual(storage.read().1, storedBytes)
         await reopened.clear()
         let cleared = await writer.export()
         XCTAssertEqual(cleared.status, .empty)
