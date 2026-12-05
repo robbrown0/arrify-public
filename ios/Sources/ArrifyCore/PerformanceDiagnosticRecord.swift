@@ -144,6 +144,12 @@ public actor PerformanceDiagnosticArchive {
             }
             let safe = records.suffix(Self.maximumRecords).compactMap { $0.sanitized(now: now()) }
             let output = try JSONEncoder().encode(safe)
+            if safe.count != records.count {
+                // User collection must enforce retention on disk too. Only prune
+                // a successfully decoded archive; never replace unreadable input.
+                persist(output)
+                guard !lastWriteFailed else { return .init(data: Data(), count: 0, status: .unavailable) }
+            }
             return .init(data: output, count: safe.count, status: safe.isEmpty ? .empty : .complete)
         } catch {
             let missing = (error as NSError).domain == NSCocoaErrorDomain &&

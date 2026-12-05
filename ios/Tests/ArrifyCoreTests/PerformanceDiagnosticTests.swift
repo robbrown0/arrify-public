@@ -5,7 +5,7 @@ final class PerformanceDiagnosticTests: XCTestCase, @unchecked Sendable {
     func testCollectionDistinguishesMissingAndCorruptArchiveWithoutErasingEvidence() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let now = now
+        let now = self.now
         let archive = PerformanceDiagnosticArchive(directory: directory, now: { now })
         let empty = await archive.collect()
         XCTAssertEqual(empty.status, .empty)
@@ -23,6 +23,18 @@ final class PerformanceDiagnosticTests: XCTestCase, @unchecked Sendable {
         let recovered = await archive.collect()
         XCTAssertEqual(recovered.status, .complete)
         XCTAssertEqual(recovered.count, 1)
+    }
+
+    func testUserCollectionPrunesExpiredRecordsOnDisk() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let now = self.now
+        let archive = PerformanceDiagnosticArchive(directory: directory, now: { now })
+        await archive.append(.init(kind: .hang, start: now, end: now, receivedAt: now))
+        let expired = PerformanceDiagnosticArchive(directory: directory, now: { now + 8 * 86400 })
+        let result = await expired.collect()
+        XCTAssertEqual(result.status, .empty)
+        XCTAssertEqual(try Data(contentsOf: directory.appendingPathComponent("performance.json")), Data("[]".utf8))
     }
 
     func testFailedPersistenceIsNotReportedAsAnEmptyArchiveAndCanRecover() async throws {
@@ -63,7 +75,7 @@ final class PerformanceDiagnosticTests: XCTestCase, @unchecked Sendable {
     func testFrequentStateTransitionsRetainCrashEvidence() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let now = now
+        let now = self.now
         let archive = PerformanceDiagnosticArchive(directory: directory, now: { now })
         await archive.append(.init(kind: .crash, start: now - 100, end: now - 100, receivedAt: now))
         for _ in 0..<300 { await archive.append(.init(kind: .stateTransition, start: now, end: now, receivedAt: now)) }
@@ -126,7 +138,7 @@ final class PerformanceDiagnosticTests: XCTestCase, @unchecked Sendable {
     func testArchiveRetainsCollectionTimesAndPrunesByReceiptAge() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let now = now
+        let now = self.now
         let archive = PerformanceDiagnosticArchive(directory: directory, now: { now })
         await archive.append(.init(kind: .hang, start: now - 86400, end: now - 86399, receivedAt: now))
         let data = await archive.export()
@@ -143,7 +155,7 @@ final class PerformanceDiagnosticTests: XCTestCase, @unchecked Sendable {
     func testArchiveBoundsBytesAndCountAndResanitizesStoredData() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let now = now
+        let now = self.now
         let archive = PerformanceDiagnosticArchive(directory: directory, now: { now })
         let frames = Array(repeating: PerformanceDiagnosticRecord.Frame(binaryUUID: UUID(), offset: 512), count: 64)
         for _ in 0..<100 {
