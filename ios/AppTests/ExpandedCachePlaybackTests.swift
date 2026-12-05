@@ -5,6 +5,39 @@ import UIKit
 @testable import Arrify
 
 extension PlaybackTransitionTests {
+    @MainActor func testShortCacheRefreshRetainsMusicWithoutReplacingThePlayingItem() async throws {
+        let (player, transport) = try await fixture(cachedNext: true, windowSize: 4, queueSize: 12, extendedCache: true)
+        defer { player.stop() }
+        try await settleSourceFixture(player)
+        let expanded = try await player.api.manifest(deviceId: player.deviceId, epoch: 1, profile: "original", windowCount: 64)
+        let files = try expanded.items.map { try XCTUnwrap(player.cache.file(for: $0)) }
+        XCTAssertEqual(files.count, 12)
+        let bytes = player.cache.downloadedBytes
+        let current = try XCTUnwrap(player.player.currentItem)
+        let position = player.player.currentTime().seconds
+        let commits = await transport.nextCommits
+
+        // The server really returns four items here. Reusing the expanded
+        // fixture would miss the original completed-file eviction bug.
+        let short = try await player.api.manifest(deviceId: player.deviceId, epoch: 1, profile: "original")
+        XCTAssertEqual(short.items.count, 4)
+        player.cache.configure(PredictiveCachePlan(), cellular: false)
+        await player.cache.fill(short, api: player.api)
+        XCTAssertEqual(player.cache.downloadedBytes, bytes)
+        XCTAssertEqual(player.cache.items.count, 4, "Retained bytes must not fabricate a larger authorized queue")
+        for (media, url) in zip(expanded.items, files) {
+            XCTAssertEqual(player.cache.file(for: media), url)
+        }
+        XCTAssertTrue(player.player.currentItem === current)
+        XCTAssertEqual(player.state?.currentTrackId, 1)
+        for _ in 0..<200 where player.player.currentTime().seconds <= position {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertGreaterThan(player.player.currentTime().seconds, position, "Local media time must continue through the short refresh")
+        let commitsAfter = await transport.nextCommits
+        XCTAssertEqual(commitsAfter, commits)
+    }
+
     @MainActor func testCancelledActivationCannotClearReplacementDuringConflictRecovery() async throws {
         let audio = ReconciliationActivationSession()
         let (player, transport) = try await fixture(cachedNext: true, windowSize: 3, audioSession: audio)

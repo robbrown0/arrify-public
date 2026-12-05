@@ -445,9 +445,10 @@ Control Center volume changes, route changes, foregrounding and reopening.
 ### Remote controls and compatibility
 
 `RemotePlaybackActivity` selects the native Now Playing remote extension on
-27.2.1+ and the ActivityKit fallback on earlier supported systems. The API itself
-is available from 27.0; this conservative presentation cutover reflects the
-confirmed device reports, not an Apple API availability change. See
+27.0+ in the current internal candidate, with ActivityKit on older supported
+systems. A native system-presentation failure may use ActivityKit only after
+confirmed native cleanup and fresh authorization. The preceding release used a
+conservative 27.2.1 cutover; physical 27.0.2 qualification is still pending. See
 [the compatibility audit](REMOTE-COMPATIBILITY.md). Restoring a native session
 ends old Live Activities before registering native controls. Neither remote
 path creates audio or activates an audio session. A system-primary request is made
@@ -474,7 +475,8 @@ iOS 27 remote extension. Distribution verifies the production push entitlement
 and shared Keychain capability in the actual exported app and extension.
 
 Physical-device acceptance (not established by simulator test success):
-- iPhone and iPad on 27.2.1+: non-playing device, same account/LAN, one native card;
+- iPhone and iPad on 27.0+ (including the confirmed iPadOS 27.0.2 device):
+  non-playing device, same account/LAN, one native card;
   artwork/progress/commands after locking and after app suspension.
 - Older supported iPhone/iPad: only the remote Live Activity; local music and
   audiobooks still use native system controls.

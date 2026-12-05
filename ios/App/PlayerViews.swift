@@ -171,7 +171,7 @@ struct NowPlayingView: View {
                     .disabled(playback.state?.queueControlsAvailable != true)
             }.buttonStyle(.plain)
             if playback.hasOtherOutput {
-                if playback.needsTakeover { PlaybackTakeoverBanner(playback: playback, actionIdentifier: "fullScreenTakeOverPlayback").tint(.green) }
+                if playback.offersTakeover { PlaybackTakeoverBanner(playback: playback, actionIdentifier: "fullScreenTakeOverPlayback").tint(.green) }
             } else {
                 SystemVolumeSlider(onCreate: { playback.expandedVolumeView = $0 })
                     .frame(height: 44).padding(.top, 6)
@@ -388,7 +388,8 @@ struct PlaybackTakeoverBanner: View {
     var body: some View {
         let layout = dynamicTypeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4)) : AnyLayout(HStackLayout(spacing: 16))
         layout {
-            Text("Playing on another device").font(.subheadline.weight(.medium)).fixedSize(horizontal: false, vertical: true)
+            Text(playback.showsPauseControl ? "Playing on another device" : "Playback on another device")
+                .font(.subheadline.weight(.medium)).fixedSize(horizontal: false, vertical: true)
             if !dynamicTypeSize.isAccessibilitySize { Spacer(minLength: 8) }
             Button("Play here") { Task { await playback.send("takeover") } }
                 .foregroundStyle(.green)

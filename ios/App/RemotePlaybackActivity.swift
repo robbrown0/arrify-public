@@ -4,6 +4,23 @@
 import SwiftUI
 import ArrifyCore
 
+/// Only an explicit system-presentation failure permits legacy fallback. Network,
+/// authorization, expired-proof and cancellation errors retain their own meaning.
+enum RemotePlaybackPresentationError: Error { case unavailable }
+
+@MainActor protocol RemotePlaybackNativeSession: AnyObject {
+    var active: Bool { get }
+    func update(state: PlaybackState, discovery: APIClient.RemoteMediaDiscovery) async throws
+    func invalidate()
+    func stop() async
+    func stopForFallback() async -> Bool
+}
+
+extension RemotePlaybackNativeSession {
+    // Unknown implementations cannot promise that the OS removed their card.
+    func stopForFallback() async -> Bool { await stop(); return false }
+}
+
 /// A remote control card; never activates audio on the controlling device.
 @MainActor @Observable final class RemotePlaybackActivity {
     let api: APIClient
@@ -20,7 +37,7 @@ import ArrifyCore
     var automatic = UserDefaults.standard.object(forKey: "remoteLockScreenAutomatic") as? Bool ?? true {
         didSet {
             UserDefaults.standard.set(automatic, forKey: "remoteLockScreenAutomatic")
-            if !automatic { Task { await stop() } }
+            if !automatic { _ = beginStopping() }
             dismissedOwner = nil
             error = nil
             lastAttempt = .distantPast
@@ -42,7 +59,26 @@ import ArrifyCore
     private var thumbnail: String?
     private var thumbnailTask: Task<Void, Never>?
     var error: String?
-    private var nativeControls: AnyObject?
+    private struct PresentationIdentity: Equatable {
+        let owner: String
+        let epoch: Int
+        let kind: String
+        let session: String
+        init(_ discovery: APIClient.RemoteMediaDiscovery) {
+            owner = discovery.owner; epoch = discovery.epoch
+            kind = discovery.kind; session = discovery.sessionId
+        }
+    }
+    private var legacyFallback: PresentationIdentity?
+    private var prefersNative: Bool {
+        if nativeFactory != nil { return true }
+        let os = ProcessInfo.processInfo.operatingSystemVersion
+        return RemoteControlPolicy.usesNative(major: os.majorVersion, minor: os.minorVersion, patch: os.patchVersion)
+    }
+    private var nativeControls: (any RemotePlaybackNativeSession)?
+    private let nativeFactory: (@MainActor () -> any RemotePlaybackNativeSession)?
+    private var cleanupTask: Task<Void, Never>?
+    private var cleanupGeneration = UUID()
     private var bookActivity: RemoteBookActivity?
     private var discovery: APIClient.RemoteMediaDiscovery?
     private var lastDiscovery=Date.distantPast
@@ -58,14 +94,20 @@ import ArrifyCore
     private var activity: Activity<PlaybackActivityAttributes>?
     private var tokenTask: Task<Void, Never>?
     private var generation = UUID()
-    init(api: APIClient) { self.api = api }
+    init(api: APIClient, nativeFactory: (@MainActor () -> any RemotePlaybackNativeSession)? = nil) {
+        self.api = api; self.nativeFactory = nativeFactory
+    }
     func start(state: PlaybackState?, track: Track?, destination: String) async {
         guard wifiAvailable, automatic, UIApplication.shared.applicationState == .active, !starting, let state, let owner = state.ownerDeviceId, let track, track.id == state.currentTrackId else { return }
         guard dismissedOwner != "\(owner):\(state.ownerEpoch)" else { return }
-        if #available(iOS 27.2.1, *) { return }
+        if prefersNative {
+            guard let legacyFallback, legacyFallback.owner == owner,
+                  legacyFallback.epoch == state.ownerEpoch,
+                  legacyFallback.kind == "music" else { return }
+        }
         starting = true
-        defer { starting = false }
         var requestedGeneration = generation
+        defer { if requestedGeneration == generation { starting = false } }
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { error = "Enable Live Activities for Arrify in Settings."; return }
         do {
             let verificationStarted = Date()
@@ -75,9 +117,10 @@ import ArrifyCore
                 error = "Lock Screen controls need both devices on the same local network and server push notifications."; return
             }
             guard wifiAvailable, requestedGeneration == generation, !Task.isCancelled else { return }
-            let stoppedGeneration = await stop()
+            let stoppedGeneration = await stop(preservingFallback: true)
             guard stoppedGeneration == generation, !Task.isCancelled else { return }
             requestedGeneration = stoppedGeneration
+            starting = true
             lastLegacyVerification = verificationStarted
             let content = content(state: state, track: track, destination: destination)
             let scope = try await api.sessionScope()
@@ -117,22 +160,24 @@ import ArrifyCore
         }
     }
     func update(state: PlaybackState?, track: Track?, destination: String, ownsOutput: Bool) async {
+        // Ownership revocation is not a refresh: it must fence an in-flight
+        // connection even while that connection is awaiting the system/server.
+        if ownsOutput { localPlaybackDidTakeOwnership(); return }
+        guard wifiAvailable else {
+            waitingReason = "Connect to Wi-Fi to use remote Lock Screen controls."; error = nil
+            _ = beginStopping(); return
+        }
+        guard automatic else { _ = beginStopping(); return }
+        guard let state, state.ownerDeviceId != nil else {
+            error = nil; waitingReason = "Waiting for another device to start playback."
+            _ = beginStopping(); return
+        }
         guard !reconciling, !restoring else { return }
         reconciling=true; defer { reconciling=false }
-        guard wifiAvailable else { waitingReason = "Connect to Wi-Fi to use remote Lock Screen controls."; error = nil; if active { await stop() }; return }
-        guard automatic else { if active { await stop() }; return }
-        guard !ownsOutput else {
-            error=nil
-            waitingReason = "This device owns playback. Automatic controls follow playback owned by another device."
-            if active { await stop() }; return
-        }
-        guard let state, state.ownerDeviceId != nil else {
-            error=nil
-            waitingReason = "Waiting for another device to start playback."
-            if active { await stop() }; return
-        }
-        guard UIApplication.shared.applicationState == .active else { return }
-        let requestedGeneration=generation
+        var requestedGeneration=generation
+        await cleanupTask?.value
+        guard requestedGeneration == generation, !Task.isCancelled,
+              UIApplication.shared.applicationState == .active else { return }
         if discovery == nil || discovery?.owner != state.ownerDeviceId || discovery?.epoch != state.ownerEpoch || Date().timeIntervalSince(lastDiscovery)>5 {
             do {
                 let next=try await api.remoteMediaDiscovery()
@@ -150,25 +195,48 @@ import ArrifyCore
             ? "Preparing remote Lock Screen controls…"
             : "Open Arrify to start remote Lock Screen controls."
 
-        if #available(iOS 27.2.1, *) {
+        // Availability and restoration use the same policy. A system failure
+        // latches legacy presentation for this owner/content session, preventing
+        // every foreground poll from replacing a working fallback card.
+        let identity = PresentationIdentity(discovery)
+        let makeNative: (@MainActor () -> any RemotePlaybackNativeSession)?
+        if legacyFallback == identity { makeNative = nil }
+        else if let nativeFactory { makeNative = nativeFactory }
+        else if prefersNative, #available(iOS 27.0, *) { makeNative = { NativeRemoteControls(api: self.api) } }
+        else { makeNative = nil }
+        if let makeNative {
+            if activity != nil || bookActivity != nil {
+                let stopped = await stop()
+                guard stopped == generation, wifiAvailable, automatic, !Task.isCancelled else { return }
+                requestedGeneration = stopped
+            }
             if !active {
                 guard Date().timeIntervalSince(lastAttempt) >= 15 else { return }
                 lastAttempt = Date()
             }
-            let native: NativeRemoteControls
-            if let existing = nativeControls as? NativeRemoteControls { native=existing }
-            else { native=NativeRemoteControls(api:api); nativeControls=native }
+            let native = nativeControls ?? makeNative()
+            nativeControls = native
             do {
                 try await native.update(state:state,discovery:discovery)
                 guard requestedGeneration==generation, !Task.isCancelled else { return }
                 active=native.active; error=nil
+                return
             } catch {
                 guard requestedGeneration==generation, !Task.isCancelled else { return }
                 PlaybackDiagnostics.event("remote-controls-connect-failed reason=\(ReadRecovery.reason(error))")
                 active=native.active
                 self.error="Arrify couldn’t verify its remote connection. Keep both devices on the same network and tap Retry connection."
+                guard error is RemotePlaybackPresentationError else { return }
+                let removed = await native.stopForFallback()
+                guard requestedGeneration == generation else { return }
+                active = native.active
+                guard wifiAvailable, automatic, !Task.isCancelled,
+                      UIApplication.shared.applicationState == .active, removed else { return }
+                // Existing legacy creation paths obtain fresh LAN proof; the
+                // failed native grant is never reused by the fallback.
+                nativeControls = nil; active = false; legacyFallback = identity
+                lastAttempt = .distantPast; self.error = nil
             }
-            return
         }
         if discovery.kind == "audiobook" {
             if activity != nil {
@@ -244,19 +312,44 @@ import ArrifyCore
     private func content(state: PlaybackState, track: Track, destination: String) -> ActivityContent<PlaybackActivityAttributes.ContentState> {
         ActivityContent(state: .init(title: String(track.title.prefix(100)), artist: String(track.artist.prefix(100)), destination: String(destination.prefix(80)), playing: state.playing, updatedAt: Date().timeIntervalSince1970, artwork: (thumbnailID == track.id ? thumbnail : nil) ?? (activity?.content.state.trackID == track.id ? activity?.content.state.artwork : nil), trackID: track.id), staleDate: lastLegacyVerification.addingTimeInterval(90))
     }
-    @discardableResult func stop() async -> UUID {
+    /// Synchronous ownership fence; network/system teardown drains separately
+    /// and must never delay local playback or allow an old callback to publish.
+    func localPlaybackDidTakeOwnership() {
+        error = nil
+        waitingReason = "This device owns playback. Automatic controls follow playback owned by another device."
+        lastAttempt = .distantPast
+        _ = beginStopping()
+    }
+    private func beginStopping(preservingFallback: Bool = false) -> UUID {
+        if !preservingFallback { legacyFallback = nil }
         let nextGeneration = UUID(); generation = nextGeneration; tokenTask?.cancel(); tokenTask = nil
+        starting = false
         thumbnailTask?.cancel(); thumbnailTask = nil; thumbnailID = nil; thumbnail = nil
         discovery=nil; lastDiscovery = .distantPast; lastLegacyVerification = .distantPast
         let previous = activity; activity = nil; active = false
-        let previousBook = bookActivity
-        if #available(iOS 27.0, *), let native=nativeControls as? NativeRemoteControls { await native.stop() }
-        await previousBook?.stop()
-        if let previous {
-            await previous.end(nil, dismissalPolicy: .immediate)
-            try? await api.stopLiveActivity(id: previous.id)
+        let previousBook = bookActivity; bookActivity = nil
+        let previousNative = nativeControls; nativeControls = nil
+        previousNative?.invalidate()
+        if previous != nil || previousBook != nil || previousNative != nil {
+            let olderCleanup = cleanupTask
+            let cleanup = UUID(); cleanupGeneration = cleanup
+            cleanupTask = Task { @MainActor [self] in
+                defer { if cleanupGeneration == cleanup { cleanupTask = nil } }
+                await olderCleanup?.value
+                await previousNative?.stop()
+                await previousBook?.stop()
+                if let previous {
+                    await previous.end(nil, dismissalPolicy: .immediate)
+                    try? await api.stopLiveActivity(id: previous.id)
+                }
+            }
         }
         return nextGeneration
+    }
+    @discardableResult func stop(preservingFallback: Bool = false) async -> UUID {
+        let token = beginStopping(preservingFallback: preservingFallback)
+        await cleanupTask?.value
+        return token
     }
     func restoreForSession() async {
         guard !restoring else { return }
@@ -264,7 +357,7 @@ import ArrifyCore
         let token = await stop()
         guard token == generation else { return }
         error=nil
-        if #available(iOS 27.2.1, *) {
+        if prefersNative, #available(iOS 27.0, *) {
             for old in Activity<PlaybackActivityAttributes>.activities {
                 await old.end(nil,dismissalPolicy:.immediate)
                 try? await api.stopLiveActivity(id:old.id)

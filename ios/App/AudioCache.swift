@@ -16,7 +16,37 @@ import ArrifyCore
     private(set) var plan = PredictiveCachePlan()
     private var cellularPrefetch = false
     private var coverageItems: [MediaItem] = []
+    private var coverageMetadata: [Int: MediaItem] = [:]
+    private var coverageRevision = UUID()
+    // Display evidence only; this never authorizes playback or a download.
+    private struct CoverageWindow {
+        var proof: AuthorizedQueueWindow
+        let profile: String
+        func ids(matching current: PlaybackState) -> [Int]? {
+            guard let verified = proof.expanding(current),
+                  let track = current.currentTrackId, let upcoming = current.upcomingTrackIds else { return nil }
+            let ids = [track] + (verified.upcomingTrackIds ?? [])
+            return ids.starts(with: [track] + upcoming) ? ids : nil
+        }
+    }
+    private var coverageWindow: CoverageWindow?
+    struct CoverageKey: Hashable {
+        let metadata: UUID
+        let owner: String?
+        let epoch: Int?
+        let revision: Int?
+        let current: Int?
+        let play: Int?
+        let order: [Int]?
+        let repeatMode: String?
+        let positionBucket: Double
+        let duration: Double
+        let bytes: Int
+    }
+    // Current manifest priority followed by retained files from older windows.
+    // A shorter manifest changes download eligibility, not completed-file lifetime.
     private var order: [Int] = []
+    private static let maximumEntries = 64
     private let freeSpace: () -> Int64?
     private static var didPrune = false
     private var generation = UUID()
@@ -99,16 +129,81 @@ import ArrifyCore
         }
     }
     func coverage(current: Int?, position: Double, currentDuration: Double, queue: [Int]? = nil) -> Double {
-        guard let current, let index = coverageItems.firstIndex(where: { $0.trackId == current }) else { return 0 }
-        let metadata = Dictionary(coverageItems.map { ($0.trackId, $0) }, uniquingKeysWith: { first, _ in first })
-        let ids = queue ?? Array(coverageItems.dropFirst(index).map(\.trackId))
+        guard let current else { return 0 }
+        let ids: [Int]
+        if let queue { ids = queue }
+        else {
+            guard let index = coverageItems.firstIndex(where: { $0.trackId == current }) else { return 0 }
+            ids = Array(coverageItems.dropFirst(index).map(\.trackId))
+        }
         guard ids.first == current else { return 0 }
-        let durations = ids.enumerated().map { index, id in index == 0 && currentDuration.isFinite && currentDuration > 0 ? currentDuration : metadata[id]?.durationSeconds }
+        let durations = ids.enumerated().map { index, id in index == 0 && currentDuration.isFinite && currentDuration > 0 ? currentDuration : coverageMetadata[id]?.durationSeconds }
         let ready = ids.map { id in
-            guard let media = metadata[id], let entry = files[id] else { return false }
+            guard let media = coverageMetadata[id], let entry = files[id] else { return false }
             return entry.key == key(media) && file(for: media) != nil
         }
         return CachedAudioCoverage.seconds(durations: durations, ready: ready, position: position)
+    }
+    func coverage(state: PlaybackState?, position: Double, currentDuration: Double) -> Double {
+        guard let state, let current = state.currentTrackId else { return 0 }
+        let verified = coverageWindow?.ids(matching: state)
+        // A compact heartbeat can preserve an already verified queue through
+        // PlaybackState.merging. It cannot establish a new queue by itself.
+        guard !state.partial || verified != nil else { return 0 }
+        let ids: [Int]
+        if state.repeatMode == "one" { ids = [current] }
+        else if let verified { ids = verified }
+        else { ids = [current] + (state.upcomingTrackIds ?? []) }
+        return coverage(current: current, position: position, currentDuration: currentDuration, queue: ids)
+    }
+    func coverageKey(state: PlaybackState?, position: Double, currentDuration: Double) -> CoverageKey {
+        CoverageKey(metadata: coverageRevision, owner: state?.ownerDeviceId, epoch: state?.ownerEpoch,
+                    revision: state?.queueRevision, current: state?.currentTrackId, play: state?.playId,
+                    order: state?.upcomingTrackIds, repeatMode: state?.repeatMode,
+                    positionBucket: position.isFinite ? floor(max(0, position) / 15) : 0,
+                    duration: currentDuration.isFinite ? max(0, currentDuration) : 0, bytes: downloadedBytes)
+    }
+    func rememberCoverage(_ manifest: Manifest, state: PlaybackState) {
+        updateCoverageMetadata(manifest.items)
+        if state.partial {
+            // Preserve only an existing exact proof after compact-heartbeat
+            // merging; a partial state cannot create or expand authorization.
+            guard let previous = coverageWindow, let ids = previous.ids(matching: state),
+                  manifest.ownerEpoch == state.ownerEpoch, manifest.queueRevision == state.queueRevision,
+                  let prefix = manifest.queueTrackIds, !prefix.isEmpty,
+                  (prefix.count == manifest.windowCount || prefix == ids), ids.starts(with: prefix),
+                  prefix.allSatisfy({ id in manifest.items.contains { $0.trackId == id } }),
+                  manifest.items.allSatisfy({ $0.profile == previous.profile }) else { coverageWindow = nil; return }
+            return
+        }
+        guard let proof = AuthorizedQueueWindow(manifest: manifest, state: state),
+              let verified = proof.expanding(state),
+              let current = verified.currentTrackId, let profile = manifest.items.first?.profile,
+              manifest.items.allSatisfy({ $0.profile == profile }) else { coverageWindow = nil; return }
+        let ids = [current] + (verified.upcomingTrackIds ?? [])
+        if let previous = coverageWindow, let previousIDs = previous.ids(matching: state), previous.profile == profile,
+           previousIDs.starts(with: ids), ids.count == manifest.windowCount {
+            // A requested four-item refresh is not evidence that the unchanged
+            // revision's previously verified longer queue has been removed.
+            return
+        }
+        coverageWindow = CoverageWindow(proof: proof, profile: profile)
+    }
+    func witnessedCoverageNext(from before: PlaybackState, to after: PlaybackState) {
+        // Forward only a transition the player actually performed. The same
+        // strict witness used for playback validates epoch/order/revision; file
+        // residence and revision arithmetic alone never extend this display.
+        coverageWindow?.proof.witnessedNext(from: before, to: after)
+    }
+    private func updateCoverageMetadata(_ media: [MediaItem]) {
+        coverageMetadata = coverageMetadata.filter { files[$0.key] != nil }
+        for var item in media.prefix(Self.maximumEntries) {
+            if item.durationSeconds == nil, item.sourceRevision != nil,
+               let previous = coverageMetadata[item.trackId], key(previous) == key(item),
+               previous.sizeBytes == item.sizeBytes { item.durationSeconds = previous.durationSeconds }
+            coverageMetadata[item.trackId] = item
+        }
+        coverageRevision = UUID()
     }
     private func key(_ item: MediaItem) -> String { "\(item.trackId):\(item.sourceRevision ?? ""):\(item.profile)" }
     func file(for item: MediaItem) -> URL? {
@@ -133,10 +228,11 @@ import ArrifyCore
         else { try? FileManager.default.removeItem(at: entry.url); bypassedFiles.remove(entry.url) }
     }
     /// A playback failure doesn't prove damaged bytes. Bypass this instance for
-    /// recovery, retain it while installed, and let normal window eviction retire it.
+    /// recovery, retain it while installed, and let capacity pressure retire it.
     func bypass(_ id: Int, matching url: URL) {
         guard files[id]?.url == url else { return }
         bypassedFiles.insert(url)
+        coverageRevision = UUID()
         PlaybackDiagnostics.event("cache-bypassed reason=playback-failure")
     }
     func invalidate(_ id: Int, matching url: URL? = nil) {
@@ -148,7 +244,8 @@ import ArrifyCore
         generation = UUID(); fillGeneration = UUID()
         startupPending = false
         activeDownload?.task.cancel(); wantedDownloadKeys = []
-        files = [:]; items = []; coverageItems = []; order = []; protectedFiles = []; retiredFiles = [:]; bypassedFiles = []
+        files = [:]; items = []; coverageItems = []; coverageMetadata = [:]; coverageWindow = nil
+        coverageRevision = UUID(); order = []; protectedFiles = []; retiredFiles = [:]; bypassedFiles = []
         try? FileManager.default.removeItem(at: directory)
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     }
@@ -171,10 +268,13 @@ import ArrifyCore
         let preferred = ids ?? []
         var seen: Set<Int> = []
         let ordered = (preferred.compactMap { id in manifest.items.first { $0.trackId == id } } + manifest.items).filter { seen.insert($0.trackId).inserted }
-        order = ordered.map(\.trackId); coverageItems = ordered
-        let wanted = Set(order)
+        let requested = ordered.map(\.trackId)
+        let wanted = Set(requested)
+        order = requested + order.filter { !wanted.contains($0) && files[$0] != nil }
+        coverageItems = ordered
+        updateCoverageMetadata(ordered)
         var window: [MediaItem] = [], covered = 0.0
-        for item in ordered.prefix(plan.windowCount) {
+        for item in ordered.prefix(min(Self.maximumEntries, max(0, plan.windowCount))) {
             // Unknown durations never create fictitious minutes. Byte limits
             // still bound fill and preparation when metadata is incomplete.
             if let target = plan.targetSeconds, covered >= target { break }
@@ -186,7 +286,9 @@ import ArrifyCore
         let wantedKeys = Set(window.map { key($0) })
         wantedDownloadKeys = wantedKeys
         if let active = activeDownload, !wantedKeys.contains(active.key) { active.task.cancel() }
-        for id in Array(files.keys) where !wanted.contains(id) {
+        // An installed item that leaves the queue keeps its existing retirement
+        // lifetime. Other complete files remain reusable until capacity is needed.
+        for id in Array(files.keys) where !wanted.contains(id) && protectedFiles.contains(files[id]!.url) {
             if let old = files.removeValue(forKey: id) { retire(old) }
         }
         trimToBudget()
@@ -233,7 +335,8 @@ import ArrifyCore
                         guard self.downloadIsCurrent(epoch: epoch, key: cacheKey, token: token) else { return }
                         guard let http = response as? HTTPURLResponse, http.statusCode == 200,
                               (try FileManager.default.attributesOfItem(atPath: temporary.path)[.size] as? NSNumber)?.intValue == size else { throw APIError.invalidResponse }
-                        guard self.downloadedBytes + size <= self.plan.byteLimit else {
+                        guard self.downloadedBytes + size <= self.plan.byteLimit,
+                              self.files.count + self.retiredFiles.count < Self.maximumEntries else {
                             self.update(item.trackId, state: "budget"); return
                         }
                         // The temporary file is already on disk; require the
@@ -271,8 +374,44 @@ import ArrifyCore
             !Task.isCancelled && plan.allowDownloads && !startupPending
     }
     private func canDownload(bytes: Int, id: Int) -> Bool {
-        guard downloadedBytes + bytes <= plan.byteLimit else { update(id, state: "budget"); return false }
-        guard let available = freeSpace(), available - Int64(bytes) >= 128 * 1024 * 1024 else {
+        guard bytes <= plan.byteLimit else { update(id, state: "budget"); return false }
+        guard var available = freeSpace() else {
+            update(id, state: "storage-full"); PlaybackDiagnostics.event("cache-deferred reason=storage"); return false
+        }
+        let reserve = Int64(128 * 1024 * 1024) + Int64(bytes)
+        // Admit in queue order. Old unrequested files are last in `order` and
+        // leave first; only later-priority requested files may then be reclaimed.
+        // Never evict a nearer ready song merely to download a farther one.
+        if let index = order.firstIndex(of: id) {
+            let candidates = order.dropFirst(index + 1).reversed().compactMap { candidate -> (Int, Entry)? in
+                guard let entry = files[candidate], !protectedFiles.contains(entry.url) else { return nil }
+                return (candidate, entry)
+            }
+            let reclaimable = candidates.reduce(0) { $0 + $1.1.bytes }
+            // Do not discard usable music if even reclaiming every eligible
+            // file cannot admit this item alongside protected/nearer content.
+            guard downloadedBytes - reclaimable + bytes <= plan.byteLimit,
+                  files.count + retiredFiles.count - candidates.count < Self.maximumEntries else {
+                update(id, state: "budget"); return false
+            }
+            guard available + Int64(reclaimable) >= reserve else {
+                update(id, state: "storage-full"); return false
+            }
+            for (candidate, entry) in candidates {
+                if downloadedBytes + bytes <= plan.byteLimit,
+                   files.count + retiredFiles.count < Self.maximumEntries,
+                   available >= reserve { break }
+                files.removeValue(forKey: candidate); retire(entry)
+                update(candidate, state: "budget")
+                guard let remaining = freeSpace() else {
+                    update(id, state: "storage-full"); return false
+                }
+                available = remaining
+            }
+        }
+        guard downloadedBytes + bytes <= plan.byteLimit,
+              files.count + retiredFiles.count < Self.maximumEntries else { update(id, state: "budget"); return false }
+        guard available >= reserve else {
             update(id, state: "storage-full"); PlaybackDiagnostics.event("cache-deferred reason=storage"); return false
         }
         return true

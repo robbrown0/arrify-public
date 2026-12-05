@@ -8,7 +8,8 @@ take playback ownership, select a route or issue a playback command.
 
 The app minimum remains iOS 18. Local music and audiobook system controls use
 their existing MPNowPlayingSession objects. The NowPlaying remote extension stays
-separate: native remote controls require iOS/iPadOS 27.2.1; earlier supported
+separate: the internal candidate uses native remote controls on iOS/iPadOS 27.0+,
+with physical 27.0.2 qualification pending; earlier supported
 systems retain the Live Activity fallback and the same local-verification rules.
 CarPlay browsing is for the connected iPhone's existing playback, not a new remote
 casting protocol. Other-device ownership still requires the existing explicit
@@ -156,7 +157,8 @@ success does not establish tester availability.
 - Other apps playing audio during browsing/connection: no pause, activation,
   volume or route changes until explicit authorized Arrify playback.
 - iPhone and iPad local audiobook controls after player recovery/reset; older-OS
-  remote fallback; 27.2.1 native remote card; warning/retry and duplicate prevention.
+  remote fallback; 27.0+ candidate native remote card and verified-cleanup fallback;
+  warning/retry and duplicate prevention. Physical 27.0.2 behavior remains unverified.
 - Development installation and distribution-signed build appear in CarPlay with
   the approved entitlement. Simulator/native compile evidence cannot replace this.
 

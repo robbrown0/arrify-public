@@ -1,6 +1,8 @@
 # Adaptive listening cache and network resilience
 
-Candidate for **0.4.0, internal validation first**, not a distributed release.
+The initial implementation and expanded channel lookahead shipped in the internal
+[0.4.0 (64) release](../docs/releases/0.4.0-64.md). The cache-retention correction
+described below is a follow-up candidate, not yet distributed.
 Checked against Apple documentation and the hosted Xcode 27.1 SDK on
 2026-12-04 UTC. This complements the [stability investigation](../docs/PLAYBACK-STABILITY-20261204.md);
 the historical crash incidents are not closed by this implementation.
@@ -18,6 +20,36 @@ speculative music downloads; AVPlayer's ordinary streaming buffer remains. Files
 still installed in AVPlayer are retained until released, even if that temporarily
 exceeds a newly reduced limit. A 128-MiB free-space reserve and 256-MiB per-asset
 ceiling remain additional limits. Failure to measure free space stops prefetch.
+
+### Cache retention correction after build 64
+
+The follow-up candidate separates completed-file retention from the current
+download window. A short manifest or a slower-connection policy does not itself
+discard completed, reusable music under the selected budget. Unrequested files
+are reclaimed first when new downloads need capacity; installed player files
+remain protected. The retained file count is also bounded. Off, a smaller budget,
+source/profile invalidation and sign-out retain their explicit cleanup behavior.
+
+Retained bytes do not authorize playback or extend a queue. Only the current
+validated manifest and playback ownership/revision checks can do that. The total
+space-used figure includes retained files; ready-ahead reports only the currently
+known queue and complete, verified audio. Permanent audiobook storage is unchanged.
+
+Build 64's source could remove most completed files when a preparation/recovery
+refresh replaced an expanded manifest with the default four-item response, then
+read-ahead returned that shorter window. The prior policy-downshift regression
+reused the long manifest and did not exercise this contraction. The user's
+same-song cache shrink is consistent with this path; its exact trigger remains
+unverified without a contemporaneous diagnostic export. This candidate is not
+yet qualified or distributed.
+
+Apple's [file-system guidance](https://developer.apple.com/documentation/foundation/using-the-file-system-effectively)
+permits temporary storage for files that need not survive app launches and requires
+apps to tolerate purgeable data disappearing. That does not require deleting
+reusable files on each smaller request window. [AVURLAsset](https://developer.apple.com/documentation/avfoundation/avurlasset)
+supports local file URLs; the existing installed-file protection and on-access
+validation remain in place. Documentation checked 2026-12-04. No new Apple API,
+background execution or OS availability requirement is introduced by this fix.
 
 Two completed transfers of at least 256 KiB, each at >=5 Mbps, allow healthy
 unmetered Wi-Fi/wired connections to fill the selected byte budget. One slow

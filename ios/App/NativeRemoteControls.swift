@@ -4,7 +4,7 @@ import UIKit
 import AVFoundation
 
 @available(iOS 27.0, *)
-@MainActor final class NativeRemoteControls {
+@MainActor final class NativeRemoteControls: RemotePlaybackNativeSession {
     private let api: APIClient
     private var session: RemoteMediaSession<RemoteMediaState>?
     private var id: String?
@@ -38,16 +38,18 @@ import AVFoundation
         guard session == nil || signature != lastSignature || Date().timeIntervalSince(lastUpdate)>30 else { return }
         if let id, let session {
             do {
-                guard try await RemoteMediaSession<RemoteMediaState>.sessions().contains(where: { $0.id == session.id }) else {
+                let sessions = try await systemPresentation { try await RemoteMediaSession<RemoteMediaState>.sessions() }
+                guard sessions.contains(where: { $0.id == session.id }) else {
                     await stopCurrent(); return
                 }
                 let next=try await RemoteMediaClient(id:id).read()
                 guard generation==token, !Task.isCancelled else { return }
-                try await session.update(next)
+                try await systemPresentation { try await session.update(next) }
             } catch { await stopCurrent(); throw error }
         } else {
             let id=UUID().uuidString
             let (nonce,proof)=try await LocalPeerVerification.proof(api:api,owner:owner,epoch:state.ownerEpoch,purpose:"status")
+            guard token == generation, !Task.isCancelled else { throw CancellationError() }
             let (grant,endpoint)=try await api.createRemoteMedia(id:id,owner:owner,epoch:state.ownerEpoch,nonce:nonce,proof:proof,kind:discovery.kind,sessionID:discovery.sessionId)
             let scope=try await api.sessionScope()
             let access=RemoteMediaAccess(id:id,endpoint:endpoint,grant:grant.grant,expires:grant.expires,scope:scope)
@@ -58,7 +60,7 @@ import AVFoundation
                 let attributes=try await client.read()
                 guard generation==token, !Task.isCancelled,
                       UIApplication.shared.applicationState == .active else { throw CancellationError() }
-                let created=try await RemoteMediaSession<RemoteMediaState>.start(attributes:attributes)
+                let created = try await systemPresentation { try await RemoteMediaSession<RemoteMediaState>.start(attributes: attributes) }
                 guard generation==token, !Task.isCancelled else { try? await created.end(); throw CancellationError() }
                 session=created; self.id=id; self.owner=owner; epoch=state.ownerEpoch; contentKey=key
                 // Metadata-only remote session. Never activate AVAudioSession or move the audio route.
@@ -74,8 +76,40 @@ import AVFoundation
         guard token==generation, !Task.isCancelled else { return }
         lastSignature=signature; lastUpdate=Date()
     }
+    /// Keep framework failures separate from grant, LAN verification and media
+    /// reads. Invalid attributes are a data defect, not a compatibility fallback.
+    private func systemPresentation<T: Sendable>(_ operation: @MainActor () async throws -> T) async throws -> T {
+        do { return try await operation() }
+        catch {
+            if error as? RemoteMediaSessionError == .internalFailure {
+                throw RemotePlaybackPresentationError.unavailable
+            }
+            throw error
+        }
+    }
+    func stopForFallback() async -> Bool {
+        invalidate()
+        // A failed end() may leave a system card despite our handle being nil.
+        // Drain all app-owned remote sessions before creating a Live Activity,
+        // including a session whose start() failed after system registration.
+        let cleanup = Task { @MainActor [self] in
+            var removed = false
+            do {
+                try await operations.run { [self] in
+                    await stopCurrent()
+                    for old in try await RemoteMediaSession<RemoteMediaState>.sessions() {
+                        try await old.end()
+                    }
+                    removed = try await RemoteMediaSession<RemoteMediaState>.sessions().isEmpty
+                }
+            } catch { return false }
+            return removed
+        }
+        return await cleanup.value
+    }
+    func invalidate() { generation = UUID() }
     func stop() async {
-        generation=UUID()
+        invalidate()
         // Teardown must drain even when the caller was a cancelled connection task.
         let cleanup = Task { @MainActor [self] in
             try? await operations.run { [self] in await stopCurrent() }

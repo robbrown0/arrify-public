@@ -14,6 +14,12 @@ public protocol HTTPTransport: Sendable {
     func send(_ request: URLRequest, multipath: RequestMultipathPolicy) async throws -> HTTPResult
     func listeningEvents(_ request: URLRequest, changed: @escaping @Sendable () async -> Void) async throws
 }
+enum ListeningEventPolicy {
+    // The server may be silent between its ten-second keepalives. Ordinary
+    // eight-second API reads must not override this stream's idle allowance.
+    static let idleTimeout: TimeInterval = 25
+    static let resourceTimeout: TimeInterval = 120
+}
 private final class RejectRedirects: NSObject, URLSessionTaskDelegate, Sendable {
     let diagnostic: (@Sendable (String) -> Void)?
     let source: String
@@ -83,7 +89,8 @@ public final class SessionTransport: HTTPTransport, Sendable {
         #else
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil; config.httpCookieStorage = nil; config.httpShouldSetCookies = false
-        config.timeoutIntervalForRequest = 25; config.timeoutIntervalForResource = 120
+        config.timeoutIntervalForRequest = ListeningEventPolicy.idleTimeout
+        config.timeoutIntervalForResource = ListeningEventPolicy.resourceTimeout
         let events = URLSession(configuration: config, delegate: RejectRedirects(), delegateQueue: nil)
         defer { events.invalidateAndCancel() }
         let (bytes, response) = try await events.bytes(for: request)

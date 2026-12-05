@@ -465,6 +465,224 @@ final class NetworkResilienceCacheTests: XCTestCase {
         XCTAssertEqual(resilience.predictionStatus, "Predictions temporarily unavailable")
     }
 
+    @MainActor func testShortManifestRetainsAllCompletedFilesWithoutRedownloadingOnExpansion() async throws {
+        let api = try await api(), expanded = try manifest(Array(1...64)), short = try manifest(Array(1...4))
+        let probe = ResilienceDownloadProbe()
+        let cache = AudioCache(download: { try await probe.download($0) }, freeSpace: { 2 << 30 })
+        defer { cache.reset() }
+        cache.configure(PredictiveCachePlan(mode: .fill, windowCount: 64), cellular: false)
+        await cache.fill(expanded, api: api)
+        let originals = try expanded.items.map { try XCTUnwrap(cache.file(for: $0)) }
+        cache.protect([originals[0]])
+        await cache.fill(short, api: api)
+        XCTAssertEqual(cache.items.map(\.id), [1, 2, 3, 4])
+        XCTAssertEqual(cache.downloadedBytes, 256, "Manifest contraction must not become completed-file eviction")
+        XCTAssertEqual(cache.coverage(current: 1, position: 0, currentDuration: 120), 480,
+                       "Retained bytes do not expand the currently authorized metadata window")
+        XCTAssertEqual(expanded.items.compactMap { cache.file(for: $0) }, originals)
+        await cache.fill(expanded, api: api)
+        let calls = await probe.calls
+        XCTAssertEqual(calls, Array(1...64))
+        XCTAssertEqual(expanded.items.compactMap { cache.file(for: $0) }, originals)
+    }
+
+    @MainActor func testNewQueueReclaimsOnlyUnrequestedFilesNeededForAdmission() async throws {
+        let api = try await api(), original = try manifest([1, 2, 3, 4]), next = try manifest([3, 4, 5, 6])
+        let probe = ResilienceDownloadProbe()
+        let cache = AudioCache(download: { try await probe.download($0) }, freeSpace: { 2 << 30 })
+        defer { cache.reset() }
+        cache.configure(PredictiveCachePlan(byteLimit: 16), cellular: false)
+        await cache.fill(original, api: api)
+        let useful = try original.items.suffix(2).map { try XCTUnwrap(cache.file(for: $0)) }
+        await cache.fill(next, api: api)
+        await cache.fill(next, api: api)
+        XCTAssertEqual(cache.downloadedBytes, 16)
+        XCTAssertNil(cache.file(for: original.items[0])); XCTAssertNil(cache.file(for: original.items[1]))
+        XCTAssertEqual(next.items.prefix(2).compactMap { cache.file(for: $0) }, useful)
+        XCTAssertTrue(next.items.allSatisfy { cache.file(for: $0) != nil })
+        let calls = await probe.calls
+        XCTAssertEqual(calls, [1, 2, 3, 4, 5, 6], "Refilling a full requested queue must not cycle its ready files")
+    }
+
+    @MainActor func testAdmissionCanReplaceFartherRequestedFilesWithoutCyclingNearerFiles() async throws {
+        let api = try await api(), far = try manifest([3, 4]), full = try manifest([1, 2, 3, 4])
+        let probe = ResilienceDownloadProbe()
+        let cache = AudioCache(download: { try await probe.download($0) }, freeSpace: { 2 << 30 })
+        defer { cache.reset() }
+        cache.configure(PredictiveCachePlan(byteLimit: 8), cellular: false)
+        await cache.fill(far, api: api)
+        await cache.fill(full, api: api)
+        await cache.fill(full, api: api)
+        XCTAssertEqual(cache.downloadedBytes, 8)
+        XCTAssertEqual(cache.items.filter { $0.state == "ready" }.map(\.id), [1, 2])
+        XCTAssertTrue(cache.items.suffix(2).allSatisfy { $0.state == "budget" })
+        let calls = await probe.calls
+        XCTAssertEqual(calls, [3, 4, 1, 2])
+    }
+
+    @MainActor func testReducedLimitAndOffReachFilesOutsideTheLatestManifest() async throws {
+        let api = try await api(), expanded = try manifest(Array(1...8)), short = try manifest([1, 2])
+        let probe = ResilienceDownloadProbe()
+        let cache = AudioCache(download: { try await probe.download($0) }, freeSpace: { 2 << 30 })
+        defer { cache.reset() }
+        cache.configure(PredictiveCachePlan(mode: .fill, byteLimit: 32, windowCount: 64), cellular: false)
+        await cache.fill(expanded, api: api)
+        let original = try expanded.items.map { try XCTUnwrap(cache.file(for: $0)) }
+        cache.protect([original[0]])
+        await cache.fill(short, api: api)
+        cache.configure(PredictiveCachePlan(byteLimit: 12), cellular: false)
+        XCTAssertEqual(cache.downloadedBytes, 12)
+        XCTAssertTrue(original.prefix(3).allSatisfy { FileManager.default.fileExists(atPath: $0.path) })
+        XCTAssertTrue(original.dropFirst(3).allSatisfy { !FileManager.default.fileExists(atPath: $0.path) })
+        cache.configure(PredictiveCachePlan(mode: .off, byteLimit: 0, windowCount: 0, allowDownloads: false), cellular: false)
+        XCTAssertEqual(cache.downloadedBytes, 4)
+        XCTAssertTrue(original.dropFirst().allSatisfy { !FileManager.default.fileExists(atPath: $0.path) })
+        cache.protect([])
+        XCTAssertEqual(cache.downloadedBytes, 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: original[0].path))
+    }
+
+    @MainActor func testRetainedFilesStillRequireMatchingSourceAndQualityAndAreClearedOnReset() async throws {
+        let api = try await api(), original = try manifest([1, 2, 3, 4])
+        let probe = ResilienceDownloadProbe()
+        let cache = AudioCache(download: { try await probe.download($0) }, freeSpace: { 2 << 30 })
+        defer { cache.reset() }
+        await cache.fill(original, api: api)
+        let originalURLs = try original.items.map { try XCTUnwrap(cache.file(for: $0)) }
+        await cache.fill(try manifest([1]), api: api)
+        for (id, source, profile) in [(3, "fixture-v2", "original"), (4, "fixture-v1", "aac")] {
+            let revised = try retentionManifest([id], source: source, profile: profile)
+            XCTAssertNil(cache.file(for: revised.items[0]), "Retaining bytes must not authorize a different media identity")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: originalURLs[id - 1].path))
+            await cache.fill(revised, api: api)
+            XCTAssertNotNil(cache.file(for: revised.items[0]))
+        }
+        XCTAssertEqual(cache.downloadedBytes, 16)
+        let calls = await probe.calls
+        XCTAssertEqual(calls, [1, 2, 3, 4, 3, 4])
+        cache.reset()
+        XCTAssertEqual(cache.downloadedBytes, 0)
+        XCTAssertTrue(originalURLs.allSatisfy { !FileManager.default.fileExists(atPath: $0.path) })
+        XCTAssertTrue(original.items.allSatisfy { cache.file(for: $0) == nil })
+    }
+
+    @MainActor func testEntryBoundIncludesRetainedAndInstalledRetiredFilesAcrossQueues() async throws {
+        let api = try await api(), old = try manifest(Array(1...64)), next = try manifest(Array(65...128))
+        let probe = ResilienceDownloadProbe()
+        let cache = AudioCache(download: { try await probe.download($0) }, freeSpace: { 2 << 30 })
+        defer { cache.reset() }
+        cache.configure(PredictiveCachePlan(mode: .fill, windowCount: 64), cellular: false)
+        await cache.fill(old, api: api)
+        let installed = try XCTUnwrap(cache.file(for: old.items[0]))
+        cache.protect([installed])
+        await cache.fill(next, api: api)
+        XCTAssertEqual(cache.downloadedBytes, 256, "Retired installed bytes consume an entry until released")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: installed.path))
+        XCTAssertTrue(old.items.allSatisfy { cache.file(for: $0) == nil })
+        XCTAssertTrue(next.items.dropLast().allSatisfy { cache.file(for: $0) != nil })
+        XCTAssertNil(cache.file(for: next.items[63]))
+        let boundedCalls = await probe.calls
+        XCTAssertEqual(boundedCalls, Array(1...127))
+        cache.protect([])
+        await cache.fill(next, api: api)
+        XCTAssertEqual(cache.downloadedBytes, 256)
+        let calls = await probe.calls
+        XCTAssertEqual(calls, Array(1...128))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: installed.path))
+    }
+
+    @MainActor func testOversizedWindowPlanCannotExceedSixtyFourFiles() async throws {
+        let api = try await api(), all = try manifest(Array(1...128))
+        let probe = ResilienceDownloadProbe()
+        let cache = AudioCache(download: { try await probe.download($0) }, freeSpace: { 2 << 30 })
+        defer { cache.reset() }
+        cache.configure(PredictiveCachePlan(mode: .fill, windowCount: 128), cellular: false)
+        await cache.fill(all, api: api)
+        XCTAssertEqual(cache.items.count, 64)
+        XCTAssertEqual(cache.downloadedBytes, 256)
+        let calls = await probe.calls
+        XCTAssertEqual(calls, Array(1...64))
+    }
+
+    @MainActor func testImpossibleAdmissionPreservesUsableRetainedFiles() async throws {
+        for storagePressure in [false, true] {
+            let api = try await api(), original = try manifest([1, 2, 3, 4])
+            let probe = ResilienceDownloadProbe()
+            var available: Int64 = 2 << 30
+            let cache = AudioCache(download: { try await probe.download($0) }, freeSpace: { available })
+            defer { cache.reset() }
+            cache.configure(PredictiveCachePlan(byteLimit: 16), cellular: false)
+            await cache.fill(original, api: api)
+            let urls = try original.items.map { try XCTUnwrap(cache.file(for: $0)) }
+            cache.protect([urls[0]])
+            if storagePressure { available = (128 << 20) - 20 }
+            let next = try retentionManifest([5], size: storagePressure ? 4 : 16)
+            await cache.fill(next, api: api)
+            XCTAssertEqual(cache.downloadedBytes, 16)
+            XCTAssertTrue(urls.allSatisfy { FileManager.default.fileExists(atPath: $0.path) })
+            XCTAssertEqual(cache.items.first?.state, storagePressure ? "storage-full" : "budget")
+            let calls = await probe.calls
+            XCTAssertEqual(calls, [1, 2, 3, 4], "An impossible incoming asset must not evict then fail")
+        }
+    }
+
+    @MainActor func testStorageAdmissionReclaimsOnlyRequiredUnrequestedBytes() async throws {
+        let api = try await api(), original = try manifest([1, 2, 3, 4])
+        let probe = ResilienceDownloadProbe()
+        var constrained = false, originals: [URL] = []
+        let cache = AudioCache(download: { try await probe.download($0) }, freeSpace: {
+            if !constrained { return 2 << 30 }
+            let released = originals.filter { !FileManager.default.fileExists(atPath: $0.path) }.count
+            return Int64(128 << 20) + 3 + Int64(released * 4)
+        })
+        defer { cache.reset() }
+        await cache.fill(original, api: api)
+        originals = try original.items.map { try XCTUnwrap(cache.file(for: $0)) }
+        constrained = true
+        await cache.fill(try manifest([5]), api: api)
+        XCTAssertEqual(originals.filter { FileManager.default.fileExists(atPath: $0.path) }.count, 3)
+        XCTAssertEqual(cache.downloadedBytes, 16)
+        let calls = await probe.calls
+        XCTAssertEqual(calls, [1, 2, 3, 4, 5])
+    }
+
+    @MainActor func testShortManifestCancelsObsoleteTransferWithoutDiscardingCompletedFiles() async throws {
+        let api = try await api(), expanded = try manifest(Array(1...64)), short = try manifest(Array(1...4))
+        let entered = expectation(description: "Expanded window reaches held transfer")
+        let cancelled = expectation(description: "Contraction cancels obsolete transfer")
+        let probe = ResilienceDownloadProbe(held: [6], entered: { _ in entered.fulfill() }, cancelled: { _ in cancelled.fulfill() })
+        let cache = AudioCache(download: { try await probe.download($0) }, freeSpace: { 2 << 30 })
+        defer { cache.reset(); Task { await probe.releaseAll() } }
+        cache.configure(PredictiveCachePlan(mode: .fill, windowCount: 64), cellular: false)
+        let first = Task { await cache.fill(expanded, api: api) }
+        await fulfillment(of: [entered], timeout: 3)
+        let fifth = try XCTUnwrap(cache.file(for: expanded.items[4]))
+        await cache.fill(short, api: api)
+        await fulfillment(of: [cancelled], timeout: 3)
+        XCTAssertEqual(cache.downloadedBytes, 20)
+        XCTAssertEqual(cache.reservedBytes, 4, "Cancellation keeps its reservation until the worker drains")
+        XCTAssertEqual(cache.file(for: expanded.items[4]), fifth)
+        await probe.releaseAll(); await first.value
+        XCTAssertNil(cache.file(for: expanded.items[5]), "A stale download completion cannot be installed")
+        await cache.fill(expanded, api: api)
+        let calls = await probe.calls
+        XCTAssertEqual(calls, Array(1...6) + Array(6...64))
+        XCTAssertEqual(cache.file(for: expanded.items[4]), fifth)
+        XCTAssertEqual(cache.downloadedBytes, 256); XCTAssertEqual(cache.reservedBytes, 0)
+    }
+
+    private func retentionManifest(_ ids: [Int], source: String = "fixture-v1", profile: String = "original", size: Int = 4) throws -> Manifest {
+        let items = ids.map { id in
+            ["track_id": id, "source_revision": source, "profile": profile, "state": "ready",
+             "size_bytes": size, "mime_type": "audio/mpeg", "duration_seconds": 120,
+             "url": "/api/v1/stream/\(id)"] as [String: Any]
+        }
+        let data = try JSONSerialization.data(withJSONObject: ["owner_epoch": 1, "queue_revision": 1,
+                                                               "retry_after_seconds": 1, "items": items])
+        let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try decoder.decode(Manifest.self, from: data)
+    }
+
     private func prediction() -> [NetworkPrediction] {
         [NetworkPrediction(start: Date().addingTimeInterval(120), duration: 600, impact: .high, confidence: .high)]
     }
