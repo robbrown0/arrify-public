@@ -60,10 +60,22 @@ gated, and consumed through one lifecycle-managed subscription. They cannot
 change endpoints, take ownership, or reconstruct a player by themselves.
 
 Healthy unmetered conditions can expand queue lookahead and fill the selected
-budget. Cellular prefetch is off by default; constrained paths, Low Power Mode,
+budget. Cellular connections can also fill the selected budget after the user
+enables cellular caching and two actual transfers demonstrate at least 5 Mbps.
+Cellular prefetch is off by default; constrained paths, Low Power Mode,
 low battery, and storage reserve constrain extra work. Streaming startup takes
 priority over speculative downloads. The current candidate preserves useful
 transfers across cached transitions and bounds retries of failed representations.
+
+The ordinary lookahead is the current item plus three successors. Healthy fill
+expands it to at most 64 queue positions while retaining the selected byte limit,
+storage reserve, in-use protection, and one speculative transfer at a time. A
+cellular path must establish its own transfer measurements after a path change;
+Wi-Fi speed does not qualify a new cellular path. Slow observed transfers apply
+the existing cooldown. Disabling cellular caching stops further cellular prefetch
+without removing completed music. Low Data Mode still blocks extra downloads;
+Low Power Mode and low battery prevent healthy-fill expansion. Actual device
+handoffs, throughput and battery impact require physical acceptance testing.
 
 Multipath is selected for eligible URLSession requests to the already selected
 public HTTPS origin: interactive playback commands and handover cache downloads.

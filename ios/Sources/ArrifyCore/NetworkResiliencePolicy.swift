@@ -131,9 +131,12 @@ public struct NetworkResiliencePolicy: Sendable {
             return plan
         }
         if cooldownUntil > now { plan.mode = .cooldown; plan.nextEvaluation = cooldownUntil; return plan }
-        // Two observed >=5Mbps transfers, no extra probe traffic. Never fill the
-        // entire budget on cellular, Low Data Mode or Low Power Mode.
-        if !lowPower, !lowBattery, !path.expensive, [.wifi, .wired].contains(path.interface), healthySamples >= 2 {
+        // Two observed >=5Mbps transfers, no extra probe traffic. Cellular fill
+        // requires the user's explicit caching opt-in. Restrictions above and
+        // the selected byte budget still apply to every eligible path.
+        let unmetered = !path.expensive && [.wifi, .wired].contains(path.interface)
+        let optedInCellular = path.interface == .cellular && options.cellularPrefetch
+        if !lowPower, !lowBattery, unmetered || optedInCellular, healthySamples >= 2 {
             plan.mode = .fill; plan.windowCount = 64
         }
         return plan

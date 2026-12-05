@@ -38,7 +38,7 @@ struct ListeningCacheSettings: View {
             }
             Section {
                 Toggle("Cache using cellular data", isOn: Binding(get: { playback.resilience.options.cellularPrefetch }, set: { playback.resilience.options.cellularPrefetch = $0 }))
-                Text("Off by default. Low Data Mode pauses extra caching. Your streaming quality stays unchanged.").font(.footnote).foregroundStyle(.secondary)
+                Text("Off by default. When enabled, a fast cellular connection can fill your selected cache. Low Data Mode pauses extra caching. Your streaming quality stays unchanged.").font(.footnote).foregroundStyle(.secondary)
             }
             Section("Connection reliability") {
                 Toggle("Smooth network transitions", isOn: Binding(get: { playback.resilience.options.multipath }, set: { playback.resilience.options.multipath = $0 }))
