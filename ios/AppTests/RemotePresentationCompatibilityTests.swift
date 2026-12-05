@@ -6,8 +6,8 @@ import ArrifyCore
 /// These exercise selection/cleanup in the real coordinator, not OS rendering.
 /// Physical music/book cards on iPadOS 27.0.2 remain an acceptance requirement.
 final class RemotePresentationCompatibilityTests: XCTestCase {
-    @MainActor func testLocalRestoreAndNewLoginDoNotWaitForOldRemoteRestoration() async throws {
-        try await withFixture { remote, native, api, _ in
+    @MainActor func testLocalRestoreOverlapsRemoteCleanupButSignOutDrainsBeforeNewLogin() async throws {
+        try await withFixture { remote, native, api, transport in
             native.failure = nil; native.holdRestoration = true
             let player = PlaybackCoordinator(api: api, audioSession: UITestAudioSession(), audioLifecycle: .manual,
                                              remoteActivity: remote, monitorNetwork: false)
@@ -32,18 +32,26 @@ final class RemotePresentationCompatibilityTests: XCTestCase {
             remote.beginRestoringForSession()
             XCTAssertEqual(native.restorations, 1, "Repeated restoration joins the owned cleanup")
 
-            await model.logout()
+            var signedOut = false
+            let signOut = Task { await model.logout(); signedOut = true }
+            for _ in 0..<200 where model.signedIn { try await Task.sleep(for: .milliseconds(10)) }
             XCTAssertFalse(model.signedIn)
+            for _ in 0..<200 { if await transport.revocations > 0 { break }; try await Task.sleep(for: .milliseconds(10)) }
+            let revocations = await transport.revocations
+            XCTAssertEqual(revocations, 1, "Server revocation must proceed while old remote cleanup is held")
+            XCTAssertFalse(signedOut, "Sign-out must retain the remote restoration drain barrier")
+            await model.login(username: "fixture", password: "fixture")
+            XCTAssertFalse(model.signedIn, "A new account cannot enter while old remote cleanup is pending")
+            XCTAssertTrue(native.restorationWaiting)
+            native.releaseRestoration()
+            await signOut.value
+            XCTAssertTrue(signedOut)
             await model.login(username: "fixture", password: "fixture")
             XCTAssertTrue(model.signedIn)
-            XCTAssertTrue(native.restorationWaiting, "Local login must not drain an old remote network operation")
-            await remote.update(state: try await api.state(), track: nil, destination: "", ownsOutput: false)
-            XCTAssertEqual(native.updates, 0)
             player.stop()
-            native.releaseRestoration()
             await remote.restoreForSession()
             await remote.update(state: try await api.state(), track: nil, destination: "", ownsOutput: false)
-            XCTAssertEqual(native.restorations, 1)
+            XCTAssertEqual(native.restorations, 2, "Each admitted account lifecycle restores its own remote sessions")
             XCTAssertEqual(native.updates, 1, "Remote creation becomes eligible only after the old barrier drains")
         }
     }
@@ -643,10 +651,15 @@ private actor PresentationTransport: HTTPTransport {
     func setHoldDiscovery(_ hold: Bool) { holdDiscovery = hold }
     private(set) var grants = 0
     private(set) var legacyAuthorizationAttempts = 0
+    private(set) var revocations = 0
     init(kind: String) { self.kind = kind }
     func replaceSession() { session += 1 }
     func send(_ request: URLRequest) async throws -> HTTPResult {
         let path = request.url!.path
+        if path.hasSuffix("/native/sessions/revoke") {
+            revocations += 1
+            return HTTPResult(status: 200, data: Data(#"{"ok":true}"#.utf8))
+        }
         if path.hasSuffix("/native/playback") {
             if holdPlayback, request.httpMethod != "POST" {
                 await withCheckedContinuation { playbackContinuation = $0 }

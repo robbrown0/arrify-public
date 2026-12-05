@@ -385,6 +385,17 @@ extension RemotePlaybackNativeSession {
         await cleanupTask?.value
         return token
     }
+    /// Local startup may overlap restoration, but explicit sign-out must drain
+    /// old remote work before another account can log in. Revoke main-app work
+    /// synchronously and let server credential revocation proceed concurrently.
+    func beginSignOutCleanup() -> Task<Void, Never> {
+        _ = beginStopping()
+        let cleanup = cleanupTask, restoration = restorationTask
+        return Task { @MainActor in
+            await cleanup?.value
+            await restoration?.value
+        }
+    }
     func beginRestoringForSession() {
         guard restorationTask == nil else { return }
         restoring = true

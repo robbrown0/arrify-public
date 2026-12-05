@@ -182,7 +182,9 @@ import AVKit
         signingOut=true; authenticationGeneration=UUID(); signedIn=false; restoring=true
         defer { signingOut=false; restoring=false }
         books.clear(); brandIcon = nil; playback.stop(); library.clear(); favorites.clear(); artwork.clear()
-        await playback.remoteActivity.stop(); await api.logout()
+        let remoteCleanup = playback.remoteActivity.beginSignOutCleanup()
+        await api.logout()
+        await remoteCleanup.value
     }
 }
 

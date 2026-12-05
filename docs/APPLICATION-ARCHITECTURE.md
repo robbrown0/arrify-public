@@ -95,6 +95,8 @@ remote work and apply data restrictions immediately. One route-invalidation
 worker processes the latest pending snapshot, including callbacks whose coarse
 interface flags match, while generation checks reject obsolete lifecycle work.
 This is unreleased source until its qualification and distribution are complete.
+Explicit sign-out starts server credential revocation alongside remote cleanup,
+and admits a new account only after that cleanup finishes.
 
 Metadata, artwork, local playback and asynchronous server reconciliation already
 overlap. Ordered playback mutations, shared authentication refresh, authorization
