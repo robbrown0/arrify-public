@@ -20,7 +20,7 @@ import AVKit
     private var restored = false
     private var authenticationGeneration=UUID()
     private var signingOut=false
-    init(api suppliedAPI: APIClient? = nil) {
+    init(api suppliedAPI: APIClient? = nil, playback suppliedPlayback: PlaybackCoordinator? = nil) {
         if let suppliedAPI { api = suppliedAPI }
         else if let existing = RemoteControlRuntime.api { api = existing }
         else {
@@ -32,6 +32,8 @@ import AVKit
         api = APIClient(transport: SessionTransport(diagnostic: { PlaybackDiagnostics.writer.record($0) }, multipathEnabled: { NetworkResilienceSettings.current.multipath && !ProcessInfo.processInfo.isLowPowerModeEnabled }), store: KeychainStore())
         #endif
         }
+        if let suppliedPlayback { playback = suppliedPlayback }
+        else {
         #if DEBUG
         if ProcessInfo.processInfo.environment["ARRIFY_UI_TESTING"] == "1" {
             playback = PlaybackCoordinator(api: api, audioSession: UITestAudioSession())
@@ -39,6 +41,7 @@ import AVKit
         #else
         playback = PlaybackCoordinator(api: api)
         #endif
+        }
         favorites = FavoritesStore(api: api)
         library = LibraryStore(api: api)
         artwork = playback.artworkStore
@@ -125,7 +128,7 @@ import AVKit
                 let home=await api.connectionAddresses()?.homeAddress ?? ""
                 guard ticket==authenticationGeneration else { return false }
                 endpoint=saved; homeEndpoint=home; signedIn=true; restoring=false; error=nil
-                await playback.remoteActivity.restoreForSession()
+                playback.remoteActivity.beginRestoringForSession()
                 guard ticket==authenticationGeneration, signedIn else { return false }
                 playback.start()
                 Task { [weak self] in
@@ -145,7 +148,7 @@ import AVKit
         do {
             try await api.login(endpoint: endpoint, homeEndpoint: homeEndpoint, username: username, password: password, deviceName: UIDevice.current.model)
             guard ticket==authenticationGeneration else { return }
-            signedIn = true; restoring=false; error = nil; await playback.remoteActivity.restoreForSession()
+            signedIn = true; restoring=false; error = nil; playback.remoteActivity.beginRestoringForSession()
             guard ticket==authenticationGeneration, signedIn else { return }
             playback.start()
             Task { [weak self] in

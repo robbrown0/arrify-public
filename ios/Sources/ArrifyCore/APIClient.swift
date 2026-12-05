@@ -270,7 +270,11 @@ public actor APIClient {
     public func connectionAddresses() -> (publicAddress: String, homeAddress: String?)? {
         credential.map { ($0.endpoint, $0.homeEndpoint) }
     }
-    public func networkChanged() async { retryAfter = .distantPast; await router.invalidate() }
+    public func networkChanged() async {
+        guard !Task.isCancelled else { return }
+        retryAfter = .distantPast
+        await router.invalidate()
+    }
     public func updateAddresses(publicAddress: String, homeAddress: String?) async throws {
         if refreshTask != nil { _ = try await access() }
         guard var saved = credential else { throw APIError.signInRequired }

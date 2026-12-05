@@ -16,6 +16,14 @@ import Network
     func end(_ identifier: UIBackgroundTaskIdentifier) { UIApplication.shared.endBackgroundTask(identifier) }
 }
 
+/// Advisory fields, not a network identity. Every NWPath callback receives a
+/// new generation, including VPN/gateway changes with identical interface flags.
+struct PlaybackNetworkSnapshot: Sendable {
+    let satisfied: Bool
+    let wifi: Bool
+    let path: ResiliencePath
+}
+
 /// One app-lifetime owner of AVPlayer, system controls and server ownership.
 @MainActor @Observable final class PlaybackCoordinator {
     private let backgroundTasks: any PlaybackBackgroundTasks
@@ -24,6 +32,8 @@ import Network
     private let localPeer = LocalPeerVerification()
     private let updateLocalPresence: (@MainActor (APIClient, PlaybackState, Bool) async -> Void)?
     private let audioSession: any PlaybackAudioSession
+    private let monitorNetwork: Bool
+    private let invalidateNetwork: @Sendable () async -> Void
     private(set) var player = AVQueuePlayer()
     let cache: AudioCache
     let resilience: NetworkResilience
@@ -134,6 +144,13 @@ import Network
     }
     var serverConnection = ServerConnection()
     @ObservationIgnored private var networkMonitor: NWPathMonitor?
+    @ObservationIgnored private var networkMonitorGeneration = UUID()
+    @ObservationIgnored private var networkPathGeneration = UUID()
+    @ObservationIgnored private var networkPathTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingNetworkPath: (snapshot: PlaybackNetworkSnapshot, token: UUID, invalidate: Bool)?
+    @ObservationIgnored private var networkPolicyPending = false
+    @ObservationIgnored private var networkReconcileTask: Task<Void, Never>?
+    @ObservationIgnored private var networkReconcileGeneration = UUID()
     var connectionInterrupted = false
     private var connectionFailures = 0
     var profile = "original"
@@ -238,7 +255,7 @@ import Network
         }
     }
 
-    init(api: APIClient, audioSession: any PlaybackAudioSession = SystemPlaybackAudioSession(), cache: AudioCache? = nil, backgroundTasks: any PlaybackBackgroundTasks = SystemPlaybackBackgroundTasks(), audioLifecycle: AudioSessionLifecycleObservation.Mode = .automatic, makePlayerItem: @escaping (URL) -> AVPlayerItem = { AVPlayerItem(url: $0) }, remoteActivity: RemotePlaybackActivity? = nil, updateLocalPresence: (@MainActor (APIClient, PlaybackState, Bool) async -> Void)? = nil) {
+    init(api: APIClient, audioSession: any PlaybackAudioSession = SystemPlaybackAudioSession(), cache: AudioCache? = nil, backgroundTasks: any PlaybackBackgroundTasks = SystemPlaybackBackgroundTasks(), audioLifecycle: AudioSessionLifecycleObservation.Mode = .automatic, makePlayerItem: @escaping (URL) -> AVPlayerItem = { AVPlayerItem(url: $0) }, remoteActivity: RemotePlaybackActivity? = nil, updateLocalPresence: (@MainActor (APIClient, PlaybackState, Bool) async -> Void)? = nil, monitorNetwork: Bool = true, invalidateNetwork: (@Sendable () async -> Void)? = nil) {
         self.makePlayerItem = makePlayerItem
         self.updateLocalPresence = updateLocalPresence
         self.backgroundTasks = backgroundTasks
@@ -251,6 +268,8 @@ import Network
         })
         self.remoteActivity = remoteActivity ?? RemotePlaybackActivity(api: api)
         self.audioSession = audioSession
+        self.monitorNetwork = monitorNetwork
+        self.invalidateNetwork = invalidateNetwork ?? { await api.networkChanged() }
         self.outputName = audioSession.outputName
         let key = "arrify.native.device-id"
         deviceId = UserDefaults.standard.string(forKey: key) ?? UUID().uuidString.lowercased()
@@ -602,23 +621,21 @@ import Network
         protectInstalledCache()
         cache.configure(resilience.plan, cellular: resilience.options.cellularPrefetch)
         receivedNetworkPath = false
+        networkMonitorGeneration = UUID()
+        let monitorGeneration = networkMonitorGeneration
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] path in
             let wifi = path.status == .satisfied && path.usesInterfaceType(.wifi)
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                await self.remoteActivity.networkChanged(wifi: wifi)
-                if self.receivedNetworkPath { await self.api.networkChanged() }
-                self.receivedNetworkPath = true
-                let interface = path.status != .satisfied ? "unavailable" : wifi ? "wifi" : path.usesInterfaceType(.cellular) ? "cellular" : path.usesInterfaceType(.wiredEthernet) ? "wired" : "other"
-                PlaybackDiagnostics.event("network-path interface=\(interface) expensive=\(path.isExpensive) constrained=\(path.isConstrained)")
-                self.resilience.networkChanged(ResiliencePath(ResiliencePath.Interface(rawValue: interface) ?? .other,
+            let interface = path.status != .satisfied ? "unavailable" : wifi ? "wifi" : path.usesInterfaceType(.cellular) ? "cellular" : path.usesInterfaceType(.wiredEthernet) ? "wired" : "other"
+            let snapshot = PlaybackNetworkSnapshot(satisfied: path.status == .satisfied, wifi: wifi,
+                path: ResiliencePath(ResiliencePath.Interface(rawValue: interface) ?? .other,
                     expensive: path.isExpensive, constrained: path.isConstrained))
-                if path.status == .satisfied { self.cachedSyncAfter = 0; self.onNetworkAvailable?() }
-                await self.reconcile()
+            Task { @MainActor [weak self] in
+                guard let self, self.networkMonitorGeneration == monitorGeneration else { return }
+                self.receiveNetworkPath(snapshot)
             }
         }
-        networkMonitor = monitor; monitor.start(queue: DispatchQueue(label: "arrify.server-network"))
+        if monitorNetwork { networkMonitor = monitor; monitor.start(queue: DispatchQueue(label: "arrify.server-network")) }
         eventsTask = Task { [weak self, api] in
             var failures = 0
             while !Task.isCancelled {
@@ -640,6 +657,55 @@ import Network
             }
         }
     }
+    func receiveNetworkPath(_ snapshot: PlaybackNetworkSnapshot) {
+        guard pollTask != nil else { return }
+        networkPathGeneration = UUID()
+        let invalidate = receivedNetworkPath
+        receivedNetworkPath = true
+        networkPolicyPending = true
+        // These fences cannot wait for an unrelated remote session's teardown.
+        remoteActivity.applyNetworkAvailability(wifi: snapshot.wifi)
+        PlaybackDiagnostics.event("network-path interface=\(snapshot.path.interface.rawValue) expensive=\(snapshot.path.expensive) constrained=\(snapshot.path.constrained)")
+        resilience.networkChanged(snapshot.path)
+        pendingNetworkPath = (snapshot, networkPathGeneration, invalidate)
+        startNetworkPathWorker()
+    }
+    private func startNetworkPathWorker() {
+        guard networkPathTask == nil, pollTask != nil, pendingNetworkPath != nil else { return }
+        let session = sessionGeneration
+        networkPathTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.networkPathTask = nil
+                self.startNetworkPathWorker()
+            }
+            // Drain one actor invalidation before admitting another, even when
+            // cancellation is not observed by the operation already in flight.
+            while self.pollTask != nil, self.sessionGeneration == session, !Task.isCancelled,
+                  let next = self.pendingNetworkPath {
+                self.pendingNetworkPath = nil
+                if next.invalidate { await self.invalidateNetwork() }
+                guard self.sessionGeneration == session, !Task.isCancelled else { return }
+                guard self.networkPathGeneration == next.token else { continue }
+                self.networkPolicyPending = false
+                self.startReadAhead()
+                if next.snapshot.satisfied { self.cachedSyncAfter = 0; self.onNetworkAvailable?() }
+                self.requestPathReconciliation(session: session)
+            }
+        }
+    }
+    private func requestPathReconciliation(session: UUID) {
+        guard networkReconcileTask == nil else { liveUpdatePending = true; return }
+        let token = UUID(); networkReconcileGeneration = token
+        networkReconcileTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { if self.networkReconcileGeneration == token { self.networkReconcileTask = nil } }
+            guard self.sessionGeneration == session, !Task.isCancelled else { return }
+            // The existing reconciliation gate coalesces reads/reports. Route
+            // invalidation must never wait behind its server response.
+            await self.reconcile()
+        }
+    }
     func stop() {
         resilience.stop(); authorizedQueue = nil
         pendingLocalStarts.removeAll()
@@ -648,6 +714,13 @@ import Network
         endedGeneration = UUID(); endedTask?.cancel(); endedTask = nil; endedInFlight = false
         cancelRecovery(); resumeCheckpoint = nil; preparationSeeking = false; playbackFailed = false; recoveryUsed = false; mediaWindow = [:]; pendingPause = false; reportedHistoryKey = nil; historyRequestKey = nil
         networkMonitor?.cancel(); networkMonitor = nil; serverConnection = ServerConnection()
+        networkMonitorGeneration = UUID(); networkPathGeneration = UUID()
+        pendingNetworkPath = nil; networkPolicyPending = false
+        // A replacement lifecycle queues behind any invalidation already in
+        // flight, so an obsolete actor call cannot invalidate a newer route.
+        networkPathTask?.cancel()
+        networkReconcileGeneration = UUID()
+        networkReconcileTask?.cancel(); networkReconcileTask = nil
         localPeer.stop()
         outputRefreshTask?.cancel(); outputRefreshTask = nil; routeDiagnostics.clear()
         selectionToken = UUID(); selectingTrackID = nil
@@ -1847,7 +1920,7 @@ import Network
         try await enqueueAhead(manifest,expectedRevision:expectedRevision)
     }
     private func startReadAhead() {
-        guard !externalOutput, !cachedReconcileRequired, !cache.startupPending, cache.plan.allowDownloads,
+        guard !externalOutput, !networkPolicyPending, !cachedReconcileRequired, !cache.startupPending, cache.plan.allowDownloads,
               cachedTransitions.isEmpty || cachedConfirmedRevision != nil else { return }
         guard aheadTask == nil, !endedInFlight, !recovering, !playbackFailed, !busy, ownsOutput, permission.enabled, state?.playing == true, aheadCompletedRevision != state?.queueRevision else { return }
         let generation = UUID(); aheadGeneration = generation

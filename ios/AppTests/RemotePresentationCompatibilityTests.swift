@@ -6,6 +6,172 @@ import ArrifyCore
 /// These exercise selection/cleanup in the real coordinator, not OS rendering.
 /// Physical music/book cards on iPadOS 27.0.2 remain an acceptance requirement.
 final class RemotePresentationCompatibilityTests: XCTestCase {
+    @MainActor func testLocalRestoreAndNewLoginDoNotWaitForOldRemoteRestoration() async throws {
+        try await withFixture { remote, native, api, _ in
+            native.failure = nil; native.holdRestoration = true
+            let player = PlaybackCoordinator(api: api, audioSession: UITestAudioSession(), audioLifecycle: .manual,
+                                             remoteActivity: remote, monitorNetwork: false)
+            defer { native.releaseRestoration(); player.stop() }
+            let previousRuntime = RemoteControlRuntime.api
+            defer { RemoteControlRuntime.api = previousRuntime }
+            let model = AppModel(api: api, playback: player)
+            let restored = expectation(description: "Local restore returns while remote cleanup is held")
+            var finished = false
+            let restoration = Task { await model.restore(); finished = true; restored.fulfill() }
+            await fulfillment(of: [restored], timeout: 3)
+            if !finished { native.releaseRestoration() }
+            await restoration.value
+            for _ in 0..<200 where !native.restorationWaiting { await Task.yield() }
+            XCTAssertTrue(native.restorationWaiting)
+            XCTAssertTrue(model.signedIn)
+            for _ in 0..<200 where player.state == nil { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertNotNil(player.state, "The actual local state request must complete before remote cleanup")
+            let state = try await api.state()
+            await remote.update(state: state, track: nil, destination: "", ownsOutput: false)
+            XCTAssertEqual(native.updates, 0, "A new remote session still waits for restoration cleanup")
+            remote.beginRestoringForSession()
+            XCTAssertEqual(native.restorations, 1, "Repeated restoration joins the owned cleanup")
+
+            await model.logout()
+            XCTAssertFalse(model.signedIn)
+            await model.login(username: "fixture", password: "fixture")
+            XCTAssertTrue(model.signedIn)
+            XCTAssertTrue(native.restorationWaiting, "Local login must not drain an old remote network operation")
+            await remote.update(state: try await api.state(), track: nil, destination: "", ownsOutput: false)
+            XCTAssertEqual(native.updates, 0)
+            player.stop()
+            native.releaseRestoration()
+            await remote.restoreForSession()
+            await remote.update(state: try await api.state(), track: nil, destination: "", ownsOutput: false)
+            XCTAssertEqual(native.restorations, 1)
+            XCTAssertEqual(native.updates, 1, "Remote creation becomes eligible only after the old barrier drains")
+        }
+    }
+
+    @MainActor func testNetworkPolicyAndLocalReconciliationDoNotWaitForRemoteStop() async throws {
+        try await withFixture { remote, native, api, _ in
+            native.failure = nil
+            await remote.update(state: try await api.state(), track: nil, destination: "", ownsOutput: false)
+            XCTAssertTrue(native.active)
+            native.holdStop = true
+            let player = PlaybackCoordinator(api: api, audioSession: UITestAudioSession(), audioLifecycle: .manual,
+                                             remoteActivity: remote, monitorNetwork: false)
+            defer { native.releaseStop(); player.stop() }
+            player.start()
+            player.receiveNetworkPath(.init(satisfied: true, wifi: false, path: .init(.cellular, expensive: true)))
+            XCTAssertFalse(remote.wifiAvailable)
+            XCTAssertEqual(player.resilience.path.interface, .cellular)
+            for _ in 0..<200 where !native.stopWaiting { await Task.yield() }
+            XCTAssertTrue(native.stopWaiting)
+            let latest = expectation(description: "Latest Wi-Fi callback reconciles despite held remote cleanup")
+            player.onNetworkAvailable = { if player.resilience.path.interface == .wifi { latest.fulfill() } }
+            player.receiveNetworkPath(.init(satisfied: true, wifi: true, path: .init(.wifi, constrained: true)))
+            XCTAssertTrue(remote.wifiAvailable)
+            XCTAssertTrue(player.resilience.path.constrained)
+            XCTAssertFalse(player.cache.plan.allowDownloads, "Low Data Mode takes effect without waiting for teardown")
+            await fulfillment(of: [latest], timeout: 3)
+            XCTAssertTrue(native.stopWaiting)
+            native.releaseStop()
+            await remote.stop()
+            XCTAssertEqual(player.resilience.path.interface, .wifi, "The older cellular callback cannot overwrite the newer path")
+            XCTAssertTrue(player.resilience.path.constrained)
+        }
+    }
+
+    @MainActor func testPathInvalidationDrainsAcrossStopAndNewLifecycleWithoutPublishingStaleWork() async throws {
+        let transport = PresentationTransport(kind: "music")
+        let api = APIClient(transport: transport, store: UITestStore())
+        try await api.login(endpoint: "https://fixture.invalid", username: "fixture", password: "fixture", deviceName: "Test")
+        let entered = expectation(description: "Old route invalidation is suspended")
+        let invalidations = HeldPathInvalidation(entered: { entered.fulfill() })
+        let player = PlaybackCoordinator(api: api, audioSession: UITestAudioSession(), audioLifecycle: .manual,
+            monitorNetwork: false, invalidateNetwork: { await invalidations.run() })
+        defer { player.stop(); Task { await invalidations.release() } }
+        player.start()
+        let initial = expectation(description: "Initial path processed")
+        player.onNetworkAvailable = { initial.fulfill() }
+        let wifi = PlaybackNetworkSnapshot(satisfied: true, wifi: true, path: .init(.wifi))
+        player.receiveNetworkPath(wifi)
+        await fulfillment(of: [initial], timeout: 3)
+        player.onNetworkAvailable = { XCTFail("An obsolete callback must not publish readiness") }
+        // Identical advisory flags still represent a real callback (for example
+        // VPN/gateway change), so they must trigger route invalidation.
+        player.receiveNetworkPath(wifi)
+        await fulfillment(of: [entered], timeout: 3)
+        player.receiveNetworkPath(.init(satisfied: true, wifi: false, path: .init(.cellular)))
+        player.stop(); player.start()
+        let replacement = expectation(description: "Replacement lifecycle runs after old actor work drains")
+        player.onNetworkAvailable = { replacement.fulfill() }
+        player.receiveNetworkPath(.init(satisfied: true, wifi: false, path: .init(.wired)))
+        player.receiveNetworkPath(.init(satisfied: true, wifi: false, path: .init(.wired)))
+        let held = await invalidations.calls
+        XCTAssertEqual(held, 1)
+        XCTAssertEqual(player.resilience.path.interface, .wired)
+        await invalidations.release()
+        await fulfillment(of: [replacement], timeout: 3)
+        let maximum = await invalidations.maximumActive
+        let calls = await invalidations.calls
+        XCTAssertEqual(calls, 2, "Replacement invalidation runs only after the old operation drains")
+        XCTAssertEqual(maximum, 1)
+        XCTAssertEqual(player.resilience.path.interface, .wired)
+    }
+
+    @MainActor func testNewPathInvalidationDoesNotQueueBehindHeldPlaybackReconciliation() async throws {
+        let transport = PresentationTransport(kind: "music")
+        let api = APIClient(transport: transport, store: UITestStore())
+        try await api.login(endpoint: "https://fixture.invalid", username: "fixture", password: "fixture", deviceName: "Test")
+        let invalidations = HeldPathInvalidation(entered: {})
+        await invalidations.release()
+        let player = PlaybackCoordinator(api: api, audioSession: UITestAudioSession(), audioLifecycle: .manual,
+            monitorNetwork: false, invalidateNetwork: { await invalidations.run(); await api.networkChanged() })
+        defer { player.stop(); Task { await transport.releasePlayback() } }
+        player.start()
+        // First finish the ordinary poll. The held request below must belong
+        // to path-triggered reconciliation, so this fails if its worker awaits it.
+        for _ in 0..<200 where !player.serverConnection.connected { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(player.serverConnection.connected)
+        await transport.setHoldPlayback(true)
+        let initial = expectation(description: "Initial network callback starts path reconciliation")
+        player.onNetworkAvailable = { initial.fulfill() }
+        player.receiveNetworkPath(.init(satisfied: true, wifi: true, path: .init(.wifi)))
+        await fulfillment(of: [initial], timeout: 3)
+        for _ in 0..<200 { if await transport.playbackWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+        let held = await transport.playbackWaiting
+        XCTAssertTrue(held)
+        let changed = expectation(description: "Changed route invalidates before old playback read completes")
+        player.onNetworkAvailable = { changed.fulfill() }
+        player.receiveNetworkPath(.init(satisfied: true, wifi: false, path: .init(.cellular, constrained: true)))
+        await fulfillment(of: [changed], timeout: 3)
+        let stillHeld = await transport.playbackWaiting, invalidationCount = await invalidations.calls
+        XCTAssertTrue(stillHeld, "The test must keep the real playback GET suspended through route invalidation")
+        XCTAssertEqual(invalidationCount, 1)
+        XCTAssertFalse(player.cache.plan.allowDownloads)
+        XCTAssertEqual(player.resilience.path.interface, .cellular)
+        await transport.releasePlayback()
+    }
+
+    @MainActor func testOldRemoteEndCannotSendOrDeleteAReplacementGrant() async throws {
+        let old = RemoteMediaAccess(id: "same-id", endpoint: "https://fixture.invalid", grant: "old-grant",
+                                    expires: Date().addingTimeInterval(3600).timeIntervalSince1970, scope: "old-scope")
+        let replacement = RemoteMediaAccess(id: old.id, endpoint: old.endpoint, grant: "new-grant", expires: old.expires, scope: "new-scope")
+        let access = ReplacementAccess(old)
+        let transport = HeldRemoteEndTransport()
+        let client = RemoteMediaClient(id: old.id, transport: transport,
+                                      loadAccess: { try access.load($0) }, removeAccess: { access.remove($0) })
+        let end = Task { await client.end(matching: old) }
+        for _ in 0..<200 { if await transport.waiting { break }; await Task.yield() }
+        let waiting = await transport.waiting
+        XCTAssertTrue(waiting)
+        access.current = replacement
+        await transport.release(); await end.value
+        XCTAssertEqual(access.current, replacement)
+        XCTAssertEqual(access.removals, [old], "Cleanup is bound to the old grant, not only its reusable identifier")
+        await client.end(matching: old)
+        let sent = await transport.grants
+        XCTAssertEqual(sent, [old.grant], "An obsolete snapshot cannot send End using the replacement grant")
+        XCTAssertEqual(access.current, replacement)
+    }
+
     @MainActor func testNativePresentationHandlesBothMusicAndAudiobookDiscovery() async throws {
         for kind in ["music", "audiobook"] {
             try await withFixture(kind: kind) { remote, native, api, _ in
@@ -345,6 +511,53 @@ final class RemotePresentationCompatibilityTests: XCTestCase {
     }
 }
 
+private actor HeldPathInvalidation {
+    let entered: @Sendable () -> Void
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var released = false
+    private(set) var calls = 0
+    private var active = 0
+    private(set) var maximumActive = 0
+    init(entered: @escaping @Sendable () -> Void) { self.entered = entered }
+    func run() async {
+        calls += 1; active += 1; maximumActive = max(maximumActive, active)
+        defer { active -= 1 }
+        if calls == 1, !released {
+            // Deliberately ignores Task cancellation, like an actor/system
+            // operation that has already begun executing its side effect.
+            await withCheckedContinuation { continuation = $0; entered() }
+        }
+    }
+    func release() { released = true; let old = continuation; continuation = nil; old?.resume() }
+}
+
+@MainActor private final class ReplacementAccess {
+    var current: RemoteMediaAccess?
+    private(set) var removals: [RemoteMediaAccess] = []
+    init(_ value: RemoteMediaAccess) { current = value }
+    func load(_ id: String) throws -> RemoteMediaAccess {
+        guard let current, current.id == id else { throw CancellationError() }
+        return current
+    }
+    func remove(_ access: RemoteMediaAccess) {
+        removals.append(access)
+        if current == access { current = nil }
+    }
+}
+
+private actor HeldRemoteEndTransport: HTTPTransport {
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var released = false
+    private(set) var grants: [String] = []
+    var waiting: Bool { continuation != nil }
+    func send(_ request: URLRequest) async throws -> HTTPResult {
+        grants.append(request.value(forHTTPHeaderField: "X-Arrify-Control-Grant") ?? "")
+        if !released { await withCheckedContinuation { continuation = $0 } }
+        return HTTPResult(status: 200, data: Data(#"{"ok":true}"#.utf8))
+    }
+    func release() { released = true; let old = continuation; continuation = nil; old?.resume() }
+}
+
 private enum PresentationFailure: Equatable {
     case system, network, signIn, owner, proofExpired, cancelled, invalidData
     func raise() throws {
@@ -371,6 +584,13 @@ private enum PresentationFailure: Equatable {
     private(set) var kinds: [String] = []
     private(set) var fallbackStops = 0
     private(set) var presentationRetries = 0
+    var holdStop = false
+    var holdRestoration = false
+    private var stopContinuation: CheckedContinuation<Void, Never>?
+    private var restorationContinuation: CheckedContinuation<Void, Never>?
+    var stopWaiting: Bool { stopContinuation != nil }
+    var restorationWaiting: Bool { restorationContinuation != nil }
+    private(set) var restorations = 0
     func requestPresentationRetry() { presentationRetries += 1 }
     func update(state: PlaybackState, discovery: APIClient.RemoteMediaDiscovery) async throws {
         updates += 1; kinds.append(discovery.kind)
@@ -378,7 +598,22 @@ private enum PresentationFailure: Equatable {
         try failure?.raise()
     }
     func invalidate() { active = false }
-    func stop() async { invalidate() }
+    func stop() async {
+        invalidate()
+        if holdStop { await withCheckedContinuation { stopContinuation = $0 } }
+    }
+    func discardRestoredSessions(accesses: [RemoteMediaAccess]) async {
+        restorations += 1
+        if holdRestoration { await withCheckedContinuation { restorationContinuation = $0 } }
+    }
+    func releaseStop() {
+        holdStop = false
+        let previous = stopContinuation; stopContinuation = nil; previous?.resume()
+    }
+    func releaseRestoration() {
+        holdRestoration = false
+        let previous = restorationContinuation; restorationContinuation = nil; previous?.resume()
+    }
     func stopForFallback() async -> Bool {
         fallbackStops += 1
         if holdCleanup { await withCheckedContinuation { cleanupContinuation = $0 } }
@@ -397,6 +632,14 @@ private actor PresentationTransport: HTTPTransport {
     private var session = 1
     private var holdDiscovery = false
     private(set) var discoveryWaiting = false
+    private var holdPlayback = false
+    private var playbackContinuation: CheckedContinuation<Void, Never>?
+    var playbackWaiting: Bool { playbackContinuation != nil }
+    func setHoldPlayback(_ hold: Bool) { holdPlayback = hold }
+    func releasePlayback() {
+        holdPlayback = false
+        let old = playbackContinuation; playbackContinuation = nil; old?.resume()
+    }
     func setHoldDiscovery(_ hold: Bool) { holdDiscovery = hold }
     private(set) var grants = 0
     private(set) var legacyAuthorizationAttempts = 0
@@ -405,6 +648,9 @@ private actor PresentationTransport: HTTPTransport {
     func send(_ request: URLRequest) async throws -> HTTPResult {
         let path = request.url!.path
         if path.hasSuffix("/native/playback") {
+            if holdPlayback, request.httpMethod != "POST" {
+                await withCheckedContinuation { playbackContinuation = $0 }
+            }
             return HTTPResult(status: 200, data: Data(#"{"partial":false,"position_seconds":0,"server_time":1,"queue_revision":1,"owner_epoch":1,"owner_device_id":"other-owner","intent":1,"playing":false,"observed":"paused","seek_target_seconds":0,"seek_intent":0,"play_id":1,"current_track_id":1,"upcoming_track_ids":[]}"#.utf8))
         }
         if path.hasSuffix("/remote-media/discovery") {

@@ -17,6 +17,7 @@ enum RemotePlaybackPresentationError: Error { case unavailable }
     func invalidate()
     func stop() async
     func stopForFallback() async -> Bool
+    func discardRestoredSessions(accesses: [RemoteMediaAccess]) async
 }
 
 extension RemotePlaybackNativeSession {
@@ -25,6 +26,7 @@ extension RemotePlaybackNativeSession {
     func requestPresentationRetry() {}
     // Unknown implementations cannot promise that the OS removed their card.
     func stopForFallback() async -> Bool { await stop(); return false }
+    func discardRestoredSessions(accesses: [RemoteMediaAccess]) async {}
 }
 
 /// A remote control card; never activates audio on the controlling device.
@@ -32,11 +34,16 @@ extension RemotePlaybackNativeSession {
     let api: APIClient
     private(set) var wifiAvailable = false
     func networkChanged(wifi: Bool) async {
+        applyNetworkAvailability(wifi: wifi)
+    }
+    /// Revoke local presentation work immediately; teardown may still need the
+    /// network/system and must not hold up local routing, policy or playback.
+    func applyNetworkAvailability(wifi: Bool) {
         wifiAvailable = wifi
         if !wifi {
             waitingReason = "Connect to Wi-Fi to use remote Lock Screen controls."
             error = nil
-            await stop()
+            _ = beginStopping()
         } else { lastAttempt = .distantPast }
     }
     var active = false
@@ -51,6 +58,7 @@ extension RemotePlaybackNativeSession {
     }
     var status: String {
         if !automatic { return "Off" }
+        if restoring { return "Preparing Lock Screen controls…" }
         if starting { return "Connecting Lock Screen controls…" }
         if error != nil { return "Arrify’s remote connection needs attention. System controls may still be available." }
         if active { return nativePresentationStatus ?? "Lock Screen controls are active." }
@@ -92,7 +100,8 @@ extension RemotePlaybackNativeSession {
     private var lastLegacyVerification=Date.distantPast
     private var reconciling=false
     private var restoring=false
-    var connecting: Bool { starting || reconciling }
+    private var restorationTask: Task<Void, Never>?
+    var connecting: Bool { starting || reconciling || restoring }
     private var nativePresentationStatus: String?
     private(set) var needsPresentationRetry = false
     private func refreshNativePresentation(_ native: any RemotePlaybackNativeSession) {
@@ -116,7 +125,7 @@ extension RemotePlaybackNativeSession {
         self.api = api; self.nativeFactory = nativeFactory
     }
     func start(state: PlaybackState?, track: Track?, destination: String) async {
-        guard wifiAvailable, automatic, UIApplication.shared.applicationState == .active, !starting, let state, let owner = state.ownerDeviceId, let track, track.id == state.currentTrackId else { return }
+        guard !restoring, wifiAvailable, automatic, UIApplication.shared.applicationState == .active, !starting, let state, let owner = state.ownerDeviceId, let track, track.id == state.currentTrackId else { return }
         guard dismissedOwner != "\(owner):\(state.ownerEpoch)" else { return }
         if prefersNative {
             guard let legacyFallback, legacyFallback.owner == owner,
@@ -376,34 +385,44 @@ extension RemotePlaybackNativeSession {
         await cleanupTask?.value
         return token
     }
+    func beginRestoringForSession() {
+        guard restorationTask == nil else { return }
+        restoring = true
+        let token = beginStopping()
+        let cleanup = cleanupTask
+        let oldActivities = Activity<PlaybackActivityAttributes>.activities
+        let oldAccesses = RemoteMediaVault.snapshot()
+        restorationTask = Task { @MainActor [self] in
+            defer { restoring = false; restorationTask = nil }
+            await cleanup?.value
+            if token == generation { error = nil }
+            await restoreCapturedSessions(token: token, activities: oldActivities, accesses: oldAccesses)
+        }
+    }
     func restoreForSession() async {
-        guard !restoring else { return }
-        restoring=true; defer { restoring=false }
-        let token = await stop()
-        guard token == generation else { return }
-        error=nil
+        beginRestoringForSession()
+        await restorationTask?.value
+    }
+    private func restoreCapturedSessions(token: UUID, activities oldActivities: [Activity<PlaybackActivityAttributes>], accesses: [RemoteMediaAccess]) async {
         if prefersNative, #available(iOS 27.0, *) {
-            for old in Activity<PlaybackActivityAttributes>.activities {
+            for old in oldActivities {
                 await old.end(nil,dismissalPolicy:.immediate)
-                try? await api.stopLiveActivity(id:old.id)
-                guard token == generation else { return }
+                if token == generation { try? await api.stopLiveActivity(id:old.id) }
             }
-            let native=NativeRemoteControls(api:api); nativeControls=native
-            await native.discardRestoredSessions()
+            let native: any RemotePlaybackNativeSession = nativeFactory?() ?? NativeRemoteControls(api:api)
+            await native.discardRestoredSessions(accesses: accesses)
             return
         }
         if #available(iOS 27.0, *) {
-            await NativeRemoteControls(api:api).discardRestoredSessions()
+            await NativeRemoteControls(api:api).discardRestoredSessions(accesses: accesses)
         }
         let scope = try? await api.sessionScope()
-        guard token == generation else { return }
-        for old in Activity<PlaybackActivityAttributes>.activities {
-            guard token == generation else { return }
-            if wifiAvailable, automatic, old.activityState != .ended, old.activityState != .dismissed, old.attributes.sessionScope == scope, old.content.state.remoteSessionID == nil, activity == nil {
+        for old in oldActivities {
+            if token == generation, wifiAvailable, automatic, old.activityState != .ended, old.activityState != .dismissed, old.attributes.sessionScope == scope, old.content.state.remoteSessionID == nil, activity == nil {
                 activity = old; active = true; observePushToken(old)
             } else {
                 await old.end(nil, dismissalPolicy: .immediate)
-                try? await api.stopLiveActivity(id: old.id)
+                if token == generation { try? await api.stopLiveActivity(id: old.id) }
             }
         }
     }

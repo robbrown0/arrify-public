@@ -38,8 +38,14 @@ extension RemoteMediaState: RemoteMediaSessionAttributes {}
 @MainActor final class RemoteMediaClient {
     let id: String
     private let session: URLSession
-    init(id: String) {
+    private let transport: (any HTTPTransport)?
+    private let loadAccess: (String) throws -> RemoteMediaAccess
+    private let removeAccess: (RemoteMediaAccess) -> Void
+    init(id: String, transport: (any HTTPTransport)? = nil,
+         loadAccess: @escaping (String) throws -> RemoteMediaAccess = { try RemoteMediaVault.load($0) },
+         removeAccess: @escaping (RemoteMediaAccess) -> Void = { RemoteMediaVault.remove($0) }) {
         self.id=id
+        self.transport = transport; self.loadAccess = loadAccess; self.removeAccess = removeAccess
         let configuration=URLSessionConfiguration.ephemeral
         configuration.httpShouldSetCookies=false
         configuration.urlCredentialStorage=nil
@@ -47,8 +53,9 @@ extension RemoteMediaState: RemoteMediaSessionAttributes {}
         session=URLSession(configuration:configuration,delegate:NoRemoteRedirects(),delegateQueue:nil)
     }
     deinit { session.invalidateAndCancel() }
-    private func request<T: Decodable>(_ body: [String:String]) async throws -> T {
-        let access=try RemoteMediaVault.load(id)
+    private func request<T: Decodable>(_ body: [String:String], expected: RemoteMediaAccess? = nil) async throws -> T {
+        let access=try loadAccess(id)
+        guard expected == nil || access == expected else { throw CancellationError() }
         guard let base=URL(string:access.endpoint), ["https","http"].contains(base.scheme),
               let url=URL(string:"/api/v1/native/remote-media/extension",relativeTo:base)?.absoluteURL,
               url.host==base.host, url.scheme==base.scheme, url.port==base.port else { throw URLError(.badURL) }
@@ -56,17 +63,24 @@ extension RemoteMediaState: RemoteMediaSessionAttributes {}
         request.setValue(access.grant,forHTTPHeaderField:"X-Arrify-Control-Grant")
         request.setValue("application/json",forHTTPHeaderField:"Content-Type")
         request.httpBody=try JSONSerialization.data(withJSONObject:body)
-        let data: Data; let response: URLResponse
-        do { (data,response)=try await session.data(for:request) }
+        let result: HTTPResult
+        do {
+            if let transport { result = try await transport.send(request) }
+            else {
+                let (data, response) = try await session.data(for:request)
+                guard let response = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+                result = HTTPResult(status: response.statusCode, data: data)
+            }
+        }
         catch { RemoteControlDiagnostics.record(.requestFailed); throw error }
-        guard let response=response as? HTTPURLResponse, response.statusCode==200 else {
-            let status = (response as? HTTPURLResponse)?.statusCode
+        guard result.status==200 else {
+            let status = result.status
             RemoteControlDiagnostics.record(status == 401 || status == 403 ? .authorizationFailed : .requestRejected)
-            throw RemoteMediaHTTPError(status: status ?? 0)
+            throw RemoteMediaHTTPError(status: status)
         }
         // Read from the vault again: sign-out/replacement while a request was in flight invalidates its result.
-        guard try RemoteMediaVault.load(id).grant==access.grant else { throw CancellationError() }
-        return try JSONDecoder().decode(T.self,from:data)
+        guard try loadAccess(id)==access else { throw CancellationError() }
+        return try JSONDecoder().decode(T.self,from:result.data)
     }
     private func localProof(service: String, nonce: String) async throws -> String {
         do { return try await LocalPeerVerification.exchange(service: service, nonce: nonce) }
@@ -125,10 +139,11 @@ extension RemoteMediaState: RemoteMediaSessionAttributes {}
         confirmed = true
         return state
     }
-    func end() async {
+    func end(matching expected: RemoteMediaAccess? = nil) async {
+        guard let access = expected ?? (try? loadAccess(id)) else { return }
         struct Result: Decodable { let ok: Bool }
-        let _: Result?=try? await request(["action":"end"])
-        RemoteMediaVault.remove(id)
+        let _: Result?=try? await request(["action":"end"], expected: access)
+        removeAccess(access)
         RemoteControlDiagnostics.record(.sessionEnded)
     }
 }

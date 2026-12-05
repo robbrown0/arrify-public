@@ -78,7 +78,11 @@ actor ServerRouter {
         status.degraded = slowResponses >= 2
     }
     func snapshot() -> ServerConnection { status }
-    func invalidate() { generation = UUID(); selection?.cancel(); selection = nil; lastCheck = .distantPast; homeRetry = .distantPast }
+    func invalidate() {
+        guard !Task.isCancelled else { return }
+        generation = UUID(); selection?.cancel(); selection = nil
+        lastCheck = .distantPast; homeRetry = .distantPast
+    }
     func failed(_ endpoint: Endpoint, observation: Observation? = nil) {
         guard accepts(observation) else { report("stale", observation: observation); return }
         defer { report("transport", observation: observation) }
