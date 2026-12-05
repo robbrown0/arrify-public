@@ -141,6 +141,57 @@ final class ContractTests: XCTestCase {
         let saved = try await store.load()
         XCTAssertEqual(saved?.tokens.refreshToken, "rotated")
     }
+    func testConcurrentRefreshRouteFailureUnwrapsForEveryWaiter() async throws {
+        let entered = XCTestExpectation(description: "Identity probe is held")
+        let joined = XCTestExpectation(description: "Second caller joined refresh")
+        let transport = HeldIdentityFailureTransport(entered: entered)
+        let store = MemoryStore()
+        let client = APIClient(transport: transport, store: store)
+        try await client.login(endpoint: "https://example.com", username: "test", password: "test", deviceName: "test")
+        await client.setAuthEvents { if $0 == "refresh-joined" { joined.fulfill() } }
+        await transport.holdProbe()
+        await client.networkChanged()
+        let first = Task { try await client.catalog(query: "") }
+        await fulfillment(of: [entered], timeout: 3)
+        let second = Task { try await client.catalog(query: "second") }
+        await fulfillment(of: [joined], timeout: 3)
+        await transport.failProbe()
+        for task in [first, second] {
+            do { _ = try await task.value; XCTFail("Expected identity transport failure") }
+            catch let error as URLError { XCTAssertEqual(error.code, .timedOut) }
+            catch { XCTFail("Internal routing wrapper escaped: \(type(of: error))") }
+        }
+        let saved = try await store.load()
+        XCTAssertNotNil(saved, "A route failure must not sign the user out")
+    }
+    func testRefreshJoinCannotSendOldCredentialAfterSessionReplacement() async throws {
+        for replaceWithLogin in [false, true] {
+            let refreshEntered = XCTestExpectation(description: "Old refresh is held")
+            let joinEntered = XCTestExpectation(description: "Joining caller holds completed old credential")
+            let transport = HeldSuccessfulRefreshTransport(entered: refreshEntered)
+            let join = RefreshJoinGate(entered: joinEntered)
+            let client = APIClient(transport: transport, store: MemoryStore())
+            try await client.login(endpoint: "https://old.example", username: "old", password: "fixture", deviceName: "test")
+            await client.setAuthEvents { event in if event == "refresh-joined" { await join.wait() } }
+            let first = Task { try await client.catalog(query: "first") }
+            await fulfillment(of: [refreshEntered], timeout: 3)
+            let second = Task { try await client.catalog(query: "stale-waiter") }
+            await fulfillment(of: [joinEntered], timeout: 3)
+            await transport.releaseRefresh()
+            _ = try await first.value
+            // The joined refresh has successfully completed, but its waiter has
+            // not resumed. Replacing the account now must fence dispatch itself.
+            await client.logout()
+            if replaceWithLogin {
+                try await client.login(endpoint: "https://new.example", username: "new", password: "fixture", deviceName: "test")
+            }
+            await join.release()
+            do { _ = try await second.value; XCTFail("Expected obsolete waiter cancellation") }
+            catch { XCTAssertTrue(error is CancellationError) }
+            let requests = await transport.authorizedCatalogHosts
+            XCTAssertEqual(requests, ["old.example"], "Old credentials must not be sent after logout or to the new server")
+        }
+    }
     func testFailedRefreshPreservesCredentialsAndBacksOff() async throws {
         let transport = FakeTransport(failRefresh: true)
         let store = MemoryStore()
@@ -194,6 +245,56 @@ actor MemoryStore: CredentialStore {
     func save(_ credential: Credential) { value = credential }
     func clear() { value = nil }
 }
+private actor HeldIdentityFailureTransport: HTTPTransport {
+    let entered: XCTestExpectation
+    let fallback = FakeTransport()
+    var held = false
+    var continuation: CheckedContinuation<HTTPResult, any Error>?
+    init(entered: XCTestExpectation) { self.entered = entered }
+    func holdProbe() { held = true }
+    func failProbe() { continuation?.resume(throwing: URLError(.timedOut)); continuation = nil }
+    func send(_ request: URLRequest) async throws -> HTTPResult {
+        if held, request.url?.path.hasSuffix("capabilities") == true {
+            return try await withCheckedThrowingContinuation {
+                continuation = $0
+                entered.fulfill()
+            }
+        }
+        return try await fallback.send(request)
+    }
+}
+
+private actor RefreshJoinGate {
+    let entered: XCTestExpectation
+    private var continuation: CheckedContinuation<Void, Never>?
+    init(entered: XCTestExpectation) { self.entered = entered }
+    func wait() async {
+        await withCheckedContinuation { continuation = $0; entered.fulfill() }
+    }
+    func release() { continuation?.resume(); continuation = nil }
+}
+
+private actor HeldSuccessfulRefreshTransport: HTTPTransport {
+    let entered: XCTestExpectation
+    private let fallback = FakeTransport()
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var holdRefresh = true
+    private(set) var authorizedCatalogHosts: [String] = []
+    init(entered: XCTestExpectation) { self.entered = entered }
+    func releaseRefresh() { continuation?.resume(); continuation = nil }
+    func send(_ request: URLRequest) async throws -> HTTPResult {
+        let path = request.url?.path ?? ""
+        if path.hasSuffix("refresh"), holdRefresh {
+            holdRefresh = false
+            await withCheckedContinuation { continuation = $0; entered.fulfill() }
+        }
+        if path.contains("catalog"), request.value(forHTTPHeaderField: "Authorization") != nil {
+            authorizedCatalogHosts.append(request.url?.host ?? "")
+        }
+        return try await fallback.send(request)
+    }
+}
+
 actor FakeTransport: HTTPTransport {
     var refreshes = 0
     let failRefresh: Bool

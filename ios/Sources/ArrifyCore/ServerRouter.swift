@@ -48,9 +48,30 @@ actor ServerRouter {
         primary = nil; home = nil; status = ServerConnection(); lastCheck = .distantPast
         proofCooldown = [:]
     }
+    /// Request-start order and configuration identity fence late results. A timeout
+    /// from an older request must not overwrite a newer successful response.
+    struct Observation: Sendable { let generation: UUID; let sequence: UInt64 }
+    private var observationSequence: UInt64 = 0
+    private var completedObservation: UInt64 = 0
+    func beginObservation() -> Observation {
+        observationSequence += 1
+        return Observation(generation: generation, sequence: observationSequence)
+    }
+    private func accepts(_ observation: Observation?) -> Bool {
+        guard let observation else { return true }
+        guard observation.generation == generation, observation.sequence >= completedObservation else { return false }
+        completedObservation = observation.sequence
+        return true
+    }
+    private var events: (@Sendable (String) -> Void)?
+    func setEvents(_ handler: @escaping @Sendable (String) -> Void) { events = handler }
+    private func report(_ stage: String, observation: Observation? = nil) {
+        events?("server-route-result stage=\(stage) request=\(observation?.sequence ?? 0) connected=\(status.connected) degraded=\(status.degraded) local=\(status.home)")
+    }
     private var slowResponses = 0
-    func observed(_ endpoint: Endpoint, seconds: TimeInterval, statusCode: Int) {
-        guard status.address == endpoint.url.absoluteString else { return }
+    func observed(_ endpoint: Endpoint, seconds: TimeInterval, statusCode: Int, observation: Observation? = nil) {
+        guard status.address == endpoint.url.absoluteString, accepts(observation) else { report("stale", observation: observation); return }
+        defer { report("response", observation: observation) }
         if statusCode >= 500 { status.connected = true; status.degraded = true; return }
         slowResponses = seconds > 2 ? slowResponses + 1 : max(0, slowResponses - 1)
         status.connected = true
@@ -58,15 +79,18 @@ actor ServerRouter {
     }
     func snapshot() -> ServerConnection { status }
     func invalidate() { generation = UUID(); selection?.cancel(); selection = nil; lastCheck = .distantPast; homeRetry = .distantPast }
-    func failed(_ endpoint: Endpoint) {
+    func failed(_ endpoint: Endpoint, observation: Observation? = nil) {
+        guard accepts(observation) else { report("stale", observation: observation); return }
+        defer { report("transport", observation: observation) }
         if endpoint.url == home?.url { homeRetry = Date().addingTimeInterval(30) }
-        if status.address == endpoint.url.absoluteString { status.connected = false; lastCheck = .distantPast }
+        if status.address == endpoint.url.absoluteString { status.connected = false; status.degraded = true; lastCheck = .distantPast }
     }
     func selected() async throws -> Endpoint {
         if let selection { return try await selection.value }
         if status.connected, Date().timeIntervalSince(lastCheck) < 30, let address = status.address { return try Endpoint(address) }
         guard let primary else { throw APIError.signInRequired }
         let token = generation
+        let observation = beginObservation()
         let home = home; let serverID = serverID; let publicKey = publicKey; let retry = homeRetry
         let task = Task<Endpoint, Error> {
             var notice: String?
@@ -75,8 +99,13 @@ actor ServerRouter {
                     guard publicKey != nil else { throw APIError.unsupportedServer }
                     try await Self.verify(home, id: serverID, key: publicKey, transport: transport)
                     guard token == generation, !Task.isCancelled else { throw CancellationError() }
-                    status = ServerConnection(address: home.url.absoluteString, home: true, connected: true)
-                    lastCheck = Date(); return home
+                    if accepts(observation) {
+                        let degraded = status.address == home.url.absoluteString && status.degraded
+                        status = ServerConnection(address: home.url.absoluteString, home: true, connected: true)
+                        status.degraded = degraded
+                        lastCheck = Date(); report("probe", observation: observation)
+                    }
+                    return home
                 } catch is CancellationError { throw CancellationError() }
                 catch APIError.serverChanged { notice = "Local network address did not verify as this server. Using public." }
                 catch APIError.unsupportedServer { notice = "Update your server to enable verified local network connections." }
@@ -90,8 +119,13 @@ actor ServerRouter {
             do { try await Self.verify(primary, id:serverID, key:publicKey, transport:transport) }
             catch APIError.retryDeferred(let until) { proofCooldown[primary.url] = until; throw APIError.retryDeferred(until:until) }
             guard token == generation, !Task.isCancelled else { throw CancellationError() }
-            status = ServerConnection(address: primary.url.absoluteString, home: false, connected: true, homeNotice: notice)
-            lastCheck = Date(); return primary
+            if accepts(observation) {
+                let degraded = status.address == primary.url.absoluteString && status.degraded
+                status = ServerConnection(address: primary.url.absoluteString, home: false, connected: true, homeNotice: notice)
+                status.degraded = degraded
+                lastCheck = Date(); report("probe", observation: observation)
+            }
+            return primary
         }
         selection = task
         do {
@@ -99,7 +133,10 @@ actor ServerRouter {
             if token == generation { selection = nil }
             return endpoint
         } catch {
-            if token == generation { selection = nil; status.connected = false }
+            if token == generation {
+                selection = nil
+                if accepts(observation) { status.connected = false; report("probe", observation: observation) }
+            }
             throw error
         }
     }

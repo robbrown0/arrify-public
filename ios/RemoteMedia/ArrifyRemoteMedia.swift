@@ -21,16 +21,17 @@ struct ArrifyRemoteMedia: RemoteMediaSessionExtension {
     typealias Attributes = RemoteMediaState
     let id: String
     private var state: RemoteMediaState
-    private var verifiedUntil = Date.distantPast
-    private var deadline = 0.0
-    private var verified: Bool { Date() < verifiedUntil && ProcessInfo.processInfo.systemUptime < deadline }
+    @ObservationIgnored private let client: RemoteMediaClient
+    private var lease = RemoteVerificationLease()
+    private var verified: Bool { lease.valid(wall: Date().timeIntervalSince1970, uptime: ProcessInfo.processInfo.systemUptime) }
     @ObservationIgnored private var tokenTask: Task<Void,Never>?
     @ObservationIgnored private var refreshTask: Task<Void,Never>?
     @ObservationIgnored private var expiryTask: Task<Void,Never>?
     @ObservationIgnored private var refreshing=false
     @ObservationIgnored private var refreshPending=false
     @ObservationIgnored private var latestHint=0.0
-    init(_ state: RemoteMediaState) { self.id=state.id; self.state=state }
+    init(_ state: RemoteMediaState) { self.id=state.id; self.state=state; self.client=RemoteMediaClient(id:state.id) }
+    deinit { tokenTask?.cancel(); refreshTask?.cancel(); expiryTask?.cancel() }
     var content: (any MediaContentRepresentable)? {
         guard verified else { return nil }
         let data=state.artwork.flatMap { Data(base64Encoded:$0) }
@@ -111,27 +112,31 @@ struct ArrifyRemoteMedia: RemoteMediaSessionExtension {
         let started=ProcessInfo.processInfo.systemUptime
         do {
             let registration=command == nil ? pushToken?.map { String(format:"%02x",$0) }.joined() : nil
-            let next=try await RemoteMediaClient(id:id).read(command:command,token:registration,expected:expected,value:value)
+            let next=try await client.read(command:command,token:registration,expected:expected,value:value)
             guard !Task.isCancelled, next.owner==state.owner, next.epoch==state.epoch else { throw CancellationError() }
             // Network latency never extends the server's verification window. Getters
             // also check the deadline after suspension, before the expiry task resumes.
-            let remaining=max(0,min(90,(next.verifiedUntil ?? next.timestamp+90)-next.timestamp)-(ProcessInfo.processInfo.systemUptime-started))
+            let remaining = lease.confirm(timestamp: next.timestamp, verifiedUntil: next.verifiedUntil,
+                started: started, wall: Date().timeIntervalSince1970, uptime: ProcessInfo.processInfo.systemUptime)
             state=next
-            verifiedUntil=Date().addingTimeInterval(remaining)
-            deadline=ProcessInfo.processInfo.systemUptime+remaining
             expiryTask?.cancel()
             expiryTask=Task { [weak self] in
                 do { try await Task.sleep(for:.seconds(remaining)) } catch { return }
-                guard let self else { return }
-                self.verifiedUntil = .distantPast
+                guard let self, !Task.isCancelled else { return }
+                self.lease.revoke()
                 RemoteControlDiagnostics.record(.sessionExpired)
             }
         } catch {
-            verifiedUntil = .distantPast; deadline=0
+            // Keep the existing lease on a transient read failure, never renew it.
+            // Commands still require fresh proof; mutations are never replayed.
+            lease.failed(error)
             throw error
         }
     }
     func observeToken() {
+        guard tokenTask == nil else { return }
+        // A token may already exist before the asynchronous sequence is observed.
+        if pushToken != nil { scheduleRefresh() }
         tokenTask=Task { [weak self] in
             guard let updates=self?.pushTokenUpdates else { return }
             for await _ in updates {

@@ -108,6 +108,7 @@ import AVKit
     }
     private func restoreSession() async -> Bool {
         let ticket=authenticationGeneration
+        await api.setConnectionEvents { PlaybackDiagnostics.writer.record($0) }
         await api.setAuthEvents { [weak self] event in
             await self?.authenticationEvent(event)
         }
@@ -223,6 +224,7 @@ import AVKit
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in PerformanceDiagnostics.memoryWarning() }
             .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)) { _ in PerformanceDiagnostics.update(diagnosticContext) }
             .onChange(of: scenePhase) {
+                if scenePhase == .active { model.playback.remoteActivity.foregroundEntered() }
                 Task { await AppRuntime.setPhoneActive(scenePhase == .active) }
                 PlaybackDiagnostics.event("scene=\(scenePhase)")
                 PlaybackDiagnostics.configure(active: scenePhase == .active)
@@ -410,6 +412,8 @@ struct SettingsView: View {
                     }
                     if let error = model.playback.remoteActivity.error {
                         Text(error).font(.footnote).foregroundStyle(.orange)
+                    }
+                    if model.playback.remoteActivity.error != nil || model.playback.remoteActivity.needsPresentationRetry {
                         Button("Retry connection") {
                             Task {
                                 let playback=model.playback

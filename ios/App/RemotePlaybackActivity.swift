@@ -10,6 +10,9 @@ enum RemotePlaybackPresentationError: Error { case unavailable }
 
 @MainActor protocol RemotePlaybackNativeSession: AnyObject {
     var active: Bool { get }
+    var presentationStatus: String { get }
+    var needsPresentationRetry: Bool { get }
+    func requestPresentationRetry()
     func update(state: PlaybackState, discovery: APIClient.RemoteMediaDiscovery) async throws
     func invalidate()
     func stop() async
@@ -17,6 +20,9 @@ enum RemotePlaybackPresentationError: Error { case unavailable }
 }
 
 extension RemotePlaybackNativeSession {
+    var presentationStatus: String { "Remote session connected. iOS manages Lock Screen availability." }
+    var needsPresentationRetry: Bool { false }
+    func requestPresentationRetry() {}
     // Unknown implementations cannot promise that the OS removed their card.
     func stopForFallback() async -> Bool { await stop(); return false }
 }
@@ -47,7 +53,7 @@ extension RemotePlaybackNativeSession {
         if !automatic { return "Off" }
         if starting { return "Connecting Lock Screen controls…" }
         if error != nil { return "Arrify’s remote connection needs attention. System controls may still be available." }
-        if active { return "Lock Screen controls are active." }
+        if active { return nativePresentationStatus ?? "Lock Screen controls are active." }
         if dismissedOwner != nil { return "Dismissed for this playback session. Switch this option off and on to show controls again." }
         return waitingReason
     }
@@ -82,12 +88,24 @@ extension RemotePlaybackNativeSession {
     private var bookActivity: RemoteBookActivity?
     private var discovery: APIClient.RemoteMediaDiscovery?
     private var lastDiscovery=Date.distantPast
+    private var discoveryTask: Task<APIClient.RemoteMediaDiscovery, Error>?
     private var lastLegacyVerification=Date.distantPast
     private var reconciling=false
     private var restoring=false
     var connecting: Bool { starting || reconciling }
+    private var nativePresentationStatus: String?
+    private(set) var needsPresentationRetry = false
+    private func refreshNativePresentation(_ native: any RemotePlaybackNativeSession) {
+        nativePresentationStatus = native.presentationStatus
+        needsPresentationRetry = native.needsPresentationRetry
+    }
+    func foregroundEntered() {
+        nativeControls?.requestPresentationRetry()
+        lastAttempt = .distantPast
+    }
     func retry(state: PlaybackState?, track: Track?, destination: String, ownsOutput: Bool) async {
         guard !reconciling, !restoring else { return }
+        nativeControls?.requestPresentationRetry()
         lastAttempt = .distantPast; lastDiscovery = .distantPast; error = nil
         await update(state:state,track:track,destination:destination,ownsOutput:ownsOutput)
     }
@@ -180,13 +198,18 @@ extension RemotePlaybackNativeSession {
               UIApplication.shared.applicationState == .active else { return }
         if discovery == nil || discovery?.owner != state.ownerDeviceId || discovery?.epoch != state.ownerEpoch || Date().timeIntervalSince(lastDiscovery)>5 {
             do {
-                let next=try await api.remoteMediaDiscovery()
+                let task = Task { [api] in try await api.remoteMediaDiscovery() }
+                discoveryTask = task
+                defer { if generation == requestedGeneration { discoveryTask = nil } }
+                let next = try await withTaskCancellationHandler {
+                    try await task.value
+                } onCancel: { task.cancel() }
                 guard generation==requestedGeneration else { return }
                 discovery=next; lastDiscovery=Date()
             } catch {
                 guard generation==requestedGeneration else { return }
                 self.error="Remote controls need the playing device and this device on the same network. Reopen Arrify to reconnect."
-                if active { await stop() }
+                if active, !RemoteMediaFailure.isTransient(error) { await stop() }
                 return
             }
         }
@@ -219,12 +242,12 @@ extension RemotePlaybackNativeSession {
             do {
                 try await native.update(state:state,discovery:discovery)
                 guard requestedGeneration==generation, !Task.isCancelled else { return }
-                active=native.active; error=nil
+                active=native.active; refreshNativePresentation(native); error=nil
                 return
             } catch {
                 guard requestedGeneration==generation, !Task.isCancelled else { return }
                 PlaybackDiagnostics.event("remote-controls-connect-failed reason=\(ReadRecovery.reason(error))")
-                active=native.active
+                active=native.active; refreshNativePresentation(native)
                 self.error="Arrify couldn’t verify its remote connection. Keep both devices on the same network and tap Retry connection."
                 guard error is RemotePlaybackPresentationError else { return }
                 let removed = await native.stopForFallback()
@@ -323,10 +346,12 @@ extension RemotePlaybackNativeSession {
     private func beginStopping(preservingFallback: Bool = false) -> UUID {
         if !preservingFallback { legacyFallback = nil }
         let nextGeneration = UUID(); generation = nextGeneration; tokenTask?.cancel(); tokenTask = nil
+        discoveryTask?.cancel(); discoveryTask = nil
         starting = false
         thumbnailTask?.cancel(); thumbnailTask = nil; thumbnailID = nil; thumbnail = nil
         discovery=nil; lastDiscovery = .distantPast; lastLegacyVerification = .distantPast
         let previous = activity; activity = nil; active = false
+        nativePresentationStatus = nil; needsPresentationRetry = false
         let previousBook = bookActivity; bookActivity = nil
         let previousNative = nativeControls; nativeControls = nil
         previousNative?.invalidate()

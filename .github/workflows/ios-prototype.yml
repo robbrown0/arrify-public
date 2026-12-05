@@ -7,6 +7,10 @@ on:
     paths: ['ios/**', '.github/workflows/ios*.yml']
   workflow_dispatch:
     inputs:
+      remote_reliability_only:
+        description: Focused remote lifecycle, diagnostic export, and cache serviceability regressions
+        type: boolean
+        default: false
       carplay_only:
         description: CarPlay artwork and audiobook audio-session regressions
         type: boolean
@@ -70,8 +74,8 @@ jobs:
       fail-fast: false
       matrix:
         device: ${{ fromJSON((inputs.ipad_only || inputs.volume_alignment_only) && '["iPad"]' || '["iPhone","iPad"]') }}
-        suite: ${{ fromJSON((inputs.album_grid_only || inputs.book_ui_only || inputs.book_shelf_recovery_only) && '["ui"]' || (inputs.carplay_only || inputs.book_artwork_only || inputs.music_startup_only || inputs.book_controls_only || inputs.book_paging_only || inputs.volume_alignment_only || inputs.navigation_refresh_only || inputs.read_recovery_only || inputs.audiobooks_only) && '["targeted"]' || '["app","ui"]') }}
-        shard: ${{ fromJSON((inputs.carplay_only || inputs.book_artwork_only || inputs.album_grid_only || inputs.book_ui_only || inputs.book_shelf_recovery_only || inputs.music_startup_only || inputs.book_controls_only || inputs.book_paging_only || inputs.volume_alignment_only || inputs.navigation_refresh_only || inputs.read_recovery_only || inputs.audiobooks_only) && '["all"]' || '["0","1"]') }}
+        suite: ${{ fromJSON((inputs.album_grid_only || inputs.book_ui_only || inputs.book_shelf_recovery_only) && '["ui"]' || (inputs.remote_reliability_only || inputs.carplay_only || inputs.book_artwork_only || inputs.music_startup_only || inputs.book_controls_only || inputs.book_paging_only || inputs.volume_alignment_only || inputs.navigation_refresh_only || inputs.read_recovery_only || inputs.audiobooks_only) && '["targeted"]' || '["app","ui"]') }}
+        shard: ${{ fromJSON((inputs.remote_reliability_only || inputs.carplay_only || inputs.book_artwork_only || inputs.album_grid_only || inputs.book_ui_only || inputs.book_shelf_recovery_only || inputs.music_startup_only || inputs.book_controls_only || inputs.book_paging_only || inputs.volume_alignment_only || inputs.navigation_refresh_only || inputs.read_recovery_only || inputs.audiobooks_only) && '["all"]' || '["0","1"]') }}
         exclude:
           - { suite: app, shard: '1' }
     runs-on: xcode-27
@@ -133,6 +137,7 @@ jobs:
           BOOK_CONTROLS_ONLY: ${{ inputs.book_controls_only }}
           ALBUM_GRID_ONLY: ${{ inputs.album_grid_only }}
           CARPLAY_ONLY: ${{ inputs.carplay_only }}
+          REMOTE_RELIABILITY_ONLY: ${{ inputs.remote_reliability_only }}
         run: |
           DEVICE=$(xcrun simctl list devices available -j | python3 -c 'import json,os,sys; d=json.load(sys.stdin); print(next(x["udid"] for group in d["devices"].values() for x in group if x["name"].startswith(os.environ["DEVICE_FAMILY"])))')
           ONLY_TESTS=(-only-testing:ArrifyUITests)
@@ -177,6 +182,9 @@ jobs:
           fi
           if [ "$CARPLAY_ONLY" = "true" ]; then
             ONLY_TESTS=(-only-testing:ArrifyAppTests/CarPlayPresentationTests -only-testing:ArrifyAppTests/AudioActivationTests -only-testing:ArrifyAppTests/AudiobookSessionTests -only-testing:ArrifyAppTests/SystemMediaControlTests)
+          fi
+          if [ "$REMOTE_RELIABILITY_ONLY" = "true" ]; then
+            ONLY_TESTS=(-only-testing:ArrifyAppTests/RemotePresentationCompatibilityTests -only-testing:ArrifyAppTests/SystemMediaControlTests -only-testing:ArrifyAppTests/PlaybackDiagnosticsTests -only-testing:ArrifyAppTests/PlaybackTransitionTests -only-testing:ArrifyAppTests/NetworkResilienceCacheTests -only-testing:ArrifyUITests/PlaybackDiagnosticsUITests)
           fi
           set -o pipefail
           xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator -resultBundlePath "build/${DEVICE_FAMILY}Tests.xcresult" "${ONLY_TESTS[@]}" CODE_SIGNING_ALLOWED=NO -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 900 test | tee build/ui-test.log

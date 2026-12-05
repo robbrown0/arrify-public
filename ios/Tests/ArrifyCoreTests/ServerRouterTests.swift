@@ -3,6 +3,85 @@ import CryptoKit
 @testable import ArrifyCore
 
 final class ServerRouterTests: XCTestCase {
+    func testSuccessfulIdentityProbeDoesNotHideFailedAPIRequest() async throws {
+        let transport = ProofTransport(), client = APIClient(transport: transport, store: MemoryStore())
+        try await client.login(endpoint: "https://public.test", username: "test", password: "test", deviceName: "test")
+        await transport.setCatalogFailure(true)
+        do { _ = try await client.catalog(query: ""); XCTFail("Expected catalog timeout") } catch is URLError {}
+        var status = await client.connection()
+        XCTAssertTrue(status.connected, "The identity probe can reach the server")
+        XCTAssertTrue(status.degraded, "A successful proof is not successful API recovery")
+        await transport.setCatalogFailure(false)
+        _ = try await client.catalog(query: "")
+        status = await client.connection()
+        XCTAssertTrue(status.connected)
+        XCTAssertFalse(status.degraded)
+    }
+    func testNewerSuccessfulProbeFencesOldRequestFailure() async throws {
+        let transport = ProofTransport(), router = ServerRouter(transport: transport)
+        let endpoint = try Endpoint("https://public.test")
+        await router.configure(primary: endpoint, home: nil, id: "test", key: transport.key.publicKey.derRepresentation.base64EncodedString())
+        _ = try await router.selected()
+        let old = await router.beginObservation()
+        await router.failed(endpoint)
+        _ = try await router.selected()
+        await router.failed(endpoint, observation: old)
+        let status = await router.snapshot()
+        XCTAssertTrue(status.connected, "The newer verified probe is stronger than an earlier request timeout")
+    }
+
+    func testOldProbeFailureCannotOverwriteNewerAPIResponse() async throws {
+        let transport = ProofTransport(), router = ServerRouter(transport: transport)
+        let endpoint = try Endpoint("https://public.test")
+        await router.configure(primary: endpoint, home: nil, id: "test", key: transport.key.publicKey.derRepresentation.base64EncodedString())
+        _ = try await router.selected()
+        await router.failed(endpoint)
+        await transport.holdNextProof()
+        let selection = Task { try await router.selected() }
+        for _ in 0..<200 { if await transport.proofWaiting { break }; try await Task.sleep(for: .milliseconds(5)) }
+        let waiting = await transport.proofWaiting
+        XCTAssertTrue(waiting)
+        let newer = await router.beginObservation()
+        await router.observed(endpoint, seconds: 0.1, statusCode: 200, observation: newer)
+        await transport.setProofFailure(503)
+        await transport.releaseProof()
+        do { _ = try await selection.value; XCTFail("Expected failed probe") } catch {}
+        let status = await router.snapshot()
+        XCTAssertTrue(status.connected, "An older probe must not hide newer API reachability")
+    }
+    func testLateFailureCannotOverwriteNewerReachabilityEvidence() async throws {
+        let transport = ProofTransport(), router = ServerRouter(transport: transport)
+        let endpoint = try Endpoint("https://public.test")
+        await router.configure(primary: endpoint, home: nil, id: "test", key: transport.key.publicKey.derRepresentation.base64EncodedString())
+        _ = try await router.selected()
+        let older = await router.beginObservation()
+        let newer = await router.beginObservation()
+        await router.observed(endpoint, seconds: 0.1, statusCode: 200, observation: newer)
+        await router.failed(endpoint, observation: older)
+        var status = await router.snapshot()
+        XCTAssertTrue(status.connected, "An overlapping old timeout is not newer connectivity evidence")
+        let latest = await router.beginObservation()
+        await router.failed(endpoint, observation: latest)
+        status = await router.snapshot()
+        XCTAssertFalse(status.connected, "A current failure must remain visible")
+        await router.observed(endpoint, seconds: 0.1, statusCode: 200, observation: newer)
+        status = await router.snapshot()
+        XCTAssertFalse(status.connected, "An old success must not hide a newer failure")
+    }
+
+    func testPreviousNetworkGenerationCannotChangeCurrentStatus() async throws {
+        let transport = ProofTransport(), router = ServerRouter(transport: transport)
+        let endpoint = try Endpoint("https://public.test")
+        await router.configure(primary: endpoint, home: nil, id: "test", key: transport.key.publicKey.derRepresentation.base64EncodedString())
+        _ = try await router.selected()
+        let old = await router.beginObservation()
+        await router.invalidate()
+        _ = try await router.selected()
+        await router.failed(endpoint, observation: old)
+        let status = await router.snapshot()
+        XCTAssertTrue(status.connected)
+    }
+
     func testIdentityRateLimitCooldownPreventsRepeatedProbes() async throws {
         let transport = ProofTransport(), router = ServerRouter(transport:transport)
         await router.configure(primary:try Endpoint("https://public.test"),home:nil,id:"test",key:transport.key.publicKey.derRepresentation.base64EncodedString())
@@ -199,6 +278,13 @@ actor ProofTransport: HTTPTransport {
     private var homeOffline = false
     private var proofFailure: Int?
     private var artworkFailure = false
+    private var catalogFailure = false
+    func setCatalogFailure(_ value: Bool) { catalogFailure = value }
+    private var holdProof = false
+    private var proofContinuation: CheckedContinuation<Void, Never>?
+    var proofWaiting: Bool { proofContinuation != nil }
+    func holdNextProof() { holdProof = true }
+    func releaseProof() { proofContinuation?.resume(); proofContinuation = nil }
     func setProofFailure(_ status: Int?) { proofFailure = status }
     func setArtworkFailure() { artworkFailure = true }
     var homeProofs = 0
@@ -219,6 +305,7 @@ actor ProofTransport: HTTPTransport {
             return try result(["server_id": "test", "server_public_key": key.publicKey.derRepresentation.base64EncodedString(), "features": ["refresh_recovery_v1", "rotating_refresh", "native_media_manifest_v1", "native_catalog_v1", "native_playback_v1"]])
         }
         if request.url!.path.hasSuffix("server-proof") {
+            if holdProof { holdProof = false; await withCheckedContinuation { proofContinuation = $0 } }
             if host == "public.test" { publicProofs += 1 }
             XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
             if let proofFailure { return HTTPResult(status:proofFailure,data:Data("<html>temporarily unavailable</html>".utf8)) }
@@ -229,6 +316,7 @@ actor ProofTransport: HTTPTransport {
             return try result(["server_id": "test", "nonce": nonce, "signature": signature.derRepresentation.base64EncodedString()])
         }
         credentialHosts.append(host)
+        if catalogFailure, request.url!.path.hasSuffix("catalog") { throw URLError(.timedOut) }
         if artworkFailure, request.url!.path.hasPrefix("/api/v1/artwork/") { throw URLError(.timedOut) }
         if request.url!.path.hasSuffix("refresh") {
             let body = try XCTUnwrap(JSONSerialization.jsonObject(with: request.httpBody!) as? [String: String])
