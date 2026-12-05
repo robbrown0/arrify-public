@@ -2,6 +2,7 @@ import XCTest
 import UIKit
 import ArrifyCore
 import CryptoKit
+import Security
 @preconcurrency import AVFoundation
 @preconcurrency import MediaPlayer
 @testable import Arrify
@@ -1080,13 +1081,136 @@ final class PlaybackDiagnosticsTests: XCTestCase {
         }
         let export = try await writer.export()
         let data = try Data(contentsOf: export)
-        XCTAssertLessThan(data.count, 2200)
+        XCTAssertLessThan(data.count, 2400) // Two bounded log segments plus collection metadata.
         XCTAssertTrue(String(decoding: data, as: UTF8.self).contains("command-finish ms=99"))
         let reopened = DiagnosticWriter(directory: directory, limit: 1024)
         let recovered = try await reopened.export()
-        XCTAssertEqual(try Data(contentsOf: recovered), data)
+        let recoveredData = try Data(contentsOf: recovered)
+        func events(_ data: Data) -> [Substring] {
+            String(decoding: data, as: UTF8.self).split(separator: "\n").filter { $0.first?.isNumber == true }
+        }
+        XCTAssertEqual(events(recoveredData), events(data))
+        XCTAssertNotEqual(recovered, export)
+        XCTAssertEqual(try Data(contentsOf: export), data, "Preparing again must not rewrite an existing share")
         await reopened.clear()
         XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
+    }
+
+    func testFailedCollectionPreservesPreviousSnapshotAndReportsFailure() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let writer = DiagnosticWriter(directory: directory)
+        writer.record("command-finish ms=12")
+        let first = try await writer.export()
+        let original = try Data(contentsOf: first)
+        try Data([0xff, 0xfe, 0xff]).write(to: directory.appendingPathComponent("current.txt"))
+        do {
+            _ = try await writer.export()
+            XCTFail("Unreadable UTF-8 cannot become an empty successful export")
+        } catch {
+            XCTAssertEqual(error as? DiagnosticCollectionFailure, .playbackInvalid)
+        }
+        XCTAssertEqual(try Data(contentsOf: first), original)
+        await writer.clear()
+    }
+
+    func testCombinedSnapshotContainsSectionCountsAndExactSanitizedBytes() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let writer = DiagnosticWriter(directory: directory)
+        writer.record("command-finish ms=17 title=private")
+        let remote = Data("[{\"event\":\"sessionRegistered\",\"timestamp\":1}]".utf8)
+        let url = try await writer.export(performance: .init(data: Data("[]".utf8), count: 0, status: .empty),
+                                          remote: .init(data: remote, count: 1, status: .complete))
+        let bytes = try Data(contentsOf: url)
+        let report = String(decoding: bytes, as: UTF8.self)
+        XCTAssertTrue(report.contains("playback-events=1"))
+        XCTAssertTrue(report.contains("performance-status=empty performance-records=0"))
+        XCTAssertTrue(report.contains("remote-status=complete remote-events=1 remote-bytes=\(remote.count)"))
+        XCTAssertTrue(report.contains(String(decoding: remote, as: UTF8.self)))
+        XCTAssertFalse(report.contains("private"))
+        do {
+            _ = try await writer.export(remote: .init(data: Data(), count: 0, status: .unavailable))
+            XCTFail("Unavailable Keychain is not an empty log")
+        } catch { XCTAssertEqual(error as? DiagnosticCollectionFailure, .remoteUnavailable) }
+        XCTAssertEqual(try Data(contentsOf: url), bytes)
+        await writer.clear()
+    }
+
+    func testSnapshotRetentionIsBoundedAndExpiredSnapshotsAreRemoved() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let writer = DiagnosticWriter(directory: directory)
+        for _ in 0..<8 { _ = try await writer.export() }
+        let exports = directory.appendingPathComponent("Exports")
+        let retained = try FileManager.default.contentsOfDirectory(at: exports, includingPropertiesForKeys: nil)
+        XCTAssertEqual(retained.count, 4)
+        let expired = retained[0]
+        try FileManager.default.setAttributes([.creationDate: Date(timeIntervalSinceNow: -8 * 86400)], ofItemAtPath: expired.path)
+        // A fresh writer performs its first age-prune during export.
+        _ = try await DiagnosticWriter(directory: directory).export()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: expired.path))
+        await writer.clear()
+    }
+
+    #if DEBUG && targetEnvironment(simulator)
+    func testUnsignedDiagnosticFixtureRetainsEventsAndHonorsClear() async throws {
+        let storage = RemoteDiagnosticMemoryFixture()
+        let writer = RemoteControlDiagnosticWriter(read: { storage.read() }, write: { storage.write($0) }, clear: { storage.clear() })
+        let initial = await writer.export()
+        XCTAssertEqual(initial.status, .empty)
+        writer.record(.init(event: .sessionRegistered, timestamp: Date().timeIntervalSince1970))
+        let recorded = await writer.export()
+        XCTAssertEqual(recorded.status, .complete)
+        XCTAssertEqual(recorded.count, 1)
+        XCTAssertEqual(RemoteDiagnosticRing.decode(recorded.data, now: Date().timeIntervalSince1970).first?.event, .sessionRegistered)
+        let storedBytes = try XCTUnwrap(storage.read().1)
+        let reopened = RemoteControlDiagnosticWriter(read: { storage.read() }, write: { storage.write($0) }, clear: { storage.clear() })
+        let retained = await reopened.export()
+        XCTAssertEqual(retained.status, .complete)
+        XCTAssertEqual(retained.count, recorded.count)
+        // Collection re-encodes the ring; JSON object key order is not a data
+        // retention contract. Compare every decoded field and separately prove
+        // that reopening/exporting leaves the persisted bytes unchanged.
+        let originalEntries = try JSONDecoder().decode([RemoteDiagnosticRing.Entry].self, from: recorded.data)
+        let retainedEntries = try JSONDecoder().decode([RemoteDiagnosticRing.Entry].self, from: retained.data)
+        XCTAssertEqual(retainedEntries.count, originalEntries.count)
+        for (original, retained) in zip(originalEntries, retainedEntries) {
+            XCTAssertEqual(retained.event, original.event)
+            XCTAssertEqual(retained.timestamp, original.timestamp)
+            XCTAssertEqual(retained.latencyBucket, original.latencyBucket)
+        }
+        XCTAssertEqual(storage.read().0, errSecSuccess)
+        XCTAssertEqual(storage.read().1, storedBytes)
+        await reopened.clear()
+        let cleared = await writer.export()
+        XCTAssertEqual(cleared.status, .empty)
+        XCTAssertEqual(cleared.count, 0)
+        XCTAssertEqual(cleared.data, Data("[]".utf8))
+    }
+    #endif
+
+    func testRemoteWriteFailureDoesNotMasqueradeAsAnEmptyLog() async {
+        let writer = RemoteControlDiagnosticWriter(read: { (errSecItemNotFound, nil) }, write: { _ in errSecInteractionNotAllowed })
+        writer.record(.init(event: .sessionRegistered, timestamp: Date().timeIntervalSince1970))
+        let result = await writer.export()
+        XCTAssertEqual(result.status, .unavailable)
+    }
+
+    func testRemoteCollectionDistinguishesMissingDeniedAndMalformedWithoutWriting() async {
+        let missing = RemoteControlDiagnosticWriter(read: { (errSecItemNotFound, nil) }, write: { _ in
+            XCTFail("Collection must be read-only"); return errSecSuccess
+        })
+        let denied = RemoteControlDiagnosticWriter(read: { (errSecInteractionNotAllowed, nil) }, write: { _ in
+            XCTFail("Must not overwrite unreadable evidence"); return errSecSuccess
+        })
+        let malformed = RemoteControlDiagnosticWriter(read: { (errSecSuccess, Data("not json".utf8)) }, write: { _ in
+            XCTFail("Must not overwrite malformed evidence"); return errSecSuccess
+        })
+        denied.record(.init(event: .tokenChanged, timestamp: Date().timeIntervalSince1970))
+        malformed.record(.init(event: .tokenChanged, timestamp: Date().timeIntervalSince1970))
+        let empty = await missing.export(), unavailable = await denied.export(), invalid = await malformed.export()
+        XCTAssertEqual(empty.status, .empty)
+        XCTAssertEqual(empty.data, Data("[]".utf8))
+        XCTAssertEqual(unavailable.status, .unavailable)
+        XCTAssertEqual(invalid.status, .invalid)
     }
 
     @MainActor func testBackgroundRecorderCapturesBlockedMainThread() async throws {

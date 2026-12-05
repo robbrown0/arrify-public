@@ -93,19 +93,18 @@ public actor PerformanceDiagnosticArchive {
     public static let maximumRecords = 256
     private let directory: URL
     private let now: @Sendable () -> Double
+    private var lastWriteFailed = false
     public init(directory: URL, now: @escaping @Sendable () -> Double = { Date().timeIntervalSince1970 }) {
         self.directory = directory; self.now = now
     }
     private var file: URL { directory.appendingPathComponent("performance.json") }
-    private func read() -> [PerformanceDiagnosticRecord] {
-        guard let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize,
-              size <= Self.maximumBytes, let data = try? Data(contentsOf: file),
-              let records = try? JSONDecoder().decode([PerformanceDiagnosticRecord].self, from: data) else { return [] }
-        return records.suffix(Self.maximumRecords).compactMap { $0.sanitized(now: now()) }
-    }
     public func append(_ record: PerformanceDiagnosticRecord) {
         guard let safe = record.sanitized(now: now()) else { return }
-        var records = read(); records.append(safe)
+        lastWriteFailed = false // A new event may retry a previously unavailable store.
+        let collection = collect()
+        guard collection.readable,
+              var records = try? JSONDecoder().decode([PerformanceDiagnosticRecord].self, from: collection.data) else { return }
+        records.append(safe)
         func discardOldest() {
             // Frequent foreground transitions must not immediately evict crash evidence.
             let index = records.firstIndex { $0.kind == .stateTransition || $0.kind == .dailyMetrics } ?? 0
@@ -127,15 +126,46 @@ public actor PerformanceDiagnosticArchive {
             #else
             try data.write(to: file, options: .atomic)
             #endif
-        } catch { /* Diagnostics cannot interrupt playback. */ }
+            lastWriteFailed = false
+        } catch { lastWriteFailed = true /* Diagnostics cannot interrupt playback. */ }
+    }
+    /// Unlike the legacy best-effort export, this preserves collection failures
+    /// for the user-initiated report and never overwrites unreadable evidence.
+    public func collect() -> DiagnosticCollection {
+        guard !lastWriteFailed else { return .init(data: Data(), count: 0, status: .unavailable) }
+        do {
+            let values = try file.resourceValues(forKeys: [.fileSizeKey])
+            guard let size = values.fileSize, size <= Self.maximumBytes else {
+                return .init(data: Data(), count: 0, status: .invalid)
+            }
+            let data = try Data(contentsOf: file)
+            guard let records = try? JSONDecoder().decode([PerformanceDiagnosticRecord].self, from: data) else {
+                return .init(data: Data(), count: 0, status: .invalid)
+            }
+            let safe = records.suffix(Self.maximumRecords).compactMap { $0.sanitized(now: now()) }
+            let output = try JSONEncoder().encode(safe)
+            if safe.count != records.count {
+                // User collection must enforce retention on disk too. Only prune
+                // a successfully decoded archive; never replace unreadable input.
+                persist(output)
+                guard !lastWriteFailed else { return .init(data: Data(), count: 0, status: .unavailable) }
+            }
+            return .init(data: output, count: safe.count, status: safe.isEmpty ? .empty : .complete)
+        } catch {
+            let missing = (error as NSError).domain == NSCocoaErrorDomain &&
+                [NSFileNoSuchFileError, NSFileReadNoSuchFileError].contains((error as NSError).code)
+            return .init(data: Data("[]".utf8), count: 0, status: missing ? .empty : .unavailable)
+        }
     }
     public func export() -> Data {
-        let data = (try? JSONEncoder().encode(read())) ?? Data("[]".utf8)
-        // Prune expired records on export too; no retained raw payload or stale export.
-        persist(data)
-        return data
+        let collection = collect()
+        guard collection.readable else { return Data("[]".utf8) }
+        // Legacy data-only callers cannot express status. User exports use collect().
+        // Never prune unreadable evidence by replacing it with an empty array.
+        persist(collection.data)
+        return collection.data
     }
-    public func clear() { try? FileManager.default.removeItem(at: directory) }
+    public func clear() { try? FileManager.default.removeItem(at: directory); lastWriteFailed = false }
 }
 
 /// Extract only symbolication identifiers from legacy MetricKit stack JSON.

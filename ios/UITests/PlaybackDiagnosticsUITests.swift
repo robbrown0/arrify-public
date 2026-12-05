@@ -6,6 +6,7 @@ final class PlaybackDiagnosticsUITests: XCTestCase {
     @MainActor func testDiagnosticsShareSheetSurvivesPlaybackAndLayoutUpdates() async throws {
         let app = XCUIApplication()
         app.launchEnvironment["ARRIFY_UI_TESTING"] = "1"
+        app.launchEnvironment["ARRIFY_UI_DIAGNOSTIC_STORAGE"] = "memory"
         app.launchEnvironment["ARRIFY_UI_AUDIOBOOKS"] = "1"
         XCUIDevice.shared.orientation = .portrait
         defer { XCUIDevice.shared.orientation = .portrait }
@@ -141,26 +142,36 @@ final class PlaybackDiagnosticsUITests: XCTestCase {
         let expectsVisibleActions = UIDevice.current.userInterfaceIdiom == .pad
         var previousFrames: [CGRect] = []
         var unchangedSince = ProcessInfo.processInfo.systemUptime
-        let landscapeReady = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-            guard let frames = chooserFrames(), !frames[0].isEmpty, frames[0].width > frames[0].height else {
+        // Native accessibility queries are synchronous and can finish after a
+        // waiter's deadline. Evaluate every observation we started, just as the
+        // persistence checks above do, rather than discard its valid result.
+        let readinessClock = ContinuousClock()
+        let readinessDeadline = readinessClock.now.advanced(by: .seconds(5))
+        var landscapeReady = false
+        while readinessClock.now < readinessDeadline {
+            try Task.checkCancellation()
+            if let frames = chooserFrames(), !frames[0].isEmpty,
+               frames[0].width > frames[0].height,
+               frames.dropFirst().allSatisfy({ !$0.isEmpty && (!expectsVisibleActions || frames[0].contains($0)) }) {
+                if frames == previousFrames {
+                    landscapeReady = ProcessInfo.processInfo.systemUptime - unchangedSince >= 1
+                } else {
+                    previousFrames = frames
+                    unchangedSince = ProcessInfo.processInfo.systemUptime
+                }
+            } else {
                 previousFrames = []
-                return false
             }
-            guard frames.dropFirst().allSatisfy({ !$0.isEmpty && (!expectsVisibleActions || frames[0].contains($0)) }) else {
-                previousFrames = []
-                return false
+            if landscapeReady { break }
+            let remaining = readinessClock.now.duration(to: readinessDeadline)
+            if remaining > .zero {
+                try await Task.sleep(for: min(.milliseconds(100), remaining), clock: readinessClock)
             }
-            guard frames == previousFrames else {
-                previousFrames = frames
-                unchangedSince = ProcessInfo.processInfo.systemUptime
-                return false
-            }
-            return ProcessInfo.processInfo.systemUptime - unchangedSince >= 1
-        }, object: nil)
-        let readiness = await XCTWaiter.fulfillment(of: [landscapeReady], timeout: 5)
-        attachObservations("landscape readiness", failed: readiness != .completed)
-        XCTAssertEqual(readiness, .completed,
-                       "Landscape layout and both native destination actions must settle")
+        }
+        try Task.checkCancellation()
+        attachObservations("landscape readiness", failed: !landscapeReady)
+        XCTAssertTrue(landscapeReady,
+                      "Landscape layout and both native destination actions must settle")
         try await assertChooserRemainsOpen(for: 5, phase: "landscape")
         let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         shot.name = "Diagnostics sharing remains open during playback"; shot.lifetime = .keepAlways; add(shot)

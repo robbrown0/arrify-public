@@ -4,10 +4,33 @@ import ArrifyCore
 @testable import Arrify
 
 final class AudioSessionLifecycleTests: XCTestCase {
+    func testInactiveDiagnosticsDistinguishMissingContextFromAbsentInterruption() {
+        XCTAssertEqual(AudioSessionLifecycleObservation.inactiveDiagnostic(source: .unknown, contextAvailable: false, interruptionReason: nil),
+                       "audio-session-context source=unknown context=false interruption=unknown reason=none")
+        XCTAssertEqual(AudioSessionLifecycleObservation.inactiveDiagnostic(source: .system, contextAvailable: true, interruptionReason: nil),
+                       "audio-session-context source=system context=true interruption=false reason=none")
+        XCTAssertEqual(AudioSessionLifecycleObservation.inactiveDiagnostic(source: .system, contextAvailable: true, interruptionReason: 0),
+                       "audio-session-context source=system context=true interruption=true reason=0")
+    }
+
+    @MainActor func testAppDeactivationDiagnosticsPreserveFailureAndExcludeErrorContents() async throws {
+        let log = AudioLifecycleDiagnosticLog()
+        let successful = SystemPlaybackAudioSession(activate: {}, deactivate: {}, diagnostic: { log.append($0) })
+        try await successful.deactivate()
+        let failing = SystemPlaybackAudioSession(activate: {}, deactivate: {
+            throw NSError(domain: "private-account-url", code: 41, userInfo: [NSLocalizedDescriptionKey: "private-token"])
+        }, diagnostic: { log.append($0) })
+        do { try await failing.deactivate(); XCTFail("Deactivation errors must still propagate") }
+        catch { XCTAssertEqual((error as NSError).code, 41) }
+        XCTAssertEqual(log.values, ["audio-session-deactivation-start source=app", "audio-session-deactivation-finish outcome=success",
+                                    "audio-session-deactivation-start source=app", "audio-session-deactivation-finish outcome=failed"])
+    }
+
     @MainActor func testModernObserverUsesOneNotificationFamilyAndRejectsMalformedConsent() async {
         guard #available(iOS 27.0, *) else { return }
         let center = NotificationCenter(), received = LifecycleEvents()
-        var observation: AudioSessionLifecycleObservation? = AudioSessionLifecycleObservation(center: center) { received.values.append($0) }
+        let diagnostics = AudioLifecycleDiagnosticLog()
+        var observation: AudioSessionLifecycleObservation? = AudioSessionLifecycleObservation(center: center, diagnostic: { diagnostics.append($0) }) { received.values.append($0) }
         XCTAssertEqual(observation?.usesModernNotifications, true)
         center.post(name: AVAudioSession.interruptionNotification, object: nil,
                     userInfo: [AVAudioSessionInterruptionTypeKey: AVAudioSession.InterruptionType.began.rawValue])
@@ -18,6 +41,7 @@ final class AudioSessionLifecycleTests: XCTestCase {
         center.post(name: AVAudioSession.resumptionRecommendationNotification, object: nil,
                     userInfo: [AVAudioSession.resumptionContextKey: "shouldResume"])
         XCTAssertEqual(received.values, [.active, .inactive(.unknown)])
+        XCTAssertEqual(diagnostics.values, ["audio-session-context source=unknown context=false interruption=unknown reason=none"])
         // Apple's contexts cannot be constructed by clients. A string or absent
         // context must never fabricate consent; hardware covers actual contexts.
         observation = nil
@@ -172,4 +196,11 @@ extension PlaybackTransitionTests {
     func deactivate() async throws {}
     func invalidate() {}
     func release() { hold = false; waiting = false; continuation?.resume(); continuation = nil }
+}
+
+private final class AudioLifecycleDiagnosticLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entries: [String] = []
+    func append(_ value: String) { lock.lock(); defer { lock.unlock() }; entries.append(value) }
+    var values: [String] { lock.lock(); defer { lock.unlock() }; return entries }
 }

@@ -10,10 +10,10 @@ final class NetworkResilienceCacheTests: XCTestCase {
         return api
     }
 
-    private func manifest(_ ids: [Int], duration: Double = 120) throws -> Manifest {
+    private func manifest(_ ids: [Int], duration: Double = 120, sizes: [Int: Int] = [:], revision: String = "fixture-v1") throws -> Manifest {
         let items = ids.map { id in
-            ["track_id": id, "source_revision": "fixture-v1", "profile": "original", "state": "ready",
-             "size_bytes": 4, "mime_type": "audio/mpeg", "duration_seconds": duration,
+            ["track_id": id, "source_revision": revision, "profile": "original", "state": "ready",
+             "size_bytes": sizes[id] ?? 4, "mime_type": "audio/mpeg", "duration_seconds": duration,
              "url": "/api/v1/stream/\(id)"] as [String: Any]
         }
         let data = try JSONSerialization.data(withJSONObject: ["owner_epoch": 1, "queue_revision": 1,
@@ -209,6 +209,80 @@ final class NetworkResilienceCacheTests: XCTestCase {
         XCTAssertNil(cache.file(for: original.items[1]))
         XCTAssertTrue(replacement.items.allSatisfy { cache.file(for: $0) != nil })
         XCTAssertEqual(cache.reservedBytes, 0)
+    }
+
+    @MainActor func testCachedTransitionInstallsUsefulTransferButDoesNotStartNewWorkUntilProgress() async throws {
+        let api = try await api(), manifest = try manifest([1, 2, 3, 4])
+        let entered = expectation(description: "Future transfer is held")
+        let probe = ResilienceDownloadProbe(held: [3], entered: { _ in entered.fulfill() })
+        let cache = AudioCache(download: { try await probe.download($0) }, freeSpace: { 2 << 30 })
+        defer { cache.reset(); Task { await probe.releaseAll() } }
+        await cache.fill(try self.manifest([1, 2]), api: api)
+        let fill = Task { await cache.fill(manifest, api: api) }
+        await fulfillment(of: [entered], timeout: 3)
+        cache.prioritizeCachedTransition(keeping: [2, 3, 4])
+        XCTAssertNotNil(cache.file(for: manifest.items[1]))
+        await probe.releaseAll(); await fill.value
+        XCTAssertTrue(cache.startupPending)
+        XCTAssertNotNil(cache.file(for: manifest.items[2]), "A valid completion must install even before local playback progress")
+        XCTAssertNil(cache.file(for: manifest.items[3]))
+        let heldCalls = await probe.calls
+        XCTAssertEqual(heldCalls, [1, 2, 3], "Transition gating must prevent the old reader starting more work")
+        cache.playbackStarted()
+        await cache.fill(manifest, api: api, prioritizing: [2, 3, 4])
+        let calls = await probe.calls
+        XCTAssertEqual(calls, [1, 2, 3, 4])
+        XCTAssertEqual(cache.reservedBytes, 0)
+    }
+
+    @MainActor func testCachedTransitionRejectsLateTransferOutsideWitnessedQueue() async throws {
+        let api = try await api(), manifest = try manifest([1, 2, 3])
+        let entered = expectation(description: "Obsolete transfer is held")
+        let cancelled = expectation(description: "Obsolete transfer is cancelled")
+        let probe = ResilienceDownloadProbe(held: [3], entered: { _ in entered.fulfill() }, cancelled: { _ in cancelled.fulfill() })
+        let cache = AudioCache(download: { try await probe.download($0) }, freeSpace: { 2 << 30 })
+        defer { cache.reset(); Task { await probe.releaseAll() } }
+        await cache.fill(try self.manifest([1, 2]), api: api)
+        let fill = Task { await cache.fill(manifest, api: api) }
+        await fulfillment(of: [entered], timeout: 3)
+        cache.prioritizeCachedTransition(keeping: [2])
+        await fulfillment(of: [cancelled], timeout: 3)
+        await probe.releaseAll(); await fill.value
+        XCTAssertNil(cache.file(for: manifest.items[2]))
+        XCTAssertEqual(cache.downloadedBytes, 8)
+    }
+
+    @MainActor func testTimedOutLargeAssetBacksOffWhileSmallSuccessorsBecomeReady() async throws {
+        let api = try await api(), manifest = try manifest([1, 2, 3], sizes: [1: 108_347_819])
+        let probe = TimedOutCacheProbe(), clock = CacheRetryClock()
+        let cache = AudioCache(download: { try await probe.download($0) }, freeSpace: { 2 << 30 }, uptime: { clock.now })
+        defer { cache.reset() }
+        await cache.fill(manifest, api: api)
+        for _ in 0..<10 { await cache.fill(manifest, api: api) }
+        var calls = await probe.calls
+        XCTAssertEqual(calls, [1, 2, 3], "A failing large file must not monopolize every scheduler pass")
+        XCTAssertNotNil(cache.file(for: manifest.items[1]))
+        XCTAssertNotNil(cache.file(for: manifest.items[2]))
+        XCTAssertEqual(cache.downloadedBytes, 8)
+        XCTAssertEqual(cache.reservedBytes, 0)
+        clock.now = 30
+        await cache.fill(manifest, api: api)
+        clock.now = 60
+        await cache.fill(manifest, api: api)
+        calls = await probe.calls
+        XCTAssertEqual(calls, [1, 2, 3, 1], "The second failure must back off longer than the first")
+        clock.now = 90
+        await cache.fill(manifest, api: api)
+        calls = await probe.calls
+        XCTAssertEqual(calls, [1, 2, 3, 1, 1])
+        // New source bytes must not inherit the old representation's failure.
+        await cache.fill(try self.manifest([1], sizes: [1: 108_347_819], revision: "fixture-v2"), api: api)
+        calls = await probe.calls
+        XCTAssertEqual(calls, [1, 2, 3, 1, 1, 1])
+        cache.reset()
+        await cache.fill(manifest, api: api)
+        calls = await probe.calls
+        XCTAssertEqual(Array(calls.suffix(3)), [1, 2, 3], "Account reset must clear private retry history")
     }
 
     @MainActor func testResetKeepsCancelledWorkerSlotUntilItsLateCompletion() async throws {
@@ -685,6 +759,20 @@ final class NetworkResilienceCacheTests: XCTestCase {
 
     private func prediction() -> [NetworkPrediction] {
         [NetworkPrediction(start: Date().addingTimeInterval(120), duration: 600, impact: .high, confidence: .high)]
+    }
+}
+
+@MainActor private final class CacheRetryClock { var now: TimeInterval = 0 }
+
+private actor TimedOutCacheProbe {
+    private(set) var calls: [Int] = []
+    func download(_ url: URL) throws -> (URL, URLResponse) {
+        let id = Int(url.lastPathComponent) ?? -1
+        calls.append(id)
+        if id == 1 { throw URLError(.timedOut) }
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data([1, 2, 3, 4]).write(to: file)
+        return (file, try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)))
     }
 }
 

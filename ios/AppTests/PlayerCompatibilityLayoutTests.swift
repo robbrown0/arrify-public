@@ -1,9 +1,53 @@
 import XCTest
 import SwiftUI
+import ArrifyCore
 import UIKit
 @testable import Arrify
 
 final class PlayerCompatibilityLayoutTests: XCTestCase {
+    @MainActor func testUnknownMusicLengthKeepsSeekSliderNeutralWithoutSeekingOrCompleting() {
+        var dragging = true, draft = 410.0
+        var commands: [Double] = []
+        for duration in [196.0, 410.0, 0.0, Double.nan, Double.infinity] {
+            dragging = true
+            let timeline = PlaybackTimeline(position: 410, duration: duration)
+            let slider = PlaybackPositionSlider(timeline: timeline, ownsOutput: true,
+                seeking: Binding(get: { dragging }, set: { dragging = $0 }),
+                seekPosition: Binding(get: { draft }, set: { draft = $0 }), seek: { commands.append($0) })
+            XCTAssertEqual(timeline.position, 410, "Elapsed audio continues independently of the slider")
+            XCTAssertNil(timeline.remaining)
+            XCTAssertFalse(slider.enabled)
+            XCTAssertEqual(slider.value.wrappedValue, slider.range.lowerBound,
+                           "The actual binding used by Slider must not show a completed track")
+            slider.editingChanged(false)
+            XCTAssertFalse(dragging)
+            XCTAssertTrue(commands.isEmpty, "Losing a duration mid-drag must not send a bogus seek")
+        }
+    }
+
+    @MainActor func testKnownMusicLengthPreservesSeekBindingAndRemoteRestriction() {
+        var dragging = false, draft = 0.0
+        var commands: [Double] = []
+        let timeline = PlaybackTimeline(position: 100, duration: 200)
+        let slider = PlaybackPositionSlider(timeline: timeline, ownsOutput: true,
+            seeking: Binding(get: { dragging }, set: { dragging = $0 }),
+            seekPosition: Binding(get: { draft }, set: { draft = $0 }), seek: { commands.append($0) })
+        XCTAssertTrue(slider.enabled)
+        XCTAssertEqual(slider.value.wrappedValue, 100)
+        XCTAssertEqual(slider.range, 0...200)
+        slider.editingChanged(true)
+        slider.value.wrappedValue = 150
+        XCTAssertEqual(slider.value.wrappedValue, 150)
+        slider.editingChanged(false)
+        XCTAssertEqual(commands, [150])
+        let remote = PlaybackPositionSlider(timeline: timeline, ownsOutput: false,
+            seeking: .constant(false), seekPosition: .constant(0), seek: { commands.append($0) })
+        XCTAssertFalse(remote.enabled)
+        XCTAssertEqual(remote.value.wrappedValue, 100)
+        remote.editingChanged(false)
+        XCTAssertEqual(commands, [150])
+    }
+
     @MainActor func testPlayerGroupsReflowAcrossWindowResizeWithoutReplacingNativeChildren() async {
         let host = UIHostingController(rootView: fixture(stacked: false, large: false))
         let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 1194, height: 900))

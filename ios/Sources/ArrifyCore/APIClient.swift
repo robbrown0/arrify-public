@@ -97,7 +97,11 @@ public actor APIClient {
         credential = value; refreshFailures = 0; retryAfter = .distantPast; serverRetryAfter = .distantPast
     }
     private func access(force: Bool = false) async throws -> Credential {
-        if let task = refreshTask { return try await task.value }
+        if let task = refreshTask {
+            await authEvent?("refresh-joined")
+            do { return try await task.value }
+            catch { throw (error as? RouteUnavailable)?.cause ?? error }
+        }
         guard var saved = credential else { throw APIError.signInRequired }
         if !force && saved.accessExpires.timeIntervalSinceNow > 60 { return saved }
         let nextAttempt = max(retryAfter, serverRetryAfter)
@@ -108,6 +112,7 @@ public actor APIClient {
             do { endpoint = try await router.selected() }
             catch { throw RouteUnavailable(cause: error) }
             guard generation == epoch else { throw CancellationError() }
+            let observation = await router.beginObservation()
             do {
                 let caps = try await capabilities(endpoint)
                 guard generation == epoch else { throw CancellationError() }
@@ -138,8 +143,8 @@ public actor APIClient {
                 // A verified local server can disappear between the proof and refresh.
                 // Select public on the next durable refresh attempt, preserving its ID.
                 if !RequestCancellation.matches(error) {
-                    if error is URLError { await router.failed(endpoint) }
-                    else if case APIError.rejected(let status, _, _) = error, [502, 503, 504].contains(status) { await router.failed(endpoint) }
+                    if error is URLError { await router.failed(endpoint, observation: observation) }
+                    else if case APIError.rejected(let status, _, _) = error, [502, 503, 504].contains(status) { await router.failed(endpoint, observation: observation) }
                 }
                 throw error
             }
@@ -168,8 +173,12 @@ public actor APIClient {
             throw (error as? RouteUnavailable)?.cause ?? error
         }
     }
-    private func measuredSend(_ path: String, method: String, body: Data?, saved: Credential, endpoint: Endpoint) async throws -> HTTPResult {
-        let started = Date()
+    private func measuredSend(_ path: String, method: String, body: Data?, saved: Credential, endpoint: Endpoint, observation: ServerRouter.Observation? = nil) async throws -> HTTPResult {
+        let epoch = generation
+        let ticket: ServerRouter.Observation
+        if let observation { ticket = observation } else { ticket = await router.beginObservation() }
+        guard epoch == generation, !Task.isCancelled else { throw CancellationError() }
+        let started = ContinuousClock.now
         do {
             var request = try Self.request(endpoint: endpoint, path: path, method: method, body: body, token: saved.tokens.accessToken)
             if foreground { request.setValue("1", forHTTPHeaderField: "X-Arrify-Foreground") }
@@ -177,13 +186,15 @@ public actor APIClient {
                 ? MultipathPolicy.command(path: path, method: method) : .none
             let result = try await transport.send(request, multipath: policy)
             let providerFailure = Self.audiobookProviderFailure(path, result)
+            let elapsed = started.duration(to: .now).components
+            let seconds = Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
             if !SessionTransport.isArtwork(URL(string:path)?.path ?? path) {
-                await router.observed(endpoint, seconds: providerFailure ? 0 : Date().timeIntervalSince(started), statusCode: providerFailure ? 200 : result.status)
+                await router.observed(endpoint, seconds: providerFailure ? 0 : seconds, statusCode: providerFailure ? 200 : result.status, observation: ticket)
             }
             return result
         } catch {
             guard !RequestCancellation.matches(error), !Task.isCancelled else { throw CancellationError() }
-            if !SessionTransport.isArtwork(URL(string:path)?.path ?? path) { await router.failed(endpoint) }
+            if !SessionTransport.isArtwork(URL(string:path)?.path ?? path) { await router.failed(endpoint, observation: ticket) }
             throw error
         }
     }
@@ -192,38 +203,45 @@ public actor APIClient {
         return (try? decoder().decode(ErrorEnvelope.self, from:result.data).error.code) == "audiobooks_unavailable"
     }
     private func sendAuthorized(_ path: String, method: String, body: Data?, saved: Credential) async throws -> HTTPResult {
+        let epoch = generation
         let endpoint = try await router.selected()
+        let observation = await router.beginObservation()
+        guard epoch == generation, !Task.isCancelled else { throw CancellationError() }
         let result: HTTPResult
         do {
-            result = try await measuredSend(path, method: method, body: body, saved: saved, endpoint: endpoint)
+            result = try await measuredSend(path, method: method, body: body, saved: saved, endpoint: endpoint, observation: observation)
         } catch {
             guard !RequestCancellation.matches(error), !Task.isCancelled else { throw CancellationError() }
             // Mutations and rotating refresh tokens must never be replayed after an ambiguous failure.
             guard method == "GET", !SessionTransport.isArtwork(URL(string:path)?.path ?? path) else { throw error }
             let alternate = try await router.selected()
+            guard epoch == generation, !Task.isCancelled else { throw CancellationError() }
             guard alternate.url != endpoint.url else {
                 // Identity probe succeeded, but the actual API request did not.
-                await router.observed(endpoint, seconds: 0, statusCode: 503)
+                await router.observed(endpoint, seconds: 0, statusCode: 503, observation: observation)
                 throw error
             }
             return try await measuredSend(path, method: "GET", body: nil, saved: saved, endpoint: alternate)
         }
         if [502, 503, 504].contains(result.status) && !SessionTransport.isArtwork(URL(string:path)?.path ?? path) && !Self.audiobookProviderFailure(path, result) {
-            await router.failed(endpoint)
+            await router.failed(endpoint, observation: observation)
             if method == "GET", let alternate = try? await router.selected(), alternate.url != endpoint.url {
+                guard epoch == generation, !Task.isCancelled else { throw CancellationError() }
                 return try await measuredSend(path, method: "GET", body: nil, saved: saved, endpoint: alternate)
             }
-            await router.observed(endpoint, seconds: 0, statusCode: result.status)
+            await router.observed(endpoint, seconds: 0, statusCode: result.status, observation: observation)
         }
         return result
     }
     private func authorizedResponse(_ path: String, method: String = "GET", body: Data? = nil) async throws -> HTTPResult {
         let epoch = generation
         var saved = try await access()
+        guard epoch == generation, !Task.isCancelled else { throw CancellationError() }
         var response = try await sendAuthorized(path, method: method, body: body, saved: saved)
         guard epoch == generation else { throw CancellationError() }
         if response.status == 401 {
             saved = try await access(force: credential?.tokens.accessToken == saved.tokens.accessToken)
+            guard epoch == generation, !Task.isCancelled else { throw CancellationError() }
             response = try await sendAuthorized(path, method: method, body: body, saved: saved)
         }
         guard epoch == generation else { throw CancellationError() }
@@ -247,13 +265,14 @@ public actor APIClient {
         guard let credential, let account = credential.artworkAccount else { return nil }
         return credential.serverId + "\n" + (credential.serverPublicKey ?? credential.endpoint) + "\n" + account
     }
+    public func setConnectionEvents(_ handler: @escaping @Sendable (String) -> Void) async { await router.setEvents(handler) }
     public func connection() async -> ServerConnection { await router.snapshot() }
     public func connectionAddresses() -> (publicAddress: String, homeAddress: String?)? {
         credential.map { ($0.endpoint, $0.homeEndpoint) }
     }
     public func networkChanged() async { retryAfter = .distantPast; await router.invalidate() }
     public func updateAddresses(publicAddress: String, homeAddress: String?) async throws {
-        if let task = refreshTask { _ = try await task.value }
+        if refreshTask != nil { _ = try await access() }
         guard var saved = credential else { throw APIError.signInRequired }
         let epoch = generation
         let primary = try Endpoint(publicAddress)

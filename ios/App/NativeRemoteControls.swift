@@ -7,23 +7,41 @@ import AVFoundation
 @MainActor final class NativeRemoteControls: RemotePlaybackNativeSession {
     private let api: APIClient
     private var session: RemoteMediaSession<RemoteMediaState>?
+    private var client: RemoteMediaClient?
+    private let presentation = RemotePrimaryPresentation()
     private var id: String?
     private var owner: String?
     private var epoch: Int?
     private var contentKey=""
     private var generation=UUID()
     private var updating=false
+    private var updateTask: Task<Void, Error>?
+    private var updateID = UUID()
     private let operations = RemoteSessionOperationGate()
     private var lastUpdate=Date.distantPast
     private var lastSignature=""
     var active: Bool { session != nil }
+    var presentationStatus: String {
+        if session?.isSystemPrimary == true { return "Remote controls are selected by iOS. Lock Screen visibility is managed by iOS." }
+        return presentation.status
+    }
+    var needsPresentationRetry: Bool { active && session?.isSystemPrimary != true }
+    func requestPresentationRetry() { presentation.retry() }
     init(api: APIClient) { self.api=api }
     func update(state: PlaybackState, discovery: APIClient.RemoteMediaDiscovery) async throws {
         let token = generation
-        try await operations.run { [self] in
-            guard token == generation, !Task.isCancelled else { throw CancellationError() }
-            try await updateSerialized(state: state, discovery: discovery)
+        let operation = UUID(); updateID = operation
+        let task = Task { @MainActor [self] in
+            try await operations.run { [self] in
+                guard token == generation, !Task.isCancelled else { throw CancellationError() }
+                try await updateSerialized(state: state, discovery: discovery)
+            }
         }
+        updateTask = task
+        defer { if updateID == operation { updateTask = nil } }
+        try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: { task.cancel() }
     }
     private func updateSerialized(state: PlaybackState, discovery: APIClient.RemoteMediaDiscovery) async throws {
         guard !updating, let owner=state.ownerDeviceId else { return }
@@ -35,17 +53,25 @@ import AVFoundation
         // A receiver name can arrive after route negotiation without a track or
         // transport change. Do not defer that update until the periodic refresh.
         let signature="\(key):\(state.currentTrackId ?? 0):\(state.playing):\(state.playId):\(state.seekIntent):\(state.output ?? "")"
-        guard session == nil || signature != lastSignature || Date().timeIntervalSince(lastUpdate)>30 else { return }
-        if let id, let session {
+        if session != nil, signature == lastSignature, Date().timeIntervalSince(lastUpdate)<=30 {
+            await requestPrimaryIfEligible(token: token)
+            return
+        }
+        if let client, let session {
             do {
                 let sessions = try await systemPresentation { try await RemoteMediaSession<RemoteMediaState>.sessions() }
                 guard sessions.contains(where: { $0.id == session.id }) else {
                     await stopCurrent(); return
                 }
-                let next=try await RemoteMediaClient(id:id).read()
+                let next=try await client.read()
                 guard generation==token, !Task.isCancelled else { return }
                 try await systemPresentation { try await session.update(next) }
-            } catch { await stopCurrent(); throw error }
+            } catch {
+                guard token == generation, !Task.isCancelled else { throw CancellationError() }
+                if RemoteMediaFailure.isTransient(error) { RemoteControlDiagnostics.record(.sessionRetained) }
+                else { await stopCurrent() }
+                throw error
+            }
         } else {
             let id=UUID().uuidString
             let (nonce,proof)=try await LocalPeerVerification.proof(api:api,owner:owner,epoch:state.ownerEpoch,purpose:"status")
@@ -62,19 +88,25 @@ import AVFoundation
                       UIApplication.shared.applicationState == .active else { throw CancellationError() }
                 let created = try await systemPresentation { try await RemoteMediaSession<RemoteMediaState>.start(attributes: attributes) }
                 guard generation==token, !Task.isCancelled else { try? await created.end(); throw CancellationError() }
-                session=created; self.id=id; self.owner=owner; epoch=state.ownerEpoch; contentKey=key
-                // Metadata-only remote session. Never activate AVAudioSession or move the audio route.
-                // Don't compete with audio currently playing in a different app.
-                if UIApplication.shared.applicationState == .active, !AVAudioSession.sharedInstance().isOtherAudioPlaying {
-                    try? await created.requestToBecomeSystemPrimary()
-                }
+                session=created; self.client=client; self.id=id; self.owner=owner; epoch=state.ownerEpoch; contentKey=key
+                RemoteControlDiagnostics.record(.sessionRegistered)
             } catch {
-                if self.id==id { let old=session; session=nil; self.id=nil; try? await old?.end() }
+                if self.id==id { let old=session; session=nil; self.client=nil; self.id=nil; try? await old?.end() }
                 await client.end(); throw error
             }
         }
         guard token==generation, !Task.isCancelled else { return }
         lastSignature=signature; lastUpdate=Date()
+        await requestPrimaryIfEligible(token: token)
+    }
+    private func requestPrimaryIfEligible(token: UUID) async {
+        guard let session, token == generation, !Task.isCancelled else { return }
+        await presentation.requestIfEligible(
+            foreground: UIApplication.shared.applicationState == .active,
+            otherAudio: AVAudioSession.sharedInstance().isOtherAudioPlaying,
+            isPrimary: { session.isSystemPrimary },
+            isCurrent: { [weak self] in self?.generation == token && !Task.isCancelled },
+            request: { try await session.requestToBecomeSystemPrimary() })
     }
     /// Keep framework failures separate from grant, LAN verification and media
     /// reads. Invalid attributes are a data defect, not a compatibility fallback.
@@ -107,7 +139,7 @@ import AVFoundation
         }
         return await cleanup.value
     }
-    func invalidate() { generation = UUID() }
+    func invalidate() { generation = UUID(); updateTask?.cancel() }
     func stop() async {
         invalidate()
         // Teardown must drain even when the caller was a cancelled connection task.
@@ -117,10 +149,11 @@ import AVFoundation
         await cleanup.value
     }
     private func stopCurrent() async {
-        let old=session; let previous=id
-        session=nil; id=nil; owner=nil; epoch=nil; contentKey=""; lastSignature=""; lastUpdate = .distantPast
+        let old=session; let previous=client
+        session=nil; client=nil; id=nil; owner=nil; epoch=nil; contentKey=""; lastSignature=""; lastUpdate = .distantPast
+        presentation.reset()
         if let old { try? await old.end() }
-        if let previous { await RemoteMediaClient(id:previous).end() }
+        if let previous { await previous.end() }
     }
     func discardRestoredSessions() async {
         generation=UUID()
@@ -132,5 +165,54 @@ import AVFoundation
         }
         for id in RemoteMediaVault.identifiers() { await RemoteMediaClient(id:id).end() }
         RemoteMediaVault.removeAll()
+    }
+}
+
+/// One eligible automatic request per session/foreground entry; a deliberate
+/// Retry can request again. A successful request is not evidence of presentation.
+/// The closures are the production Apple boundary and a deterministic test seam.
+@MainActor final class RemotePrimaryPresentation {
+    enum State { case registered, deferred, requested, failed, primary }
+    private(set) var state: State = .registered
+    private var attempted = false
+    private var requesting = false
+    var status: String {
+        switch state {
+        case .registered: "Remote session connected. iOS manages Lock Screen availability."
+        case .deferred: "Remote session connected. Presentation is waiting for Arrify to be active without other audio."
+        case .requested: "Lock Screen presentation requested. iOS decides when controls appear."
+        case .failed: "Remote session connected, but iOS couldn’t select its controls. Tap Retry connection."
+        case .primary: "Remote controls are selected by iOS. Lock Screen visibility is managed by iOS."
+        }
+    }
+    func retry() { attempted = false }
+    func reset() { attempted = false; state = .registered }
+    func requestIfEligible(foreground: Bool, otherAudio: Bool,
+                           isPrimary: @MainActor () -> Bool,
+                           isCurrent: @MainActor () -> Bool,
+                           request: @MainActor () async throws -> Void) async {
+        guard isCurrent(), !requesting else { return }
+        if isPrimary() { state = .primary; return }
+        guard !attempted else {
+            if state == .primary { state = .requested }
+            return
+        }
+        guard foreground, !otherAudio else {
+            if state != .deferred { RemoteControlDiagnostics.record(.primaryDeferred) }
+            state = .deferred; return
+        }
+        attempted = true; requesting = true
+        defer { requesting = false }
+        RemoteControlDiagnostics.record(.primaryRequested)
+        do {
+            try await request()
+            guard isCurrent() else { return }
+            state = isPrimary() ? .primary : .requested
+            if state == .primary { RemoteControlDiagnostics.record(.primaryConfirmed) }
+        } catch {
+            guard isCurrent(), !Task.isCancelled else { return }
+            state = .failed
+            RemoteControlDiagnostics.record(.primaryRequestFailed)
+        }
     }
 }

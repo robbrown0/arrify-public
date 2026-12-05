@@ -2,15 +2,59 @@ import hashlib
 import hmac
 import json
 import time
+import threading
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
+from app.activity_artwork import ActivityArtwork
+from app.artwork_reads import ArtworkReads
 from tests import test_live_activity
 from app.native_auth import NativeError
 
 
 class RemoteMediaTests(unittest.TestCase):
     setUp = test_live_activity.LiveActivityTests.setUp
+
+    def test_challenge_never_requests_decorative_artwork(self):
+        self.bind()
+        self.service.artwork = SimpleNamespace(cached=Mock(side_effect=AssertionError('Challenge requested decoration')))
+        result = self.remote.dispatch(self.grant, dict(action='challenge', purpose='status'))
+        self.assertIn('nonce', result)
+        self.service.artwork.cached.assert_not_called()
+
+    def test_stalled_artwork_cannot_block_identity_commands_or_revocation(self):
+        self.bind()
+        entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+        def stalled(_):
+            entered.set(); release.wait(3)
+            finished.set()
+            return ('image/svg+xml', b'', 'fallback')
+        self.service.artwork = ActivityArtwork(SimpleNamespace(artwork_version=lambda _: 'v1', artwork=stalled))
+        reads = ArtworkReads(workers=1, capacity=4, timeout=0)
+        with patch.object(ActivityArtwork, '_workers', reads):
+            try:
+                result = self.remote.dispatch(self.grant, dict(action='register', token='a'*64, **self.proof('status')))
+                self.assertIsNone(result['artwork'])
+                self.assertTrue(entered.wait(1))
+                self.assertFalse(finished.is_set(), 'Registration must finish before the artwork worker')
+                # Work is deliberately still held. Both a real identity lookup
+                # and the atomic proof/command path must finish before release.
+                self.assertEqual(self.a.identity(self.login['access_token'], 'native')['id'], self.uid)
+                self.service.listening.command = Mock(return_value=self.state)
+                result = self.remote.dispatch(self.grant, dict(action='control', command='next', **self.proof('next')))
+                self.service.listening.command.assert_called_once()
+                self.assertEqual(result['owner'], 'player')
+                self.remote.tick()
+                self.assertEqual(len(self.calls), 1)
+                self.auth.revoke(self.uid, self.login['session_id'])
+                with self.assertRaises(NativeError):
+                    self.remote.dispatch(self.grant, dict(action='challenge', purpose='status'))
+                self.remote.tick()
+                self.assertEqual(len(self.calls), 1, 'Deferred decoration cannot resurrect a revoked grant')
+                self.assertFalse(release.is_set())
+                self.assertFalse(finished.is_set(), 'Control/authentication work must not wait for artwork')
+            finally:
+                release.set(); reads.queue.join()
 
     def bind(self):
         self.state['listening'].update(epoch=3,revision=7,duration=200,play_id=4,seek_intent=0)

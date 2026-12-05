@@ -30,16 +30,31 @@ import ArrifyCore
     private var responders: [UUID: NWConnection] = [:]
     private let monitor = NWPathMonitor()
     private var localPath = false
-    init() {
-        guard ProcessInfo.processInfo.environment["ARRIFY_UI_TESTING"] != "1" else { return }
+    private var pathIdentity: LocalVerificationPath?
+    private(set) var listenerGeneration = UUID()
+    init(monitoring: Bool = true) {
+        guard monitoring, ProcessInfo.processInfo.environment["ARRIFY_UI_TESTING"] != "1" else { return }
         monitor.pathUpdateHandler = { [weak self] path in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.stop()
-                self.localPath = path.status == .satisfied && (path.usesInterfaceType(.wifi) || path.usesInterfaceType(.wiredEthernet))
+                let next = LocalVerificationPath(
+                    usable: path.status == .satisfied && (path.usesInterfaceType(.wifi) || path.usesInterfaceType(.wiredEthernet)),
+                    interfaces: path.availableInterfaces.filter { path.usesInterfaceType($0.type) }.map { "\($0.index):\($0.name)" }.sorted(),
+                    gateways: path.gateways.map { String(describing: $0) }.sorted())
+                // Addresses remain in memory only, never diagnostics. Equivalent
+                // callbacks must not rotate the secret of an in-flight proof.
+                self.applyPath(next)
             }
         }
         monitor.start(queue: .main)
+    }
+    func applyPath(_ next: LocalVerificationPath) {
+        if pathIdentity != next { stop(); pathIdentity = next }
+        localPath = next.usable
+    }
+    func listenerFailed(generation: UUID) {
+        guard listenerGeneration == generation else { return }
+        stop()
     }
     func update(api: APIClient, state: PlaybackState?, ownsOutput: Bool) async {
         guard ownsOutput, localPath, let state, let owner = state.ownerDeviceId else { stop(); return }
@@ -51,26 +66,42 @@ import ArrifyCore
             do {
                 let server = try NWListener(using: Self.parameters())
                 server.service = .init(name: service, type: Self.serviceType)
+                let generation = listenerGeneration
                 server.newConnectionHandler = { [weak self] connection in
-                    Task { @MainActor [weak self] in self?.answer(connection) }
+                    Task { @MainActor [weak self] in
+                        guard let self, self.listenerGeneration == generation else { connection.cancel(); return }
+                        self.answer(connection)
+                    }
                 }
                 server.stateUpdateHandler = { [weak self] state in
-                    if case .failed = state { Task { @MainActor [weak self] in self?.stop() } }
+                    if case .failed = state {
+                        Task { @MainActor [weak self] in
+                            self?.listenerFailed(generation: generation)
+                        }
+                    }
                 }
                 listener = server; server.start(queue: .main)
             } catch { stop(); return }
         }
+        await publishCurrentPresence(api: api, owner: owner, epoch: state.ownerEpoch)
+    }
+    func publishCurrentPresence(api: APIClient, owner: String, epoch: Int) async {
         guard !publishing, Date().timeIntervalSince(lastPublish) >= 10 else { return }
         publishing = true
+        let generation = listenerGeneration
+        // A cancelled/obsolete POST may already be in flight. Keep publication
+        // serialized across listener generations until it drains, or the older
+        // secret could reach the server after the replacement secret.
         defer { publishing = false }
         let advertised = service
         do {
             let hex = secret.withUnsafeBytes { $0.map { String(format: "%02x", $0) }.joined() }
-            try await api.publishLocalPresence(owner: owner, epoch: state.ownerEpoch, service: advertised, secret: hex)
-            if service == advertised { lastPublish = Date() }
+            try await api.publishLocalPresence(owner: owner, epoch: epoch, service: advertised, secret: hex)
+            if service == advertised, generation == listenerGeneration { lastPublish = Date() }
         } catch { /* Ordinary playback continues when local verification is unavailable. */ }
     }
     func stop() {
+        listenerGeneration = UUID()
         listener?.cancel(); listener = nil; ownerKey = nil; lastPublish = .distantPast
         for connection in responders.values { connection.cancel() }; responders.removeAll()
     }
@@ -100,14 +131,28 @@ import ArrifyCore
 }
 
 /// One bounded browse/connect operation; never keeps the controller awake.
-@MainActor private final class LocalProofExchange {
+struct LocalVerificationPath: Equatable {
+    let usable: Bool
+    let interfaces: [String]
+    let gateways: [String]
+}
+
+@MainActor final class LocalProofExchange {
     private var browser: NWBrowser?
     private var connection: NWConnection?
     private var completion: CheckedContinuation<String, Error>?
     private var timeout: Task<Void, Never>?
+    private let startBrowser: @MainActor (NWBrowser) -> Void
+    var isWaitingForProof: Bool { completion != nil }
+    init(startBrowser: @escaping @MainActor (NWBrowser) -> Void = { $0.start(queue: .main) }) {
+        self.startBrowser = startBrowser
+    }
     func run(service: String, nonce: String) async throws -> String {
-        try await withCheckedThrowingContinuation { continuation in
+        try Task.checkCancellation()
+        return try await withTaskCancellationHandler {
+          try await withCheckedThrowingContinuation { continuation in
             completion = continuation
+            guard !Task.isCancelled else { finish(.failure(CancellationError())); return }
             let browser = NWBrowser(for: .bonjour(type: LocalPeerVerification.serviceType, domain: "local."), using: LocalPeerVerification.parameters())
             self.browser = browser
             browser.browseResultsChangedHandler = { [weak self] results, _ in
@@ -143,16 +188,20 @@ import ArrifyCore
             browser.stateUpdateHandler = { [weak self] state in
                 if case .failed = state { Task { @MainActor [weak self] in self?.finish(.failure(URLError(.cannotFindHost))) } }
             }
-            browser.start(queue: .main)
+            startBrowser(browser)
             timeout = Task { [weak self] in
                 do { try await Task.sleep(for: .seconds(6)) } catch { return }
                 self?.finish(.failure(URLError(.timedOut)))
             }
+          }
+        } onCancel: {
+            Task { @MainActor [weak self] in self?.finish(.failure(CancellationError())) }
         }
     }
     private func finish(_ result: Result<String, Error>) {
         guard let continuation = completion else { return }; completion = nil
         timeout?.cancel(); timeout = nil; browser?.cancel(); connection?.cancel()
+        browser = nil; connection = nil
         continuation.resume(with: result)
     }
 }

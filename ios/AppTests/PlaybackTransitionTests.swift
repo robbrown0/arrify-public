@@ -143,7 +143,7 @@ final class PlaybackTransitionTests: XCTestCase {
         executionTimeAllowance = 60
     }
 
-    @MainActor func fixture(cachedNext: Bool = false, windowSize: Int = 2, queueSize: Int? = nil, extendedCache: Bool = false, downloadProbe: StartupCacheProbe? = nil, makePlayerItem: @escaping (URL) -> AVPlayerItem = { AVPlayerItem(url: $0) }, onHistoryRecorded: (@MainActor () -> Void)? = nil, audioSession: any PlaybackAudioSession = UITestAudioSession(), backgroundTasks: any PlaybackBackgroundTasks = SystemPlaybackBackgroundTasks(), audioLifecycle: AudioSessionLifecycleObservation.Mode = .automatic) async throws -> (PlaybackCoordinator, CallResumeTransitionTransport) {
+    @MainActor func fixture(cachedNext: Bool = false, windowSize: Int = 2, queueSize: Int? = nil, extendedCache: Bool = false, preloadCachedAssets: Bool = false, downloadProbe: StartupCacheProbe? = nil, makePlayerItem: @escaping (URL) -> AVPlayerItem = { AVPlayerItem(url: $0) }, onHistoryRecorded: (@MainActor () -> Void)? = nil, audioSession: any PlaybackAudioSession = UITestAudioSession(), backgroundTasks: any PlaybackBackgroundTasks = SystemPlaybackBackgroundTasks(), audioLifecycle: AudioSessionLifecycleObservation.Mode = .automatic) async throws -> (PlaybackCoordinator, CallResumeTransitionTransport) {
         let transport = CallResumeTransitionTransport()
         let api = APIClient(transport: transport, store: UITestStore())
         try await api.login(endpoint: "https://fixture.invalid", username: "fixture", password: "fixture", deviceName: "Test")
@@ -161,30 +161,48 @@ final class PlaybackTransitionTests: XCTestCase {
         })
         if extendedCache { cache.configure(PredictiveCachePlan(mode: .fill, windowCount: 64), cellular: false) }
         var initialItem: AVPlayerItem?, arranging = true
+        var preparedAssets: [URL: AVURLAsset] = [:]
+        var requestedNonlocalAsset = false
         let coordinator = PlaybackCoordinator(api: api, audioSession: audioSession, cache: cache, backgroundTasks: backgroundTasks, audioLifecycle: audioLifecycle, makePlayerItem: { url in
-            let item = makePlayerItem(url)
+            if arranging && !url.isFileURL { requestedNonlocalAsset = true }
+            let item = preparedAssets[url].map { AVPlayerItem(asset: $0) } ?? makePlayerItem(url)
             if arranging, initialItem == nil { initialItem = item }
             return item
         })
+        var fixtureReady = false
+        defer { if !fixtureReady { coordinator.stop() } }
         coordinator.onHistoryRecorded = onHistoryRecorded
         await transport.setOwner(coordinator.deviceId)
         let manifest = try await api.manifest(deviceId: coordinator.deviceId, epoch: 1, profile: "original", windowCount: extendedCache ? 64 : 4)
         await cache.fill(manifest, api: api)
+        let assetPreparationStarted = ProcessInfo.processInfo.systemUptime
         for media in manifest.items {
             let file = try XCTUnwrap(cache.file(for:media))
             let frames = try autoreleasepool { try AVAudioFile(forReading:file).length }
             XCTAssertEqual(frames,AVAudioFramePosition(8000*180))
+            if preloadCachedAssets {
+                // This opt-in fixture measures already-cached navigation, not
+                // cold AVFoundation asset parsing under simulator contention.
+                // Keep real assets/items and all media-progress assertions.
+                let asset = AVURLAsset(url: file)
+                let (playable, duration) = try await asset.load(.isPlayable, .duration)
+                XCTAssertTrue(playable)
+                XCTAssertEqual(duration.seconds, 180, accuracy: 0.01)
+                preparedAssets[file] = asset
+            }
+        }
+        if preloadCachedAssets {
+            print("FIXTURE_ASSET_PRELOAD count=\(preparedAssets.count) milliseconds=\((ProcessInfo.processInfo.systemUptime - assetPreparationStarted) * 1000)")
         }
         await coordinator.send("resume")
         for _ in 0..<500 where coordinator.player.items().count < windowSize || !coordinator.isPlaying {
-            if coordinator.playbackFailed { break }
+            if coordinator.playbackFailed || requestedNonlocalAsset { break }
             try await Task.sleep(for: .milliseconds(20))
         }
-        guard coordinator.player.items().count == windowSize, coordinator.isPlaying else {
+        guard !requestedNonlocalAsset, coordinator.player.items().count == windowSize, coordinator.isPlaying else {
             let item = coordinator.player.currentItem ?? initialItem
             let error = item?.error as NSError?
-            let detail = "Fixture failed to play: \(error?.domain ?? "none") / \(error?.code ?? 0), status=\(item?.status.rawValue ?? -1), duration=\(item?.duration.seconds ?? -1), queue=\(coordinator.player.items().count), control=\(coordinator.player.timeControlStatus.rawValue), \(coordinator.message ?? "no message")"
-            coordinator.stop()
+            let detail = "Fixture failed to play: \(error?.domain ?? "none") / \(error?.code ?? 0), status=\(item?.status.rawValue ?? -1), duration=\(item?.duration.seconds ?? -1), queue=\(coordinator.player.items().count), control=\(coordinator.player.timeControlStatus.rawValue), nonlocal=\(requestedNonlocalAsset), \(coordinator.message ?? "no message")"
             XCTFail(detail)
             throw NSError(domain: "PlaybackFixture", code: 1, userInfo: [NSLocalizedDescriptionKey: detail])
         }
@@ -201,6 +219,7 @@ final class PlaybackTransitionTests: XCTestCase {
             // The tap must use the server path, but preparation needs real audio.
             await transport.restoreAudioOnAcknowledgement { await cache.fill(manifest, api: api) }
         }
+        fixtureReady = true
         return (coordinator, transport)
     }
 
@@ -346,6 +365,71 @@ final class PlaybackTransitionTests: XCTestCase {
         for _ in 0..<100 { if await transport.nextWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
         await transport.releaseNext()
         await next.value
+    }
+
+    @MainActor func testRemoteNextDoesNotWaitForForegroundStateRead() async throws {
+        let (player, transport) = try await fixture()
+        defer { player.stop() }
+        try await establishRemoteOwner(player, transport: transport)
+        await transport.holdStateRequests()
+        let foreground = Task { await player.reconcile(report: false) }
+        for _ in 0..<100 { if await transport.stateRequestWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+        let reading = await transport.stateRequestWaiting
+        XCTAssertTrue(reading, "The fixture must hold an actual foreground GET before testing navigation")
+        let next = Task { await player.send("next") }
+        for _ in 0..<100 { if await transport.nextWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+        let sent = await transport.nextWaiting
+        XCTAssertTrue(sent, "Remote navigation must reach the server before the held foreground GET is released")
+        let stillReading = await transport.stateRequestWaiting
+        XCTAssertTrue(stillReading)
+        // Release every fixture gate even after a failed assertion. Otherwise a
+        // late POST could strand the task and obscure the actual regression.
+        await transport.allowTransitionsImmediately()
+        await transport.releaseStateRequests()
+        await transport.releaseNext()
+        await foreground.value; await next.value
+        let commits = await transport.nextCommits
+        XCTAssertEqual(commits, 1)
+        XCTAssertEqual(player.state?.ownerDeviceId, "other-device")
+        XCTAssertFalse(player.ownsOutput, "A remote skip must not take over audio")
+    }
+
+    @MainActor private func establishRemoteOwner(_ player: PlaybackCoordinator, transport: CallResumeTransitionTransport) async throws {
+        // AVPlayer progress confirmation schedules an initial reconcile. The
+        // public method coalesces overlapping calls; it does not await that poll.
+        // Observe completion of the initial progress/heartbeat before changing
+        // fixture ownership, then issue a fresh read of that changed owner.
+        for _ in 0..<500 where player.reconciling || player.historyRevision == 0 {
+            if !player.reconciling { await player.reconcile() }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertFalse(player.reconciling, "Initial fixture reconciliation must finish")
+        XCTAssertGreaterThan(player.historyRevision, 0, "Initial fixture playback progress must be confirmed")
+        await transport.setOwner("other-device")
+        // A completed poll may already have queued a coalesced follow-up. Wait
+        // for observed ownership, not merely a momentarily idle coordinator.
+        for _ in 0..<500 where player.reconciling || player.state?.ownerDeviceId != "other-device" {
+            if !player.reconciling { await player.reconcile(report: false) }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertFalse(player.reconciling, "Remote ownership setup must finish before holding foreground reads")
+        XCTAssertEqual(player.state?.ownerDeviceId, "other-device")
+        XCTAssertFalse(player.ownsOutput)
+    }
+
+    @MainActor func testStaleRemoteNextReconcilesWithoutDuplicateAdvance() async throws {
+        let (player, transport) = try await fixture()
+        defer { player.stop() }
+        try await establishRemoteOwner(player, transport: transport)
+        await transport.advanceExternally()
+        await player.send("next")
+        for _ in 0..<200 where player.state?.currentTrackId != 2 { try await Task.sleep(for: .milliseconds(10)) }
+        let requests = await transport.nextRequests
+        let commits = await transport.nextCommits
+        XCTAssertEqual(requests, 1)
+        XCTAssertEqual(commits, 0, "A rejected command must never be blindly replayed")
+        XCTAssertEqual(player.state?.currentTrackId, 2)
+        XCTAssertFalse(player.ownsOutput)
     }
 
     @MainActor func testInterruptedCachedNextStartsBeforeDelayedAcknowledgement() async throws {
@@ -1699,9 +1783,11 @@ actor StartupCacheProbe {
     private var held = false
     private(set) var waiting = false
     private(set) var cancellations = 0
+    private(set) var calls = 0
     func holdDownloads() { held = true }
     func releaseDownloads() { held = false }
     func download(_ url: URL, bytes: Data) async throws -> (URL, URLResponse) {
+        calls += 1
         if held {
             waiting = true
             do { while held { try await Task.sleep(for: .milliseconds(10)) } }

@@ -43,7 +43,7 @@ class RemoteMedia:
         return dict(owner=status['owner'], epoch=status['epoch'], kind='music',
                     session_id='', track_id=str(state['track'].get('id') or ''))
 
-    def _current(self, row):
+    def _current(self, row, artwork=True):
         found = self.discovery(row['user_id'])
         if (found['owner'],found['epoch'],found['kind'],found['session_id']) != (row['owner'],row['epoch'],row['kind'],row['session_id']):
             raise NativeError(409, 'playback_changed', 'Playback moved. Open Arrify to reconnect controls.')
@@ -52,7 +52,7 @@ class RemoteMedia:
             if not book: raise NativeError(409, 'owner_unavailable', 'Reconnect the playing device.')
             return None, dict(book, id=row['id'], playID=str(book.get('playID',0)), verifiedUntil=row['verified_until'], artwork=book.get('artwork'))
         state = self.live.listening.state(row['user_id'])
-        return state, self.attributes(row,state)
+        return state, self.attributes(row,state,artwork=artwork)
 
 
     def create(self, uid, access, data):
@@ -115,7 +115,7 @@ class RemoteMedia:
             if action == 'end':
                 self.a.db.execute('DELETE FROM remote_media_sessions WHERE id=?', (row['id'],))
                 return {'ok': True}
-            state, attributes = self._current(row)
+            state, attributes = self._current(row, artwork=False)
             status = state['listening'] if state else {}
             if action == 'challenge':
                 return self.live.local_presence.challenge(row['user_id'], row['family'], row['owner'], row['epoch'], data['purpose'])
@@ -177,7 +177,7 @@ class RemoteMedia:
             row['verified_until'] = int(time.time())+90
             return self._current(row)[1]
 
-    def attributes(self, row, state):
+    def attributes(self, row, state, artwork=True):
         status = state['listening']; track = state.get('track') or {}
         def finite(value):
             try: value=float(value)
@@ -189,7 +189,8 @@ class RemoteMedia:
             destination=str(status.get('output') or status.get('device_name') or 'Another device')[:80],
             playing=bool(status['playing']), position=finite(state.get('position')), duration=finite(status.get('duration')),
             timestamp=time.time(), verifiedUntil=row['verified_until'], playID=str(status.get('play_id', 0)),
-            kind='music', sessionID='', rate=1.0, backInterval=30, forwardInterval=30, artwork=self.live.artwork.get(track.get('id')))
+            kind='music', sessionID='', rate=1.0, backInterval=30, forwardInterval=30,
+            artwork=self.live.artwork.cached(track.get('id')) if artwork else None)
 
     def tick(self):
         now = int(time.time())
@@ -200,7 +201,7 @@ class RemoteMedia:
         active = {r['id'] for r in rows}; self.sent = {k:v for k,v in self.sent.items() if k in active}
         for row in rows:
             try:
-                with self.a.lock: state, attributes = self._current(row)
+                with self.a.lock: state, attributes = self._current(row, artwork=row['expires'] > now and row['verified_until'] > now)
                 status = state['listening'] if state else {}
                 ended = row['expires'] <= now or row['verified_until'] <= now or (state is not None and now-status.get('seen',0)>120)
             except NativeError:

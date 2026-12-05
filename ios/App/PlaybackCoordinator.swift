@@ -948,9 +948,11 @@ import Network
         let generation = sessionGeneration
         do {
             let fresh: PlaybackState
-            if navigation, ownsOutput, let known = state {
-                // Next/Previous already carry revision and song fences. The server
-                // validates those atomically; an extra GET only adds a round trip.
+            if navigation, let known = state {
+                // Owner and remote Next/Previous carry revision and song fences.
+                // The server validates these atomically; a preliminary GET can
+                // block a safe command behind a stalled foreground state read.
+                // A stale command is rejected, reconciled, and never replayed.
                 fresh = known
                 trace("command-state-local")
             } else {
@@ -1604,7 +1606,7 @@ import Network
         command.automatic = automatic; command.transitionId = automatic ? (endedTransitionID ?? UUID().uuidString.lowercased()) : UUID().uuidString.lowercased()
         cachedTransitions.append(command)
         aheadTask?.cancel(); aheadTask = nil; aheadCompletedRevision = nil
-        cache.prioritizePlaybackStartup()
+        cache.prioritizeCachedTransition(keeping: Set([id] + (after.upcomingTrackIds ?? [])))
         cancelPreparation(); cancelRecovery()
         let token = preparationGeneration
         preparationBackgroundTask = backgroundTasks.begin("Prepare current song") { [weak self] in

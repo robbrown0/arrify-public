@@ -1,5 +1,6 @@
 import Foundation
 import NowPlaying
+import ArrifyCore
 
 struct RemoteMediaState: Codable, Sendable {
     let id: String
@@ -36,7 +37,16 @@ extension RemoteMediaState: RemoteMediaSessionAttributes {}
 /// The extension has no playback engine and never activates an audio session.
 @MainActor final class RemoteMediaClient {
     let id: String
-    init(id: String) { self.id=id }
+    private let session: URLSession
+    init(id: String) {
+        self.id=id
+        let configuration=URLSessionConfiguration.ephemeral
+        configuration.httpShouldSetCookies=false
+        configuration.urlCredentialStorage=nil
+        configuration.urlCache=nil
+        session=URLSession(configuration:configuration,delegate:NoRemoteRedirects(),delegateQueue:nil)
+    }
+    deinit { session.invalidateAndCancel() }
     private func request<T: Decodable>(_ body: [String:String]) async throws -> T {
         let access=try RemoteMediaVault.load(id)
         guard let base=URL(string:access.endpoint), ["https","http"].contains(base.scheme),
@@ -46,17 +56,13 @@ extension RemoteMediaState: RemoteMediaSessionAttributes {}
         request.setValue(access.grant,forHTTPHeaderField:"X-Arrify-Control-Grant")
         request.setValue("application/json",forHTTPHeaderField:"Content-Type")
         request.httpBody=try JSONSerialization.data(withJSONObject:body)
-        let configuration=URLSessionConfiguration.ephemeral
-        configuration.httpShouldSetCookies=false
-        let session=URLSession(configuration:configuration,delegate:NoRemoteRedirects(),delegateQueue:nil)
-        defer { session.invalidateAndCancel() }
         let data: Data; let response: URLResponse
         do { (data,response)=try await session.data(for:request) }
         catch { RemoteControlDiagnostics.record(.requestFailed); throw error }
         guard let response=response as? HTTPURLResponse, response.statusCode==200 else {
             let status = (response as? HTTPURLResponse)?.statusCode
             RemoteControlDiagnostics.record(status == 401 || status == 403 ? .authorizationFailed : .requestRejected)
-            throw URLError(.userAuthenticationRequired)
+            throw RemoteMediaHTTPError(status: status ?? 0)
         }
         // Read from the vault again: sign-out/replacement while a request was in flight invalidates its result.
         guard try RemoteMediaVault.load(id).grant==access.grant else { throw CancellationError() }
@@ -131,4 +137,46 @@ private final class NoRemoteRedirects: NSObject, URLSessionTaskDelegate, Sendabl
                     newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
         completionHandler(nil)
     }
+}
+
+/// Only explicit transport/server failures preserve an existing session. Unknown
+/// errors (including malformed data, authorization and proof rejection) fail closed.
+struct RemoteMediaHTTPError: Error { let status: Int }
+enum RemoteMediaFailure {
+    static func isTransient(_ error: Error) -> Bool {
+        if let error = error as? RemoteMediaHTTPError {
+            return error.status == 429 || (500...599).contains(error.status)
+        }
+        if case APIError.rejected(let status, _, _) = error {
+            return status == 429 || (500...599).contains(status)
+        }
+        guard let error = error as? URLError else { return false }
+        return [.timedOut, .networkConnectionLost, .notConnectedToInternet,
+                .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed].contains(error.code)
+    }
+}
+
+/// The last server-confirmed lease is never extended by a transport failure.
+/// Both clocks are checked so suspension or wall-clock changes cannot grant
+/// extra command authorization. Commands also obtain fresh server/LAN proof.
+struct RemoteVerificationLease {
+    private var wallDeadline = Date.distantPast.timeIntervalSince1970
+    private var monotonicDeadline = 0.0
+    func valid(wall: Double, uptime: Double) -> Bool {
+        wall < wallDeadline && uptime < monotonicDeadline
+    }
+    mutating func confirm(timestamp: Double, verifiedUntil: Double?, started: Double,
+                          wall: Double, uptime: Double) -> Double {
+        let expiry = verifiedUntil ?? timestamp + 90
+        guard [timestamp, expiry, started, wall, uptime].allSatisfy({ $0.isFinite }), uptime >= started else {
+            revoke(); return 0
+        }
+        let remaining = max(0, min(90, expiry - timestamp) - (uptime - started))
+        wallDeadline = wall + remaining; monotonicDeadline = uptime + remaining
+        return remaining
+    }
+    mutating func failed(_ error: Error) {
+        if !RemoteMediaFailure.isTransient(error) { revoke() }
+    }
+    mutating func revoke() { wallDeadline = Date.distantPast.timeIntervalSince1970; monotonicDeadline = 0 }
 }

@@ -48,6 +48,16 @@ import ArrifyCore
     private var order: [Int] = []
     private static let maximumEntries = 64
     private let freeSpace: () -> Int64?
+    private let uptime: () -> TimeInterval
+    private struct FailedTransfer {
+        let key: String
+        let bytes: Int
+        let attempts: Int
+        let retryAfter: TimeInterval
+    }
+    // Temporary, representation-scoped retry history. A slow large file must
+    // not restart from zero every scheduler pass and starve later small files.
+    private var failedTransfers: [Int: FailedTransfer] = [:]
     private static var didPrune = false
     private var generation = UUID()
     private var fillGeneration = UUID()
@@ -72,8 +82,10 @@ import ArrifyCore
              if let value = (try? URL(fileURLWithPath: NSTemporaryDirectory()).resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?.volumeAvailableCapacityForImportantUsage { return value }
              return ((try? FileManager.default.attributesOfFileSystem(forPath: NSTemporaryDirectory()))?[.systemFreeSize] as? NSNumber)?.int64Value
          },
-         onTransfer: @escaping @Sendable (Int64, Double) -> Void = { _, _ in }) {
+         onTransfer: @escaping @Sendable (Int64, Double) -> Void = { _, _ in },
+         uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
         self.freeSpace = freeSpace
+        self.uptime = uptime
         directory = FileManager.default.temporaryDirectory.appendingPathComponent("arrify-audio-" + UUID().uuidString, isDirectory: true)
         if let download {
             downloadSessions = []
@@ -243,6 +255,7 @@ import ArrifyCore
     func reset() {
         generation = UUID(); fillGeneration = UUID()
         startupPending = false
+        failedTransfers = [:]
         activeDownload?.task.cancel(); wantedDownloadKeys = []
         files = [:]; items = []; coverageItems = []; coverageMetadata = [:]; coverageWindow = nil
         coverageRevision = UUID(); order = []; protectedFiles = []; retiredFiles = [:]; bypassedFiles = []
@@ -252,6 +265,19 @@ import ArrifyCore
     func prioritizePlaybackStartup() {
         startupPending = true
         pausePrefetch()
+    }
+    /// The player has already verified a complete local successor. Pause new
+    /// scheduling, but do not discard a useful transfer to protect nonexistent
+    /// streaming traffic. The caller supplies the witnessed remaining queue.
+    func prioritizeCachedTransition(keeping ids: Set<Int>) {
+        startupPending = true
+        fillGeneration = UUID()
+        if let active = activeDownload, ids.contains(active.id) {
+            wantedDownloadKeys = [active.key]
+        } else {
+            activeDownload?.task.cancel()
+            wantedDownloadKeys = []
+        }
     }
     /// Switching to a book releases network work without discarding music already on disk.
     func pausePrefetch() {
@@ -316,6 +342,11 @@ import ArrifyCore
             guard epoch == generation, fillGeneration == pass, !Task.isCancelled,
                   plan.allowDownloads, !startupPending, wantedDownloadKeys.contains(cacheKey) else { return }
             if file(for: item) != nil { await onReady?(); continue }
+            if let failure = failedTransfers[item.trackId], failure.key == cacheKey,
+               failure.bytes == size, uptime() < failure.retryAfter {
+                update(item.trackId, state: "retrying")
+                continue
+            }
             guard canDownload(bytes: size, id: item.trackId) else {
                 if items.first(where: { $0.id == item.trackId })?.state == "storage-full" { break }
                 continue
@@ -350,11 +381,13 @@ import ArrifyCore
                         try FileManager.default.moveItem(at: temporary, to: target)
                         if let old = self.files[item.trackId] { self.retire(old) }
                         self.files[item.trackId] = Entry(key: cacheKey, url: target, bytes: size)
+                        self.failedTransfers.removeValue(forKey: item.trackId)
                         self.update(item.trackId, state: "ready", bytes: size)
                         PlaybackDiagnostics.event("cache-download-ready bytes=\(size)")
                     } catch {
                         guard self.downloadIsCurrent(epoch: epoch, key: cacheKey, token: token),
                               !RequestCancellation.matches(error) else { return }
+                        self.deferFailedTransfer(id: item.trackId, key: cacheKey, bytes: size)
                         self.update(item.trackId, state: "retrying")
                         PlaybackDiagnostics.event("cache-download-failed \(DiagnosticError.fields(error))")
                     }
@@ -371,7 +404,18 @@ import ArrifyCore
     }
     private func downloadIsCurrent(epoch: UUID, key: String, token: UUID) -> Bool {
         generation == epoch && activeDownload?.token == token && wantedDownloadKeys.contains(key) &&
-            !Task.isCancelled && plan.allowDownloads && !startupPending
+            !Task.isCancelled && plan.allowDownloads
+    }
+    private func deferFailedTransfer(id: Int, key: String, bytes: Int) {
+        let previous = failedTransfers[id]
+        let attempts = previous?.key == key && previous?.bytes == bytes ? min(6, (previous?.attempts ?? 0) + 1) : 1
+        let delay = min(900.0, 30 * pow(2, Double(attempts - 1)))
+        failedTransfers[id] = FailedTransfer(key: key, bytes: bytes, attempts: attempts, retryAfter: uptime() + delay)
+        if failedTransfers.count > Self.maximumEntries,
+           let oldest = failedTransfers.min(by: { $0.value.retryAfter < $1.value.retryAfter })?.key {
+            failedTransfers.removeValue(forKey: oldest)
+        }
+        PlaybackDiagnostics.event("cache-deferred reason=transfer-failure attempt=\(attempts) seconds=\(Int(delay))")
     }
     private func canDownload(bytes: Int, id: Int) -> Bool {
         guard bytes <= plan.byteLimit else { update(id, state: "budget"); return false }

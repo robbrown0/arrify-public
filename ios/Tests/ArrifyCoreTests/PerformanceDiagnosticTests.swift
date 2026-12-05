@@ -2,6 +2,76 @@ import XCTest
 @testable import ArrifyCore
 
 final class PerformanceDiagnosticTests: XCTestCase, @unchecked Sendable {
+    func testAudioSessionContextAndAppDeactivationSurviveSanitizedExport() {
+        let events = [
+            "audio-session-context source=unknown context=false interruption=unknown reason=none",
+            "audio-session-context source=system context=true interruption=false reason=none",
+            "audio-session-context source=system context=true interruption=true reason=0",
+            "audio-session-deactivation-start source=app",
+            "audio-session-deactivation-finish outcome=success",
+            "audio-session-deactivation-finish outcome=failed"
+        ]
+        for event in events {
+            let raw = event + " account=private token=secret url=https://private.example title=private-media"
+            XCTAssertEqual(PlaybackDiagnosticSanitizer.event(raw), event)
+            XCTAssertEqual(PlaybackDiagnosticSanitizer.exportedLine(Substring("1000 " + raw)), "1000 " + event + "\n")
+        }
+        let unsafe = "audio-session-context source=private context=private interruption=private reason=private outcome=private"
+        XCTAssertEqual(PlaybackDiagnosticSanitizer.event(unsafe), "audio-session-context")
+        XCTAssertEqual(PlaybackDiagnosticSanitizer.exportedLine(Substring("1000 " + unsafe)), "1000 audio-session-context\n")
+    }
+
+    func testCollectionDistinguishesMissingAndCorruptArchiveWithoutErasingEvidence() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let now = self.now
+        let archive = PerformanceDiagnosticArchive(directory: directory, now: { now })
+        let empty = await archive.collect()
+        XCTAssertEqual(empty.status, .empty)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let file = directory.appendingPathComponent("performance.json")
+        let original = Data("invalid".utf8)
+        try original.write(to: file)
+        let invalid = await archive.collect()
+        XCTAssertEqual(invalid.status, .invalid)
+        await archive.append(.init(kind: .hang, start: now, end: now, receivedAt: now))
+        _ = await archive.export()
+        XCTAssertEqual(try Data(contentsOf: file), original)
+        await archive.clear()
+        await archive.append(.init(kind: .hang, start: now, end: now, receivedAt: now))
+        let recovered = await archive.collect()
+        XCTAssertEqual(recovered.status, .complete)
+        XCTAssertEqual(recovered.count, 1)
+    }
+
+    func testUserCollectionPrunesExpiredRecordsOnDisk() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let now = self.now
+        let archive = PerformanceDiagnosticArchive(directory: directory, now: { now })
+        await archive.append(.init(kind: .hang, start: now, end: now, receivedAt: now))
+        let expired = PerformanceDiagnosticArchive(directory: directory, now: { now + 8 * 86400 })
+        let result = await expired.collect()
+        XCTAssertEqual(result.status, .empty)
+        XCTAssertEqual(try Data(contentsOf: directory.appendingPathComponent("performance.json")), Data("[]".utf8))
+    }
+
+    func testFailedPersistenceIsNotReportedAsAnEmptyArchiveAndCanRecover() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        // A regular file cannot host the archive directory. No chmod/root assumptions.
+        try Data("obstruction".utf8).write(to: directory)
+        let archive = PerformanceDiagnosticArchive(directory: directory, now: { 2_000_000 })
+        await archive.append(.init(kind: .hang, start: 2_000_000, end: 2_000_000, receivedAt: 2_000_000))
+        let failed = await archive.collect()
+        XCTAssertEqual(failed.status, .unavailable)
+        try FileManager.default.removeItem(at: directory)
+        await archive.append(.init(kind: .hang, start: 2_000_000, end: 2_000_000, receivedAt: 2_000_000))
+        let recovered = await archive.collect()
+        XCTAssertEqual(recovered.status, .complete)
+        XCTAssertEqual(recovered.count, 1)
+    }
+
     func testAudioLifecycleDiagnosticsKeepOnlyCoarseContext() {
         XCTAssertEqual(PlaybackDiagnosticSanitizer.event("audio-session-active kind=music receiver=private"), "audio-session-active kind=music")
         XCTAssertEqual(PlaybackDiagnosticSanitizer.event("audio-session-inactive kind=audiobook source=system account=private"), "audio-session-inactive kind=audiobook source=system")
@@ -24,7 +94,7 @@ final class PerformanceDiagnosticTests: XCTestCase, @unchecked Sendable {
     func testFrequentStateTransitionsRetainCrashEvidence() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let now = now
+        let now = self.now
         let archive = PerformanceDiagnosticArchive(directory: directory, now: { now })
         await archive.append(.init(kind: .crash, start: now - 100, end: now - 100, receivedAt: now))
         for _ in 0..<300 { await archive.append(.init(kind: .stateTransition, start: now, end: now, receivedAt: now)) }
@@ -87,7 +157,7 @@ final class PerformanceDiagnosticTests: XCTestCase, @unchecked Sendable {
     func testArchiveRetainsCollectionTimesAndPrunesByReceiptAge() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let now = now
+        let now = self.now
         let archive = PerformanceDiagnosticArchive(directory: directory, now: { now })
         await archive.append(.init(kind: .hang, start: now - 86400, end: now - 86399, receivedAt: now))
         let data = await archive.export()
@@ -104,7 +174,7 @@ final class PerformanceDiagnosticTests: XCTestCase, @unchecked Sendable {
     func testArchiveBoundsBytesAndCountAndResanitizesStoredData() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let now = now
+        let now = self.now
         let archive = PerformanceDiagnosticArchive(directory: directory, now: { now })
         let frames = Array(repeating: PerformanceDiagnosticRecord.Frame(binaryUUID: UUID(), offset: 512), count: 64)
         for _ in 0..<100 {

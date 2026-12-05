@@ -130,7 +130,7 @@ class LiveActivityTests(unittest.TestCase):
 
     def test_cover_follows_track_and_stays_bounded_in_push(self):
         import json
-        self.service.artwork = SimpleNamespace(get=lambda ident: 'a'*1800 if ident == 1 else 'b'*1700)
+        self.service.artwork = SimpleNamespace(cached=lambda ident: 'a'*1800 if ident == 1 else 'b'*1700)
         self.state['track']['id'] = 1
         self.register(); self.service.tick()
         self.assertEqual(self.calls[-1][1]['aps']['content-state']['artwork'], 'a'*1800)

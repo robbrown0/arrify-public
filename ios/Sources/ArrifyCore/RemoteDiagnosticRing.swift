@@ -6,7 +6,7 @@ public enum RemoteDiagnosticRing {
     public static let maximumBytes = 16 * 1024
     public static let maximumEvents = 64
     public enum Event: String, Codable, Sendable {
-        case commandStarted, commandConfirmed, commandFailed, verificationFailed, authorizationFailed, requestRejected, requestFailed, sessionExpired, sessionEnded, tokenChanged
+        case commandStarted, commandConfirmed, commandFailed, verificationFailed, authorizationFailed, requestRejected, requestFailed, sessionExpired, sessionEnded, tokenChanged, sessionRegistered, primaryRequested, primaryRequestFailed, primaryDeferred, primaryConfirmed, sessionRetained, verificationStarted
     }
     public struct Entry: Codable, Sendable {
         public let event: Event
@@ -36,4 +36,21 @@ public enum RemoteDiagnosticRing {
         }
         return Data("[]".utf8)
     }
+}
+
+/// Collection status is intentionally coarse: never include a path, credential,
+/// underlying error description, or Keychain item identity in an export.
+public struct DiagnosticCollection: Sendable {
+    public enum Status: String, Sendable { case complete, empty, unavailable, invalid }
+    public let data: Data
+    public let count: Int
+    public let status: Status
+    public var readable: Bool { status == .complete || status == .empty }
+    public init(data: Data, count: Int, status: Status) {
+        self.data = data; self.count = count; self.status = status
+    }
+}
+
+public enum DiagnosticCollectionFailure: String, Error, Sendable {
+    case playbackUnavailable, playbackInvalid, performanceUnavailable, performanceInvalid, remoteUnavailable, remoteInvalid
 }
