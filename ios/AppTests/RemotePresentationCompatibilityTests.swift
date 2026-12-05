@@ -9,7 +9,7 @@ final class RemotePresentationCompatibilityTests: XCTestCase {
     @MainActor func testLocalRestoreOverlapsRemoteCleanupButSignOutDrainsBeforeNewLogin() async throws {
         try await withFixture { remote, native, api, transport in
             native.failure = nil; native.holdRestoration = true
-            let player = PlaybackCoordinator(api: api, audioSession: UITestAudioSession(), audioLifecycle: .manual,
+            let player = PlaybackCoordinator(api: api, audioSession: UITestAudioSession(), audioLifecycle: .legacy,
                                              remoteActivity: remote, monitorNetwork: false)
             defer { native.releaseRestoration(); player.stop() }
             let previousRuntime = RemoteControlRuntime.api
@@ -62,7 +62,7 @@ final class RemotePresentationCompatibilityTests: XCTestCase {
             await remote.update(state: try await api.state(), track: nil, destination: "", ownsOutput: false)
             XCTAssertTrue(native.active)
             native.holdStop = true
-            let player = PlaybackCoordinator(api: api, audioSession: UITestAudioSession(), audioLifecycle: .manual,
+            let player = PlaybackCoordinator(api: api, audioSession: UITestAudioSession(), audioLifecycle: .legacy,
                                              remoteActivity: remote, monitorNetwork: false)
             defer { native.releaseStop(); player.stop() }
             player.start()
@@ -92,7 +92,7 @@ final class RemotePresentationCompatibilityTests: XCTestCase {
         try await api.login(endpoint: "https://fixture.invalid", username: "fixture", password: "fixture", deviceName: "Test")
         let entered = expectation(description: "Old route invalidation is suspended")
         let invalidations = HeldPathInvalidation(entered: { entered.fulfill() })
-        let player = PlaybackCoordinator(api: api, audioSession: UITestAudioSession(), audioLifecycle: .manual,
+        let player = PlaybackCoordinator(api: api, audioSession: UITestAudioSession(), audioLifecycle: .legacy,
             monitorNetwork: false, invalidateNetwork: { await invalidations.run() })
         defer { player.stop(); Task { await invalidations.release() } }
         player.start()
@@ -114,14 +114,14 @@ final class RemotePresentationCompatibilityTests: XCTestCase {
         player.receiveNetworkPath(.init(satisfied: true, wifi: false, path: .init(.wired)))
         let held = await invalidations.calls
         XCTAssertEqual(held, 1)
-        XCTAssertEqual(player.resilience.path.interface, .wired)
+        XCTAssertEqual(player.resilience.path.interface, ResiliencePath.Interface.wired)
         await invalidations.release()
         await fulfillment(of: [replacement], timeout: 3)
         let maximum = await invalidations.maximumActive
         let calls = await invalidations.calls
         XCTAssertEqual(calls, 2, "Replacement invalidation runs only after the old operation drains")
         XCTAssertEqual(maximum, 1)
-        XCTAssertEqual(player.resilience.path.interface, .wired)
+        XCTAssertEqual(player.resilience.path.interface, ResiliencePath.Interface.wired)
     }
 
     @MainActor func testNewPathInvalidationDoesNotQueueBehindHeldPlaybackReconciliation() async throws {
@@ -130,7 +130,7 @@ final class RemotePresentationCompatibilityTests: XCTestCase {
         try await api.login(endpoint: "https://fixture.invalid", username: "fixture", password: "fixture", deviceName: "Test")
         let invalidations = HeldPathInvalidation(entered: {})
         await invalidations.release()
-        let player = PlaybackCoordinator(api: api, audioSession: UITestAudioSession(), audioLifecycle: .manual,
+        let player = PlaybackCoordinator(api: api, audioSession: UITestAudioSession(), audioLifecycle: .legacy,
             monitorNetwork: false, invalidateNetwork: { await invalidations.run(); await api.networkChanged() })
         defer { player.stop(); Task { await transport.releasePlayback() } }
         player.start()
@@ -154,7 +154,7 @@ final class RemotePresentationCompatibilityTests: XCTestCase {
         XCTAssertTrue(stillHeld, "The test must keep the real playback GET suspended through route invalidation")
         XCTAssertEqual(invalidationCount, 1)
         XCTAssertFalse(player.cache.plan.allowDownloads)
-        XCTAssertEqual(player.resilience.path.interface, .cellular)
+        XCTAssertEqual(player.resilience.path.interface, ResiliencePath.Interface.cellular)
         await transport.releasePlayback()
     }
 
