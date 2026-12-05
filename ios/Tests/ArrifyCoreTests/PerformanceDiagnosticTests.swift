@@ -2,6 +2,25 @@ import XCTest
 @testable import ArrifyCore
 
 final class PerformanceDiagnosticTests: XCTestCase, @unchecked Sendable {
+    func testAudioSessionContextAndAppDeactivationSurviveSanitizedExport() {
+        let events = [
+            "audio-session-context source=unknown context=false interruption=unknown reason=none",
+            "audio-session-context source=system context=true interruption=false reason=none",
+            "audio-session-context source=system context=true interruption=true reason=0",
+            "audio-session-deactivation-start source=app",
+            "audio-session-deactivation-finish outcome=success",
+            "audio-session-deactivation-finish outcome=failed"
+        ]
+        for event in events {
+            let raw = event + " account=private token=secret url=https://private.example title=private-media"
+            XCTAssertEqual(PlaybackDiagnosticSanitizer.event(raw), event)
+            XCTAssertEqual(PlaybackDiagnosticSanitizer.exportedLine(Substring("1000 " + raw)), "1000 " + event + "\n")
+        }
+        let unsafe = "audio-session-context source=private context=private interruption=private reason=private outcome=private"
+        XCTAssertEqual(PlaybackDiagnosticSanitizer.event(unsafe), "audio-session-context")
+        XCTAssertEqual(PlaybackDiagnosticSanitizer.exportedLine(Substring("1000 " + unsafe)), "1000 audio-session-context\n")
+    }
+
     func testCollectionDistinguishesMissingAndCorruptArchiveWithoutErasingEvidence() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

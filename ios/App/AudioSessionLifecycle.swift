@@ -18,6 +18,7 @@ final class AudioSessionLifecycleObservation: @unchecked Sendable {
     let usesModernNotifications: Bool
 
     @MainActor init(center: NotificationCenter = .default, mode: Mode = .automatic,
+                    diagnostic: @escaping @Sendable (String) -> Void = { PlaybackDiagnostics.writer.record($0) },
                     receive: @escaping @MainActor @Sendable (AudioSessionLifecycleEvent) -> Void) {
         self.center = center
         let names: [Notification.Name]
@@ -27,7 +28,7 @@ final class AudioSessionLifecycleObservation: @unchecked Sendable {
             names = [AVAudioSession.didBecomeActiveNotification,
                      AVAudioSession.didBecomeInactiveNotification,
                      AVAudioSession.resumptionRecommendationNotification]
-            decode = Self.modernEvent
+            decode = { Self.modernEvent($0, diagnostic: diagnostic) }
         } else {
             usesModernNotifications = false
             names = [AVAudioSession.interruptionNotification]
@@ -43,19 +44,24 @@ final class AudioSessionLifecycleObservation: @unchecked Sendable {
     }
 
     @available(iOS 27.0, *)
-    private static func modernEvent(_ note: Notification) -> AudioSessionLifecycleEvent? {
+    private static func modernEvent(_ note: Notification, diagnostic: @Sendable (String) -> Void) -> AudioSessionLifecycleEvent? {
         switch note.name {
         case AVAudioSession.didBecomeActiveNotification:
             return .active
         case AVAudioSession.didBecomeInactiveNotification:
             guard let context = note.userInfo?[AVAudioSession.deactivationContextKey] as? AVAudioSession.DeactivationContext else {
+                diagnostic(inactiveDiagnostic(source: .unknown, contextAvailable: false, interruptionReason: nil))
                 return .inactive(.unknown)
             }
+            let source: AudioSessionLifecycleEvent.Deactivation
             switch context.source {
-            case .app: return .inactive(.app)
-            case .system: return .inactive(.system)
-            @unknown default: return .inactive(.unknown)
+            case .app: source = .app
+            case .system: source = .system
+            @unknown default: source = .unknown
             }
+            diagnostic(inactiveDiagnostic(source: source, contextAvailable: true,
+                                          interruptionReason: context.interruptionContext?.reason.rawValue))
+            return .inactive(source)
         case AVAudioSession.resumptionRecommendationNotification:
             guard let context = note.userInfo?[AVAudioSession.resumptionContextKey] as? AVAudioSession.ResumptionContext else { return nil }
             switch context.recommendation {
@@ -65,6 +71,13 @@ final class AudioSessionLifecycleObservation: @unchecked Sendable {
             }
         default: return nil
         }
+    }
+
+    // Only fixed enums, presence flags and a numeric system reason cross into logs.
+    // A missing context must not be reported as proof that no interruption occurred.
+    static func inactiveDiagnostic(source: AudioSessionLifecycleEvent.Deactivation,
+                                   contextAvailable: Bool, interruptionReason: UInt?) -> String {
+        "audio-session-context source=\(source.rawValue) context=\(contextAvailable) interruption=\(contextAvailable ? String(interruptionReason != nil) : "unknown") reason=\(interruptionReason.map(String.init) ?? "none")"
     }
 
     private static func legacyEvent(_ note: Notification) -> AudioSessionLifecycleEvent? {

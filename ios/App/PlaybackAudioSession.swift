@@ -20,8 +20,9 @@ extension PlaybackAudioSession {
     private let worker: AudioSessionWorker
     private var inactivityObserver: AudioSessionInactivityObservation?
     init(activate: (@Sendable () throws -> Void)? = nil, deactivate: (@Sendable () throws -> Void)? = nil,
-         notifications: NotificationCenter = .default) {
-        worker = AudioSessionWorker(activation: activate, deactivation: deactivate)
+         notifications: NotificationCenter = .default,
+         diagnostic: @escaping @Sendable (String) -> Void = { PlaybackDiagnostics.writer.record($0) }) {
+        worker = AudioSessionWorker(activation: activate, deactivation: deactivate, diagnostic: diagnostic)
         if #available(iOS 27.0, *) {
             // The OS can deactivate the shared session while the app is suspended.
             // Only a successful activation may populate the cache again; a route
@@ -93,8 +94,9 @@ private final class AudioSessionInactivityObservation: @unchecked Sendable {
 private actor AudioSessionWorker {
     let activation: (@Sendable () throws -> Void)?
     let deactivation: (@Sendable () throws -> Void)?
-    init(activation: (@Sendable () throws -> Void)?, deactivation: (@Sendable () throws -> Void)?) {
-        self.activation = activation; self.deactivation = deactivation
+    let diagnostic: @Sendable (String) -> Void
+    init(activation: (@Sendable () throws -> Void)?, deactivation: (@Sendable () throws -> Void)?, diagnostic: @escaping @Sendable (String) -> Void) {
+        self.activation = activation; self.deactivation = deactivation; self.diagnostic = diagnostic
     }
     func activate() throws {
         let started = ProcessInfo.processInfo.systemUptime
@@ -108,7 +110,14 @@ private actor AudioSessionWorker {
         try session.setActive(true)
     }
     func deactivate() throws {
-        if let deactivation { try deactivation(); return }
-        try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        diagnostic("audio-session-deactivation-start source=app")
+        do {
+            if let deactivation { try deactivation() }
+            else { try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation) }
+            diagnostic("audio-session-deactivation-finish outcome=success")
+        } catch {
+            diagnostic("audio-session-deactivation-finish outcome=failed")
+            throw error
+        }
     }
 }
