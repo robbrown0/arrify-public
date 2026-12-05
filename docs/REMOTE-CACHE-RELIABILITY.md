@@ -20,7 +20,18 @@ app navigation failures. The failed app operations spent about 9.4 seconds and
 waited in the command queue. A later navigation completed in about 0.64 seconds.
 Concurrent API requests also reached eight-second timeouts with no received
 bytes. The log does not identify whether network, proxy, backend, or another
-layer caused those waits. Remote diagnostic events omit command names, so the
+layer caused those waits. A separate controlled backend probe has since reproduced
+shared-account-lock starvation in the remote dispatch/read/tick paths: artwork
+I/O can keep the lock held and delay unrelated account operations. This is a
+confirmed source defect and a plausible contributor, but the probe does not
+establish that it caused this particular device incident. The correction uses a
+memory-only thumbnail lookup while locked. Catalog/version checks, media reads
+and resizing run in a coalesced background pool bounded to two workers and four
+pending operations. Completed entries are bounded and revalidated after 30 seconds.
+A miss can initially omit artwork; later reads/pushes supply it. Authorization,
+proof consumption and command mutations remain atomic. This backend fix requires
+a separately authorized server deployment; an iOS update alone does not install it.
+Remote diagnostic events omit command names, so the
 reported Lock Screen Next/Back sequence cannot be independently identified from
 the ring alone.
 
@@ -39,6 +50,7 @@ interpreted as proof that no events occurred.
 | Local discovery and transport | Avoid listener replacement for equivalent usable path callbacks; reuse a scoped, redirect-denying remote transport | Real network departure must still invalidate authorization; no duplicate listener or task |
 | Navigation | Reuse known state for revision-fenced remote Next/Previous instead of blocking behind a preliminary state GET | Stale commands rejected and reconciled without replay; rapid ordered navigation |
 | Server status/authentication | Fence old observations against newer route results; unwrap shared authentication-refresh failures consistently | Delayed failure after newer success, route/account changes, concurrent refresh |
+| Backend account concurrency | Keep artwork I/O outside the account lock with bounded background rendering | Held-artwork regressions for account access, commands, push ticks and revocation; authorization remains atomic |
 | Diagnostic export | Distinguish empty, inaccessible and malformed stores; preserve unreadable evidence and the last prepared report; create immutable snapshots with coarse collection metadata | Actual file bytes, missing/denied/corrupt stores, failed writes, repeated preparation and sharing |
 | Cached transitions | Preserve an authorized, still-useful in-flight transfer while transitioning to an already verified local item | One transfer/installation, prompt local playback, cancellation on invalidation or uncached startup |
 | Failed prefetch | Bound per-representation retries and let eligible later files proceed | Slow/failed large transfer followed by smaller files; bounds, queue/source changes, cellular restrictions |
@@ -89,7 +101,9 @@ resolved to background diagnostic-writer activity, all marked non-attributed.
 All twenty fault-attributed frames remain unresolved. This is not a proven
 writer crash, not a build 65 SIGABRT, and not crash closure. A complete corresponding
 Apple report with system symbols and exception/termination information is still
-needed.
+needed. The latest read-only Apple crash query returned no build 64 or 65
+submissions; the older build 62 log endpoint returned not found. An empty query
+result does not demonstrate absence of crashes or close either investigation.
 
 The newer **build 65** report contains a remote-extension `memoryException` near
 session termination/connect failure. Its sixty-four retained frames have no
@@ -101,13 +115,26 @@ extension lifetime/resource use on hardware.
 
 ## Validation and release gates
 
-**Results pending:** focused regression execution, two independent final reviews,
-exact-source native qualification and physical acceptance. Tests have been added
-or expanded for the corrections above; their existence is not a passing result.
-Update this section with exact reviewed commit and run evidence when available.
-Use ephemeral GitHub-hosted macOS runners for Apple SDK compilation/testing.
-Run focused checks before full qualification; preserve existing coverage and
-investigate failures before rerunning.
+Two independent source reviews completed, and their findings were addressed in
+source. Final native qualification and physical acceptance remain pending;
+the subsequent backend correction also passed an independent review and focused regressions.
+
+| Check | Recorded status |
+| --- | --- |
+| Local web regressions | 194 passed |
+| Focused remote backend regressions | 28 passed |
+| UI shard coverage checks | 5 passed |
+| Qualification gate checks | 23 passed |
+| Hosted focused native run on `0d05f34` | [47521950301](https://github.com/robbrown0/arrify-public/actions/runs/47521950301), in progress at this update |
+| Hosted baseline run on `638772a` | [47522122240](https://github.com/robbrown0/arrify-public/actions/runs/47522122240), passed before the backend correction |
+| Backend artwork, remote, Live Activity and audiobook regressions | 71 passed; seven targeted cases independently rerun and passed |
+| Physical two-device acceptance | Pending |
+
+These results do not qualify a later source revision. Update this section with
+final reviewed commit and run evidence when available. Use ephemeral
+GitHub-hosted macOS runners for Apple SDK compilation/testing. Run focused checks
+before full qualification; preserve existing coverage and investigate failures
+before rerunning.
 
 On two devices, record build and OS versions, then repeat with each device as
 playback owner:
@@ -131,7 +158,8 @@ playback owner:
    when collection fails. Capture any new Apple resource/crash report privately.
 
 Simulator checks do not establish physical AirPlay, network departure, Lock Screen
-rendering, CarPlay, or APNs delivery. No release upload, production infrastructure
+rendering, CarPlay, or APNs delivery. A transport metric flag, including one accompanying HTTP/3, is not
+proof of actual MPTCP negotiation or subflows. No release upload, production infrastructure
 change or beta expansion is authorized by this document.
 
 ## Apple contract references

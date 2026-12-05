@@ -71,8 +71,8 @@ class ReliabilityTests(RemoteMediaTests):
         self.bind()
         self.a.db.execute('UPDATE remote_media_sessions SET verified_until=?',(int(time.time())-1,))
         current=self.remote._current
-        def renew(row):
-            result=current(row)
+        def renew(row, **options):
+            result=current(row, **options)
             self.remote._current=current
             self.remote.dispatch(self.grant,dict(action='register',token='a'*64,**self.proof('status')))
             return result
