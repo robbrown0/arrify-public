@@ -2,6 +2,45 @@ import XCTest
 @testable import ArrifyCore
 
 final class PerformanceDiagnosticTests: XCTestCase, @unchecked Sendable {
+    func testCollectionDistinguishesMissingAndCorruptArchiveWithoutErasingEvidence() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let now = now
+        let archive = PerformanceDiagnosticArchive(directory: directory, now: { now })
+        let empty = await archive.collect()
+        XCTAssertEqual(empty.status, .empty)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let file = directory.appendingPathComponent("performance.json")
+        let original = Data("invalid".utf8)
+        try original.write(to: file)
+        let invalid = await archive.collect()
+        XCTAssertEqual(invalid.status, .invalid)
+        await archive.append(.init(kind: .hang, start: now, end: now, receivedAt: now))
+        _ = await archive.export()
+        XCTAssertEqual(try Data(contentsOf: file), original)
+        await archive.clear()
+        await archive.append(.init(kind: .hang, start: now, end: now, receivedAt: now))
+        let recovered = await archive.collect()
+        XCTAssertEqual(recovered.status, .complete)
+        XCTAssertEqual(recovered.count, 1)
+    }
+
+    func testFailedPersistenceIsNotReportedAsAnEmptyArchiveAndCanRecover() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        // A regular file cannot host the archive directory. No chmod/root assumptions.
+        try Data("obstruction".utf8).write(to: directory)
+        let archive = PerformanceDiagnosticArchive(directory: directory, now: { 2_000_000 })
+        await archive.append(.init(kind: .hang, start: 2_000_000, end: 2_000_000, receivedAt: 2_000_000))
+        let failed = await archive.collect()
+        XCTAssertEqual(failed.status, .unavailable)
+        try FileManager.default.removeItem(at: directory)
+        await archive.append(.init(kind: .hang, start: 2_000_000, end: 2_000_000, receivedAt: 2_000_000))
+        let recovered = await archive.collect()
+        XCTAssertEqual(recovered.status, .complete)
+        XCTAssertEqual(recovered.count, 1)
+    }
+
     func testAudioLifecycleDiagnosticsKeepOnlyCoarseContext() {
         XCTAssertEqual(PlaybackDiagnosticSanitizer.event("audio-session-active kind=music receiver=private"), "audio-session-active kind=music")
         XCTAssertEqual(PlaybackDiagnosticSanitizer.event("audio-session-inactive kind=audiobook source=system account=private"), "audio-session-inactive kind=audiobook source=system")

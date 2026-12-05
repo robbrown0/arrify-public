@@ -34,6 +34,7 @@ final class DiagnosticWriter: @unchecked Sendable {
     private var pendingSince: TimeInterval?
     private var generation = 0
     private var lastPrune = Date.distantPast
+    private var lastWriteFailed = false
     init(directory: URL, limit: Int = 128 * 1024) { self.directory = directory; self.limit = limit }
     func record(_ event: String) {
         // A runaway layout must not create an unbounded diagnostic work queue.
@@ -52,6 +53,12 @@ final class DiagnosticWriter: @unchecked Sendable {
         let now = Date()
         guard force || now.timeIntervalSince(lastPrune) >= 3600 else { return }
         lastPrune = now
+        let exports = directory.appendingPathComponent("Exports", isDirectory: true)
+        for snapshot in (try? FileManager.default.contentsOfDirectory(at: exports,
+            includingPropertiesForKeys: [.creationDateKey], options: [.skipsHiddenFiles])) ?? [] {
+            if let date = try? snapshot.resourceValues(forKeys: [.creationDateKey]).creationDate,
+               now.timeIntervalSince(date) > 7 * 86400 { try? FileManager.default.removeItem(at: snapshot) }
+        }
         for name in ["current.txt", "previous.txt", "Arrify-diagnostics.txt"] {
             let url = directory.appendingPathComponent(name)
             if let date = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
@@ -83,7 +90,8 @@ final class DiagnosticWriter: @unchecked Sendable {
             let file = try FileHandle(forWritingTo: current)
             defer { try? file.close() }
             try file.seekToEnd(); try file.write(contentsOf: bytes)
-        } catch { /* Diagnostics must never interrupt playback. */ }
+            lastWriteFailed = false
+        } catch { lastWriteFailed = true /* Diagnostics must never interrupt playback. */ }
     }
     func monitor(enabled: Bool) {
         queue.async {
@@ -113,24 +121,78 @@ final class DiagnosticWriter: @unchecked Sendable {
             self.timer = timer; timer.resume()
         }
     }
-    func export() async throws -> URL {
+    func export(performance: DiagnosticCollection? = nil, remote: DiagnosticCollection? = nil) async throws -> URL {
         try await withCheckedThrowingContinuation { continuation in
             queue.async {
                 do {
-                    self.prune(force: true)
-                    var data = Data("Arrify playback diagnostics; no audio or account information\n".utf8)
+                    // Collect before pruning/writing: an unreadable source must not
+                    // become a successful empty report or replace the last snapshot.
+                    guard !self.lastWriteFailed else { throw DiagnosticCollectionFailure.playbackUnavailable }
+                    let now = Date().timeIntervalSince1970
+                    var lines = ""
+                    var filtered = 0
                     for name in ["previous.txt", "current.txt"] {
                         let source = self.directory.appendingPathComponent(name)
-                        if let size = try? source.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
-                           (size.fileSize ?? Int.max) <= self.limit,
-                           Date().timeIntervalSince(size.contentModificationDate ?? .distantPast) <= 7 * 86400,
-                           let part = try? String(contentsOf: source, encoding: .utf8) {
-                            data.append(Data(part.split(separator: "\n").compactMap { PlaybackDiagnosticSanitizer.exportedLine($0, now: Date().timeIntervalSince1970) }.joined().utf8))
+                        do {
+                            let values = try source.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+                            guard let size = values.fileSize, size <= self.limit else { throw DiagnosticCollectionFailure.playbackInvalid }
+                            let bytes = try Data(contentsOf: source)
+                            guard let part = String(data: bytes, encoding: .utf8) else { throw DiagnosticCollectionFailure.playbackInvalid }
+                            if now - (values.contentModificationDate?.timeIntervalSince1970 ?? 0) <= 7 * 86400 {
+                                let input = part.split(separator: "\n")
+                                let safe = input.compactMap { PlaybackDiagnosticSanitizer.exportedLine($0, now: now) }
+                                filtered += input.count - safe.count
+                                lines += safe.joined()
+                            }
+                        } catch let error as DiagnosticCollectionFailure { throw error }
+                        catch {
+                            let error = error as NSError
+                            if error.domain == NSCocoaErrorDomain && [NSFileNoSuchFileError, NSFileReadNoSuchFileError].contains(error.code) { continue }
+                            throw DiagnosticCollectionFailure.playbackUnavailable
                         }
                     }
-                    let url = self.directory.appendingPathComponent("Arrify-diagnostics.txt")
-                    try FileManager.default.createDirectory(at: self.directory, withIntermediateDirectories: true)
+                    if let performance, !performance.readable {
+                        throw performance.status == .invalid ? DiagnosticCollectionFailure.performanceInvalid : .performanceUnavailable
+                    }
+                    if let remote, !remote.readable {
+                        throw remote.status == .invalid ? DiagnosticCollectionFailure.remoteInvalid : .remoteUnavailable
+                    }
+                    var data = Data("Arrify playback diagnostics; no audio or account information\n".utf8)
+                    data.append(Data(lines.utf8))
+                    // Plain metadata, not an event: no private Bundle or process identifiers.
+                    let rawBuild = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
+                    let build = !rawBuild.isEmpty && rawBuild.count <= 20 && rawBuild.allSatisfy({ $0.isNumber || $0 == "." }) ? rawBuild : "unknown"
+                    let count = lines.split(separator: "\n").count
+                    data.append(Data("\nCollection: process=application build=\(build) prepared=\(Int(now)) playback-status=\(count == 0 ? "empty" : "complete") playback-events=\(count) playback-bytes=\(lines.utf8.count) playback-filtered=\(filtered)\n".utf8))
+                    if let performance {
+                        data.append(Data("\nSanitized MetricKit reports (deferred delivery; collection and receipt timestamps retained):\n".utf8))
+                        data.append(performance.data)
+                        data.append(Data("\nCollection: performance-status=\(performance.status.rawValue) performance-records=\(performance.count) performance-bytes=\(performance.data.count)\n".utf8))
+                    }
+                    if let remote {
+                        data.append(Data("\nRemote-control diagnostics (best effort; latency buckets 0:<250ms, 1:<1s, 2:<3s, 3:<10s, 4:>=10s):\n".utf8))
+                        data.append(remote.data)
+                        data.append(Data("\nCollection: remote-status=\(remote.status.rawValue) remote-events=\(remote.count) remote-bytes=\(remote.data.count)\n".utf8))
+                    }
+                    // Each share owns immutable bytes. Keep a bounded set of snapshots
+                    // rather than rewriting the URL already held by a share destination.
+                    let snapshots = self.directory.appendingPathComponent("Exports", isDirectory: true)
+                    try FileManager.default.createDirectory(at: snapshots, withIntermediateDirectories: true)
+                    var excluded = self.directory
+                    var backupValues = URLResourceValues(); backupValues.isExcludedFromBackup = true
+                    try excluded.setResourceValues(backupValues)
+                    let snapshot = snapshots.appendingPathComponent(UUID().uuidString, isDirectory: true)
+                    try FileManager.default.createDirectory(at: snapshot, withIntermediateDirectories: true)
+                    let url = snapshot.appendingPathComponent("Arrify-diagnostics.txt")
                     try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+                    self.prune()
+                    let previous = (try? FileManager.default.contentsOfDirectory(at: snapshots,
+                        includingPropertiesForKeys: [.creationDateKey], options: [.skipsHiddenFiles])) ?? []
+                    let ordered = previous.filter { $0 != snapshot }.sorted {
+                        ((try? $0.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast) >
+                        ((try? $1.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast)
+                    }
+                    for old in ordered.dropFirst(3) { try? FileManager.default.removeItem(at: old) }
                     continuation.resume(returning: url)
                 } catch { continuation.resume(throwing: error) }
             }
@@ -138,7 +200,7 @@ final class DiagnosticWriter: @unchecked Sendable {
     }
     func clear() async {
         await withCheckedContinuation { continuation in
-            queue.async { try? FileManager.default.removeItem(at: self.directory); continuation.resume() }
+            queue.async { try? FileManager.default.removeItem(at: self.directory); self.lastWriteFailed = false; continuation.resume() }
         }
     }
 }
@@ -147,6 +209,7 @@ struct PlaybackDiagnosticsView: View {
     @AppStorage("playbackDiagnostics") private var enabled = false
     @Environment(\.scenePhase) private var phase
     @State private var exportURL: URL?
+    @State private var preparedAt: Date?
     @State private var preparing = false
     @State private var sharedReport: DiagnosticShareReport?
     @State private var error: String?
@@ -159,7 +222,7 @@ struct PlaybackDiagnosticsView: View {
                     PlaybackDiagnostics.record("recording-enabled")
                 }
             #endif
-            Text("Basic command and recovery events are retained locally. Detailed playback recording is available only in internal development builds. After a problem, prepare and share the report. Logs stay on this device and contain timing and UI events, not song titles, audio, passwords, or server addresses. Events expire after seven days and use at most 256 KB. MetricKit adds up to 256 KB of sanitized performance reports from the last seven days. Remote-control diagnostics add at most 64 coarse events and 16 KB. These reports arrive on Apple’s schedule and are not live monitoring. Nothing is uploaded automatically.")
+            Text("Basic command and recovery events are retained locally. Detailed playback recording is available only in internal development builds. After a problem, prepare and share the report. Logs stay on this device and contain timing and UI events, not song titles, audio, passwords, or server addresses. Events expire after seven days and use at most 256 KB. MetricKit adds up to 256 KB of sanitized performance reports from the last seven days. Remote-control diagnostics add at most 64 coarse events and 16 KB. These reports arrive on Apple’s schedule and are not live monitoring. Up to four prepared reports are kept locally for sharing and expire after seven days. Nothing is uploaded automatically.")
                 .font(.footnote)
             Button("Prepare diagnostic report") {
                 guard !preparing, sharedReport == nil else { return }
@@ -167,26 +230,24 @@ struct PlaybackDiagnosticsView: View {
                 Task {
                     defer { preparing = false }
                     do {
-                        let url = try await PlaybackDiagnostics.writer.export()
-                        let performance = await PerformanceDiagnostics.archive.export()
-                        var combined = try Data(contentsOf: url)
-                        combined.append(Data("\nSanitized MetricKit reports (deferred delivery; collection and receipt timestamps retained):\n".utf8))
-                        combined.append(performance)
-                        combined.append(Data("\nRemote-control diagnostics (best effort; latency buckets 0:<250ms, 1:<1s, 2:<3s, 3:<10s, 4:>=10s):\n".utf8))
-                        combined.append(await RemoteControlDiagnostics.export())
-                        try combined.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-                        exportURL = url; error = nil
-                    } catch { self.error = "Could not prepare diagnostics. Please try again." }
+                        let performance = await PerformanceDiagnostics.archive.collect()
+                        let remote = await RemoteControlDiagnostics.export()
+                        let url = try await PlaybackDiagnostics.writer.export(performance: performance, remote: remote)
+                        exportURL = url; preparedAt = Date(); error = nil
+                    } catch let failure as DiagnosticCollectionFailure {
+                        self.error = "Diagnostic collection failed (\(failure.rawValue)). Any previously prepared report is unchanged. Please try again."
+                    } catch { self.error = "Could not prepare diagnostics. Any previously prepared report is unchanged. Please try again." }
                 }
             }.disabled(preparing || sharedReport != nil).accessibilityIdentifier("exportPlaybackDiagnostics")
             if let exportURL {
+                if let preparedAt { Text("Report prepared \(preparedAt.formatted(date: .abbreviated, time: .standard)).").font(.footnote) }
                 Button("Share diagnostic report") { sharedReport = DiagnosticShareReport(url: exportURL) }
                     .disabled(preparing || sharedReport != nil)
                     .accessibilityIdentifier("sharePlaybackDiagnostics")
             }
             Button("Delete diagnostics", role: .destructive) {
                 guard !preparing, sharedReport == nil else { return }
-                preparing = true; exportURL = nil
+                preparing = true; exportURL = nil; preparedAt = nil
                 enabled = false
                 PlaybackDiagnostics.configure(active: false)
                 Task {
