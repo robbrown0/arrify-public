@@ -1,10 +1,19 @@
 #!/usr/bin/env python3
 """Verify complete existing CI results against the exact source to archive."""
 import argparse
+import importlib.util
 import json
 from pathlib import Path
 import re
 import subprocess
+
+# Release workers also load this file by absolute path from a private directory.
+# Resolve its companion from this checkout in CLI, package and file-loaded modes.
+_results_spec = importlib.util.spec_from_file_location(
+    'arrify_ui_test_results', Path(__file__).resolve().with_name('ui_test_results.py'))
+_results = importlib.util.module_from_spec(_results_spec)
+_results_spec.loader.exec_module(_results)
+METHOD, audit_results = _results.METHOD, _results.audit_results
 
 
 class QualificationError(RuntimeError):
@@ -47,21 +56,50 @@ def core_test_count(log):
     return min(counts)
 
 
+def ui_receipt(log, device, shard, total):
+    rows = re.findall(r'(?m)^(?:\S+Z )?UI shard receipt: (\{[^\r\n]+\})\r?$', log)
+    require(len(rows) == 1, 'Missing or duplicate four-shard UI receipt')
+    try:
+        value = json.loads(rows[0])
+        require(type(value.get('version')) is int and value['version'] == 1
+                and value.get('device') == device and type(value.get('shard')) is int
+                and value['shard'] == shard and type(value.get('count')) is int
+                and value['count'] == 4, 'Unexpected UI receipt identity')
+        for key in ('inventory', 'selected', 'skipped'):
+            names = value.get(key)
+            require(isinstance(names, list) and all(isinstance(n, str) and METHOD.fullmatch(n) for n in names)
+                    and names == sorted(set(names)), 'Invalid UI receipt method identities')
+        require(len(value['inventory']) == total and set(value['selected']) <= set(value['inventory']),
+                'UI receipt inventory differs from audit')
+        skipped = audit_results(log, value['selected'], device)
+        require(value['skipped'] == skipped, 'UI receipt skips differ from runtime')
+    except (ValueError, TypeError, AttributeError) as error:
+        raise QualificationError('Invalid four-shard UI runtime evidence: ' + str(error)) from error
+    return value
+
+
 def verify(repo, source, native_run, baseline_run, get, logs):
     require(re.fullmatch(r'[0-9a-f]{40}', source), 'Expected a full source SHA')
     tree = get(f'git/commits/{source}')['tree']['sha']
     evidence = []
     ui = {}
+    receipts = {}
+    ui_count = None
     for run_id, workflow in [(native_run, 'ios-prototype.yml'), (baseline_run, 'release-baseline.yml')]:
         run = get(f'actions/runs/{int(run_id)}')
         require(run['status'] == 'completed' and run['conclusion'] == 'success', 'Qualification run has not passed')
         require(run['repository']['full_name'] == repo and run['head_repository']['full_name'] == repo, 'Unexpected qualification repository')
         require(run['path'].split('@')[0] == '.github/workflows/' + workflow, 'Unexpected qualification workflow')
         jobs = get(f'actions/runs/{int(run_id)}/jobs?per_page=100')['jobs']
-        expected = {'server', 'web'} if workflow == 'release-baseline.yml' else {'apple-build'} | {
-            f'qualify ({device}, {suite}, {shard})'
-            for device in ('iPhone', 'iPad') for suite, shard in [('app', '0'), ('ui', '0'), ('ui', '1')]
-        }
+        expected = {'server', 'web'}
+        if workflow == 'ios-prototype.yml':
+            for count in (2, 4):
+                candidate = {'apple-build'} | {f'qualify ({device}, app, 0)' for device in ('iPhone', 'iPad')} | {
+                    f'qualify ({device}, ui, {shard})' for device in ('iPhone', 'iPad') for shard in range(count)}
+                if len(jobs) == len(candidate) and {j['name'] for j in jobs} == candidate:
+                    ui_count, expected = count, candidate
+                    break
+            require(ui_count is not None, 'Incomplete full qualification job set')
         require(len(jobs) == len(expected) and {j['name'] for j in jobs} == expected, 'Incomplete full qualification job set')
         for job in jobs:
             require(job['status'] == 'completed' and job['conclusion'] == 'success', 'A qualification job has not passed')
@@ -82,10 +120,14 @@ def verify(repo, source, native_run, baseline_run, get, logs):
                     require(total >= 190 and skipped == 0, 'Incomplete app regression coverage')
                     item['coreMethods'] = core_test_count(log)
                 else:
-                    device, shard = re.fullmatch(r'qualify \((iPhone|iPad), ui, ([01])\)', job['name']).groups()
-                    audit = re.search(r'UI coverage verified: (\d+)/(\d+) methods in shard (\d+)/2', log)
-                    require(audit and int(audit[1]) == total and int(audit[3]) == int(shard) + 1, 'Missing UI runtime coverage audit')
-                    require(skipped == ((1 if shard == '0' else 2) if device == 'iPhone' else 0), 'Unexpected UI skips')
+                    device, shard = re.fullmatch(r'qualify \((iPhone|iPad), ui, ([0-3])\)', job['name']).groups()
+                    audit = re.search(r'UI coverage verified: (\d+)/(\d+) methods in shard (\d+)/(\d+)', log)
+                    require(audit and int(audit[1]) == total and int(audit[3]) == int(shard) + 1
+                            and int(audit[4]) == ui_count, 'Missing UI runtime coverage audit')
+                    if ui_count == 2:
+                        require(skipped == ((1 if shard == '0' else 2) if device == 'iPhone' else 0), 'Unexpected UI skips')
+                    else:
+                        receipts[(device, shard)] = ui_receipt(log, device, int(shard), int(audit[2]))
                     ui[(device, shard)] = (total, int(audit[2]))
             elif job['name'] == 'server':
                 server_count = re.search(r'Ran (\d+) tests', log)
@@ -98,8 +140,17 @@ def verify(repo, source, native_run, baseline_run, get, logs):
                         and partition_count and int(partition_count[1]) >= 5, 'Incomplete web/partition baseline')
             evidence.append(item)
     for device in ('iPhone', 'iPad'):
-        first, second = ui[(device, '0')], ui[(device, '1')]
-        require(first[1] == second[1] and first[1] >= 45 and first[0] + second[0] == first[1], 'UI partitions omit or duplicate coverage')
+        parts = [ui[(device, str(shard))] for shard in range(ui_count)]
+        require(all(part[1] == parts[0][1] for part in parts) and parts[0][1] >= 45
+                and sum(part[0] for part in parts) == parts[0][1], 'UI partitions omit or duplicate coverage')
+        if ui_count == 4:
+            inventory = receipts[('iPhone', '0')]['inventory']
+            selected = []
+            for shard in range(ui_count):
+                receipt = receipts[(device, str(shard))]
+                require(receipt['inventory'] == inventory, 'UI shards disagree on discovered source inventory')
+                selected.extend(receipt['selected'])
+            require(sorted(selected) == inventory, 'UI shard identities omit or duplicate coverage')
     return {'source': source, 'tree': tree, 'native_run': int(native_run), 'baseline_run': int(baseline_run), 'jobs': evidence}
 
 
