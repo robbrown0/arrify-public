@@ -70,9 +70,12 @@ transfers across cached transitions and bounds retries of failed representations
 The ordinary lookahead is the current item plus three successors. Healthy fill
 expands it to at most 64 queue positions while retaining the selected byte limit,
 storage reserve, in-use protection, and one speculative transfer at a time. A
-cellular path must establish its own transfer measurements after a path change;
-Wi-Fi speed does not qualify a new cellular path. Slow observed transfers apply
-the existing cooldown. Disabling cellular caching stops further cellular prefetch
+path change resets stored throughput samples. New transfer completions are
+needed to qualify fill; if the baseline is already cached, it can remain at four
+items until a later cache miss provides measurements. Completion metrics spanning
+a network handoff are not conclusively attributed to one interface by the current
+bytes/time callback. Slow observed transfers apply the existing cooldown.
+Disabling cellular caching stops further cellular prefetch
 without removing completed music. Low Data Mode still blocks extra downloads;
 Low Power Mode and low battery prevent healthy-fill expansion. Actual device
 handoffs, throughput and battery impact require physical acceptance testing.
