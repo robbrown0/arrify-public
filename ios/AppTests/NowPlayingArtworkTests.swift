@@ -1150,6 +1150,28 @@ final class PlaybackDiagnosticsTests: XCTestCase {
         await writer.clear()
     }
 
+    #if DEBUG && targetEnvironment(simulator)
+    func testUnsignedDiagnosticFixtureRetainsEventsAndHonorsClear() async {
+        let storage = RemoteDiagnosticMemoryFixture()
+        let writer = RemoteControlDiagnosticWriter(read: { storage.read() }, write: { storage.write($0) }, clear: { storage.clear() })
+        let initial = await writer.export()
+        XCTAssertEqual(initial.status, .empty)
+        writer.record(.init(event: .sessionRegistered, timestamp: Date().timeIntervalSince1970))
+        let recorded = await writer.export()
+        XCTAssertEqual(recorded.status, .complete)
+        XCTAssertEqual(recorded.count, 1)
+        XCTAssertEqual(RemoteDiagnosticRing.decode(recorded.data, now: Date().timeIntervalSince1970).first?.event, .sessionRegistered)
+        let reopened = RemoteControlDiagnosticWriter(read: { storage.read() }, write: { storage.write($0) }, clear: { storage.clear() })
+        let retained = await reopened.export()
+        XCTAssertEqual(retained.data, recorded.data)
+        await reopened.clear()
+        let cleared = await writer.export()
+        XCTAssertEqual(cleared.status, .empty)
+        XCTAssertEqual(cleared.count, 0)
+        XCTAssertEqual(cleared.data, Data("[]".utf8))
+    }
+    #endif
+
     func testRemoteWriteFailureDoesNotMasqueradeAsAnEmptyLog() async {
         let writer = RemoteControlDiagnosticWriter(read: { (errSecItemNotFound, nil) }, write: { _ in errSecInteractionNotAllowed })
         writer.record(.init(event: .sessionRegistered, timestamp: Date().timeIntervalSince1970))

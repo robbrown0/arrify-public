@@ -7,7 +7,18 @@ import Security
 /// Best effort: concurrent app/extension writes may lose diagnostic events. This
 /// log is never used for authorization, command receipts or replay decisions.
 enum RemoteControlDiagnostics {
-    private static let writer = RemoteControlDiagnosticWriter()
+    private static let writer: RemoteControlDiagnosticWriter = {
+        #if DEBUG && targetEnvironment(simulator)
+        // The unsigned UI harness has no production shared-Keychain entitlement.
+        // Opt in only for this fixture; production and other tests use real storage.
+        let environment = ProcessInfo.processInfo.environment
+        if environment["ARRIFY_UI_TESTING"] == "1", environment["ARRIFY_UI_DIAGNOSTIC_STORAGE"] == "memory" {
+            let storage = RemoteDiagnosticMemoryFixture()
+            return RemoteControlDiagnosticWriter(read: { storage.read() }, write: { storage.write($0) }, clear: { storage.clear() })
+        }
+        #endif
+        return RemoteControlDiagnosticWriter()
+    }()
     static func record(_ event: RemoteDiagnosticRing.Event, latencySeconds: Double? = nil) {
         writer.record(.init(event: event, timestamp: Date().timeIntervalSince1970, latencySeconds: latencySeconds))
     }
@@ -28,15 +39,24 @@ final class RemoteControlDiagnosticWriter: @unchecked Sendable {
     }
     private let readStorage: @Sendable () -> (OSStatus, Data?)
     private let writeStorage: @Sendable (Data) -> OSStatus
+    private let clearStorage: @Sendable () -> OSStatus
     init(read: @escaping @Sendable () -> (OSStatus, Data?) = RemoteControlDiagnosticWriter.read,
-         write: @escaping @Sendable (Data) -> OSStatus = RemoteControlDiagnosticWriter.write) {
-        readStorage = read; writeStorage = write
+         write: @escaping @Sendable (Data) -> OSStatus = RemoteControlDiagnosticWriter.write,
+         clear: @escaping @Sendable () -> OSStatus = RemoteControlDiagnosticWriter.delete) {
+        readStorage = read; writeStorage = write; clearStorage = clear
     }
+    static func delete() -> OSStatus { SecItemDelete(query as CFDictionary) }
     static func read() -> (OSStatus, Data?) {
         var request = query
         request[kSecReturnData as String] = true; request[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
         let status = SecItemCopyMatching(request as CFDictionary, &result)
+        #if DEBUG && targetEnvironment(simulator)
+        if status != errSecSuccess, status != errSecItemNotFound,
+           ProcessInfo.processInfo.environment["ARRIFY_UI_TESTING"] == "1" {
+            print("Arrify UI diagnostic Keychain read status=\(status)")
+        }
+        #endif
         return (status, result as? Data)
     }
     static func write(_ data: Data) -> OSStatus {
@@ -85,7 +105,34 @@ final class RemoteControlDiagnosticWriter: @unchecked Sendable {
     }
     func clear() async {
         await withCheckedContinuation { continuation in
-            queue.async { SecItemDelete(Self.query as CFDictionary); self.lastWriteFailed = false; continuation.resume() }
+            queue.async {
+                let status = self.clearStorage()
+                self.lastWriteFailed = status != errSecSuccess && status != errSecItemNotFound
+                continuation.resume()
+            }
         }
     }
 }
+
+#if DEBUG && targetEnvironment(simulator)
+/// Stateful per-process persistence for the explicit unsigned UI fixture only.
+/// The production ring encoding, collection, export, and share paths still run.
+final class RemoteDiagnosticMemoryFixture: @unchecked Sendable {
+    private let lock = NSLock()
+    private var data: Data?
+    func read() -> (OSStatus, Data?) {
+        lock.withLock {
+            guard let data else { return (errSecItemNotFound, nil) }
+            return (errSecSuccess, data)
+        }
+    }
+    func write(_ value: Data) -> OSStatus {
+        lock.withLock { data = value }
+        return errSecSuccess
+    }
+    func clear() -> OSStatus {
+        lock.withLock { data = nil }
+        return errSecSuccess
+    }
+}
+#endif

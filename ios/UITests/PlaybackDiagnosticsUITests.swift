@@ -6,6 +6,7 @@ final class PlaybackDiagnosticsUITests: XCTestCase {
     @MainActor func testDiagnosticsShareSheetSurvivesPlaybackAndLayoutUpdates() async throws {
         let app = XCUIApplication()
         app.launchEnvironment["ARRIFY_UI_TESTING"] = "1"
+        app.launchEnvironment["ARRIFY_UI_DIAGNOSTIC_STORAGE"] = "memory"
         app.launchEnvironment["ARRIFY_UI_AUDIOBOOKS"] = "1"
         XCUIDevice.shared.orientation = .portrait
         defer { XCUIDevice.shared.orientation = .portrait }

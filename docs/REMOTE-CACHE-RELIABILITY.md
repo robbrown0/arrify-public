@@ -125,10 +125,18 @@ the subsequent backend correction also passed an independent review and focused 
 | Focused remote backend regressions | 28 passed |
 | UI shard coverage checks | 5 passed |
 | Qualification gate checks | 23 passed |
-| Hosted focused native run on `0d05f34` | [47521950301](https://github.com/robbrown0/arrify-public/actions/runs/47521950301), in progress at this update |
+| Hosted focused native run on `0d05f34` | [47521950301](https://github.com/robbrown0/arrify-public/actions/runs/47521950301): iPad core 142/app 170 passed; diagnostic sharing UI failed with `remoteUnavailable`; iPhone pending at this update |
 | Hosted baseline run on `638772a` | [47522122240](https://github.com/robbrown0/arrify-public/actions/runs/47522122240), passed before the backend correction |
 | Backend artwork, remote, Live Activity and audiobook regressions | 71 passed; seven targeted cases independently rerun and passed |
 | Physical two-device acceptance | Pending |
+
+The failed UI run exposed an unsigned-simulator diagnostic storage mismatch. The
+sharing scenario now explicitly selects a stateful memory store only under DEBUG,
+simulator, and UI-fixture flags. Production Keychain failures remain errors; the
+actual report writer, immutable export, and every share-sheet assertion remain
+in the test. A fixture lifecycle test covers record, reopen, and clear. This
+correction passed independent source review and awaits hosted validation. The
+previous failure did not record the underlying Keychain OSStatus.
 
 These results do not qualify a later source revision. Update this section with
 final reviewed commit and run evidence when available. Use ephemeral
