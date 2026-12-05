@@ -440,7 +440,7 @@ extension PlaybackTransitionTests {
     }
 
     @MainActor func testExpandedCacheSkipsRemainLocalWhileFirstServerAcknowledgementIsHeld() async throws {
-        let (player, transport) = try await fixture(cachedNext: true, windowSize: 4, queueSize: 12, extendedCache: true)
+        let (player, transport) = try await fixture(cachedNext: true, windowSize: 4, queueSize: 12, extendedCache: true, preloadCachedAssets: true)
         defer { player.stop(); Task { await transport.allowTransitionsImmediately(); await transport.releaseNext() } }
         for _ in 0..<300 where (player.state?.upcomingTrackIds?.count ?? 0) < 11 { try await Task.sleep(for: .milliseconds(20)) }
         XCTAssertEqual(player.state?.upcomingTrackIds?.count, 11)
