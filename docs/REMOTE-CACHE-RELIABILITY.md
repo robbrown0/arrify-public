@@ -125,7 +125,7 @@ the subsequent backend correction also passed an independent review and focused 
 | Focused remote backend regressions | 28 passed |
 | UI shard coverage checks | 5 passed |
 | Qualification gate checks | 23 passed |
-| Hosted focused native run on `0d05f34` | [47521950301](https://github.com/robbrown0/arrify-public/actions/runs/47521950301): iPad core 142/app 170 passed; diagnostic sharing UI failed with `remoteUnavailable`; iPhone pending at this update |
+| Hosted core/app regressions on `b06ca79` | [47527741925](https://github.com/robbrown0/arrify-public/actions/runs/47527741925): 143 core and 171 app tests passed on each device; iPhone sharing UI passed; iPad sharing UI observation failed as described below |
 | Hosted baseline run on `638772a` | [47522122240](https://github.com/robbrown0/arrify-public/actions/runs/47522122240), passed before the backend correction |
 | Backend artwork, remote, Live Activity and audiobook regressions | 71 passed; seven targeted cases independently rerun and passed |
 | Physical two-device acceptance | Pending |
@@ -135,8 +135,15 @@ sharing scenario now explicitly selects a stateful memory store only under DEBUG
 simulator, and UI-fixture flags. Production Keychain failures remain errors; the
 actual report writer, immutable export, and every share-sheet assertion remain
 in the test. A fixture lifecycle test covers record, reopen, and clear. This
-correction passed independent source review and awaits hosted validation. The
-previous failure did not record the underlying Keychain OSStatus.
+correction passed independent source review and hosted sharing checks on both
+devices in subsequent runs. The previous failure did not record the underlying
+Keychain OSStatus. A later iPad rotation check retained two identical valid
+landscape snapshots and a screenshot of the open chooser, yet the timed waiter
+reported a deadline failure. The readiness observer now evaluates every started
+snapshot through completion, retaining the five-second sampling deadline,
+one-second stable-geometry requirement and subsequent five-second persistence
+check. The isolated sharing check will validate that correction before full
+qualification.
 
 These results do not qualify a later source revision. Update this section with
 final reviewed commit and run evidence when available. Use ephemeral
@@ -169,6 +176,29 @@ Simulator checks do not establish physical AirPlay, network departure, Lock Scre
 rendering, CarPlay, or APNs delivery. A transport metric flag, including one accompanying HTTP/3, is not
 proof of actual MPTCP negotiation or subflows. No release upload, production infrastructure
 change or beta expansion is authorized by this document.
+
+## Simulator responsiveness observations
+
+On focused run `47527741925`, seven successive cached transitions executed while
+the first server acknowledgement remained held. Both devices later reconciled
+exactly seven commits. The test uses real local audio/AVPlayer items with explicit
+asset preparation outside the measured navigation interval. These observations
+validate the warm cached path, not cold startup or audible physical-device latency.
+
+| Measurement | iPhone simulator | iPad simulator |
+| --- | --- | --- |
+| Cached local command p50, seven samples | 2.71 ms | 6.95 ms |
+| Cached local command maximum | 3.17 ms | 61.91 ms |
+| Observed media-progress confirmation range | 976–1010 ms | 976–1020 ms |
+| Fixture asset preload, excluded from navigation | 21.94 ms / 12 assets | 40.87 ms / 12 assets |
+| Remote Next while a foreground state GET remained held | Passed; one commit, no takeover | Passed; one commit, no takeover |
+
+The iPad outlier exceeds the initial 20-ms engineering target; do not present
+this as an every-transition guarantee. Seven samples do not support useful
+p95/p99 release claims. Progress confirmation is not the first audible sample.
+The remote scenario proves command submission can bypass an unrelated held read;
+it does not measure the complete controller-to-speaker latency. There is no
+matched before/after physical performance comparison yet.
 
 ## Apple contract references
 
