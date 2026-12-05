@@ -5,6 +5,42 @@ import UIKit
 @testable import Arrify
 
 extension PlaybackTransitionTests {
+    @MainActor func testCachedNextAndNaturalEndPreserveUsefulPredictiveTransfer() async throws {
+        for automatic in [false, true] {
+            let probe = StartupCacheProbe()
+            let (player, transport) = try await fixture(cachedNext: true, windowSize: 4, queueSize: 8,
+                                                       extendedCache: true, downloadProbe: probe)
+            defer { player.stop(); Task { await probe.releaseDownloads() } }
+            try await settleSourceFixture(player)
+            await transport.allowTransitionsImmediately()
+            let manifest = try await player.api.manifest(deviceId: player.deviceId, epoch: 1, profile: "original", windowCount: 64)
+            let later = try XCTUnwrap(manifest.items.last)
+            XCTAssertEqual(later.trackId, 8)
+            player.cache.invalidate(later.trackId)
+            await probe.holdDownloads()
+            let fill = Task { await player.cache.fill(manifest, api: player.api) }
+            for _ in 0..<300 { if await probe.waiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+            let waiting = await probe.waiting, before = await probe.calls
+            XCTAssertTrue(waiting)
+            let oldItem = try XCTUnwrap(player.player.currentItem)
+            if automatic { NotificationCenter.default.post(name: AVPlayerItem.didPlayToEndTimeNotification, object: oldItem) }
+            else { await player.send("next") }
+            for _ in 0..<300 where player.state?.currentTrackId != 2 || !player.playbackProgressConfirmed {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertEqual(player.state?.currentTrackId, 2)
+            XCTAssertTrue(player.playbackProgressConfirmed, "Local audio must progress while the network transfer remains held")
+            let stillWaiting = await probe.waiting, cancellations = await probe.cancellations
+            XCTAssertTrue(stillWaiting)
+            XCTAssertEqual(cancellations, 0, "A cached advance must not cancel useful future audio")
+            await probe.releaseDownloads(); await fill.value
+            for _ in 0..<100 where player.cache.file(for: later) == nil { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertNotNil(player.cache.file(for: later))
+            let after = await probe.calls
+            XCTAssertEqual(after, before, "The useful asset must complete with one GET, not restart after the transition")
+        }
+    }
+
     @MainActor func testShortCacheRefreshRetainsMusicWithoutReplacingThePlayingItem() async throws {
         let (player, transport) = try await fixture(cachedNext: true, windowSize: 4, queueSize: 12, extendedCache: true)
         defer { player.stop() }

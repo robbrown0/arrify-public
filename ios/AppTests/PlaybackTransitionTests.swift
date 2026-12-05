@@ -348,6 +348,42 @@ final class PlaybackTransitionTests: XCTestCase {
         await next.value
     }
 
+    @MainActor func testRemoteNextDoesNotWaitForForegroundStateRead() async throws {
+        let (player, transport) = try await fixture()
+        defer { player.stop() }
+        await transport.setOwner("other-device")
+        await player.reconcile(report: false)
+        XCTAssertFalse(player.ownsOutput)
+        await transport.holdStateRequests()
+        let next = Task { await player.send("next") }
+        for _ in 0..<100 { if await transport.nextWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+        let sent = await transport.nextWaiting
+        XCTAssertTrue(sent, "Remote navigation must use its fenced snapshot instead of waiting for a redundant GET")
+        await transport.releaseStateRequests()
+        await transport.releaseNext()
+        await next.value
+        let commits = await transport.nextCommits
+        XCTAssertEqual(commits, 1)
+        XCTAssertFalse(player.ownsOutput, "A remote skip must not take over audio")
+    }
+
+    @MainActor func testStaleRemoteNextReconcilesWithoutDuplicateAdvance() async throws {
+        let (player, transport) = try await fixture()
+        defer { player.stop() }
+        await transport.setOwner("other-device")
+        await player.reconcile(report: false)
+        for _ in 0..<500 where player.reconciling { try await Task.sleep(for: .milliseconds(10)) }
+        await transport.advanceExternally()
+        await player.send("next")
+        for _ in 0..<200 where player.state?.currentTrackId != 2 { try await Task.sleep(for: .milliseconds(10)) }
+        let requests = await transport.nextRequests
+        let commits = await transport.nextCommits
+        XCTAssertEqual(requests, 1)
+        XCTAssertEqual(commits, 0, "A rejected command must never be blindly replayed")
+        XCTAssertEqual(player.state?.currentTrackId, 2)
+        XCTAssertFalse(player.ownsOutput)
+    }
+
     @MainActor func testInterruptedCachedNextStartsBeforeDelayedAcknowledgement() async throws {
         let (player, transport) = try await fixture(cachedNext:true,audioLifecycle:.legacy)
         defer { player.stop() }
@@ -1699,9 +1735,11 @@ actor StartupCacheProbe {
     private var held = false
     private(set) var waiting = false
     private(set) var cancellations = 0
+    private(set) var calls = 0
     func holdDownloads() { held = true }
     func releaseDownloads() { held = false }
     func download(_ url: URL, bytes: Data) async throws -> (URL, URLResponse) {
+        calls += 1
         if held {
             waiting = true
             do { while held { try await Task.sleep(for: .milliseconds(10)) } }
