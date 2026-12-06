@@ -14,8 +14,17 @@ jobs:
       - name: Record toolchain and inspect supported offset API
         run: |
           xcodebuild -version
-          SDK=$(xcrun --sdk iphonesimulator --show-sdk-path)
-          grep -n -B 3 -A 3 'scrollContentOffsetAdjustmentBehavior' "$SDK/System/Library/Frameworks/SwiftUI.framework/Modules/SwiftUI.swiftmodule/arm64-apple-ios-simulator.swiftinterface"
+          python3 - <<'PY'
+          import pathlib, subprocess
+          sdk = pathlib.Path(subprocess.check_output(["xcrun", "--sdk", "iphonesimulator", "--show-sdk-path"], text=True).strip())
+          for framework in ("SwiftUI", "SwiftUICore"):
+              for path in (sdk / "System/Library/Frameworks" / (framework + ".framework/Modules") / (framework + ".swiftmodule")).glob("arm64-apple-ios-simulator.swiftinterface"):
+                  lines = path.read_text().splitlines()
+                  for index, line in enumerate(lines):
+                      if "scrollContentOffsetAdjustmentBehavior" in line:
+                          print(path)
+                          print("\n".join(lines[max(0, index - 3):index + 4]))
+          PY
       - name: Record strict regression twice without changing behavior
         run: |
           set -o pipefail
