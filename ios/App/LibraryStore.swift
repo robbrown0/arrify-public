@@ -531,17 +531,11 @@ nonisolated enum ArtworkDecoder {
 actor ArtworkDiskCache {
     private let root: URL
     private let limit = 100 * 1024 * 1024
-    init(root: URL? = nil) {
-        if root == nil {
-            // v1 retained small thumbnails; v2 flattened alpha into JPEG.
-            // Retire only artwork thumbnails, never downloaded audio or books.
-            for version in [1, 2] {
-                let legacy = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("ArrifyArtwork-v\(version)", isDirectory: true)
-                try? FileManager.default.removeItem(at: legacy)
-            }
-        }
-        self.root = root ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("ArrifyArtwork-v3", isDirectory: true)
+    init(root: URL? = nil, maintenance: CacheStartupMaintenance = .shared) {
+        if root == nil { maintenance.retireLegacyArtwork() }
+        self.root = root ?? maintenance.artworkRoot
     }
+
     private func file(scope: String, path: String) -> URL {
         let key = SHA256.hash(data: Data((scope + "\n" + path).utf8)).map { String(format: "%02x", $0) }.joined()
         return root.appendingPathComponent(key)

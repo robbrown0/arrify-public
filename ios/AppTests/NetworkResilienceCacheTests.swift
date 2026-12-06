@@ -23,6 +23,110 @@ final class NetworkResilienceCacheTests: XCTestCase {
         return try decoder.decode(Manifest.self, from: data)
     }
 
+    @MainActor func testHeldStartupPruningDoesNotBlockCacheUseOrDeleteNewLiveInstances() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let stale = root.appendingPathComponent("arrify-audio-" + UUID().uuidString, isDirectory: true)
+        let unrelated = root.appendingPathComponent("arrify-audio-not-a-uuid", isDirectory: true)
+        try FileManager.default.createDirectory(at: stale, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: unrelated, withIntermediateDirectories: true)
+        let entered = expectation(description: "Old directory enumeration is held off the main actor")
+        let gate = StartupMaintenanceGate(entered: entered)
+        let maintenance = CacheStartupMaintenance(temporaryRoot: root, cachesRoot: root, enumerate: { root, visit in gate.enumerate(root, visit: visit) })
+        let probe = ResilienceDownloadProbe()
+        let first = AudioCache(download: { try await probe.download($0) }, maintenance: maintenance)
+        defer { gate.release(); first.reset(); try? FileManager.default.removeItem(at: root) }
+        await fulfillment(of: [entered], timeout: 3)
+        XCTAssertFalse(gate.ranOnMainThread)
+        let mainTurn = expectation(description: "Main actor remains responsive during held filesystem I/O")
+        Task { @MainActor in mainTurn.fulfill() }
+        await fulfillment(of: [mainTurn], timeout: 1)
+        let second = AudioCache(download: { try await probe.download($0) }, maintenance: maintenance)
+        defer { second.reset() }
+        let api = try await api(), media = try manifest([1])
+        await first.fill(media, api: api); await second.fill(media, api: api)
+        let firstFile = try XCTUnwrap(first.file(for: media.items[0]))
+        let secondFile = try XCTUnwrap(second.file(for: media.items[0]))
+        XCTAssertNotEqual(firstFile, secondFile)
+        XCTAssertEqual(firstFile.deletingLastPathComponent().deletingLastPathComponent(), maintenance.audioRoot)
+        first.reset()
+        XCTAssertNotNil(second.file(for: media.items[0]), "Resetting one live instance must not touch another")
+        // A new instance arriving after cleanup was queued remains protected
+        // by the process namespace, without a check/delete registration race.
+        let third = AudioCache(download: { try await probe.download($0) }, maintenance: maintenance)
+        defer { third.reset() }
+        await third.fill(media, api: api)
+        let thirdFile = try XCTUnwrap(third.file(for: media.items[0]))
+        gate.release(); await maintenance.waitForIdle()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stale.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: unrelated.path))
+        XCTAssertEqual(second.file(for: media.items[0]), secondFile)
+        XCTAssertEqual(third.file(for: media.items[0]), thirdFile)
+        XCTAssertEqual(try Data(contentsOf: secondFile).count, 4)
+        XCTAssertEqual(try Data(contentsOf: thirdFile).count, 4)
+        XCTAssertEqual(gate.calls, 1, "The process-owned audio cleanup is claimed once")
+    }
+
+    @MainActor func testHeldLegacyArtworkRemovalDoesNotBlockCurrentArtworkReadWrite() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        for version in [1, 2] {
+            try FileManager.default.createDirectory(at: root.appendingPathComponent("ArrifyArtwork-v\(version)"), withIntermediateDirectories: true)
+        }
+        let entered = expectation(description: "Legacy artwork deletion is held")
+        let gate = StartupMaintenanceGate(entered: entered)
+        let maintenance = CacheStartupMaintenance(temporaryRoot: root, cachesRoot: root, remove: { gate.remove($0) })
+        let first = ArtworkDiskCache(maintenance: maintenance)
+        defer { gate.release(); try? FileManager.default.removeItem(at: root) }
+        await fulfillment(of: [entered], timeout: 3)
+        XCTAssertFalse(gate.ranOnMainThread)
+        let bytes = Data([1, 2, 3, 4])
+        await first.write(bytes, scope: "fixture-account", path: "/cover")
+        let second = ArtworkDiskCache(maintenance: maintenance)
+        let duringCleanup = await second.read(scope: "fixture-account", path: "/cover")
+        XCTAssertEqual(duringCleanup, bytes, "Current artwork is usable while obsolete deletion is held")
+        gate.release(); await maintenance.waitForIdle()
+        let afterCleanup = await first.read(scope: "fixture-account", path: "/cover")
+        XCTAssertEqual(afterCleanup, bytes)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("ArrifyArtwork-v1").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("ArrifyArtwork-v2").path))
+        XCTAssertEqual(gate.calls, 2, "Repeated construction must not enqueue duplicate legacy pruning")
+    }
+
+    @MainActor func testStartupPruningStreamsPastUnrelatedEntriesAndRemovesAllStaleRootsSafely() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let outside = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root); try? FileManager.default.removeItem(at: outside) }
+        let sentinel = outside.appendingPathComponent("keep")
+        try Data([7]).write(to: sentinel)
+        let link = root.appendingPathComponent("arrify-audio-" + UUID().uuidString)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: outside)
+        var stale: [URL] = []
+        for _ in 0..<20 {
+            let path = root.appendingPathComponent("arrify-audio-" + UUID().uuidString, isDirectory: true)
+            try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true)
+            stale.append(path)
+        }
+        var unrelated: [URL] = []
+        for index in 0..<300 {
+            let path = root.appendingPathComponent("unrelated-\(index)")
+            try Data([9]).write(to: path)
+            unrelated.append(path)
+        }
+        let candidates = unrelated + [link] + stale + [outside]
+        let maintenance = CacheStartupMaintenance(temporaryRoot: root, cachesRoot: root, enumerate: { _, visit in
+            // Ordered fixture proves cleanup reaches beyond300 unrelated paths
+            // and the former16-deletion cap without collecting them itself.
+            for candidate in candidates { visit(candidate) }
+        })
+        _ = maintenance.makeAudioDirectory()
+        await maintenance.waitForIdle()
+        XCTAssertEqual(stale.filter { !FileManager.default.fileExists(atPath: $0.path) }.count, 20)
+        XCTAssertTrue(unrelated.allSatisfy { FileManager.default.fileExists(atPath: $0.path) })
+        XCTAssertTrue(FileManager.default.fileExists(atPath: link.path))
+        XCTAssertEqual(try Data(contentsOf: sentinel), Data([7]))
+    }
+
     @MainActor func testHealthyExpansionFillsSixtyFourAssetsAndBaselineRetainsUsefulFiles() async throws {
         let api = try await api(), manifest = try manifest(Array(1...70))
         let probe = ResilienceDownloadProbe()
@@ -988,4 +1092,35 @@ private actor CacheRouteEvidenceTransport: HTTPTransport {
     private func result(_ value: [String: Any]) throws -> HTTPResult {
         HTTPResult(status: 200, data: try JSONSerialization.data(withJSONObject: value))
     }
+}
+
+/// Holds real enumeration/deletion on a worker, while constructors/cache operations run on
+/// MainActor. The timeout only prevents a broken test from stranding a worker.
+private final class StartupMaintenanceGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private let gate = DispatchSemaphore(value: 0)
+    private let entered: XCTestExpectation
+    private var released = false
+    private var count = 0
+    private var onMain = false
+    init(entered: XCTestExpectation) { self.entered = entered }
+    private func holdIO() {
+        lock.lock(); count += 1; onMain = onMain || Thread.isMainThread
+        let first = count == 1, wait = !released; lock.unlock()
+        if first { entered.fulfill() }
+        if wait { _ = gate.wait(timeout: .now() + 20) }
+    }
+    func enumerate(_ root: URL, visit: @Sendable (URL) -> Void) {
+        holdIO()
+        for candidate in (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? [] {
+            visit(candidate)
+        }
+    }
+    func remove(_ url: URL) {
+        holdIO()
+        try? FileManager.default.removeItem(at: url)
+    }
+    func release() { lock.lock(); released = true; lock.unlock(); gate.signal() }
+    var ranOnMainThread: Bool { lock.lock(); defer { lock.unlock() }; return onMain }
+    var calls: Int { lock.lock(); defer { lock.unlock() }; return count }
 }

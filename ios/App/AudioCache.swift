@@ -58,7 +58,6 @@ import ArrifyCore
     // Temporary, representation-scoped retry history. A slow large file must
     // not restart from zero every scheduler pass and starve later small files.
     private var failedTransfers: [Int: FailedTransfer] = [:]
-    private static var didPrune = false
     private var generation = UUID()
     private var fillGeneration = UUID()
     private struct Download {
@@ -83,10 +82,11 @@ import ArrifyCore
              return ((try? FileManager.default.attributesOfFileSystem(forPath: NSTemporaryDirectory()))?[.systemFreeSize] as? NSNumber)?.int64Value
          },
          onTransfer: @escaping @Sendable (Int64, Double) -> Void = { _, _ in },
-         uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
+         uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+         maintenance: CacheStartupMaintenance = .shared) {
         self.freeSpace = freeSpace
         self.uptime = uptime
-        directory = FileManager.default.temporaryDirectory.appendingPathComponent("arrify-audio-" + UUID().uuidString, isDirectory: true)
+        directory = maintenance.makeAudioDirectory()
         if let download {
             downloadSessions = []
             self.download = { url, _, _ in try await download(url) }
@@ -114,12 +114,7 @@ import ArrifyCore
                 return try await execute(request, multipath)
             }
         }
-        // A force-quit may leave disposable files; never retain another session's audio.
-        if !Self.didPrune, let old = try? FileManager.default.contentsOfDirectory(at: FileManager.default.temporaryDirectory, includingPropertiesForKeys: nil) {
-            for folder in old where folder.lastPathComponent.hasPrefix("arrify-audio-") { try? FileManager.default.removeItem(at: folder) }
-        }
-        Self.didPrune = true
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+
     }
     // Invalidation releases the metrics delegate and callback resources. Pausing
     // prefetch only cancels tasks; it must keep this reusable session alive.
@@ -517,5 +512,78 @@ private final class CacheMetrics: NSObject, URLSessionTaskDelegate, Sendable {
                 transfer(value.countOfResponseBodyBytesReceived, end.timeIntervalSince(start))
             }
         }
+    }
+}
+
+
+/// Process-owned disposable maintenance. Bulk I/O never executes on the caller's
+/// actor, and every live audio instance is beneath the root pruning excludes.
+final class CacheStartupMaintenance: @unchecked Sendable {
+    static let shared = CacheStartupMaintenance()
+    private static let processNamespace = UUID().uuidString
+    let audioRoot: URL
+    let artworkRoot: URL
+    private let temporaryRoot: URL
+    private let cachesRoot: URL
+    private let queue = DispatchQueue(label: "Arrify.cache-startup-maintenance", qos: .utility)
+    private let lock = NSLock()
+    private var audioClaimed = false
+    private var artworkClaimed = false
+    private let enumerate: @Sendable (URL, @Sendable (URL) -> Void) -> Void
+    private let remove: @Sendable (URL) -> Void
+
+    init(temporaryRoot: URL = FileManager.default.temporaryDirectory,
+         cachesRoot: URL = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0],
+         enumerate: @escaping @Sendable (URL, @Sendable (URL) -> Void) -> Void = CacheStartupMaintenance.enumerateCandidates,
+         remove: @escaping @Sendable (URL) -> Void = { try? FileManager.default.removeItem(at: $0) }) {
+        self.temporaryRoot = temporaryRoot.standardizedFileURL
+        self.cachesRoot = cachesRoot.standardizedFileURL
+        audioRoot = temporaryRoot.appendingPathComponent("arrify-audio-" + Self.processNamespace, isDirectory: true).standardizedFileURL
+        artworkRoot = cachesRoot.appendingPathComponent("ArrifyArtwork-v3", isDirectory: true)
+        self.enumerate = enumerate; self.remove = remove
+    }
+    func makeAudioDirectory() -> URL {
+        // Unique children are never adopted/reused. Creating this one empty
+        // directory is independent of old-cache enumeration/deletion.
+        let directory = audioRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        lock.lock(); let schedule = !audioClaimed; audioClaimed = true; lock.unlock()
+        if schedule { queue.async { [self] in pruneAudio() } }
+        return directory
+    }
+    func retireLegacyArtwork() {
+        lock.lock(); let schedule = !artworkClaimed; artworkClaimed = true; lock.unlock()
+        if schedule {
+            queue.async { [self] in
+                // Exact obsolete thumbnail stores only; no account/current data.
+                for version in [1, 2] {
+                    remove(cachesRoot.appendingPathComponent("ArrifyArtwork-v\(version)", isDirectory: true))
+                }
+            }
+        }
+    }
+    private func pruneAudio() {
+        enumerate(temporaryRoot) { [self] candidate in
+            let candidate = candidate.standardizedFileURL
+            let name = candidate.lastPathComponent
+            guard candidate.deletingLastPathComponent().path == temporaryRoot.path,
+                  candidate.path != audioRoot.path, name.hasPrefix("arrify-audio-"),
+                  UUID(uuidString: String(name.dropFirst("arrify-audio-".count))) != nil,
+                  let values = try? candidate.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+                  values.isDirectory == true, values.isSymbolicLink != true else { return }
+            remove(candidate)
+        }
+    }
+    private static func enumerateCandidates(_ root: URL, visit: @Sendable (URL) -> Void) {
+        guard let entries = FileManager.default.enumerator(at: root,
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+            options: [.skipsSubdirectoryDescendants, .skipsHiddenFiles]) else { return }
+        // Stream the complete top level: a once-owned job must not permanently
+        // strand stale media behind unrelated entries or an arbitrary count cap.
+        for case let url as URL in entries { visit(url) }
+    }
+    /// A test/maintenance drain; constructors and playback never await this.
+    func waitForIdle() async {
+        await withCheckedContinuation { continuation in queue.async { continuation.resume() } }
     }
 }
