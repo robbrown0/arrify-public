@@ -846,6 +846,11 @@
             "maximum": 64,
             "default": 4,
             "description": "Maximum current-plus-upcoming queue positions for bounded predictive caching. Omit for the legacy four-item window."
+          },
+          "current_only": {
+            "type": "boolean",
+            "default": false,
+            "description": "Initial media-open hint: resolve only the current item, without channel lookahead or future-file I/O. Response queue_track_ids contains only that position; it does not extend cached-transition authorization. Subsequent normal manifests retain the existing four-to-64 item behavior."
           }
         },
         "required": [

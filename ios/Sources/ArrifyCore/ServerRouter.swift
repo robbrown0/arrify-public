@@ -109,6 +109,7 @@ actor ServerRouter {
         let home = home; let serverID = serverID; let publicKey = publicKey; let retry = homeRetry
         let task = Task<Endpoint, Error> {
             var notice: String?
+            var homeTransportFailed = false
             if let home, Date() >= retry, Date() >= (proofCooldown[home.url] ?? .distantPast) {
                 do {
                     guard publicKey != nil else { throw APIError.unsupportedServer }
@@ -125,7 +126,10 @@ actor ServerRouter {
                 catch APIError.serverChanged { notice = "Local network address did not verify as this server. Using public." }
                 catch APIError.unsupportedServer { notice = "Update your server to enable verified local network connections." }
                 catch APIError.retryDeferred(let until) { proofCooldown[home.url] = until; notice = "Local server is busy. Using public." }
-                catch { notice = "Local network address unavailable. Using public." }
+                catch {
+                    homeTransportFailed = error is URLError && !RequestCancellation.matches(error)
+                    notice = "Local network address unavailable. Using public."
+                }
                 // Avoid probing an unavailable LAN address again on every read.
                 guard token == generation, !Task.isCancelled else { throw CancellationError() }
                 homeRetry = Date().addingTimeInterval(30)
@@ -133,6 +137,18 @@ actor ServerRouter {
             if let until = proofCooldown[primary.url], Date() < until { throw APIError.retryDeferred(until:until) }
             do { try await Self.verify(primary, id:serverID, key:publicKey, transport:transport) }
             catch APIError.retryDeferred(let until) { proofCooldown[primary.url] = until; throw APIError.retryDeferred(until:until) }
+            catch {
+                // The local cooldown avoids redundant LAN probes while public
+                // fallback works. When both transports failed, it must not hide
+                // a recovered home route on the next coalesced selection. Do
+                // not reset identity/rate-limit failures or newer observations.
+                if homeTransportFailed, error is URLError, !RequestCancellation.matches(error),
+                   token == generation, !Task.isCancelled,
+                   observation.sequence >= completedObservation {
+                    homeRetry = .distantPast
+                }
+                throw error
+            }
             guard token == generation, !Task.isCancelled else { throw CancellationError() }
             if accepts(observation) {
                 let degraded = status.address == primary.url.absoluteString && status.degraded

@@ -511,9 +511,9 @@ public actor APIClient {
     public func command(_ command: PlaybackCommand) async throws -> PlaybackState {
         try await call("/api/v1/native/playback", method: "POST", body: Self.encoder().encode(command))
     }
-    public func manifest(deviceId: String, epoch: Int, profile: String, retry: Bool = false, windowCount: Int = 4) async throws -> Manifest {
-        struct Input: Encodable { let deviceId: String; let ownerEpoch: Int; let profile: String; let retry: Bool; let windowCount: Int }
-        return try await call("/api/v1/native/playback/manifest", method: "POST", body: Self.encoder().encode(Input(deviceId: deviceId, ownerEpoch: epoch, profile: profile, retry: retry, windowCount: min(64, max(4, windowCount)))))
+    public func manifest(deviceId: String, epoch: Int, profile: String, retry: Bool = false, windowCount: Int = 4, currentOnly: Bool = false) async throws -> Manifest {
+        struct Input: Encodable { let deviceId: String; let ownerEpoch: Int; let profile: String; let retry: Bool; let windowCount: Int; let currentOnly: Bool }
+        return try await call("/api/v1/native/playback/manifest", method: "POST", body: Self.encoder().encode(Input(deviceId: deviceId, ownerEpoch: epoch, profile: profile, retry: retry, windowCount: min(64, max(4, windowCount)), currentOnly: currentOnly)))
     }
     public func permitsMediaMultipath(_ url: URL) -> Bool {
         MultipathPolicy.eligible(url, publicAddress: credential?.endpoint, homeAddress: credential?.homeEndpoint)

@@ -138,13 +138,37 @@ final class PlaybackTransitionTests: XCTestCase {
         XCTAssertLessThan(ProcessInfo.processInfo.systemUptime-started,0.5)
         XCTAssertEqual(player.state?.currentTrackId,2)
     }
+    @MainActor func testCurrentOnlyStartupRestoresCachedNextMetadataWithoutPrefetchDownloads() async throws {
+        let probe = StartupCacheProbe()
+        let (player, transport) = try await fixture(cachedNext: true, downloadProbe: probe,
+            currentOnlyStartup: true, restrictDownloadsAfterWarmup: true)
+        defer { player.stop() }
+        let hints = await transport.currentOnlyHints
+        XCTAssertEqual(Array(hints.prefix(3)), [false, true, false], "Warm files, current-only startup, then post-progress future metadata")
+        XCTAssertFalse(player.cache.plan.allowDownloads)
+        let downloadsBefore = await probe.calls
+        XCTAssertEqual(downloadsBefore, 2)
+        await transport.allowTransitionsImmediately()
+        await player.next()
+        for _ in 0..<250 {
+            if player.state?.currentTrackId == 2, player.player.currentTime().seconds > 0.05 { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(player.state?.currentTrackId, 2)
+        XCTAssertGreaterThan(player.player.currentTime().seconds, 0.05)
+        let nextCommands = await transport.nextRequests, downloadsAfter = await probe.calls
+        XCTAssertEqual(nextCommands, 0, "The verified cached successor must keep its local-first path")
+        XCTAssertEqual(downloadsAfter, downloadsBefore, "Metadata refresh cannot enable restricted prefetch")
+    }
+
     override func setUp() {
         super.setUp()
         executionTimeAllowance = 60
     }
 
-    @MainActor func fixture(cachedNext: Bool = false, windowSize: Int = 2, queueSize: Int? = nil, extendedCache: Bool = false, preloadCachedAssets: Bool = false, downloadProbe: StartupCacheProbe? = nil, makePlayerItem: @escaping (URL) -> AVPlayerItem = { AVPlayerItem(url: $0) }, onHistoryRecorded: (@MainActor () -> Void)? = nil, audioSession: any PlaybackAudioSession = UITestAudioSession(), backgroundTasks: any PlaybackBackgroundTasks = SystemPlaybackBackgroundTasks(), audioLifecycle: AudioSessionLifecycleObservation.Mode = .automatic) async throws -> (PlaybackCoordinator, CallResumeTransitionTransport) {
+    @MainActor func fixture(cachedNext: Bool = false, windowSize: Int = 2, queueSize: Int? = nil, extendedCache: Bool = false, preloadCachedAssets: Bool = false, downloadProbe: StartupCacheProbe? = nil, makePlayerItem: @escaping (URL) -> AVPlayerItem = { AVPlayerItem(url: $0) }, onHistoryRecorded: (@MainActor () -> Void)? = nil, audioSession: any PlaybackAudioSession = UITestAudioSession(), backgroundTasks: any PlaybackBackgroundTasks = SystemPlaybackBackgroundTasks(), audioLifecycle: AudioSessionLifecycleObservation.Mode = .automatic, currentOnlyStartup: Bool = false, restrictDownloadsAfterWarmup: Bool = false) async throws -> (PlaybackCoordinator, CallResumeTransitionTransport) {
         let transport = CallResumeTransitionTransport()
+        if currentOnlyStartup { await transport.honorCurrentOnlyStartup() }
         let api = APIClient(transport: transport, store: UITestStore())
         try await api.login(endpoint: "https://fixture.invalid", username: "fixture", password: "fixture", deviceName: "Test")
         // Real local silent audio keeps AVQueuePlayer deterministic and offline.
@@ -193,6 +217,9 @@ final class PlaybackTransitionTests: XCTestCase {
         }
         if preloadCachedAssets {
             print("FIXTURE_ASSET_PRELOAD count=\(preparedAssets.count) milliseconds=\((ProcessInfo.processInfo.systemUptime - assetPreparationStarted) * 1000)")
+        }
+        if restrictDownloadsAfterWarmup {
+            cache.configure(PredictiveCachePlan(mode: .restricted, allowDownloads: false), cellular: false)
         }
         await coordinator.send("resume")
         for _ in 0..<500 where coordinator.player.items().count < windowSize || !coordinator.isPlaying {
@@ -1263,6 +1290,30 @@ final class PlaybackTransitionTests: XCTestCase {
 final class MusicStartupRecoveryTests: XCTestCase {
     override func setUp() { super.setUp(); executionTimeAllowance = 60 }
 
+    @MainActor func testPreparationDeadlineRecordsOpeningFailureBeforeCancellingUnknownItem() async throws {
+        let since = Date().timeIntervalSince1970
+        let gate = PreparationDeadlineGate()
+        let (player, transport, server) = try await startup(waitForPreparationDeadline: { try await gate.wait() })
+        defer { player.stop(); server.stop() }
+        XCTAssertEqual(player.player.currentItem?.status, .unknown)
+        await gate.expire()
+        for _ in 0..<200 where !player.playbackFailed { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(player.playbackFailed)
+        XCTAssertFalse(player.busy)
+        XCTAssertEqual(player.state?.currentTrackId, 1)
+        XCTAssertEqual(player.player.rate, 0)
+        let next = await transport.nextRequests, resumes = await transport.resumeRequests
+        XCTAssertEqual(next, 0)
+        XCTAssertEqual(resumes, 1, "Deadline diagnostics must not replay the accepted Play")
+        let export = try await PlaybackDiagnostics.writer.export()
+        let report = try String(contentsOf: export, encoding: .utf8)
+        let recent = report.split(separator: "\n").filter {
+            ($0.split(separator: " ").first.flatMap { Double($0) } ?? 0) >= since
+        }
+        XCTAssertTrue(recent.contains { $0.contains("preparation-failed stage=stream-open reason=preparation-timeout") })
+        XCTAssertTrue(recent.contains { $0.contains("playback-boundary reason=preparation-timeout") && $0.contains("status=0") })
+    }
+
     func testPlayerTransferUnknownIsDistinctFromAnObservedZeroByteTransfer() {
         let absent = PlaybackTransferObservation(bytes: nil, transferDuration: nil, playhead: .nan, ranges: [])
         XCTAssertEqual(absent.fields, "access-log=false transferred=-1 transfer-ms=-1 buffered-seconds=-1.0")
@@ -1321,7 +1372,7 @@ final class MusicStartupRecoveryTests: XCTestCase {
                           "Replacing an item must not be reported as its media failing")
     }
 
-    @MainActor private func startup(position: Double = 0, stallRecovery: Bool = false, recordItemURL: ((URL) -> Void)? = nil, audioSession: (any PlaybackAudioSession)? = nil) async throws -> (PlaybackCoordinator, CallResumeTransitionTransport, SilentMediaConnection) {
+    @MainActor private func startup(position: Double = 0, stallRecovery: Bool = false, recordItemURL: ((URL) -> Void)? = nil, audioSession: (any PlaybackAudioSession)? = nil, waitForPreparationDeadline: @escaping @MainActor () async throws -> Void = { try await Task.sleep(for: .seconds(30)) }) async throws -> (PlaybackCoordinator, CallResumeTransitionTransport, SilentMediaConnection) {
         let server = try SilentMediaConnection()
         for _ in 0..<200 where server.port == nil { try await Task.sleep(for: .milliseconds(10)) }
         let port = try XCTUnwrap(server.port)
@@ -1346,7 +1397,7 @@ final class MusicStartupRecoveryTests: XCTestCase {
                 return AVPlayerItem(url: URL(string: "http://127.0.0.1:\(port)/first.wav")!)
             }
             return AVPlayerItem(url: url)
-        })
+        }, waitForPreparationDeadline: waitForPreparationDeadline)
         await transport.setOwner(player.deviceId)
         let manifest = try await api.manifest(deviceId: player.deviceId, epoch: 1, profile: "original")
         await cache.fill(manifest, api: api)
@@ -1605,6 +1656,9 @@ private final class SilentMediaConnection: @unchecked Sendable {
 }
 
 actor CallResumeTransitionTransport: HTTPTransport {
+    private var honorsCurrentOnly = false
+    private(set) var currentOnlyHints: [Bool] = []
+    func honorCurrentOnlyStartup() { honorsCurrentOnly = true }
     private(set) var selectedTracks: [Int] = []
     private(set) var selectedSources: [LibrarySource] = []
     private(set) var genericSourceCommands: [(String, LibrarySource?)] = []
@@ -1780,15 +1834,18 @@ actor CallResumeTransitionTransport: HTTPTransport {
                 await withCheckedContinuation { pendingMedia = $0 }
             }
             if failingMedia { throw URLError(.notConnectedToInternet) }
-            let requested = (request.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any])?["window_count"] as? Int ?? 4
+            let input = request.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
+            let currentOnly = input?["current_only"] as? Bool ?? false
+            currentOnlyHints.append(currentOnly)
+            let requested = input?["window_count"] as? Int ?? 4
             let count = extendedManifest ? min(64, max(4, requested)) : 4
-            let ids = Array((rollingWindow ? current : 1)...min(windowSize, rollingWindow ? current + count - 1 : windowSize))
+            let ids = honorsCurrentOnly && currentOnly ? [current] : Array((rollingWindow ? current : 1)...min(windowSize, rollingWindow ? current + count - 1 : windowSize))
             var result: [String: Any] = [
                 "owner_epoch": 1, "queue_revision": revision, "retry_after_seconds": 1,
                 "items": ids.map { ["track_id": $0, "profile": "original", "state": "ready",
                     "url": "/api/v1/stream/\($0)", "mime_type": "audio/wav", "size_bytes": size, "source_revision": "fixture", "duration_seconds": 180] as [String: Any] }
             ]
-            if extendedManifest { result["window_count"] = count; result["queue_track_ids"] = ids }
+            if extendedManifest || honorsCurrentOnly { result["window_count"] = count; result["queue_track_ids"] = ids }
             return HTTPResult(status: 200, data: try JSONSerialization.data(withJSONObject: result))
         }
         if path == "/api/v1/tracks/2", holdMetadata {
@@ -1932,4 +1989,12 @@ actor StartupCacheProbe {
         try bytes.write(to: target)
         return (target, HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
     }
+}
+
+private actor PreparationDeadlineGate {
+    private var held = true
+    func wait() async throws {
+        while held { try await Task.sleep(for: .milliseconds(10)) }
+    }
+    func expire() { held = false }
 }
