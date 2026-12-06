@@ -710,10 +710,11 @@ class Handler(BaseHTTPRequestHandler):
     def stream(self,tid,q):
         uid=self.stream_identity(tid,q)['id']
         work=getattr(self.server,'playback_work',None)
+        if work is None:return self.stream_admitted(tid,q,uid)
         with self.server.accounts.lock:
             current=self.server.player.load(uid).get('current')==tid
         kind='media' if current and self.headers.get('X-Arrify-Work')!='prefetch' else 'background'
-        with work.admit(kind,uid) if work else nullcontext():
+        with work.admit(kind,uid):
             return self.stream_admitted(tid,q,uid)
 
     def stream_admitted(self,tid,q,uid):
