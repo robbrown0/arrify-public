@@ -141,15 +141,27 @@ final class PlaybackTransitionTests: XCTestCase {
     @MainActor func testCurrentOnlyStartupRestoresCachedNextMetadataWithoutPrefetchDownloads() async throws {
         let probe = StartupCacheProbe()
         let (player, transport) = try await fixture(cachedNext: true, downloadProbe: probe,
-            currentOnlyStartup: true, restrictDownloadsAfterWarmup: true)
+            currentOnlyStartup: true, restrictDownloadsAfterWarmup: true, holdFutureManifest: true)
         defer { player.stop() }
+        for _ in 0..<250 {
+            if await transport.futureManifestWaiting, player.player.currentTime().seconds > 0.05 { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let futureWaiting = await transport.futureManifestWaiting
+        XCTAssertTrue(futureWaiting, "Future metadata must be held while actual current audio progresses")
+        XCTAssertTrue(player.isPlaying)
+        XCTAssertGreaterThan(player.player.currentTime().seconds, 0.05)
+        XCTAssertEqual(player.player.items().count, 1)
+        await transport.releaseFutureManifest()
+        for _ in 0..<250 where player.player.items().count < 2 { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertEqual(player.player.items().count, 2)
         let hints = await transport.currentOnlyHints
         XCTAssertEqual(Array(hints.prefix(3)), [false, true, false], "Warm files, current-only startup, then post-progress future metadata")
         XCTAssertFalse(player.cache.plan.allowDownloads)
         let downloadsBefore = await probe.calls
         XCTAssertEqual(downloadsBefore, 2)
         await transport.allowTransitionsImmediately()
-        await player.next()
+        await player.send("next")
         for _ in 0..<250 {
             if player.state?.currentTrackId == 2, player.player.currentTime().seconds > 0.05 { break }
             try await Task.sleep(for: .milliseconds(20))
@@ -166,7 +178,7 @@ final class PlaybackTransitionTests: XCTestCase {
         executionTimeAllowance = 60
     }
 
-    @MainActor func fixture(cachedNext: Bool = false, windowSize: Int = 2, queueSize: Int? = nil, extendedCache: Bool = false, preloadCachedAssets: Bool = false, downloadProbe: StartupCacheProbe? = nil, makePlayerItem: @escaping (URL) -> AVPlayerItem = { AVPlayerItem(url: $0) }, onHistoryRecorded: (@MainActor () -> Void)? = nil, audioSession: any PlaybackAudioSession = UITestAudioSession(), backgroundTasks: any PlaybackBackgroundTasks = SystemPlaybackBackgroundTasks(), audioLifecycle: AudioSessionLifecycleObservation.Mode = .automatic, currentOnlyStartup: Bool = false, restrictDownloadsAfterWarmup: Bool = false) async throws -> (PlaybackCoordinator, CallResumeTransitionTransport) {
+    @MainActor func fixture(cachedNext: Bool = false, windowSize: Int = 2, queueSize: Int? = nil, extendedCache: Bool = false, preloadCachedAssets: Bool = false, downloadProbe: StartupCacheProbe? = nil, makePlayerItem: @escaping (URL) -> AVPlayerItem = { AVPlayerItem(url: $0) }, onHistoryRecorded: (@MainActor () -> Void)? = nil, audioSession: any PlaybackAudioSession = UITestAudioSession(), backgroundTasks: any PlaybackBackgroundTasks = SystemPlaybackBackgroundTasks(), audioLifecycle: AudioSessionLifecycleObservation.Mode = .automatic, currentOnlyStartup: Bool = false, restrictDownloadsAfterWarmup: Bool = false, holdFutureManifest: Bool = false) async throws -> (PlaybackCoordinator, CallResumeTransitionTransport) {
         let transport = CallResumeTransitionTransport()
         if currentOnlyStartup { await transport.honorCurrentOnlyStartup() }
         let api = APIClient(transport: transport, store: UITestStore())
@@ -221,12 +233,14 @@ final class PlaybackTransitionTests: XCTestCase {
         if restrictDownloadsAfterWarmup {
             cache.configure(PredictiveCachePlan(mode: .restricted, allowDownloads: false), cellular: false)
         }
+        if holdFutureManifest { await transport.holdFutureManifest() }
         await coordinator.send("resume")
-        for _ in 0..<500 where coordinator.player.items().count < windowSize || !coordinator.isPlaying {
+        let startupWindowSize = holdFutureManifest ? 1 : windowSize
+        for _ in 0..<500 where coordinator.player.items().count < startupWindowSize || !coordinator.isPlaying {
             if coordinator.playbackFailed || requestedNonlocalAsset { break }
             try await Task.sleep(for: .milliseconds(20))
         }
-        guard !requestedNonlocalAsset, coordinator.player.items().count == windowSize, coordinator.isPlaying else {
+        guard !requestedNonlocalAsset, coordinator.player.items().count == startupWindowSize, coordinator.isPlaying else {
             let item = coordinator.player.currentItem ?? initialItem
             let error = item?.error as NSError?
             let detail = "Fixture failed to play: \(error?.domain ?? "none") / \(error?.code ?? 0), status=\(item?.status.rawValue ?? -1), duration=\(item?.duration.seconds ?? -1), queue=\(coordinator.player.items().count), control=\(coordinator.player.timeControlStatus.rawValue), nonlocal=\(requestedNonlocalAsset), \(coordinator.message ?? "no message")"
@@ -1314,6 +1328,29 @@ final class MusicStartupRecoveryTests: XCTestCase {
         XCTAssertTrue(recent.contains { $0.contains("playback-boundary reason=preparation-timeout") && $0.contains("status=0") })
     }
 
+    @MainActor func testUncachedRecoveryAlsoRequestsOnlyCurrentMedia() async throws {
+        let audio = try UITestAudiobookAudio.make(seconds: 180)
+        defer { try? FileManager.default.removeItem(at: audio) }
+        let (player, transport, server) = try await startup(recoveryFile: audio)
+        defer { player.stop(); server.stop() }
+        // Force the recovery to obtain a server grant rather than reuse the
+        // fixture's warm cache; the first item is a real silent HTTP request.
+        player.cache.reset()
+        await transport.honorCurrentOnlyStartup()
+        for _ in 0..<750 {
+            if player.isPlaying, !player.recovering, player.player.currentTime().seconds > 0.05 { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(player.isPlaying)
+        XCTAssertGreaterThan(player.player.currentTime().seconds, 0.05)
+        let hints = await transport.currentOnlyHints
+        XCTAssertGreaterThanOrEqual(hints.count, 3)
+        XCTAssertEqual(Array(hints.prefix(3)), [false, true, true], "Warmup, initial open and uncached recovery must not request future work")
+        let next = await transport.nextRequests, resumes = await transport.resumeRequests
+        XCTAssertEqual(next, 0)
+        XCTAssertEqual(resumes, 1)
+    }
+
     func testPlayerTransferUnknownIsDistinctFromAnObservedZeroByteTransfer() {
         let absent = PlaybackTransferObservation(bytes: nil, transferDuration: nil, playhead: .nan, ranges: [])
         XCTAssertEqual(absent.fields, "access-log=false transferred=-1 transfer-ms=-1 buffered-seconds=-1.0")
@@ -1372,7 +1409,7 @@ final class MusicStartupRecoveryTests: XCTestCase {
                           "Replacing an item must not be reported as its media failing")
     }
 
-    @MainActor private func startup(position: Double = 0, stallRecovery: Bool = false, recordItemURL: ((URL) -> Void)? = nil, audioSession: (any PlaybackAudioSession)? = nil, waitForPreparationDeadline: @escaping @MainActor () async throws -> Void = { try await Task.sleep(for: .seconds(30)) }) async throws -> (PlaybackCoordinator, CallResumeTransitionTransport, SilentMediaConnection) {
+    @MainActor private func startup(position: Double = 0, stallRecovery: Bool = false, recordItemURL: ((URL) -> Void)? = nil, audioSession: (any PlaybackAudioSession)? = nil, waitForPreparationDeadline: @escaping @MainActor () async throws -> Void = { try await Task.sleep(for: .seconds(30)) }, recoveryFile: URL? = nil) async throws -> (PlaybackCoordinator, CallResumeTransitionTransport, SilentMediaConnection) {
         let server = try SilentMediaConnection()
         for _ in 0..<200 where server.port == nil { try await Task.sleep(for: .milliseconds(10)) }
         let port = try XCTUnwrap(server.port)
@@ -1396,7 +1433,7 @@ final class MusicStartupRecoveryTests: XCTestCase {
                 first = false
                 return AVPlayerItem(url: URL(string: "http://127.0.0.1:\(port)/first.wav")!)
             }
-            return AVPlayerItem(url: url)
+            return AVPlayerItem(url: recoveryFile ?? url)
         }, waitForPreparationDeadline: waitForPreparationDeadline)
         await transport.setOwner(player.deviceId)
         let manifest = try await api.manifest(deviceId: player.deviceId, epoch: 1, profile: "original")
@@ -1659,6 +1696,10 @@ actor CallResumeTransitionTransport: HTTPTransport {
     private var honorsCurrentOnly = false
     private(set) var currentOnlyHints: [Bool] = []
     func honorCurrentOnlyStartup() { honorsCurrentOnly = true }
+    private var holdsFutureManifest = false
+    private(set) var futureManifestWaiting = false
+    func holdFutureManifest() { holdsFutureManifest = true }
+    func releaseFutureManifest() { holdsFutureManifest = false }
     private(set) var selectedTracks: [Int] = []
     private(set) var selectedSources: [LibrarySource] = []
     private(set) var genericSourceCommands: [(String, LibrarySource?)] = []
@@ -1837,6 +1878,11 @@ actor CallResumeTransitionTransport: HTTPTransport {
             let input = request.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
             let currentOnly = input?["current_only"] as? Bool ?? false
             currentOnlyHints.append(currentOnly)
+            if !currentOnly && holdsFutureManifest {
+                futureManifestWaiting = true
+                defer { futureManifestWaiting = false }
+                while holdsFutureManifest { try await Task.sleep(for: .milliseconds(10)) }
+            }
             let requested = input?["window_count"] as? Int ?? 4
             let count = extendedManifest ? min(64, max(4, requested)) : 4
             let ids = honorsCurrentOnly && currentOnly ? [current] : Array((rollingWindow ? current : 1)...min(windowSize, rollingWindow ? current + count - 1 : windowSize))

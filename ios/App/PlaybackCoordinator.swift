@@ -1472,7 +1472,7 @@ struct PlaybackNetworkSnapshot: Sendable {
                         url = alternate
                     } else {
                         PlaybackDiagnostics.event("recovery-manifest-start attempt=\(attempt + 1)")
-                        let manifest = try await self.api.manifest(deviceId: self.deviceId, epoch: epoch, profile: self.loadedProfile, retry: true)
+                        let manifest = try await self.api.manifest(deviceId: self.deviceId, epoch: epoch, profile: self.loadedProfile, retry: true, currentOnly: true)
                         guard manifest.ownerEpoch == epoch,
                               let media = manifest.items.first(where: { $0.trackId == id && $0.state == "ready" }) else { throw self.playbackFailure(.manifestUnavailable) }
                         guard self.recoveryGeneration == token, !Task.isCancelled else { return }
