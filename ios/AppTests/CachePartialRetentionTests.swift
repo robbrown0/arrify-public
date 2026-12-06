@@ -253,6 +253,118 @@ final class CachePartialRetentionTests: XCTestCase {
         XCTAssertEqual(driver.reservedPartialBytes, 0)
     }
 
+    @MainActor func testPriorityDeferralChargesPartialAttemptAndFullWorkBudget() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = URL(string: "https://fixture.invalid/grant")!
+        var calls = 0
+        let driver = CacheResumableDownloads(perform: { _, _, _, _, _ in
+            calls += 1
+            if calls == 18 {
+                let response = HTTPURLResponse(url: url, statusCode: 503, httpVersion: "HTTP/1.1",
+                    headerFields: ["X-Arrify-Deferred": "playback-priority", "Retry-After": "1"])!
+                return .init(file: nil, response: response, error: nil, resumeData: nil,
+                    totalWritten: 0, resumedOffset: 0, elapsed: 180, secondsSinceProgress: 0)
+            }
+            return .init(file: nil, response: self.response(url, etag: "a"), error: URLError(.timedOut),
+                resumeData: Data([7]), totalWritten: Int64(calls * 100), resumedOffset: Int64((calls - 1) * 100),
+                elapsed: 180, secondsSinceProgress: 0)
+        }, checkpointPause: {})
+        defer { driver.shutdown() }
+        let context = CachePartialIdentity(accountGeneration: UUID(), representation: "a", ownerEpoch: 3,
+            playbackDeviceGeneration: UUID(), expectedBytes: 4096)
+        do {
+            _ = try await driver.download(originalURL: url, expires: Date().addingTimeInterval(3600),
+                identity: context, staging: root, multipath: false, cellular: false, valid: { true },
+                canRetain: { _ in true }, progress: { _, _ in }, beforeAttempt: { _ in }, metricsForAttempt: { { _, _ in } })
+            XCTFail("The last priority response consumed the remaining logical transfer budget")
+        } catch CacheResumableDownloads.Failure.workBudget {}
+        catch { XCTFail("A terminal work budget must not turn into another short priority retry") }
+        XCTAssertEqual(calls, 18, "A nineteenth full slice is not admitted after the charged503 attempt")
+        XCTAssertEqual(driver.reservedPartialBytes, 0)
+
+        var shortCalls = 0
+        let short = CacheResumableDownloads(perform: { _, _, _, _, _ in
+            shortCalls += 1
+            if shortCalls == 1 {
+                return .init(file: nil, response: self.response(url, etag: "a"), error: URLError(.networkConnectionLost),
+                    resumeData: Data([7]), totalWritten: 2, resumedOffset: 0, elapsed: 1, secondsSinceProgress: 0)
+            }
+            let response = HTTPURLResponse(url: url, statusCode: 503, httpVersion: "HTTP/1.1",
+                headerFields: ["X-Arrify-Deferred": "playback-priority", "Retry-After": "1"])!
+            return .init(file: nil, response: response, error: nil, resumeData: nil,
+                totalWritten: 0, resumedOffset: 0, elapsed: 1, secondsSinceProgress: 0)
+        })
+        defer { short.shutdown() }
+        for attempt in 1...20 {
+            do {
+                _ = try await short.download(originalURL: url, expires: Date().addingTimeInterval(3600),
+                    identity: context, staging: root, multipath: false, cellular: false, valid: { true },
+                    canRetain: { _ in true }, progress: { _, _ in }, beforeAttempt: { _ in }, metricsForAttempt: { { _, _ in } })
+                XCTFail("This controlled sequence never returns complete media")
+            } catch CacheResumableDownloads.Failure.workBudget { XCTAssertEqual(attempt, 20) }
+            catch is CachePlaybackPriorityDeferral { XCTAssertTrue((2..<20).contains(attempt)) }
+            catch { XCTAssertEqual(attempt, 1); XCTAssertEqual((error as? URLError)?.code, .networkConnectionLost) }
+        }
+        XCTAssertEqual(shortCalls, 20, "Short priority responses still count toward the20-attempt logical cap")
+        XCTAssertEqual(short.reservedPartialBytes, 0)
+    }
+
+    @MainActor func testPriorityDeferralPreservesOriginalAuthorizedOpaquePartial() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let original = URL(string: "https://fixture.invalid/original-grant")!
+        let fresh = URL(string: "https://fixture.invalid/refreshed-grant")!
+        let opaque = Data([7, 8]), bytes = Data([1, 2, 3, 4])
+        let file = root.appendingPathComponent("result")
+        var calls = 0
+        let driver = CacheResumableDownloads(perform: { _, request, resume, _, _ in
+            calls += 1
+            XCTAssertEqual(request.value(forHTTPHeaderField: "X-Arrify-Work"), "prefetch",
+                           "Fresh and resumed attempts stay supporting work without editing opaque resume data")
+            if calls == 1 {
+                return .init(file: nil, response: self.response(original, etag: "a"), error: URLError(.networkConnectionLost),
+                    resumeData: opaque, totalWritten: 2, resumedOffset: 0, elapsed: 1, secondsSinceProgress: 0)
+            }
+            XCTAssertEqual(request.url, original, "A short priority deferral cannot widen or refresh the original grant")
+            XCTAssertEqual(resume, opaque)
+            if calls == 2 {
+                try! Data([9, 9]).write(to: file)
+                let deferred = HTTPURLResponse(url: original, statusCode: 503, httpVersion: "HTTP/1.1",
+                    headerFields: ["X-Arrify-Deferred": "playback-priority", "Retry-After": "1"])!
+                return .init(file: file, response: deferred, error: nil, resumeData: Data([0]),
+                    totalWritten: 2, resumedOffset: 0, elapsed: 1, secondsSinceProgress: 0)
+            }
+            try! bytes.write(to: file)
+            return .init(file: file, response: self.response(original, code: 206, etag: "a"), error: nil,
+                resumeData: nil, totalWritten: 4, resumedOffset: 2, elapsed: 1, secondsSinceProgress: 0)
+        })
+        defer { driver.shutdown() }
+        let context = identity("a", scope: UUID())
+        func download(_ url: URL) async throws -> CacheResumableDownloads.Completion {
+            try await driver.download(originalURL: url, expires: Date().addingTimeInterval(3600), identity: context,
+                staging: root, multipath: false, cellular: false, valid: { true }, canRetain: { _ in true },
+                progress: { _, _ in }, beforeAttempt: { _ in }, metricsForAttempt: { { _, _ in } })
+        }
+        do { _ = try await download(original); XCTFail("The first controlled request must fail") }
+        catch { XCTAssertEqual((error as? URLError)?.code, .networkConnectionLost) }
+        XCTAssertTrue(driver.hasPartial(for: "a"))
+        let reserved = driver.reservedPartialBytes
+        do { _ = try await download(fresh); XCTFail("The server intentionally deferred this supporting request") }
+        catch let deferred as CachePlaybackPriorityDeferral { XCTAssertEqual(deferred.seconds, 1) }
+        catch { XCTFail("Priority admission must stay distinct from a failed media transfer") }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path), "The503body is not media")
+        XCTAssertTrue(driver.hasPartial(for: "a"))
+        XCTAssertEqual(driver.reservedPartialBytes, reserved)
+        let completed = try await download(fresh)
+        XCTAssertTrue(completed.resumedWholeFile)
+        XCTAssertEqual(try Data(contentsOf: completed.file), bytes)
+        XCTAssertEqual(driver.reservedPartialBytes, 0)
+        XCTAssertEqual(calls, 3, "No hidden same-request retry is allowed while current Play owns priority")
+    }
+
     @MainActor func testCompletedHTTP503BodyPreservesServerStatusAndCannotBecomeReady() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

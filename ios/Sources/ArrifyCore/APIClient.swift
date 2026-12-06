@@ -193,7 +193,7 @@ public actor APIClient {
             let providerFailure = Self.audiobookProviderFailure(path, result)
             let elapsed = started.duration(to: .now).components
             let seconds = Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
-            if !SessionTransport.isArtwork(URL(string:path)?.path ?? path) {
+            if !SessionTransport.isArtwork(URL(string:path)?.path ?? path), !Self.playbackPriorityDeferral(result) {
                 await router.observed(endpoint, seconds: providerFailure ? 0 : seconds, statusCode: providerFailure ? 200 : result.status, observation: ticket)
             }
             return result
@@ -202,6 +202,9 @@ public actor APIClient {
             if !SessionTransport.isArtwork(URL(string:path)?.path ?? path) { await router.failed(endpoint, observation: ticket) }
             throw error
         }
+    }
+    private static func playbackPriorityDeferral(_ result: HTTPResult) -> Bool {
+        result.status == 503 && result.playbackPriorityDeferred
     }
     private static func audiobookProviderFailure(_ path: String, _ result: HTTPResult) -> Bool {
         guard path.hasPrefix("/api/v1/audiobooks/"), result.status == 503 else { return false }
@@ -228,7 +231,7 @@ public actor APIClient {
             }
             return try await measuredSend(path, method: "GET", body: nil, saved: saved, endpoint: alternate)
         }
-        if [502, 503, 504].contains(result.status) && !SessionTransport.isArtwork(URL(string:path)?.path ?? path) && !Self.audiobookProviderFailure(path, result) {
+        if [502, 503, 504].contains(result.status) && !SessionTransport.isArtwork(URL(string:path)?.path ?? path) && !Self.audiobookProviderFailure(path, result) && !Self.playbackPriorityDeferral(result) {
             await router.failed(endpoint, observation: observation)
             if method == "GET", let alternate = try? await router.selected(), alternate.url != endpoint.url {
                 guard epoch == generation, !Task.isCancelled else { throw CancellationError() }
