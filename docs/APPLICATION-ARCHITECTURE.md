@@ -60,16 +60,64 @@ gated, and consumed through one lifecycle-managed subscription. They cannot
 change endpoints, take ownership, or reconstruct a player by themselves.
 
 Healthy unmetered conditions can expand queue lookahead and fill the selected
-budget. Cellular prefetch is off by default; constrained paths, Low Power Mode,
+budget. Cellular connections can also fill the selected budget after the user
+enables cellular caching and two actual transfers demonstrate at least 5 Mbps.
+Cellular prefetch is off by default; constrained paths, Low Power Mode,
 low battery, and storage reserve constrain extra work. Streaming startup takes
 priority over speculative downloads. The current candidate preserves useful
 transfers across cached transitions and bounds retries of failed representations.
+
+The ordinary lookahead is the current item plus three successors. Healthy fill
+expands it to at most 64 queue positions while retaining the selected byte limit,
+storage reserve, in-use protection, and one speculative transfer at a time. A
+path change resets stored throughput samples. New transfer completions are
+needed to qualify fill; if the baseline is already cached, it can remain at four
+items until a later cache miss provides measurements. Completion metrics spanning
+a network handoff are not conclusively attributed to one interface by the current
+bytes/time callback. Slow observed transfers apply the existing cooldown.
+Disabling cellular caching stops further cellular prefetch
+without removing completed music. Low Data Mode still blocks extra downloads;
+Low Power Mode and low battery prevent healthy-fill expansion. Actual device
+handoffs, throughput and battery impact require physical acceptance testing.
 
 Multipath is selected for eligible URLSession requests to the already selected
 public HTTPS origin: interactive playback commands and handover cache downloads.
 It does not choose between home and public endpoints. AVPlayer's own media
 connections and system-managed audiobook downloads retain their own transport
 behavior. Configured Multipath is not proof of actual MPTCP negotiation.
+
+## Asynchronous work and safety barriers
+
+The post-build-66 follow-up separates local startup and network-path processing
+from old remote-control cleanup. Cleanup has one owned drain; creating a new
+remote session still waits for that drain. Network changes revoke ineligible
+remote work and apply data restrictions immediately. One route-invalidation
+worker processes the latest pending snapshot, including callbacks whose coarse
+interface flags match, while generation checks reject obsolete lifecycle work.
+This is unreleased source until its qualification and distribution are complete.
+Explicit sign-out starts server credential revocation alongside remote cleanup,
+and admits a new account only after that cleanup finishes.
+
+Metadata, artwork, local playback and asynchronous server reconciliation already
+overlap. Ordered playback mutations, shared authentication refresh, authorization
+expiry, ownership/proof checks, atomic file installation and storage admission
+remain deliberate safety barriers. Speculative downloads retain one worker and
+yield to uncached playback startup.
+
+The server's reviewed optional-artwork correction uses bounded workers outside
+the account lock. Its deployment must preserve the actual private runtime; an
+iOS release does not deploy that server correction. Further audit found serial
+future-asset descriptor preparation and serial APNs delivery with a fresh
+connection per push. Bounded descriptor work and persistent HTTP/2 push delivery
+are follow-up candidates requiring their own tests, freshness fences and runtime
+qualification. These source findings do not establish which mechanism caused a
+particular device's low media throughput.
+
+Swift cancellation is cooperative, so cancellation alone does not protect newer
+sessions from older completions. Owned tasks, generation checks and captured
+grant cleanup implement those boundaries. See the
+[Swift concurrency guide](https://github.com/swiftlang/swift-book/blob/main/TSPL.docc/LanguageGuide/Concurrency.md)
+and [Apple's APNs connection guidance](https://developer.apple.com/documentation/usernotifications/establishing-a-connection-to-apns).
 
 ## Backend and network topology
 

@@ -81,6 +81,71 @@ final class NetworkResiliencePolicyTests: XCTestCase {
         XCTAssertEqual(plan(&policy, options: options, path: .init(.cellular, expensive: true)).mode, .preparing)
         XCTAssertFalse(plan(&policy, options: options, path: .init(.cellular, constrained: true)).allowDownloads)
     }
+    func testHealthyCellularOptInFillsAfterTwoObservedTransfers() {
+        for expensive in [false, true] {
+            let cellular = ResiliencePath(.cellular, expensive: expensive)
+            var options = NetworkResilienceOptions(); options.cellularPrefetch = true
+            options.cacheSize = .large
+            var policy = NetworkResiliencePolicy(); policy.pathChanged(cellular, at: now)
+            XCTAssertEqual(plan(&policy, options: options, path: cellular).windowCount, 4)
+            policy.transfer(bytes: 2_000_000, seconds: 1, at: now)
+            XCTAssertEqual(plan(&policy, options: options, path: cellular).mode, .baseline)
+            policy.transfer(bytes: 2_000_000, seconds: 1, at: now)
+            let expanded = plan(&policy, options: options, path: cellular)
+            XCTAssertEqual(expanded.mode, .fill)
+            XCTAssertEqual(expanded.windowCount, 64)
+            XCTAssertEqual(expanded.byteLimit, MusicCacheSize.large.bytes)
+            XCTAssertNil(expanded.targetSeconds, "Healthy fill uses the selected capacity, not a prediction duration")
+
+            options.cellularPrefetch = false
+            XCTAssertFalse(plan(&policy, options: options, path: cellular).allowDownloads,
+                           "Revoking cellular permission must stop work despite healthy measurements")
+        }
+    }
+    func testHealthyCellularCannotOverrideDataPowerOrCacheRestrictions() {
+        let cellular = ResiliencePath(.cellular, expensive: true)
+        var options = NetworkResilienceOptions(); options.cellularPrefetch = true
+        for restriction in ["disabled", "constrained", "lowPower", "lowBattery", "cacheOff"] {
+            var restrictedOptions = options
+            let path = ResiliencePath(.cellular, expensive: true, constrained: restriction == "constrained")
+            var policy = NetworkResiliencePolicy(); policy.pathChanged(path, at: now)
+            for _ in 0..<2 { policy.transfer(bytes: 2_000_000, seconds: 1, at: now) }
+            if restriction == "disabled" { restrictedOptions.cellularPrefetch = false }
+            if restriction == "cacheOff" { restrictedOptions.cacheSize = .off }
+            let result = plan(&policy, options: restrictedOptions, path: path,
+                              lowPower: restriction == "lowPower", lowBattery: restriction == "lowBattery")
+            XCTAssertNotEqual(result.mode, .fill, restriction)
+            XCTAssertLessThanOrEqual(result.windowCount, 4, restriction)
+            if ["disabled", "constrained", "cacheOff"].contains(restriction) {
+                XCTAssertFalse(result.allowDownloads, restriction)
+            }
+        }
+        var expensiveWifi = NetworkResiliencePolicy()
+        let hotspot = ResiliencePath(.wifi, expensive: true)
+        expensiveWifi.pathChanged(hotspot, at: now)
+        for _ in 0..<2 { expensiveWifi.transfer(bytes: 2_000_000, seconds: 1, at: now) }
+        XCTAssertEqual(plan(&expensiveWifi, options: options, path: hotspot).mode, .baseline,
+                       "The cellular change must not broaden unrelated expensive paths")
+        var defaultPolicy = NetworkResiliencePolicy(); defaultPolicy.pathChanged(cellular, at: now)
+        for _ in 0..<2 { defaultPolicy.transfer(bytes: 2_000_000, seconds: 1, at: now) }
+        XCTAssertFalse(plan(&defaultPolicy, path: cellular).allowDownloads)
+    }
+    func testCellularExpansionRequiresFreshPathMeasurementsAndRespectsSlowTransferCooldown() {
+        var options = NetworkResilienceOptions(); options.cellularPrefetch = true
+        var policy = NetworkResiliencePolicy(); policy.pathChanged(wifi, at: now)
+        for _ in 0..<2 { policy.transfer(bytes: 2_000_000, seconds: 1, at: now) }
+        XCTAssertEqual(plan(&policy, options: options).mode, .fill)
+        let cellular = ResiliencePath(.cellular, expensive: true)
+        XCTAssertEqual(plan(&policy, options: options, path: cellular).mode, .baseline,
+                       "Wi-Fi throughput is not evidence of cellular throughput")
+        for _ in 0..<2 { policy.transfer(bytes: 2_000_000, seconds: 1, at: now) }
+        XCTAssertEqual(plan(&policy, options: options, path: cellular).mode, .fill)
+        policy.transfer(bytes: 2_000_000, seconds: 10, at: now)
+        XCTAssertEqual(plan(&policy, options: options, path: cellular).mode, .cooldown)
+        for _ in 0..<2 { policy.transfer(bytes: 2_000_000, seconds: 1, at: now) }
+        XCTAssertEqual(plan(&policy, options: options, path: cellular).mode, .cooldown)
+        XCTAssertEqual(plan(&policy, options: options, path: cellular, at: now.addingTimeInterval(31)).mode, .fill)
+    }
     func testPowerConstraintsOffAndIndependentSwitches() {
         var policy = NetworkResiliencePolicy(); policy.replacePredictions([prediction()], at: now)
         XCTAssertEqual(plan(&policy, lowPower: true).windowCount, 4)

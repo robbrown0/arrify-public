@@ -3,7 +3,7 @@ import Security
 
 /// Only a revocable, owner-scoped grant crosses the process boundary. Never an
 /// account access/refresh token. The grant is not placed in session attributes/APNs.
-struct RemoteMediaAccess: Codable, Sendable {
+struct RemoteMediaAccess: Codable, Sendable, Equatable {
     let id: String
     let endpoint: String
     let grant: String
@@ -24,13 +24,25 @@ enum RemoteMediaVault {
             guard SecItemAdd(query(value.id).merging(values) { _, new in new } as CFDictionary,nil) == errSecSuccess else { throw URLError(.userAuthenticationRequired) }
         } else if status != errSecSuccess { throw URLError(.userAuthenticationRequired) }
     }
-    static func load(_ id: String) throws -> RemoteMediaAccess {
+    private static func stored(_ id: String) throws -> RemoteMediaAccess {
         var q=query(id); q[kSecReturnData as String]=true; q[kSecMatchLimit as String]=kSecMatchLimitOne
         var result: CFTypeRef?
         guard SecItemCopyMatching(q as CFDictionary,&result)==errSecSuccess, let data=result as? Data else { throw URLError(.userAuthenticationRequired) }
         let value=try JSONDecoder().decode(RemoteMediaAccess.self,from:data)
-        guard value.id==id, value.expires>Date().timeIntervalSince1970 else { throw URLError(.userAuthenticationRequired) }
+        guard value.id==id else { throw URLError(.userAuthenticationRequired) }
         return value
+    }
+    static func load(_ id: String) throws -> RemoteMediaAccess {
+        let value = try stored(id)
+        guard value.expires>Date().timeIntervalSince1970 else { throw URLError(.userAuthenticationRequired) }
+        return value
+    }
+    static func snapshot() -> [RemoteMediaAccess] { identifiers().compactMap { try? stored($0) } }
+    /// Main-actor callers compare and delete without suspending. An old cleanup
+    /// must not delete a replacement grant published under the same identifier.
+    static func remove(_ access: RemoteMediaAccess) {
+        guard (try? stored(access.id)) == access else { return }
+        remove(access.id)
     }
     static func identifiers() -> [String] {
         var q=query(""); q.removeValue(forKey:kSecAttrAccount as String)

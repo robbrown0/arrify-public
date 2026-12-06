@@ -155,16 +155,15 @@ import AVFoundation
         if let old { try? await old.end() }
         if let previous { await previous.end() }
     }
-    func discardRestoredSessions() async {
+    func discardRestoredSessions(accesses: [RemoteMediaAccess]) async {
         generation=UUID()
-        try? await operations.run { [self] in await discardRestoredSessionsSerialized() }
+        try? await operations.run { [self] in await discardRestoredSessionsSerialized(accesses: accesses) }
     }
-    private func discardRestoredSessionsSerialized() async {
+    private func discardRestoredSessionsSerialized(accesses: [RemoteMediaAccess]) async {
         for old in (try? await RemoteMediaSession<RemoteMediaState>.sessions()) ?? [] {
             try? await old.end()
         }
-        for id in RemoteMediaVault.identifiers() { await RemoteMediaClient(id:id).end() }
-        RemoteMediaVault.removeAll()
+        for access in accesses { await RemoteMediaClient(id:access.id).end(matching: access) }
     }
 }
 

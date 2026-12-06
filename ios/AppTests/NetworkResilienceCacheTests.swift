@@ -45,6 +45,50 @@ final class NetworkResilienceCacheTests: XCTestCase {
         XCTAssertEqual(after, calls)
     }
 
+    @MainActor func testHealthyOptedInCellularExpandsBeyondThreeAheadWithinBudgetAndRevokes() async throws {
+        let api = try await api(), manifest = try manifest(Array(1...12))
+        let probe = ResilienceDownloadProbe()
+        let cache = AudioCache(requestDownload: { try await probe.download($0, multipath: $1) }, freeSpace: { 2 << 30 })
+        defer { cache.reset() }
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let cellular = ResiliencePath(.cellular, expensive: true)
+        var options = NetworkResilienceOptions(); options.cellularPrefetch = true
+        var policy = NetworkResiliencePolicy()
+        let baseline = policy.plan(options: options, path: cellular, lowPower: false, lowBattery: false, now: now)
+        cache.configure(baseline, cellular: options.cellularPrefetch)
+        await cache.fill(manifest, api: api)
+        let baselineCalls = await probe.calls
+        XCTAssertEqual(baselineCalls, [1, 2, 3, 4])
+        let current = try XCTUnwrap(cache.file(for: manifest.items[0]))
+        cache.protect([current])
+
+        for _ in 0..<2 { policy.transfer(bytes: 2_000_000, seconds: 1, at: now) }
+        var expanded = policy.plan(options: options, path: cellular, lowPower: false, lowBattery: false, now: now)
+        XCTAssertEqual(expanded.mode, .fill)
+        XCTAssertEqual(expanded.byteLimit, options.cacheSize.bytes)
+        // A small fixture budget exercises admission with real four-byte files.
+        expanded.byteLimit = 32
+        cache.configure(expanded, cellular: options.cellularPrefetch)
+        await cache.fill(manifest, api: api)
+        let expandedCalls = await probe.calls, requests = await probe.requests, maximumActive = await probe.maximumActive
+        XCTAssertEqual(expandedCalls, Array(1...8), "Expansion must pass three ahead without re-downloading the first four")
+        XCTAssertEqual(cache.downloadedBytes, 32)
+        XCTAssertEqual(cache.file(for: manifest.items[0]), current)
+        XCTAssertTrue(cache.items.dropFirst(8).allSatisfy { $0.state == "budget" })
+        XCTAssertEqual(maximumActive, 1, "Cellular opt-in must not increase download concurrency")
+        XCTAssertEqual(requests.count, 8)
+        XCTAssertTrue(requests.allSatisfy { $0.cellular && $0.expensive && !$0.constrained && $0.background })
+
+        options.cellularPrefetch = false
+        let revoked = policy.plan(options: options, path: cellular, lowPower: false, lowBattery: false, now: now)
+        cache.configure(revoked, cellular: options.cellularPrefetch)
+        await cache.fill(manifest, api: api)
+        let finalCalls = await probe.calls
+        XCTAssertEqual(finalCalls, expandedCalls, "Revocation must prevent new downloads without discarding completed audio")
+        XCTAssertEqual(cache.downloadedBytes, 32)
+        XCTAssertEqual(cache.file(for: manifest.items[0]), current)
+    }
+
     @MainActor func testExpandedWindowRespectsByteBudgetWithoutDownloadingLaterAssets() async throws {
         let api = try await api(), manifest = try manifest(Array(1...70))
         let probe = ResilienceDownloadProbe()

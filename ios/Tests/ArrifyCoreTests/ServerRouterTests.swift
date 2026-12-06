@@ -3,6 +3,41 @@ import CryptoKit
 @testable import ArrifyCore
 
 final class ServerRouterTests: XCTestCase {
+    func testCancelledActorInvalidationPreservesVerifiedRouteWithoutAnotherProbe() async throws {
+        let transport = ProofTransport(), router = ServerRouter(transport: transport)
+        let endpoint = try Endpoint("https://public.test")
+        await router.configure(primary: endpoint, home: nil, id: "test", key: transport.key.publicKey.derRepresentation.base64EncodedString())
+        _ = try await router.selected()
+        let obsolete = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            await router.invalidate()
+        }
+        await obsolete.value
+        _ = try await router.selected()
+        let proofs = await transport.publicProofs
+        XCTAssertEqual(proofs, 1, "A cancelled callback must not invalidate the current verified route")
+        let status = await router.snapshot()
+        XCTAssertTrue(status.connected)
+    }
+
+    func testCancelledClientNetworkChangeDoesNotDiscardNewerConnectionEvidence() async throws {
+        let transport = ProofTransport(), client = APIClient(transport: transport, store: MemoryStore())
+        try await client.login(endpoint: "https://public.test", username: "test", password: "test", deviceName: "test")
+        _ = try await client.catalog(query: "")
+        let initialProofs = await transport.publicProofs
+        XCTAssertGreaterThan(initialProofs, 0)
+        let obsolete = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            await client.networkChanged()
+        }
+        await obsolete.value
+        _ = try await client.catalog(query: "")
+        let finalProofs = await transport.publicProofs
+        XCTAssertEqual(finalProofs, initialProofs, "Obsolete work cannot force fresh routing/authentication work")
+        let status = await client.connection()
+        XCTAssertTrue(status.connected)
+    }
+
     func testSuccessfulIdentityProbeDoesNotHideFailedAPIRequest() async throws {
         let transport = ProofTransport(), client = APIClient(transport: transport, store: MemoryStore())
         try await client.login(endpoint: "https://public.test", username: "test", password: "test", deviceName: "test")
