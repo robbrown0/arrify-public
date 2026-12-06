@@ -46,10 +46,22 @@ final class RemotePresentationCompatibilityTests: XCTestCase {
             native.releaseRestoration()
             await signOut.value
             XCTAssertTrue(signedOut)
+            // Keep the new account's cleanup owned while testing its join.
+            // Login deliberately does not await remote restoration, and its
+            // other asynchronous work may let a fast cleanup finish first.
+            native.holdRestoration = true
             await model.login(username: "fixture", password: "fixture")
             XCTAssertTrue(model.signedIn)
             player.stop()
-            await remote.restoreForSession()
+            for _ in 0..<200 where !native.restorationWaiting { await Task.yield() }
+            XCTAssertTrue(native.restorationWaiting)
+            let joinedRestoration = Task { await remote.restoreForSession() }
+            await Task.yield()
+            XCTAssertEqual(native.restorations, 2, "Joining the admitted account's held cleanup must not start another restoration")
+            await remote.update(state: try await api.state(), track: nil, destination: "", ownsOutput: false)
+            XCTAssertEqual(native.updates, 0, "The new account cannot create controls before its own cleanup drains")
+            native.releaseRestoration()
+            await joinedRestoration.value
             await remote.update(state: try await api.state(), track: nil, destination: "", ownsOutput: false)
             XCTAssertEqual(native.restorations, 2, "Each admitted account lifecycle restores its own remote sessions")
             XCTAssertEqual(native.updates, 1, "Remote creation becomes eligible only after the old barrier drains")

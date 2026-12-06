@@ -1,4 +1,8 @@
 """Bounded native media preparation and session-family scoped capabilities."""
+from contextlib import ExitStack, nullcontext
+from .manifest_timings import ManifestTimings
+from .playback_work import PlaybackWorkBusy
+from .render_cache import RenderBusy
 import base64
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
@@ -6,6 +10,7 @@ import hmac
 import json
 import math
 import os
+from pathlib import Path
 import threading
 import time
 from urllib.parse import urlencode
@@ -29,8 +34,12 @@ class NativeMedia:
     def __init__(self, server, now=time.time):
         self.s, self.a, self.now = server, server.accounts, now
         self.lock = threading.Lock()
+        diagnostic_directory = getattr(self.a, 'directory', None)
+        self.timings = ManifestTimings(directory=Path(diagnostic_directory) / 'playback-diagnostics' if diagnostic_directory else None)
         self.slot = threading.BoundedSemaphore(1)
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='native-prepare')
+        self.current_slot = threading.BoundedSemaphore(1)
+        self.current_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='native-current')
         self.jobs = {}
         # Reading headers from a slow media mount must not block a manifest or
         # open dozens of files concurrently. Unknown duration is not coverage.
@@ -39,7 +48,9 @@ class NativeMedia:
         self.durations = OrderedDict()
 
     def close(self):
+        self.timings.close()
         self.pool.shutdown(wait=True, cancel_futures=True)
+        self.current_pool.shutdown(wait=True, cancel_futures=True)
         self.duration_pool.shutdown(wait=True, cancel_futures=True)
 
     def queue_window(self, uid: int, device: str, epoch: int, count: int = DEFAULT_WINDOW) -> list:
@@ -134,46 +145,63 @@ class NativeMedia:
                     JOIN sessions s ON s.digest=f.anchor JOIN users u ON u.id=f.user_id
                     WHERE f.id=? AND f.user_id=? AND s.expires>? AND u.approved=1
                     AND u.frozen=0 AND u.deleted_at=0''', (c['f'], c['u'], int(self.now()))).fetchone()
-                if not row or tid not in self.window(c['u'], c['d'], c['e'], c.get('w', self.DEFAULT_WINDOW)): raise ValueError()
-            _, filename = self.s.library.music._track_file(tid)
-            if source_revision(filename, file_stat) != c['r']: raise ValueError()
+                window = self.queue_window(c['u'], c['d'], c['e'], c.get('w', self.DEFAULT_WINDOW))
+                if not row or tid not in window: raise ValueError()
+            work = getattr(self.s, 'playback_work', None)
+            with work.admit('media' if window[0] == tid else 'background', c['u']) if work and check_expiry else nullcontext():
+                _, filename = self.s.library.music._track_file(tid)
+                if source_revision(filename, file_stat) != c['r']: raise ValueError()
             return {'id': c['u']}
         except (ValueError, TypeError, KeyError, UnicodeError, AttributeError, OverflowError, OSError, NativeError, CatalogError):
             raise PermissionError('Native playback link expired or is no longer authorized.') from None
 
-    def prepare(self, filename: str, profile: str, retry: bool = False) -> str:
+    def prepare(self, filename: str, profile: str, retry: bool = False, current: bool = False, account=None) -> str:
         target = self.s.render_cache.target(filename, profile, 0)
         if target.is_file(): return 'ready'
         key = str(target)
         with self.lock:
             previous = self.jobs.get(key)
+            busy = False
             if previous:
                 if not previous['future'].done(): return 'preparing'
-                if previous['future'].exception() is not None:
+                error = previous['future'].exception()
+                busy = isinstance(error, (RenderBusy, PlaybackWorkBusy))
+                if error is not None and not busy:
                     if previous['attempts'] >= 3 and not retry: return 'failed'
                     if not retry and self.now() - previous['completed'] < 30: return 'retrying'
-            if not self.slot.acquire(blocking=False): return 'queued'
+            slot, pool = (self.current_slot, self.current_pool) if current else (self.slot, self.pool)
+            if not slot.acquire(blocking=False): return 'queued'
             # No unbounded executor queue or retained task history.
             for old in list(self.jobs):
                 if len(self.jobs) < 128: break
                 if self.jobs[old]['future'].done(): del self.jobs[old]
-            job = {'future': None, 'completed': None, 'attempts': 1 if retry or not previous or previous['future'].exception() is None else previous['attempts'] + 1}
+            job = {'future': None, 'completed': None, 'attempts': 1 if retry or not previous or previous['future'].exception() is None else previous['attempts'] if busy else previous['attempts'] + 1}
             def work():
                 try:
-                    self.s.render_cache.render(filename, profile, 0, self.s.transcodes)
+                    gate = getattr(self.s, 'playback_work', None)
+                    with gate.admit('media' if current else 'background', account) if gate else nullcontext():
+                        # Both lanes still share the existing global transcode cap.
+                        # A rendition already running for this key is coalesced above.
+                        self.s.render_cache.render(filename, profile, 0, self.s.transcodes)
                 finally:
                     job['completed'] = self.now()
-                    self.slot.release()
+                    slot.release()
             try:
-                future = self.pool.submit(work)
+                future = pool.submit(work)
             except RuntimeError:
-                self.slot.release()
+                slot.release()
                 return 'retrying'
             job['future'] = future
             self.jobs[key] = job
             return 'preparing'
 
     def manifest(self, uid: int, access: str, data: dict) -> dict:
+        work = getattr(self.s, 'playback_work', None)
+        queue_ms = getattr(work.local, 'queue_ms', 0) if work else 0
+        with self.timings.request(data.get('current_only') is True, queue_ms) as trace, ExitStack() as admission:
+            return self._manifest(uid, access, data, trace, admission)
+
+    def _manifest(self, uid: int, access: str, data: dict, trace, admission) -> dict:
         device, epoch = data.get('device_id'), data.get('owner_epoch')
         profile = data.get('profile', 'original')
         window_count = data.get('window_count', self.DEFAULT_WINDOW)
@@ -187,6 +215,10 @@ class NativeMedia:
         with self.a.transaction():
             family = self.family(uid, access)
             queue_ids = self.queue_window(uid, device, epoch, window_count)
+            trace.mark('admission')
+            work = getattr(self.s, 'playback_work', None)
+            if work: admission.enter_context(work.admit('media' if current_only else 'background', uid))
+            trace.mark('queue')
             if current_only:
                 # Do not widen a startup grant merely because a caller also
                 # supplied a large speculative-cache window.
@@ -219,20 +251,29 @@ class NativeMedia:
         for tid in ids:
             if tid is None: continue
             try:
+                trace.mark('lookup')
                 row, filename = self.s.library.music._track_file(tid)
+                trace.mark('revision')
                 revision = source_revision(filename)
+                trace.mark('mime')
                 mime = original_mime(filename, row['mime_type']) if profile == 'original' else 'audio/mp4' if profile == 'aac' else 'audio/mpeg'
-                state = 'ready' if profile == 'original' else self.prepare(filename, profile, data.get('retry') is True)
+                trace.mark('prepare')
+                state = 'ready' if profile == 'original' else self.prepare(filename, profile, data.get('retry') is True, current=current_only, account=uid)
                 target = filename if profile == 'original' else self.s.render_cache.target(filename, profile, 0)
+                trace.mark('size')
                 size = os.stat(target).st_size if state == 'ready' else None
                 if size is not None and size <= 0: raise ValueError('Empty audio')
                 url = None
                 if state == 'ready':
+                    trace.mark('grant')
                     token = self.grant(uid, family['id'], expires, tid, device, epoch, profile, revision, window_count)
                     url = '/api/v1/stream/' + str(tid) + '?' + urlencode({'native_grant': token,
                         'device_id': device, 'owner_epoch': epoch, 'profile': profile, 'level': 'off'})
+                trace.mark('duration')
+                duration = self.duration(filename, revision)
+                trace.mark('metadata')
                 items.append({'track_id': tid, 'source_revision': revision, 'profile': profile,
-                    'state': state, 'duration_seconds': self.duration(filename, revision), 'mime_type': mime, 'size_bytes': size, 'url': url,
+                    'state': state, 'duration_seconds': duration, 'mime_type': mime, 'size_bytes': size, 'url': url,
                     'url_expires': expires if url else None, 'range_supported': True,
                     'track': track_metadata({**dict(row), 'id': tid, 'artwork': '/api/v1/artwork/' + str(tid)})})
             except (OSError, ValueError, CatalogError):

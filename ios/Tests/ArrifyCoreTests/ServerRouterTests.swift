@@ -3,6 +3,71 @@ import CryptoKit
 @testable import ArrifyCore
 
 final class ServerRouterTests: XCTestCase {
+    func testNewerIntentionalDeferralFencesOlderTimeoutWithoutChangingHomeHealth() async throws {
+        let transport = ProofTransport(), client = APIClient(transport: transport, store: MemoryStore())
+        try await client.login(endpoint: "https://public.test", username: "test", password: "test", deviceName: "test")
+        try await client.updateAddresses(publicAddress: "https://public.test", homeAddress: "https://home.test")
+        _ = try await client.catalog(query: "")
+        await transport.holdNextCatalogFailure()
+        let older = Task { try await client.catalog(query: "old") }
+        for _ in 0..<500 {
+            if await transport.catalogWaiting { break }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        let waiting = await transport.catalogWaiting
+        XCTAssertTrue(waiting)
+        await transport.setCatalogResponse(HTTPResult(status: 503,
+            data: Data(#"{"error":{"code":"playback_priority","message":"Retry shortly."}}"#.utf8),
+            playbackPriorityDeferred: true))
+        do { _ = try await client.catalog(query: "new"); XCTFail("Expected deliberate deferral") }
+        catch APIError.rejected(let status, _, _) { XCTAssertEqual(status, 503) }
+        await transport.releaseCatalogFailure()
+        do { _ = try await older.value; XCTFail("Expected the old timeout") } catch is URLError {}
+        let status = await client.connection()
+        XCTAssertTrue(status.home && status.connected)
+        XCTAssertFalse(status.degraded, "An older timeout cannot overwrite the newer intentional response")
+    }
+
+    func testFoundationResponsePreservesOnlyExactPriorityMarkerAndRealRetryAfter() throws {
+        let url = try XCTUnwrap(URL(string: "https://home.test/api/v1/native/catalog"))
+        for (status, marker, expected) in [(503, "playback-priority", true), (503, "other", false),
+                                           (429, "playback-priority", false), (401, "playback-priority", false)] {
+            let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1",
+                headerFields: ["X-Arrify-Deferred": marker, "Retry-After": "900"]))
+            let result = SessionTransport.received(Data(), response: response)
+            XCTAssertEqual(result.playbackPriorityDeferred, expected)
+            XCTAssertEqual(result.retryAfterSeconds, 900, "A real cooldown must not be shortened by the priority adapter")
+            XCTAssertEqual(result.status, status)
+        }
+    }
+
+    func testIntentionalSupportingDeferralDoesNotChangeVerifiedHomeHealthOrProbePublic() async throws {
+        let transport = ProofTransport(), client = APIClient(transport: transport, store: MemoryStore())
+        try await client.login(endpoint: "https://public.test", username: "test", password: "test", deviceName: "test")
+        try await client.updateAddresses(publicAddress: "https://public.test", homeAddress: "https://home.test")
+        _ = try await client.catalog(query: "")
+        let before = await client.connection()
+        let homeProofs = await transport.homeProofs, publicProofs = await transport.publicProofs
+        await transport.setCatalogResponse(HTTPResult(status: 503,
+            data: Data(#"{"error":{"code":"playback_priority","message":"Retry shortly."}}"#.utf8),
+            retryAfterSeconds: 1, playbackPriorityDeferred: true))
+        do { _ = try await client.catalog(query: ""); XCTFail("Supporting work must yield") }
+        catch APIError.rejected(let status, let code, _) {
+            XCTAssertEqual(status, 503); XCTAssertEqual(code, "playback_priority")
+        }
+        let after = await client.connection()
+        XCTAssertTrue(before.home && after.home)
+        XCTAssertTrue(after.connected)
+        XCTAssertEqual(after.degraded, before.degraded)
+        let finalHome = await transport.homeProofs, finalPublic = await transport.publicProofs
+        XCTAssertEqual(finalHome, homeProofs)
+        XCTAssertEqual(finalPublic, publicProofs, "Intentional deferral must not retry the same backend through public")
+        await transport.setCatalogResponse(nil)
+        _ = try await client.catalog(query: "")
+        let healthy = await client.connection()
+        XCTAssertTrue(healthy.home && healthy.connected)
+    }
+
     func testHomeRecoveryIsNotHeldBehindCooldownWhenPublicAlsoFailed() async throws {
         let transport = ProofTransport()
         let subject = ServerRouter(transport: transport)
@@ -332,6 +397,13 @@ actor ProofTransport: HTTPTransport {
     private var proofFailure: Int?
     private var artworkFailure = false
     private var catalogFailure = false
+    private var catalogResponse: HTTPResult?
+    private var holdCatalog = false
+    private var catalogContinuation: CheckedContinuation<Void, Never>?
+    var catalogWaiting: Bool { catalogContinuation != nil }
+    func holdNextCatalogFailure() { holdCatalog = true }
+    func releaseCatalogFailure() { catalogContinuation?.resume(); catalogContinuation = nil }
+    func setCatalogResponse(_ value: HTTPResult?) { catalogResponse = value }
     func setCatalogFailure(_ value: Bool) { catalogFailure = value }
     private var holdProof = false
     private var proofContinuation: CheckedContinuation<Void, Never>?
@@ -369,7 +441,13 @@ actor ProofTransport: HTTPTransport {
             return try result(["server_id": "test", "nonce": nonce, "signature": signature.derRepresentation.base64EncodedString()])
         }
         credentialHosts.append(host)
+        if request.url!.path.hasSuffix("catalog"), holdCatalog {
+            holdCatalog = false
+            await withCheckedContinuation { catalogContinuation = $0 }
+            throw URLError(.timedOut)
+        }
         if catalogFailure, request.url!.path.hasSuffix("catalog") { throw URLError(.timedOut) }
+        if request.url!.path.hasSuffix("catalog"), let catalogResponse { return catalogResponse }
         if artworkFailure, request.url!.path.hasPrefix("/api/v1/artwork/") { throw URLError(.timedOut) }
         if request.url!.path.hasSuffix("refresh") {
             let body = try XCTUnwrap(JSONSerialization.jsonObject(with: request.httpBody!) as? [String: String])

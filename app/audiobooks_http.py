@@ -1,5 +1,6 @@
 """Same-origin audiobook routes; administrative provider setup stays private."""
 import re
+from contextlib import nullcontext
 import time
 from urllib.parse import parse_qs, urlsplit
 
@@ -14,10 +15,13 @@ def dispatch(handler, path, data=None):
     try:
         stream = re.fullmatch(r'/api/v1/audiobooks/stream/([A-Za-z0-9_-]{43})/([0-9]{1,4})', path)
         if stream and data is None:
-            uid, _, _ = books.stream(stream[1], int(stream[2]))
-            key = handler.server.active_streams.open(uid, None, 'audiobook')
-            try: serve_stream(handler, books, stream[1], int(stream[2]), key)
-            finally: handler.server.active_streams.close(key)
+            uid, state, _ = books.stream(stream[1], int(stream[2]))
+            work = getattr(handler.server, 'playback_work', None)
+            kind = 'background' if state.get('kind') == 'download' else 'media'
+            with work.admit(kind, uid) if work else nullcontext():
+                key = handler.server.active_streams.open(uid, None, 'audiobook')
+                try: serve_stream(handler, books, stream[1], int(stream[2]), key)
+                finally: handler.server.active_streams.close(key)
             return True
         try: user = handler.identity(write=data is not None)
         except PermissionError:

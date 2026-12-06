@@ -1,5 +1,6 @@
 """Versioned, same-origin web API and bearer-token API for future native clients."""
 import argparse
+from contextlib import nullcontext
 import hashlib
 import hmac
 import http.cookies
@@ -21,6 +22,7 @@ from .accounts import Accounts
 from .avatars import Avatars
 from .branding import Branding
 from .diagnostics import Diagnostics
+from .playback_work import PlaybackWork, PlaybackWorkBusy, request_work
 from .stream_grants import StreamGrants
 from .request_submission import RequestSubmissions, RequestLimit
 from .request_progress import mark_background_requested
@@ -61,6 +63,7 @@ class ArrifyHTTPServer(ThreadingHTTPServer):
     def __init__(self,*args,**kwargs):
         self.workers=ThreadPoolExecutor(max_workers=24,thread_name_prefix='arrify-http')
         self.request_slots=threading.BoundedSemaphore(48)
+        self.playback_work=PlaybackWork()
         super().__init__(*args,**kwargs)
     def process_request(self,request,client_address):
         # Bound accepted work as well as active threads. ThreadPoolExecutor's
@@ -73,7 +76,12 @@ class ArrifyHTTPServer(ThreadingHTTPServer):
             except OSError:pass
             finally:self.shutdown_request(request)
             return
-        try:future=self.workers.submit(self.process_request_thread,request,client_address)
+        accepted=time.monotonic()
+        def dispatched():
+            self.playback_work.local.queue_ms=max(0,int((time.monotonic()-accepted)*1000))
+            try:return self.process_request_thread(request,client_address)
+            finally:self.playback_work.local.queue_ms=0
+        try:future=self.workers.submit(dispatched)
         except RuntimeError:
             self.request_slots.release();self.shutdown_request(request);return
         def finished(result):
@@ -153,6 +161,8 @@ class Handler(BaseHTTPRequestHandler):
         if write and kind=='web':
             if not self.valid_origin() or not hmac.compare_digest(self.headers.get('X-CSRF-Token',''),self.server.accounts.csrf(token)):
                 raise Error(403,'Invalid request origin or CSRF token.')
+        work=getattr(self.server,'playback_work',None)
+        if work:work.bind(user['id'])
         return user
     def listening_result(self,result,user):
         grants=getattr(self.server,'stream_grants',None)
@@ -178,7 +188,17 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(value,dict): raise ValueError('JSON object required.')
         return value
     def handle_error(self,fn):
-        try: fn()
+        try:
+            work=getattr(self.server,'playback_work',None)
+            kind=request_work(self.command,urlparse(self.path).path)
+            if kind=='media' and self.headers.get('X-Arrify-Work')=='prefetch':kind='background'
+            with work.admit(kind) if work and kind else nullcontext():fn()
+        except PlaybackWorkBusy:
+            # Intentional scheduling deferral is not transport/authorization failure.
+            headers={'Retry-After':'1','X-Arrify-Deferred':'playback-priority'}
+            if self.path.startswith('/api/v1/native/'):
+                return self.json({'error':{'code':'playback_priority','message':'Playback has priority. Retry shortly.'}},503,headers)
+            self.json({'error':'Playback has priority. Retry shortly.'},503,headers)
         except Error as exc:
             if self.path.startswith('/api/v1/native/'):
                 return native_http.error(self,exc.status,'invalid_request',exc.message)
@@ -208,7 +228,7 @@ class Handler(BaseHTTPRequestHandler):
         if native_http.dispatch(self,path):return
         if path.startswith('/api/v1/audiobooks/') or path=='/api/v1/admin/audiobooks':
             if audiobooks_http.dispatch(self,path):return
-        if path=='/health': return self.json({'status':'ok','build':build_identity(),'catalog_tracks':len(lib.tracks),'refresh_error':lib.refresh_error,'last_refresh_success':lib.last_refresh_success,'active_streams':len(self.server.active_streams.snapshot()['items']), 'audiobook_playing':self.server.audiobooks.active_count() if getattr(self.server,'audiobooks',None) else 0})
+        if path=='/health': return self.json({'manifest_timings':self.server.native_media.timings.health() if getattr(self.server,'native_media',None) else None,'status':'ok','build':build_identity(),'catalog_tracks':len(lib.tracks),'refresh_error':lib.refresh_error,'last_refresh_success':lib.last_refresh_success,'active_streams':len(self.server.active_streams.snapshot()['items']), 'audiobook_playing':self.server.audiobooks.active_count() if getattr(self.server,'audiobooks',None) else 0})
         if path=='/api/v1/branding':return self.json(self.server.branding.status())
         if path=='/api/v1/branding/icon':return self.send(200,self.server.branding.image(),'image/png')
         if path=='/api/v1/setup':
@@ -689,6 +709,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def stream(self,tid,q):
         uid=self.stream_identity(tid,q)['id']
+        work=getattr(self.server,'playback_work',None)
+        if work is None:return self.stream_admitted(tid,q,uid)
+        with self.server.accounts.lock:
+            current=self.server.player.load(uid).get('current')==tid
+        kind='media' if current and self.headers.get('X-Arrify-Work')!='prefetch' else 'background'
+        with work.admit(kind,uid):
+            return self.stream_admitted(tid,q,uid)
+
+    def stream_admitted(self,tid,q,uid):
         if self.command=='HEAD':
             if self.headers.get('X-Arrify-Prepare')=='1':
                 if not self.server.prepare_slots.acquire(blocking=False):raise Error(503,'Preparation is busy. Retry shortly.')
