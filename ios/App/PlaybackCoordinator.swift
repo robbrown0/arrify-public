@@ -1448,6 +1448,9 @@ struct PlaybackNetworkSnapshot: Sendable {
             guard let self else { return }
             var retryURL = originalURL
             for attempt in 0..<3 {
+                // Fence errors from manifest/activation awaits to the item this
+                // attempt owned, updating the fence when it installs a new item.
+                var attemptedItem = self.player.currentItem
                 do {
                     try Task.checkCancellation()
                     let url: URL
@@ -1474,11 +1477,16 @@ struct PlaybackNetworkSnapshot: Sendable {
                     // a fresh engine as well as a fresh authorized item.
                     if self.player.status == .failed || self.player.currentItem?.status == .unknown { self.resetPlayerEngine() }
                     let replacement = self.makePlayerItem(url)
+                    attemptedItem = replacement
                     self.player.removeAllItems(); self.queuedTracks = [ObjectIdentifier(replacement): id]
                     self.player.insert(replacement, after: nil); self.protectInstalledCache()
                     let itemStarted = ProcessInfo.processInfo.systemUptime
                     do { try await self.readyAndSeek(replacement, position: resumePosition) }
                     catch {
+                        // Cancellation/replacement says nothing about the file's
+                        // integrity. Preserve useful local media for its next use.
+                        if RequestCancellation.matches(error) || Task.isCancelled { throw error }
+                        guard self.recoveryGeneration == token, self.player.currentItem === replacement else { throw CancellationError() }
                         if url.isFileURL { self.cache.bypass(id, matching: url) }
                         throw error
                     }
@@ -1516,7 +1524,7 @@ struct PlaybackNetworkSnapshot: Sendable {
                     guard self.recoveryGeneration == token, !Task.isCancelled else { return }
                     // A replacement owns the player now. Retire only this recovery;
                     // never pause, bypass its cache, or let our deadline fail it later.
-                    if RequestCancellation.matches(error) {
+                    if RequestCancellation.matches(error) || attemptedItem.map({ self.player.currentItem !== $0 }) == true {
                         self.recoveryDeadlineTask?.cancel(); self.recoveryDeadlineTask = nil
                         self.finishRecoveryBackgroundTask()
                         self.routeRecoveryTask = nil; self.recovering = false

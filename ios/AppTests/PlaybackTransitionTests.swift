@@ -1279,7 +1279,7 @@ final class MusicStartupRecoveryTests: XCTestCase {
                           "Replacing an item must not be reported as its media failing")
     }
 
-    @MainActor private func startup(position: Double = 0, stallRecovery: Bool = false) async throws -> (PlaybackCoordinator, CallResumeTransitionTransport, SilentMediaConnection) {
+    @MainActor private func startup(position: Double = 0, stallRecovery: Bool = false, recordItemURL: ((URL) -> Void)? = nil, audioSession: (any PlaybackAudioSession)? = nil) async throws -> (PlaybackCoordinator, CallResumeTransitionTransport, SilentMediaConnection) {
         let server = try SilentMediaConnection()
         for _ in 0..<200 where server.port == nil { try await Task.sleep(for: .milliseconds(10)) }
         let port = try XCTUnwrap(server.port)
@@ -1295,7 +1295,8 @@ final class MusicStartupRecoveryTests: XCTestCase {
             return (file, HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
         })
         var first = true
-        let player = PlaybackCoordinator(api: api, audioSession: UITestAudioSession(), cache: cache, makePlayerItem: { url in
+        let player = PlaybackCoordinator(api: api, audioSession: audioSession ?? UITestAudioSession(), cache: cache, makePlayerItem: { url in
+            recordItemURL?(url)
             // A real accepted HTTP request with no response keeps AVPlayer's
             // first item unknown, matching the reported readiness timeout.
             if first || stallRecovery {
@@ -1357,15 +1358,21 @@ final class MusicStartupRecoveryTests: XCTestCase {
         XCTAssertFalse(readinessEvents.isEmpty, "This silent HTTP item must report readiness failure, rather than reusing a prior test's event or an opaque Swift error")
     }
 
-    @MainActor func testReplacedRecoveryItemDoesNotPauseOrRetryItsReplacement() async throws {
-        let (player, _, server) = try await startup(stallRecovery: true)
+    @MainActor func testReplacedCachedRecoveryKeepsCacheUsableAndDoesNotPauseOrRetryReplacement() async throws {
+        var requestedURLs: [URL] = []
+        let (player, _, server) = try await startup(stallRecovery: true, recordItemURL: { requestedURLs.append($0) })
         defer { player.stop(); server.stop() }
+        let manifest = try await player.api.manifest(deviceId: player.deviceId, epoch: 1, profile: "original")
+        let media = try XCTUnwrap(manifest.items.first { $0.trackId == 1 })
+        let cachedFile = try XCTUnwrap(player.cache.file(for: media))
         let first = try XCTUnwrap(player.player.currentItem)
         for _ in 0..<650 where !player.recovering || player.player.currentItem === first {
             try await Task.sleep(for: .milliseconds(20))
         }
         XCTAssertTrue(player.recovering)
         XCTAssertFalse(player.player.currentItem === first, "The test must reach the actual recovery readiness wait")
+        XCTAssertEqual(requestedURLs.count, 2)
+        XCTAssertEqual(requestedURLs.last, cachedFile, "Hold readiness for the actual cached recovery branch")
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
         try UITestAudiobookAudio.data(seconds: 10).write(to: file)
         defer { try? FileManager.default.removeItem(at: file) }
@@ -1379,6 +1386,40 @@ final class MusicStartupRecoveryTests: XCTestCase {
         XCTAssertFalse(player.recovering)
         XCTAssertGreaterThan(player.player.currentTime().seconds, 0.05)
         XCTAssertFalse(player.playbackFailed)
+        XCTAssertEqual(requestedURLs.count, 2, "Cancelled cached recovery must not start another attempt")
+        XCTAssertEqual(player.cache.file(for: media), cachedFile, "Cancellation is not evidence of cache corruption")
+        XCTAssertEqual(try Data(contentsOf: cachedFile), UITestAudiobookAudio.data(seconds: 180), "The cached asset must remain intact and available for reuse")
+    }
+
+    @MainActor func testThrowingActivationAfterCachedItemReplacementCannotPauseOrQuarantineNewItem() async throws {
+        let audio = DelayedActivationSession()
+        var requestedURLs: [URL] = []
+        let (player, _, server) = try await startup(recordItemURL: { requestedURLs.append($0) }, audioSession: audio)
+        defer { audio.release(); player.stop(); server.stop() }
+        let manifest = try await player.api.manifest(deviceId: player.deviceId, epoch: 1, profile: "original")
+        let media = try XCTUnwrap(manifest.items.first { $0.trackId == 1 })
+        let cachedFile = try XCTUnwrap(player.cache.file(for: media))
+        audio.hold = true
+        audio.failure = URLError(.timedOut)
+        for _ in 0..<700 where !audio.waiting { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertTrue(audio.waiting, "Hold actual recovery activation after the valid local item becomes ready")
+        XCTAssertTrue(player.recovering)
+        XCTAssertEqual(requestedURLs.count, 2)
+        XCTAssertEqual(requestedURLs.last, cachedFile)
+        let replacement = AVPlayerItem(url: cachedFile)
+        player.player.removeAllItems(); player.player.insert(replacement, after: nil)
+        player.player.play()
+        audio.release() // The obsolete activation now throws instead of returning successfully.
+        audio.failure = nil // Fresh activation, if needed, is healthy.
+        try await Task.sleep(for: .milliseconds(1300))
+        XCTAssertTrue(player.player.currentItem === replacement)
+        XCTAssertGreaterThan(player.player.currentTime().seconds, 0.05)
+        XCTAssertFalse(player.recovering)
+        XCTAssertFalse(player.playbackFailed)
+        XCTAssertEqual(requestedURLs.count, 2)
+        XCTAssertEqual(player.cache.file(for: media), cachedFile,
+                       "A late activation error belongs to the old item, not the new cached playback")
+        XCTAssertEqual(try Data(contentsOf: cachedFile), UITestAudiobookAudio.data(seconds: 180))
     }
 
     @MainActor func testPauseDuringInitialReadinessWaitCannotAutoplayOnTimeout() async throws {
@@ -1782,9 +1823,12 @@ private final class ActivationCalls: @unchecked Sendable {
 @MainActor private final class DelayedActivationSession: PlaybackAudioSession {
     var hold = false
     var waiting = false
+    var failure: Error?
     private var continuation: CheckedContinuation<Void, Never>?
     func activate() async throws {
+        let failure = self.failure
         if hold { waiting = true; await withCheckedContinuation { continuation = $0 } }
+        if let failure { throw failure }
     }
     func release() { continuation?.resume(); continuation = nil; hold = false }
     func deactivate() async throws {}

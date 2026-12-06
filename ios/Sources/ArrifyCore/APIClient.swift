@@ -592,7 +592,13 @@ public actor APIClient {
         guard credential != nil else { throw APIError.signInRequired }
         return try await router.selected().audiobookURL(path)
     }
-    public func alternateMediaURL(_ url: URL) async throws -> URL? {
+    /// Only a completed transfer supplies reachability evidence. AVPlayer's
+    /// lack of progress remains advisory when no transfer result is available.
+    public enum MediaRetryEvidence: Sendable {
+        case transportFailure
+        case serverResponse(statusCode: Int)
+    }
+    public func alternateMediaURL(_ url: URL, evidence: MediaRetryEvidence? = nil) async throws -> URL? {
         guard let saved = credential, url.scheme == "https", let host = url.host else { return nil }
         let epoch = generation
         var origin = URLComponents(); origin.scheme = "https"; origin.host = host; origin.port = url.port
@@ -601,6 +607,17 @@ public actor APIClient {
         let home = try Self.homeAddress(saved.homeEndpoint, publicEndpoint: primary)
         guard mediaOrigin.url == primary.url || mediaOrigin.url == home?.url else { return nil }
         let observation = await router.beginObservation()
+        guard generation == epoch else { throw CancellationError() }
+        try Task.checkCancellation()
+        switch evidence {
+        case .transportFailure:
+            await router.failed(mediaOrigin, observation: observation)
+        case .serverResponse(let statusCode):
+            guard (500...599).contains(statusCode) else { throw APIError.invalidResponse }
+            await router.observed(mediaOrigin, seconds: 0, statusCode: statusCode, observation: observation)
+        case nil:
+            break
+        }
         guard generation == epoch else { throw CancellationError() }
         try Task.checkCancellation()
         await router.reconsiderMediaRoute(mediaOrigin, observation: observation)

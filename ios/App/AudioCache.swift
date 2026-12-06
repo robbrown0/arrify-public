@@ -480,8 +480,13 @@ import ArrifyCore
         } catch {
             guard downloadIsCurrent(epoch: epoch, key: key, token: token), !RequestCancellation.matches(error) else { throw CancellationError() }
             // The download is an idempotent GET. Alternate origins still require the pinned server proof.
+            let evidence: APIClient.MediaRetryEvidence?
+            if error is URLError { evidence = .transportFailure }
+            else if case APIError.rejected(let status, _, _) = error, (500...599).contains(status) {
+                evidence = .serverResponse(statusCode: status)
+            } else { evidence = nil }
             guard ReadRecovery.delay(error, attempt: 0) != nil,
-                  let alternate = try await api.alternateMediaURL(url) else { throw error }
+                  let alternate = try await api.alternateMediaURL(url, evidence: evidence) else { throw error }
             try validate()
             PlaybackDiagnostics.event("cache-download-route-retry")
             let permitted = await api.permitsMediaMultipath(alternate)

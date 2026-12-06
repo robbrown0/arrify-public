@@ -1,6 +1,7 @@
 import XCTest
 import UIKit
 import ArrifyCore
+import CryptoKit
 @testable import Arrify
 
 final class NetworkResilienceCacheTests: XCTestCase {
@@ -890,5 +891,101 @@ private actor ResilienceDownloadProbe {
     func finishAll() {
         let waiting = Array(gates.values); gates = [:]
         for continuation in waiting { continuation.resume(throwing: CancellationError()) }
+    }
+}
+
+
+extension NetworkResilienceCacheTests {
+    @MainActor func testCacheTransportFailureRemainsOfflineWhileAlternateIsVerified() async throws {
+        try await exerciseCacheRouteEvidence(status: nil)
+    }
+
+    @MainActor func testCacheServerFailureRemainsReachableButDegradedWhileAlternateIsVerified() async throws {
+        try await exerciseCacheRouteEvidence(status: 503)
+    }
+
+    @MainActor private func exerciseCacheRouteEvidence(status: Int?) async throws {
+        let held = expectation(description: "Cache fallback verifies the configured alternate")
+        let transport = CacheRouteEvidenceTransport(entered: { held.fulfill() })
+        let client = APIClient(transport: transport, store: UITestStore())
+        try await client.login(endpoint: "https://public.test", homeEndpoint: "https://home.test", username: "fixture", password: "fixture", deviceName: "Test")
+        let events = CacheRouteEvidenceEvents()
+        await client.setConnectionEvents { events.append($0) }
+        let probe = CacheRouteEvidenceDownload(status: status)
+        let cache = AudioCache(download: { try await probe.download($0) }, freeSpace: { 2 << 30 })
+        defer { cache.reset(); Task { await transport.release() } }
+        let media = try manifest([1])
+        let fill = Task { await cache.fill(media, api: client) }
+        await fulfillment(of: [held], timeout: 3)
+        let whileHeld = await client.connection()
+        XCTAssertTrue(whileHeld.home)
+        XCTAssertTrue(whileHeld.degraded)
+        if status == nil {
+            XCTAssertFalse(whileHeld.connected, "A failed URLSession transfer is actual transport evidence")
+            XCTAssertTrue(events.snapshot().contains { $0.contains("stage=transport") && $0.contains("connected=false") })
+        } else {
+            XCTAssertTrue(whileHeld.connected, "HTTP 503 proves the server responded; it does not prove the endpoint is offline")
+            XCTAssertTrue(events.snapshot().contains { $0.contains("stage=response") && $0.contains("degraded=true") })
+            XCTAssertFalse(events.snapshot().contains { $0.contains("stage=transport") })
+        }
+        await transport.release()
+        await fill.value
+        let hosts = await probe.hosts
+        XCTAssertEqual(hosts, ["home.test", "public.test"])
+        XCTAssertEqual(cache.items.first?.state, "ready")
+        XCTAssertEqual(cache.downloadedBytes, 4)
+        let recovered = await client.connection()
+        XCTAssertTrue(recovered.connected)
+        XCTAssertFalse(recovered.home)
+    }
+}
+
+private final class CacheRouteEvidenceEvents: @unchecked Sendable {
+    private let lock = NSLock()
+    private var events: [String] = []
+    func append(_ event: String) { lock.lock(); defer { lock.unlock() }; events.append(event) }
+    func snapshot() -> [String] { lock.lock(); defer { lock.unlock() }; return events }
+}
+
+private actor CacheRouteEvidenceDownload {
+    let status: Int?
+    private(set) var hosts: [String] = []
+    init(status: Int?) { self.status = status }
+    func download(_ url: URL) throws -> (URL, URLResponse) {
+        hosts.append(url.host ?? "missing")
+        if url.host == "home.test", status == nil { throw URLError(.timedOut) }
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data([1, 2, 3, 4]).write(to: file)
+        let code = url.host == "home.test" ? (status ?? 200) : 200
+        return (file, try XCTUnwrap(HTTPURLResponse(url: url, statusCode: code, httpVersion: nil, headerFields: nil)))
+    }
+}
+
+private actor CacheRouteEvidenceTransport: HTTPTransport {
+    private let key = P256.Signing.PrivateKey()
+    private let entered: @Sendable () -> Void
+    private var continuation: CheckedContinuation<Void, Never>?
+    init(entered: @escaping @Sendable () -> Void) { self.entered = entered }
+    func release() { continuation?.resume(); continuation = nil }
+    func send(_ request: URLRequest) async throws -> HTTPResult {
+        let path = try XCTUnwrap(request.url).path
+        if path.hasSuffix("capabilities") {
+            return try result(["server_id": "test", "server_public_key": key.publicKey.derRepresentation.base64EncodedString(),
+                               "features": ["rotating_refresh", "native_media_manifest_v1", "native_catalog_v1", "native_playback_v1"]])
+        }
+        if path.hasSuffix("server-proof") {
+            if request.url?.host == "public.test" {
+                await withCheckedContinuation { continuation = $0; entered() }
+            }
+            let input = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(request.httpBody)) as? [String: String])
+            let nonce = try XCTUnwrap(input["nonce"])
+            let signature = try key.signature(for: Data("arrify-server-proof-v1\ntest\n\(nonce)".utf8))
+            return try result(["server_id": "test", "nonce": nonce, "signature": signature.derRepresentation.base64EncodedString()])
+        }
+        return try result(["access_token": "access", "refresh_token": "refresh", "expires_in": 900,
+                           "refresh_expires_in": 9000, "session_id": "fixture"])
+    }
+    private func result(_ value: [String: Any]) throws -> HTTPResult {
+        HTTPResult(status: 200, data: try JSONSerialization.data(withJSONObject: value))
     }
 }
