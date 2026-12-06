@@ -25,7 +25,7 @@ jobs:
                           print(path)
                           print("\n".join(lines[max(0, index - 3):index + 4]))
           PY
-      - name: Record strict regression twice without changing behavior
+      - name: Compare modal-scoped automatic offset adjustment experiment twice
         run: |
           set -o pipefail
           mkdir -p build

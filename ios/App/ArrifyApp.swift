@@ -308,6 +308,11 @@ struct MainView: View {
         ZStack {
             if UIDevice.current.userInterfaceIdiom == .pad {
                 TabletShell(model: model) { showPlayer = true }
+                    .transaction(value: showPlayer || model.books.presented) { transaction in
+                        if ProcessInfo.processInfo.environment["ARRIFY_UI_MODAL_TRANSACTION"] == "1" {
+                            transaction.scrollContentOffsetAdjustmentBehavior = .disabled
+                        }
+                    }
             } else { tabs }
         }.onChange(of: showPlayer) { PlaybackDiagnostics.record("player-presented=\(showPlayer)") }.onOpenURL { url in if url.scheme == "arrify", url.host == "player" { if model.books.active { model.books.presented = true } else { showPlayer = true } } }
         .onChange(of: selectedTab) { old, new in
