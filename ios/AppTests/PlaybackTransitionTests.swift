@@ -176,6 +176,11 @@ final class PlaybackTransitionTests: XCTestCase {
         XCTAssertGreaterThan(player.player.currentTime().seconds, 0.05, "Local audio must advance while reconciliation is still held")
         await transport.releaseNext()
         await skip.value
+        for _ in 0..<250 { if await transport.nextCommits == 1 { break }; try await Task.sleep(for: .milliseconds(10)) }
+        let committed = await transport.nextCommits
+        XCTAssertEqual(committed, 1)
+        XCTAssertEqual(player.state?.currentTrackId, 2)
+        XCTAssertTrue(player.player.currentItem === cachedNext)
         let nextCommands = await transport.nextRequests, downloadsAfter = await probe.calls
         XCTAssertEqual(nextCommands, 1, "One asynchronous reconciliation is required; it must not gate local playback")
         XCTAssertEqual(downloadsAfter, downloadsBefore, "Metadata refresh cannot enable restricted prefetch")
