@@ -87,10 +87,69 @@ final class AudiobookDownloadTests: XCTestCase {
         downloads.setExplicitPlaybackPriority(priority, enabled: false)
         XCTAssertEqual(scheduling, [.resume, .suspend], "Removal intent must fence resumption before allTasks returns")
         XCTAssertEqual(downloads.records["book-one"]?.userPaused, true)
-        enumeration.release(); await removal.value
+        enumeration.release(); _ = await removal.value
         XCTAssertNil(downloads.records["book-one"])
         XCTAssertFalse(downloads.working.contains("book-one"))
         XCTAssertEqual(scheduling, [.resume, .suspend])
+    }
+
+    @MainActor func testEditionReplacementRequiresItsOwnCompletedRemovalAndCannotOverrideUserRemovalOrAccountClear() async throws {
+        for interruption in ["none", "remove", "account"] {
+            let (api, unused, transport, probe) = try await makeAdvisoryDownloads(hold: true)
+            unused.clear()
+            let enumeration = HeldDownloadTaskEnumeration()
+            var created: [URLSessionDownloadTask] = []
+            let downloads = AudiobookDownloads(api: api, configuration: Self.advisoryConfiguration(probe),
+                makeDownloadTask: { session, url, resume in
+                    let task = resume.map { session.downloadTask(withResumeData: $0) } ?? session.downloadTask(with: url)
+                    created.append(task); return task
+                }, enumerateTasks: { await enumeration.tasks($0) })
+            defer { enumeration.release(); downloads.clear(); AdvisoryBookProtocol.registry.remove(probe.key) }
+            await downloads.download("book-one")
+            for _ in 0..<200 where downloads.fraction("book-one") == 0 { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertEqual(created.count, 1)
+            await transport.replaceEdition()
+            enumeration.hold = true
+            let replacement = Task { await downloads.download("book-one") }
+            for _ in 0..<200 where enumeration.waitingCount < 1 { try await Task.sleep(for: .milliseconds(5)) }
+            XCTAssertEqual(enumeration.waitingCount, 1, "Hold the replacement's internal old-edition removal")
+            var userRemoval: Task<UUID?, Never>?
+            if interruption == "remove" {
+                userRemoval = Task { await downloads.remove("book-one") }
+                for _ in 0..<200 where enumeration.waitingCount < 2 { try await Task.sleep(for: .milliseconds(5)) }
+                XCTAssertEqual(enumeration.waitingCount, 2)
+            } else if interruption == "account" { downloads.clear() }
+            enumeration.release()
+            await replacement.value
+            _ = await userRemoval?.value
+            if interruption == "none" {
+                XCTAssertEqual(downloads.records["book-one"]?.manifest.book.sourceRevision, "replacement")
+                XCTAssertEqual(created.count, 2, "A successful matching internal removal must permit the new edition")
+            } else {
+                XCTAssertNil(downloads.records["book-one"], interruption)
+                XCTAssertFalse(downloads.working.contains("book-one"), interruption)
+                XCTAssertNil(downloads.errors["book-one"], interruption)
+                XCTAssertEqual(created.count, 1, "A retired replacement must not schedule its captured manifest")
+            }
+        }
+    }
+
+    @MainActor func testStaleGrantFailureCannotRecreateErrorAfterUserRemoval() async throws {
+        let (api, downloads, transport, probe) = try await makeAdvisoryDownloads(hold: true)
+        _ = api
+        defer { downloads.clear(); AdvisoryBookProtocol.registry.remove(probe.key) }
+        await downloads.download("book-one")
+        for _ in 0..<200 where downloads.fraction("book-one") == 0 { try await Task.sleep(for: .milliseconds(10)) }
+        await transport.holdNextGrantFailure()
+        let stale = Task { await downloads.download("book-one") }
+        for _ in 0..<200 { if await transport.grantFailureWaiting { break }; try await Task.sleep(for: .milliseconds(5)) }
+        let waiting = await transport.grantFailureWaiting; XCTAssertTrue(waiting)
+        await downloads.remove("book-one")
+        await transport.releaseGrantFailure()
+        await stale.value
+        XCTAssertNil(downloads.records["book-one"])
+        XCTAssertNil(downloads.errors["book-one"], "The removed request cannot publish a ghost download error")
+        XCTAssertFalse(downloads.working.contains("book-one"))
     }
 
     @MainActor func testPriorityEndCannotResumeUserPausedRemovedOrOldAccountTasks() async throws {
@@ -1067,9 +1126,21 @@ private actor DownloadContractTransport: HTTPTransport {
 private actor AdvisoryBookTransport: HTTPTransport {
     private let base = DownloadContractTransport(fail:false)
     private let singlePartByteCount: Int?
+    private var edition = "fixture"
+    private var failHeldGrant = false
+    private var heldGrant: CheckedContinuation<Void, Never>?
+    var grantFailureWaiting: Bool { heldGrant != nil }
+    func replaceEdition() { edition = "replacement" }
+    func holdNextGrantFailure() { failHeldGrant = true }
+    func releaseGrantFailure() { heldGrant?.resume(); heldGrant = nil }
     init(singlePartByteCount: Int? = nil) { self.singlePartByteCount = singlePartByteCount }
     private(set) var downloadRequests = 0
     func send(_ request: URLRequest) async throws -> HTTPResult {
+        if request.url?.path.hasSuffix("/audiobooks/download") == true, failHeldGrant {
+            failHeldGrant = false
+            await withCheckedContinuation { heldGrant = $0 }
+            return HTTPResult(status: 403, data: Data(#"{"error":{"code":"download_unavailable","message":"Download unavailable."}}"#.utf8))
+        }
         let result = try await base.send(request)
         guard let path = request.url?.path,
               path.hasSuffix("/audiobooks/download") || path.contains("/audiobooks/book/") else { return result }
@@ -1081,6 +1152,7 @@ private actor AdvisoryBookTransport: HTTPTransport {
         var book = isDownload ? try XCTUnwrap(object["book"] as? [String:Any]) : object
         let lease = String(repeating:"a",count:43)
         book["id"] = id; book["duration"] = 360
+        book["source_revision"] = edition; book["audio_revision"] = edition + "-audio"
         book["parts"] = (0..<(singlePartByteCount == nil ? 3 : 1)).map { index -> [String:Any] in
             ["index":index,"start":index*120,"duration":120,"size_bytes":singlePartByteCount ?? BookAudioProtocol.audio.count,
              "mime":"audio/wav","url":"/api/v1/audiobooks/stream/"+lease+"/"+String(index)]
@@ -1222,12 +1294,17 @@ private final class StalledBookPlayer: AVPlayer, @unchecked Sendable {
 
 @MainActor private final class HeldDownloadTaskEnumeration {
     var hold = false
-    private var continuation: CheckedContinuation<Void, Never>?
-    var waiting: Bool { continuation != nil }
+    private var continuations: [CheckedContinuation<Void, Never>] = []
+    var waiting: Bool { !continuations.isEmpty }
+    var waitingCount: Int { continuations.count }
     func tasks(_ session: URLSession) async -> [URLSessionTask] {
         let result = await session.allTasks
-        if hold { await withCheckedContinuation { continuation = $0 } }
+        if hold { await withCheckedContinuation { continuations.append($0) } }
         return result
     }
-    func release() { hold = false; continuation?.resume(); continuation = nil }
+    func release() {
+        hold = false
+        let waiting = continuations; continuations.removeAll()
+        waiting.forEach { $0.resume() }
+    }
 }

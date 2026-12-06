@@ -306,7 +306,8 @@ import CryptoKit
         if isDeferred(id), let saved = records[id], !needsUpdate(latestBook(for:saved.book)) {
             await schedule(id); return
         }
-        let ticket = epoch, removalGeneration = removalGenerations[id]
+        let ticket = epoch
+        var removalGeneration = removalGenerations[id]
         do {
             let manifest = try await api.audiobookDownload(id)
             var urls: [String] = []
@@ -322,7 +323,12 @@ import CryptoKit
                 errors[id] = "There isn’t enough free space to download this book."; return
             }
             if let old = records[id], !AudiobookEdition.matches(old.manifest.book,manifest.book) {
-                await remove(id)
+                // Only this removal's successful completion authorizes replacing
+                // its edition. A newer user removal or account change wins.
+                guard let completedRemoval = await remove(id), epoch == ticket,
+                      removing[id] == nil, removalGenerations[id] == completedRemoval,
+                      self.root == root else { return }
+                removalGeneration = completedRemoval
             }
             let old = records[id]
             if old?.addresses != urls || old?.manifest.lease != manifest.lease {
@@ -338,7 +344,9 @@ import CryptoKit
             editionReads[id] = Date()
             try persist(id); reconcilePriorityTransfers(); await schedule(id)
         } catch where RequestCancellation.matches(error) {} catch {
-            if epoch == ticket { errors[id] = "Download paused. Your completed parts are saved. Try again when connected." }
+            if epoch == ticket, removing[id] == nil, removalGenerations[id] == removalGeneration {
+                errors[id] = "Download paused. Your completed parts are saved. Try again when connected."
+            }
         }
     }
     private func schedule(_ id: String) async {
@@ -392,8 +400,8 @@ import CryptoKit
         priorityTransfers = priorityTransfers.filter { $0.value.book != id }
         working.remove(id)
     }
-    func remove(_ id: String) async {
-        guard let root else { return }; let ticket = epoch, intent = UUID()
+    @discardableResult func remove(_ id: String) async -> UUID? {
+        guard let root else { return nil }; let ticket = epoch, intent = UUID()
         // Fence priority release and completion callbacks before enumerating.
         // Even an outstanding grant read must not recreate the removed record.
         removing[id] = intent; removalGenerations[id] = intent
@@ -401,13 +409,14 @@ import CryptoKit
         priorityTransfers = priorityTransfers.filter { $0.value.book != id }
         if let session {
             let tasks = await enumerateTasks(session)
-            guard epoch == ticket, removing[id] == intent else { return }
+            guard epoch == ticket, removing[id] == intent else { return nil }
             for task in tasks where task.taskDescription?.hasPrefix(id + "/") == true { task.cancel() }
         }
-        guard epoch == ticket, removing[id] == intent else { return }
+        guard epoch == ticket, removing[id] == intent else { return nil }
         records.removeValue(forKey:id); editionReads.removeValue(forKey:id); working.remove(id); errors.removeValue(forKey:id); transferProgress.removeValue(forKey:id)
         try? FileManager.default.removeItem(at:root.appending(path:id)); try? FileManager.default.removeItem(at:root.appending(path:id + ".json")); revision += 1
         removing[id] = nil
+        return intent
     }
     func clear() {
         deferredGeneration = UUID(); deferredTask?.cancel(); deferredTask = nil; priorityBook = nil
