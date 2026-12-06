@@ -7,6 +7,7 @@ def now():
 
 class Store:
     def __init__(self, path):
+        self.path=path
         self.db = sqlite3.connect(path,timeout=60)
         self.db.execute("PRAGMA busy_timeout=60000")
         self.db.row_factory = sqlite3.Row
@@ -29,6 +30,22 @@ class Store:
     def cache(self, key, payload):
         self.db.execute('INSERT OR REPLACE INTO cache VALUES(?,?,?)', (key, now(), json.dumps(payload)))
         self.db.commit()
+    def cache_response(self, key, payload):
+        """Best-effort provider cache; request/selection state still uses cache()."""
+        if str(self.path)==':memory:':
+            self.cache(key,payload);return True
+        text=json.dumps(payload)
+        # A separate connection cannot commit a caller's transaction, or fail
+        # to upgrade one of its read snapshots. A cache miss can be refetched;
+        # it must not turn a successful provider response into a minute's wait.
+        db=sqlite3.connect(self.path,timeout=.1)
+        try:
+            with db:db.execute('INSERT OR REPLACE INTO cache VALUES(?,?,?)',(key,now(),text))
+            return True
+        except sqlite3.OperationalError as exc:
+            if (getattr(exc,'sqlite_errorcode',0)&255) not in (sqlite3.SQLITE_BUSY,sqlite3.SQLITE_LOCKED):raise
+            return False
+        finally:db.close()
     def audit(self, event, payload):
         self.db.execute('INSERT INTO audit(time,event,payload) VALUES(?,?,?)', (now(),event,json.dumps(payload)))
         self.db.commit()
