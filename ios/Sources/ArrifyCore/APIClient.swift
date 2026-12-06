@@ -78,22 +78,27 @@ public actor APIClient {
         return saved.endpoint
     }
     public func login(endpoint text: String, homeEndpoint homeText: String? = nil, username: String, password: String, deviceName: String) async throws {
+        try Task.checkCancellation()
         generation = UUID(); let epoch = generation
         refreshTask?.cancel(); refreshTask = nil; credential = nil
         let endpoint = try Endpoint(text); let caps = try await capabilities(endpoint)
+        // Capabilities may complete after a newer login or logout. Reject the
+        // obsolete result before it can replace that lifecycle's shared router.
+        guard generation == epoch, !Task.isCancelled else { throw CancellationError() }
         let home = try Self.homeAddress(homeText, publicEndpoint: endpoint)
         await router.configure(primary: endpoint, home: home, id: caps.serverId, key: caps.serverPublicKey)
+        guard generation == epoch, !Task.isCancelled else { throw CancellationError() }
         let selected = try await router.selected()
-        guard generation == epoch else { throw CancellationError() }
+        guard generation == epoch, !Task.isCancelled else { throw CancellationError() }
         struct Login: Encodable { let username: String; let password: String; let deviceName: String }
         let body = try Self.encoder().encode(Login(username: username, password: password, deviceName: deviceName))
         let response = try await transport.send(Self.request(endpoint: selected, path: "/api/v1/native/sessions", method: "POST", body: body))
         let pair = try Self.decode(response, as: TokenPair.self)
         var value = Credential(endpoint: endpoint.url.absoluteString, serverId: caps.serverId, tokens: pair, homeEndpoint: home?.url.absoluteString, serverPublicKey: caps.serverPublicKey)
-        guard generation == epoch else { throw CancellationError() }
+        guard generation == epoch, !Task.isCancelled else { throw CancellationError() }
         value.artworkAccount = username.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         try await store.save(value)
-        guard generation == epoch else { throw CancellationError() }
+        guard generation == epoch, !Task.isCancelled else { throw CancellationError() }
         credential = value; refreshFailures = 0; retryAfter = .distantPast; serverRetryAfter = .distantPast
     }
     private func access(force: Bool = false) async throws -> Credential {
