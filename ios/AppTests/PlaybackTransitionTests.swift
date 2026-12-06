@@ -2208,8 +2208,10 @@ actor CallResumeTransitionTransport: HTTPTransport {
                 if action == "resume" { resumeRequests += 1 }
                 if action == "seek" {
                     let target = value["position"] as? Double ?? 0
+                    let expectedCurrent = value["expected_current"] as? Int
+                    let expectedRevision = value["expected_revision"] as? Int
                     seekCommands.append(target)
-                    if value["expected_current"] as? Int != current || value["expected_revision"] as? Int != revision {
+                    if expectedCurrent != current || expectedRevision != revision {
                         return HTTPResult(status: 409, data: Data(#"{"error":{"code":"playback_changed","message":"Playback changed"}}"#.utf8))
                     }
                     seekTargetSeconds = target; positionSeconds = target; seekCounter += 1; revision += 1
