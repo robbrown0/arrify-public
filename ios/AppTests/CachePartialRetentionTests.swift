@@ -126,6 +126,12 @@ final class CachePartialRetentionTests: XCTestCase {
         XCTAssertEqual(cache.items.first?.state, "budget")
         XCTAssertEqual(cache.file(for: initial.items[1]), complete)
         XCTAssertEqual(try Data(contentsOf: complete), body, "Do not evict playable bytes when all eligible eviction still cannot admit the request")
+        cache.pausePrefetch()
+        XCTAssertGreaterThan(driver.reservedPartialBytes, 0, "An ordinary priority pause preserves authorized resumable progress")
+        cache.revokePrefetchAuthorization()
+        XCTAssertEqual(driver.reservedPartialBytes, 0, "An output handoff must discard the previous grant's partial")
+        XCTAssertEqual(cache.reservedBytes, 0)
+        XCTAssertEqual(try Data(contentsOf: complete), body, "Revoking authorization must preserve completed reusable audio")
     }
     @MainActor func testProgressingResourceCheckpointContinuesInsideWorkerAndValidatesWholeFile() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

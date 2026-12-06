@@ -48,6 +48,18 @@ identifiers and credentials remain excluded. This improves the next incident's
 evidence; it does not establish or correct the cause of the retained remote
 verification failures.
 
+Ownership review found a separate cache lifecycle defect. Useful transfers are
+intentionally independent of the read-ahead reader so ordinary cached skips do
+not restart large files. Losing output ownership cancelled only that reader,
+leaving the transfer and old partial eligibility alive. State merges now explicitly
+revoke speculative authorization when ownership or its epoch changes, including
+music polling while an audiobook is active. Cancellation drains the existing slot;
+late results cannot install files or restore old resume state. Completed files stay
+reusable. Same-owner cached skips retain their existing useful-transfer behavior.
+Server stream authorization already fences ownership; this is not an authorization
+bypass. Interrupted proxy responses around the physical handoff are consistent
+with revocation, but lack a shared request identifier to prove the precise cause.
+
 ## Regression and acceptance boundaries
 
 Focused regressions cover recovered-home selection, a held future-file lookup

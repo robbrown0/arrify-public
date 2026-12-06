@@ -304,6 +304,14 @@ import ArrifyCore
         activeDownload?.task.cancel(); wantedDownloadKeys = []
         for index in items.indices where items[index].state == "downloading" { items[index].state = "queued" }
     }
+    /// An output handoff revokes the old grant/partial, unlike an ordinary
+    /// cached skip. Keep complete files and the active slot until it drains.
+    func revokePrefetchAuthorization() {
+        guard manifestOwnerEpoch != nil || !partialEligibility.isEmpty || !wantedDownloadKeys.isEmpty else { return }
+        pausePrefetch()
+        resumable?.revoke()
+        partialEligibility = []; manifestOwnerEpoch = nil
+    }
     func playbackStarted() { startupPending = false }
     /// A genuinely different eligible path may recover a failed transfer. Keep
     /// its failure history and rate-limit these admissions across path flapping.

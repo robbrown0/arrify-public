@@ -642,6 +642,41 @@ final class PlaybackTransitionTests: XCTestCase {
         await transport.releaseNext()
     }
 
+    @MainActor func testOwnershipTransferRevokesInFlightCacheWorkAndKeepsCompletedFiles() async throws {
+        for ignoresCancellation in [false, true] {
+            let probe = StartupCacheProbe()
+            let (player, transport) = try await fixture(cachedNext: true, windowSize: 3, downloadProbe: probe)
+            defer { player.stop(); Task { await probe.releaseDownloads() } }
+            let manifest = try await player.api.manifest(deviceId: player.deviceId, epoch: 1, profile: "original")
+            let complete = try XCTUnwrap(manifest.items.first { $0.trackId == 1 })
+            let future = try XCTUnwrap(manifest.items.first { $0.trackId == 3 })
+            let original = try XCTUnwrap(player.cache.file(for: complete))
+            player.cache.invalidate(3)
+            await probe.holdDownloads(ignoringCancellation: ignoresCancellation)
+            let background = Task { await player.cache.fill(manifest, api: player.api) }
+            for _ in 0..<200 { if await probe.waiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+            let waiting = await probe.waiting
+            XCTAssertTrue(waiting)
+            XCTAssertGreaterThan(player.cache.reservedBytes, 0)
+            await transport.setOwner("other-device")
+            await player.reconcile(report: false)
+            XCTAssertFalse(player.ownsOutput)
+            if ignoresCancellation {
+                XCTAssertGreaterThan(player.cache.reservedBytes, 0, "The cancelled transfer retains its reservation until its late result drains")
+            } else {
+                for _ in 0..<200 { if await probe.cancellations > 0 { break }; try await Task.sleep(for: .milliseconds(10)) }
+                let cancelled = await probe.cancellations
+                XCTAssertEqual(cancelled, 1, "Cancelling only the parent read-ahead task cannot revoke the cache worker")
+            }
+            await probe.releaseDownloads()
+            await background.value
+            XCTAssertEqual(player.cache.reservedBytes, 0)
+            XCTAssertEqual(player.cache.file(for: complete), original)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: original.path))
+            XCTAssertNil(player.cache.file(for: future), "A late old-owner download cannot publish after the handoff")
+        }
+    }
+
     @MainActor func testUncachedStartupPreemptsReadAheadUntilAudioAdvances() async throws {
         let probe = StartupCacheProbe()
         let audio = try UITestAudiobookAudio.make()
@@ -2031,17 +2066,23 @@ private actor CacheDownloadProbe {
 
 actor StartupCacheProbe {
     private var held = false
+    private var ignoringCancellation = false
+    private var releaseWaiter: CheckedContinuation<Void, Never>?
     private(set) var waiting = false
     private(set) var cancellations = 0
     private(set) var calls = 0
-    func holdDownloads() { held = true }
-    func releaseDownloads() { held = false }
+    func holdDownloads(ignoringCancellation: Bool = false) { held = true; self.ignoringCancellation = ignoringCancellation }
+    func releaseDownloads() { held = false; let previous = releaseWaiter; releaseWaiter = nil; previous?.resume() }
     func download(_ url: URL, bytes: Data) async throws -> (URL, URLResponse) {
         calls += 1
         if held {
             waiting = true
-            do { while held { try await Task.sleep(for: .milliseconds(10)) } }
-            catch { cancellations += 1; waiting = false; throw error }
+            if ignoringCancellation {
+                await withCheckedContinuation { releaseWaiter = $0 }
+            } else {
+                do { while held { try await Task.sleep(for: .milliseconds(10)) } }
+                catch { cancellations += 1; waiting = false; throw error }
+            }
             waiting = false
         }
         let target = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")

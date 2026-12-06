@@ -1189,7 +1189,14 @@ struct PlaybackNetworkSnapshot: Sendable {
     /// If a heartbeat returns full state, it may carry only the normal three
     /// successors; current servers generally return compact heartbeat replies.
     private func mergeState(_ update: PlaybackState) {
+        let previousEpoch = state?.ownerEpoch
         state = PlaybackState.merging(update, into: state)
+        if !ownsOutput || (previousEpoch != nil && previousEpoch != state?.ownerEpoch) {
+            // The cache worker intentionally survives parent-task cancellation
+            // for useful same-owner skips; changed authorization must revoke it
+            // explicitly, including music polling while a book owns the output.
+            cache.revokePrefetchAuthorization()
+        }
         if let current = state, let window = authorizedQueue {
             if let extended = window.expanding(current) { state = extended }
             else { authorizedQueue = nil }
