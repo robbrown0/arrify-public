@@ -19,8 +19,9 @@ import ArrifyCore
             try bytes.write(to: temporary)
             return (temporary, HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
         })
-        let coordinator = PlaybackCoordinator(api: api, audioSession: audio, cache: cache, monitorNetwork: false,
-            makePlayerItem: { url in requested?(url); return AVPlayerItem(url: url.isFileURL ? url : file) }, seekPlayer: seek, preparedSeek: preparedSeek)
+        let coordinator = PlaybackCoordinator(api: api, audioSession: audio, cache: cache,
+            makePlayerItem: { url in requested?(url); return AVPlayerItem(url: url.isFileURL ? url : file) }, monitorNetwork: false,
+            seekPlayer: seek, preparedSeek: preparedSeek)
         await transport.setOwner(coordinator.deviceId)
         let manifest = try await api.manifest(deviceId: coordinator.deviceId, epoch: 1, profile: "original")
         await cache.fill(manifest, api: api)
