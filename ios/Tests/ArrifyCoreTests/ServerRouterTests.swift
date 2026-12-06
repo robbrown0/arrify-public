@@ -3,6 +3,31 @@ import CryptoKit
 @testable import ArrifyCore
 
 final class ServerRouterTests: XCTestCase {
+    func testNewerIntentionalDeferralFencesOlderTimeoutWithoutChangingHomeHealth() async throws {
+        let transport = ProofTransport(), client = APIClient(transport: transport, store: MemoryStore())
+        try await client.login(endpoint: "https://public.test", username: "test", password: "test", deviceName: "test")
+        try await client.updateAddresses(publicAddress: "https://public.test", homeAddress: "https://home.test")
+        _ = try await client.catalog(query: "")
+        await transport.holdNextCatalogFailure()
+        let older = Task { try await client.catalog(query: "old") }
+        for _ in 0..<500 {
+            if await transport.catalogWaiting { break }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        let waiting = await transport.catalogWaiting
+        XCTAssertTrue(waiting)
+        await transport.setCatalogResponse(HTTPResult(status: 503,
+            data: Data(#"{"error":{"code":"playback_priority","message":"Retry shortly."}}"#.utf8),
+            playbackPriorityDeferred: true))
+        do { _ = try await client.catalog(query: "new"); XCTFail("Expected deliberate deferral") }
+        catch APIError.rejected(let status, _, _) { XCTAssertEqual(status, 503) }
+        await transport.releaseCatalogFailure()
+        do { _ = try await older.value; XCTFail("Expected the old timeout") } catch is URLError {}
+        let status = await client.connection()
+        XCTAssertTrue(status.home && status.connected)
+        XCTAssertFalse(status.degraded, "An older timeout cannot overwrite the newer intentional response")
+    }
+
     func testFoundationResponsePreservesOnlyExactPriorityMarkerAndRealRetryAfter() throws {
         let url = try XCTUnwrap(URL(string: "https://home.test/api/v1/native/catalog"))
         for (status, marker, expected) in [(503, "playback-priority", true), (503, "other", false),
@@ -373,6 +398,11 @@ actor ProofTransport: HTTPTransport {
     private var artworkFailure = false
     private var catalogFailure = false
     private var catalogResponse: HTTPResult?
+    private var holdCatalog = false
+    private var catalogContinuation: CheckedContinuation<Void, Never>?
+    var catalogWaiting: Bool { catalogContinuation != nil }
+    func holdNextCatalogFailure() { holdCatalog = true }
+    func releaseCatalogFailure() { catalogContinuation?.resume(); catalogContinuation = nil }
     func setCatalogResponse(_ value: HTTPResult?) { catalogResponse = value }
     func setCatalogFailure(_ value: Bool) { catalogFailure = value }
     private var holdProof = false
@@ -411,6 +441,11 @@ actor ProofTransport: HTTPTransport {
             return try result(["server_id": "test", "nonce": nonce, "signature": signature.derRepresentation.base64EncodedString()])
         }
         credentialHosts.append(host)
+        if request.url!.path.hasSuffix("catalog"), holdCatalog {
+            holdCatalog = false
+            await withCheckedContinuation { catalogContinuation = $0 }
+            throw URLError(.timedOut)
+        }
         if catalogFailure, request.url!.path.hasSuffix("catalog") { throw URLError(.timedOut) }
         if request.url!.path.hasSuffix("catalog"), let catalogResponse { return catalogResponse }
         if artworkFailure, request.url!.path.hasPrefix("/api/v1/artwork/") { throw URLError(.timedOut) }

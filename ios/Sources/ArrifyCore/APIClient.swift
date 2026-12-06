@@ -19,6 +19,9 @@ public actor APIClient {
     private let transport: any HTTPTransport
     private let store: any CredentialStore
     private let router: ServerRouter
+    private nonisolated let supportingWork = SupportingWorkGate()
+    public nonisolated func beginPlaybackPriority(_ token: UUID) { supportingWork.begin(token) }
+    public nonisolated func endPlaybackPriority(_ token: UUID) { supportingWork.end(token) }
     private var credential: Credential?
     private var refreshTask: Task<Credential, Error>?
     private var generation = UUID()
@@ -30,7 +33,7 @@ public actor APIClient {
     public func setAuthEvents(_ handler: @escaping @Sendable (String) async -> Void) { authEvent = handler }
     public func setForeground(_ active: Bool) { foreground = active }
     private func invalidateSession() async {
-        generation = UUID(); let epoch = generation; refreshTask?.cancel()
+        generation = UUID(); supportingWork.reset(to: generation); let epoch = generation; refreshTask?.cancel()
         credential = nil; refreshTask = nil; retryAfter = .distantPast
         try? await store.clear()
         guard epoch == generation else { return }
@@ -38,6 +41,7 @@ public actor APIClient {
     }
     public init(transport: any HTTPTransport = SessionTransport(), store: any CredentialStore) {
         self.transport = transport; self.store = store; router = ServerRouter(transport: transport)
+        supportingWork.reset(to: generation)
     }
     private static func encoder() -> JSONEncoder { let e = JSONEncoder(); e.keyEncodingStrategy = .convertToSnakeCase; return e }
     private static func decoder() -> JSONDecoder { let d = JSONDecoder(); d.keyDecodingStrategy = .convertFromSnakeCase; return d }
@@ -79,7 +83,7 @@ public actor APIClient {
     }
     public func login(endpoint text: String, homeEndpoint homeText: String? = nil, username: String, password: String, deviceName: String) async throws {
         try Task.checkCancellation()
-        generation = UUID(); let epoch = generation
+        generation = UUID(); supportingWork.reset(to: generation); let epoch = generation
         refreshTask?.cancel(); refreshTask = nil; credential = nil
         let endpoint = try Endpoint(text); let caps = try await capabilities(endpoint)
         // Capabilities may complete after a newer login or logout. Reject the
@@ -178,7 +182,7 @@ public actor APIClient {
             throw (error as? RouteUnavailable)?.cause ?? error
         }
     }
-    private func measuredSend(_ path: String, method: String, body: Data?, saved: Credential, endpoint: Endpoint, observation: ServerRouter.Observation? = nil) async throws -> HTTPResult {
+    private func measuredSend(_ path: String, method: String, body: Data?, saved: Credential, endpoint: Endpoint, observation: ServerRouter.Observation? = nil, workLease: SupportingWorkGate.Lease? = nil) async throws -> HTTPResult {
         let epoch = generation
         let ticket: ServerRouter.Observation
         if let observation { ticket = observation } else { ticket = await router.beginObservation() }
@@ -189,15 +193,21 @@ public actor APIClient {
             if foreground { request.setValue("1", forHTTPHeaderField: "X-Arrify-Foreground") }
             let policy = MultipathPolicy.eligible(endpoint.url, publicAddress: saved.endpoint, homeAddress: saved.homeEndpoint)
                 ? MultipathPolicy.command(path: path, method: method) : .none
+            try workLease?.markSending()
             let result = try await transport.send(request, multipath: policy)
+            guard epoch == generation, !Task.isCancelled else { throw CancellationError() }
             let providerFailure = Self.audiobookProviderFailure(path, result)
             let elapsed = started.duration(to: .now).components
             let seconds = Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
             if !SessionTransport.isArtwork(URL(string:path)?.path ?? path), !Self.playbackPriorityDeferral(result) {
                 await router.observed(endpoint, seconds: providerFailure ? 0 : seconds, statusCode: providerFailure ? 200 : result.status, observation: ticket)
             }
+            if Self.playbackPriorityDeferral(result) {
+                await router.deferred(endpoint, observation: ticket)
+            }
             return result
-        } catch {
+        } catch SupportingWorkGate.Failure.preempted { throw CancellationError() }
+        catch {
             guard !RequestCancellation.matches(error), !Task.isCancelled else { throw CancellationError() }
             if !SessionTransport.isArtwork(URL(string:path)?.path ?? path) { await router.failed(endpoint, observation: ticket) }
             throw error
@@ -210,14 +220,14 @@ public actor APIClient {
         guard path.hasPrefix("/api/v1/audiobooks/"), result.status == 503 else { return false }
         return (try? decoder().decode(ErrorEnvelope.self, from:result.data).error.code) == "audiobooks_unavailable"
     }
-    private func sendAuthorized(_ path: String, method: String, body: Data?, saved: Credential) async throws -> HTTPResult {
+    private func sendAuthorized(_ path: String, method: String, body: Data?, saved: Credential, workLease: SupportingWorkGate.Lease? = nil) async throws -> HTTPResult {
         let epoch = generation
         let endpoint = try await router.selected()
         let observation = await router.beginObservation()
         guard epoch == generation, !Task.isCancelled else { throw CancellationError() }
         let result: HTTPResult
         do {
-            result = try await measuredSend(path, method: method, body: body, saved: saved, endpoint: endpoint, observation: observation)
+            result = try await measuredSend(path, method: method, body: body, saved: saved, endpoint: endpoint, observation: observation, workLease: workLease)
         } catch {
             guard !RequestCancellation.matches(error), !Task.isCancelled else { throw CancellationError() }
             // Mutations and rotating refresh tokens must never be replayed after an ambiguous failure.
@@ -229,28 +239,75 @@ public actor APIClient {
                 await router.observed(endpoint, seconds: 0, statusCode: 503, observation: observation)
                 throw error
             }
-            return try await measuredSend(path, method: "GET", body: nil, saved: saved, endpoint: alternate)
+            return try await measuredSend(path, method: "GET", body: nil, saved: saved, endpoint: alternate, workLease: workLease)
         }
         if [502, 503, 504].contains(result.status) && !SessionTransport.isArtwork(URL(string:path)?.path ?? path) && !Self.audiobookProviderFailure(path, result) && !Self.playbackPriorityDeferral(result) {
             await router.failed(endpoint, observation: observation)
             if method == "GET", let alternate = try? await router.selected(), alternate.url != endpoint.url {
                 guard epoch == generation, !Task.isCancelled else { throw CancellationError() }
-                return try await measuredSend(path, method: "GET", body: nil, saved: saved, endpoint: alternate)
+                return try await measuredSend(path, method: "GET", body: nil, saved: saved, endpoint: alternate, workLease: workLease)
             }
             await router.observed(endpoint, seconds: 0, statusCode: result.status, observation: observation)
         }
         return result
     }
-    private func authorizedResponse(_ path: String, method: String = "GET", body: Data? = nil) async throws -> HTTPResult {
+    private static func isSupportingRead(_ rawPath: String, method: String) -> Bool {
+        guard method == "GET" else { return false }
+        let path = URLComponents(string: rawPath)?.path ?? rawPath
+        return SessionTransport.isArtwork(path) || [
+            "/api/v1/native/catalog", "/api/v1/native/library", "/api/v1/native/library/detail",
+            "/api/v1/native/favorites", "/api/v1/native/playlists", "/api/v1/audiobooks/library",
+            "/api/v1/audiobooks/authors", "/api/v1/audiobooks/series", "/api/v1/audiobooks/continue",
+            "/api/v1/browse", "/api/v1/discover"
+        ].contains(path) || path.hasPrefix("/api/v1/discover/") || path.hasPrefix("/api/v1/browse/")
+    }
+    private func authorizedResponse(_ path: String, method: String = "GET", body: Data? = nil,
+                                    supporting: Bool? = nil) async throws -> HTTPResult {
+        guard supporting ?? Self.isSupportingRead(path, method: method) else {
+            return try await performAuthorizedResponse(path, method: method, body: body)
+        }
+        let epoch = generation
+        while true {
+            try Task.checkCancellation()
+            guard generation == epoch else { throw CancellationError() }
+            let lease: SupportingWorkGate.Lease
+            do { lease = try await supportingWork.acquire(generation: epoch) }
+            catch SupportingWorkGate.Failure.capacity {
+                throw APIError.retryDeferred(until: Date().addingTimeInterval(1))
+            }
+            do {
+                defer { lease.finish() }
+                let operation = Task { try await self.performAuthorizedResponse(path, method: method, body: body, workLease: lease) }
+                // Only idempotent reads may be replayed quietly after preemption.
+                // A manifest POST may wait before sending, but once sent it drains.
+                if method == "GET" { lease.setCancellation { operation.cancel() } }
+                do {
+                    return try await withTaskCancellationHandler {
+                        try await operation.value
+                    } onCancel: { operation.cancel() }
+                } catch {
+                    if lease.revokedForPriority, !Task.isCancelled, generation == epoch,
+                       method == "GET" || !lease.hasSent { continue }
+                    if error is SupportingWorkGate.Failure { throw CancellationError() }
+                    throw error
+                }
+            }
+        }
+    }
+    private func performAuthorizedResponse(_ path: String, method: String, body: Data?,
+                                           workLease: SupportingWorkGate.Lease? = nil) async throws -> HTTPResult {
+        try workLease?.checkValid()
         let epoch = generation
         var saved = try await access()
         guard epoch == generation, !Task.isCancelled else { throw CancellationError() }
-        var response = try await sendAuthorized(path, method: method, body: body, saved: saved)
+        try workLease?.checkValid()
+        var response = try await sendAuthorized(path, method: method, body: body, saved: saved, workLease: workLease)
         guard epoch == generation else { throw CancellationError() }
         if response.status == 401 {
             saved = try await access(force: credential?.tokens.accessToken == saved.tokens.accessToken)
             guard epoch == generation, !Task.isCancelled else { throw CancellationError() }
-            response = try await sendAuthorized(path, method: method, body: body, saved: saved)
+            try workLease?.checkValid()
+            response = try await sendAuthorized(path, method: method, body: body, saved: saved, workLease: workLease)
         }
         guard epoch == generation else { throw CancellationError() }
         if response.status == 401 {
@@ -301,8 +358,8 @@ public actor APIClient {
         try await configure(saved)
         _ = try await router.selected()
     }
-    private func call<T: Decodable & Sendable>(_ path: String, method: String = "GET", body: Data? = nil) async throws -> T {
-        do { return try Self.decode(await authorizedResponse(path, method: method, body: body), as: T.self) }
+    private func call<T: Decodable & Sendable>(_ path: String, method: String = "GET", body: Data? = nil, supporting: Bool? = nil) async throws -> T {
+        do { return try Self.decode(await authorizedResponse(path, method: method, body: body, supporting: supporting), as: T.self) }
         catch is DecodingError { throw APIError.invalidResponse }
     }
     public func artwork(_ id: Int) async throws -> Data? {
@@ -516,7 +573,7 @@ public actor APIClient {
     }
     public func manifest(deviceId: String, epoch: Int, profile: String, retry: Bool = false, windowCount: Int = 4, currentOnly: Bool = false) async throws -> Manifest {
         struct Input: Encodable { let deviceId: String; let ownerEpoch: Int; let profile: String; let retry: Bool; let windowCount: Int; let currentOnly: Bool }
-        return try await call("/api/v1/native/playback/manifest", method: "POST", body: Self.encoder().encode(Input(deviceId: deviceId, ownerEpoch: epoch, profile: profile, retry: retry, windowCount: min(64, max(4, windowCount)), currentOnly: currentOnly)))
+        return try await call("/api/v1/native/playback/manifest", method: "POST", body: Self.encoder().encode(Input(deviceId: deviceId, ownerEpoch: epoch, profile: profile, retry: retry, windowCount: min(64, max(4, windowCount)), currentOnly: currentOnly)), supporting: !currentOnly)
     }
     public func permitsMediaMultipath(_ url: URL) -> Bool {
         MultipathPolicy.eligible(url, publicAddress: credential?.endpoint, homeAddress: credential?.homeEndpoint)
@@ -542,9 +599,9 @@ public actor APIClient {
         c.queryItems = [.init(name:"library", value:library), .init(name:"page", value:String(page)), .init(name:"q", value:query), .init(name:"author", value:author)]
         return try await call(c.string!)
     }
-    public func continueAudiobooks() async throws -> [Audiobook] {
+    public func continueAudiobooks(forPlayback: Bool = false) async throws -> [Audiobook] {
         struct Result: Decodable, Sendable { let items: [Audiobook] }
-        let value: Result = try await call("/api/v1/audiobooks/continue"); return value.items
+        let value: Result = try await call("/api/v1/audiobooks/continue", supporting: !forPlayback); return value.items
     }
     private func bookIdentifier(_ id: String) throws -> String {
         guard id.range(of: "^[A-Za-z0-9_-]{1,128}$", options:.regularExpression) != nil else { throw APIError.invalidEndpoint }
@@ -685,7 +742,7 @@ public actor APIClient {
     public func logout() async {
         let address = await router.snapshot().address
         let saved = credential
-        generation = UUID(); refreshTask?.cancel(); refreshTask = nil; credential = nil
+        generation = UUID(); supportingWork.reset(to: generation); refreshTask?.cancel(); refreshTask = nil; credential = nil
         try? await store.clear()
         await router.reset()
         if let saved {
