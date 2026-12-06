@@ -6,6 +6,11 @@ on:
         description: Exact source for the focused route regression
         required: true
         type: string
+      core_only:
+        description: Run core privacy and routing regressions without rebuilding app simulators
+        required: false
+        default: false
+        type: boolean
 permissions:
   contents: read
 jobs:
@@ -25,7 +30,7 @@ jobs:
       - name: Run actual route recovery regressions
         run: |
           set -o pipefail
-          swift test --package-path ios --filter ServerRouterTests 2>&1 | tee route-test.log
+          swift test --package-path ios --filter 'ServerRouterTests|PerformanceDiagnosticTests' 2>&1 | tee route-test.log
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
@@ -33,6 +38,7 @@ jobs:
           path: route-test.log
           retention-days: 7
   app:
+    if: ${{ !inputs.core_only }}
     strategy:
       fail-fast: false
       matrix:
