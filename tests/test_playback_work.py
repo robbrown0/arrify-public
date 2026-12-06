@@ -80,10 +80,115 @@ class WorkAdmissionTests(unittest.TestCase):
             self.assertEqual((work.media, work.background, work.accounts, work.background_accounts), (1, 0, {1: 1}, {}))
         self.assertEqual((work.media, work.background, work.accounts, work.background_accounts), (0, 0, {}, {}))
 
+    def test_four_live_listeners_do_not_exhaust_same_account_catalog_or_download_quota(self):
+        work = PlaybackWork()
+        release = threading.Event()
+        entered = [threading.Event() for _ in range(8)]
+        def hold(index):
+            kind = request_work('GET', '/api/v1/listening/events') if index < 4 else 'background'
+            with work.admit(kind):
+                work.bind(1); entered[index].set()
+                if not release.wait(10): raise AssertionError('Held admission not released')
+        with ThreadPoolExecutor(8) as pool:
+            futures = [pool.submit(hold, index) for index in range(8)]
+            try:
+                for gate in entered: self.assertTrue(gate.wait(3))
+                self.assertEqual((work.media, work.background), (8, 8))
+                self.assertEqual((work.accounts, work.background_accounts), ({1: 4}, {1: 4}))
+                with self.assertRaises(PlaybackWorkBusy):
+                    with work.admit('background', 1): self.fail('Ordinary supporting quota exceeded')
+                with work.admit('media', 1): self.assertEqual(work.accounts[1], 5)
+                with work.admit('background', 2): self.assertEqual(work.background_accounts[2], 1)
+            finally:
+                release.set()
+                for future in futures: future.result(3)
+        self.assertEqual((work.media, work.background, work.accounts, work.background_accounts), (0, 0, {}, {}))
+
+    def test_event_admission_retains_global_background_reserve_and_cannot_change_class(self):
+        work = PlaybackWork(media_limit=6, background_limit=3, account_limit=2, account_media_limit=3)
+        release = threading.Event(); entered = [threading.Event() for _ in range(3)]
+        def hold(index):
+            with work.admit('events', index + 1):
+                entered[index].set(); release.wait(10)
+        with ThreadPoolExecutor(3) as pool:
+            futures = [pool.submit(hold, index) for index in range(3)]
+            try:
+                for gate in entered: self.assertTrue(gate.wait(3))
+                with self.assertRaises(PlaybackWorkBusy):
+                    with work.admit('background', 4): self.fail('Listeners cannot consume the media reserve')
+                with work.admit('media', 4): self.assertEqual((work.media, work.background), (4, 3))
+            finally:
+                release.set()
+                for future in futures: future.result(3)
+        for outer, inner in [('events', 'media'), ('events', 'background'), ('media', 'events')]:
+            with work.admit(outer, 1):
+                before = work.media, work.background, dict(work.accounts), dict(work.background_accounts)
+                with self.assertRaisesRegex(ValueError, 'Work class changed'):
+                    with work.admit(inner, 1): self.fail('Nested listener classification changed')
+                self.assertEqual((work.media, work.background, work.accounts, work.background_accounts), before)
+                with self.assertRaisesRegex(ValueError, 'Work account changed'): work.bind(2)
+        self.assertEqual((work.media, work.background, work.accounts, work.background_accounts), (0, 0, {}, {}))
+
+    def test_mixed_live_bulk_and_metadata_work_preserves_current_capacity(self):
+        work = PlaybackWork(); release = threading.Event()
+        entered = [threading.Event() for _ in range(10)]
+        def hold(index):
+            kind = 'events' if index < 4 else 'background' if index < 8 else 'metadata'
+            with work.admit(kind):
+                work.bind(1); entered[index].set(); release.wait(10)
+        with ThreadPoolExecutor(10) as pool:
+            jobs = [pool.submit(hold, index) for index in range(10)]
+            try:
+                for gate in entered: self.assertTrue(gate.wait(3))
+                self.assertEqual((work.media, work.background, work.metadata), (10, 8, 2))
+                self.assertEqual((work.accounts, work.background_accounts, work.metadata_accounts), ({1: 6}, {1: 4}, {1: 2}))
+                for kind in ('background', 'metadata'):
+                    with self.assertRaises(PlaybackWorkBusy):
+                        with work.admit(kind, 1): self.fail('Combined account support reserve exceeded')
+                with work.admit('media', 1): self.assertEqual(work.accounts[1], 7)
+                with work.admit('metadata', 2): self.assertEqual(work.metadata_accounts[2], 1)
+            finally:
+                release.set()
+                for job in jobs: job.result(3)
+        self.assertEqual((work.media, work.background, work.metadata, work.accounts, work.background_accounts, work.metadata_accounts), (0, 0, 0, {}, {}, {}))
+
+    def test_metadata_lane_global_bounds_nested_guards_and_small_legacy_configuration(self):
+        work = PlaybackWork(); release = threading.Event()
+        entered = [threading.Event() for _ in range(16)]
+        def hold(index):
+            uid = index // 4 + 1 if index < 12 else (index - 12) // 2 + 1
+            with work.admit('background' if index < 12 else 'metadata', uid):
+                entered[index].set(); release.wait(10)
+        with ThreadPoolExecutor(16) as pool:
+            jobs = [pool.submit(hold, index) for index in range(16)]
+            try:
+                for gate in entered: self.assertTrue(gate.wait(3))
+                self.assertEqual((work.media, work.background, work.metadata), (16, 12, 4))
+                with self.assertRaises(PlaybackWorkBusy):
+                    with work.admit('metadata', 4): self.fail('Metadata global cap exceeded')
+                with work.admit('media', 4): self.assertEqual(work.media, 17)
+            finally:
+                release.set()
+                for job in jobs: job.result(3)
+        for outer, inner in [('metadata', 'background'), ('media', 'metadata'), ('events', 'metadata')]:
+            with work.admit(outer, 1):
+                with self.assertRaisesRegex(ValueError, 'Work class changed'):
+                    with work.admit(inner, 1): self.fail('Nested class changed')
+        small = PlaybackWork(media_limit=3, background_limit=2, account_limit=1, account_media_limit=2)
+        with small.admit('metadata', 1): self.assertEqual((small.media, small.background, small.metadata), (1, 1, 0))
+        self.assertEqual((work.media, work.background, work.metadata, work.accounts, work.background_accounts, work.metadata_accounts), (0, 0, 0, {}, {}, {}))
+
     def test_only_fixed_server_routes_are_control_and_prefetch_cannot_promote(self):
         self.assertIsNone(request_work('POST', '/api/v1/native/playback'))
         self.assertIsNone(request_work('POST', '/api/v1/native/playback/manifest'))
-        self.assertEqual(request_work('GET', '/api/v1/native/catalog'), 'background')
+        self.assertEqual(request_work('GET', '/api/v1/listening/events'), 'events')
+        self.assertEqual(request_work('POST', '/api/v1/listening/events'), 'background')
+        self.assertEqual(request_work('GET', '/api/v1/listening/events/other'), 'background')
+        self.assertEqual(request_work('GET', '/api/v1/native/catalog'), 'metadata')
+        self.assertEqual(request_work('GET', '/api/v1/tracks/12'), 'metadata')
+        self.assertEqual(request_work('GET', '/api/v1/tracks/12/stream'), 'background')
+        self.assertEqual(request_work('GET', '/api/v1/tracks/private'), 'background')
+        self.assertEqual(request_work('POST', '/api/v1/native/catalog'), 'background')
         self.assertEqual(request_work('GET', '/api/v1/discover/charts'), 'background')
         self.assertEqual(request_work('GET', '/api/v1/stream/1'), 'media')
 
@@ -192,6 +297,9 @@ class PriorityHTTPTests(unittest.TestCase):
             connection.close()
 
     def test_held_speculative_manifests_leave_authenticated_play_and_current_stream_capacity(self):
+        from app.search import Search
+        self.s.library.index_lock = threading.RLock()
+        self.s.library.search = Search(list(self.s.library.tracks.values()), [], [])
         accounts = [(self.pair, 'a' * 32, self.state['listening']['epoch'])]
         for index in range(2):
             name = 'listener' + str(index)
@@ -224,6 +332,8 @@ class PriorityHTTPTests(unittest.TestCase):
             futures = [pool.submit(speculative, index) for index in range(24)]
             try:
                 self.assertTrue(entered.wait(5), 'Fill the complete supporting-work allowance')
+                self.assertEqual(self.request('/api/v1/native/catalog', self.pair['access_token'])[0], 200)
+                self.assertEqual(self.request('/api/v1/native/favorites', self.pair['access_token'])[0], 200)
                 status, _, _ = self.request('/api/v1/native/playback', self.pair['access_token'])
                 self.assertEqual(status, 200)
                 status, raw, _ = self.request('/api/v1/native/playback/manifest', self.pair['access_token'],
