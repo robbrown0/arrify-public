@@ -3,6 +3,23 @@ import CryptoKit
 @testable import ArrifyCore
 
 final class MediaTransferObservationTests: XCTestCase {
+    func testRetainedPartialFailureRecordsHealthWithoutStartingAlternateRequests() async throws {
+        let transport = ProofTransport(), client = APIClient(transport: transport, store: MemoryStore())
+        try await login(client)
+        let url = URL(string: "https://home.test/api/v1/stream/fixture")!
+        let old = try await client.beginMediaTransfer(url)
+        _ = try await client.catalog(query: "newer-success")
+        let newer = await client.connection(), proofsBefore = await transport.publicProofs
+        try await client.recordMediaTransferFailure(old, evidence: .transportFailure)
+        let afterStale = await client.connection()
+        XCTAssertEqual(afterStale, newer)
+        let current = try await client.beginMediaTransfer(url)
+        try await client.recordMediaTransferFailure(current, evidence: .transportFailure)
+        let afterCurrent = await client.connection(), proofsAfter = await transport.publicProofs
+        XCTAssertFalse(afterCurrent.connected)
+        XCTAssertTrue(afterCurrent.home)
+        XCTAssertEqual(proofsAfter, proofsBefore, "Recording actual evidence must not discard a partial by starting alternate proof")
+    }
     private func waitForProof(_ transport: ProofTransport) async throws {
         for _ in 0..<200 {
             if await transport.proofWaiting { return }

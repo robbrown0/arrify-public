@@ -81,9 +81,6 @@ typealias PredictionSubscription = @MainActor @Sendable (@escaping PredictionCon
     }
     func measuredTransfer(bytes: Int64, seconds: Double, ticket: UUID) {
         guard started, ticket == measurementTicket else { return }
-        measuredTransfer(bytes: bytes, seconds: seconds)
-    }
-    func measuredTransfer(bytes: Int64, seconds: Double) {
         policy.transfer(bytes: bytes, seconds: seconds, at: Date()); refresh()
     }
     private func subscriptionChanged() {

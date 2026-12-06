@@ -263,8 +263,8 @@ struct PlaybackNetworkSnapshot: Sendable {
         self.artworkStore = ArtworkStore(api: api)
         let resilience = NetworkResilience()
         self.resilience = resilience
-        self.cache = cache ?? AudioCache(onTransfer: { [weak resilience] bytes, seconds in
-            Task { @MainActor in resilience?.measuredTransfer(bytes: bytes, seconds: seconds) }
+        self.cache = cache ?? AudioCache(onTransfer: { [weak resilience] bytes, seconds, ticket in
+            Task { @MainActor in resilience?.measuredTransfer(bytes: bytes, seconds: seconds, ticket: ticket) }
         })
         self.remoteActivity = remoteActivity ?? RemotePlaybackActivity(api: api)
         self.audioSession = audioSession
@@ -672,7 +672,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         remoteActivity.applyNetworkAvailability(wifi: snapshot.wifi)
         PlaybackDiagnostics.event("network-path interface=\(snapshot.path.interface.rawValue) expensive=\(snapshot.path.expensive) constrained=\(snapshot.path.constrained)")
         resilience.networkChanged(snapshot.path)
-        if cache.networkChanged(snapshot.path) {
+        if cache.networkChanged(snapshot.path, measurementTicket: resilience.measurementTicket) {
             // Retry admission should not wait for an obsolete reader's10s
             // sleep. Its useful active transfer still owns the cache worker.
             aheadTask?.cancel(); aheadTask = nil; aheadCompletedRevision = nil

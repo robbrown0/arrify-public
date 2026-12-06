@@ -11,6 +11,11 @@ import ArrifyCore
     private var retiredFiles: [URL: Int] = [:]
     private var bypassedFiles: Set<URL> = []
     private let directory: URL
+    private let resumable: CacheResumableDownloads?
+    private let transferMeasurement: @Sendable (Int64, Double, UUID) -> Void
+    private var measurementTicket = UUID()
+    private var partialEligibility: Set<String> = []
+    private var manifestOwnerEpoch: Int?
     private let downloadSessions: [URLSession]
     private let download: @Sendable (URL, Bool, Bool) async throws -> (URL, URLResponse)
     private(set) var plan = PredictiveCachePlan()
@@ -73,7 +78,9 @@ import ArrifyCore
     // reservation until the worker has disposed of any partial download.
     private var activeDownload: Download?
     private var wantedDownloadKeys: Set<String> = []
-    var reservedBytes: Int { activeDownload?.bytes ?? 0 }
+    var reservedBytes: Int {
+        (activeDownload?.bytes ?? 0) + Int(resumable?.reservation(excluding: activeDownload?.key) ?? 0)
+    }
     private(set) var startupPending = false
     var items: [BufferEntry] = []
     var downloadedBytes: Int { files.values.reduce(0) { $0 + $1.bytes } + retiredFiles.values.reduce(0, +) }
@@ -83,12 +90,15 @@ import ArrifyCore
              if let value = (try? URL(fileURLWithPath: NSTemporaryDirectory()).resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?.volumeAvailableCapacityForImportantUsage { return value }
              return ((try? FileManager.default.attributesOfFileSystem(forPath: NSTemporaryDirectory()))?[.systemFreeSize] as? NSNumber)?.int64Value
          },
-         onTransfer: @escaping @Sendable (Int64, Double) -> Void = { _, _ in },
+         onTransfer: @escaping @Sendable (Int64, Double, UUID) -> Void = { _, _, _ in },
          uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
-         maintenance: CacheStartupMaintenance = .shared) {
+         maintenance: CacheStartupMaintenance = .shared,
+         resumableDownloads: CacheResumableDownloads? = nil) {
+        self.transferMeasurement = onTransfer
         self.freeSpace = freeSpace
         self.uptime = uptime
         directory = maintenance.makeAudioDirectory()
+        resumable = resumableDownloads ?? (download == nil && requestDownload == nil ? CacheResumableDownloads() : nil)
         if let download {
             downloadSessions = []
             self.download = { url, _, _ in try await download(url) }
@@ -97,15 +107,10 @@ import ArrifyCore
             if let requestDownload {
                 downloadSessions = []; execute = requestDownload
             } else {
-                let configuration = URLSessionConfiguration.ephemeral
-                configuration.urlCache = nil; configuration.timeoutIntervalForRequest = 30
-                configuration.timeoutIntervalForResource = 180; configuration.httpMaximumConnectionsPerHost = 1
-                configuration.allowsConstrainedNetworkAccess = false
-                let session = URLSession(configuration: configuration, delegate: CacheMetrics(policy: .none, transfer: onTransfer), delegateQueue: nil)
-                configuration.multipathServiceType = .handover
-                let handover = URLSession(configuration: configuration, delegate: CacheMetrics(policy: .handover, transfer: onTransfer), delegateQueue: nil)
-                downloadSessions = [session, handover]
-                execute = { request, multipath in try await (multipath ? handover : session).download(for: request) }
+                // Production uses the reusable resumable bridge below. Keep
+                // existing injected download/requestDownload paths unchanged.
+                downloadSessions = []
+                execute = { _, _ in throw APIError.invalidResponse }
             }
             self.download = { url, multipath, cellular in
                 var request = URLRequest(url: url)
@@ -120,7 +125,7 @@ import ArrifyCore
     }
     // Invalidation releases the metrics delegate and callback resources. Pausing
     // prefetch only cancels tasks; it must keep this reusable session alive.
-    deinit { for session in downloadSessions { session.invalidateAndCancel() } }
+    deinit { resumable?.shutdown(); for session in downloadSessions { session.invalidateAndCancel() } }
     func configure(_ value: PredictiveCachePlan, cellular: Bool) {
         let revokedCellular = cellularPrefetch && !cellular
         plan = value; cellularPrefetch = cellular
@@ -131,6 +136,7 @@ import ArrifyCore
         }
     }
     private func trimToBudget() {
+        if downloadedBytes + (activeDownload?.bytes ?? 0) + Int(resumable?.reservation(excluding: activeDownload?.key) ?? 0) > plan.byteLimit { resumable?.dropPartial() }
         for id in order.reversed() where downloadedBytes > plan.byteLimit {
             guard let entry = files[id], !protectedFiles.contains(entry.url) else { continue }
             files.removeValue(forKey: id); retire(entry)
@@ -262,6 +268,8 @@ import ArrifyCore
         update(id, state: "retrying")
     }
     func reset() {
+        measurementTicket = UUID()
+        resumable?.revoke(); partialEligibility = []; manifestOwnerEpoch = nil
         generation = UUID(); fillGeneration = UUID()
         startupPending = false
         failedTransfers = [:]
@@ -299,7 +307,8 @@ import ArrifyCore
     func playbackStarted() { startupPending = false }
     /// A genuinely different eligible path may recover a failed transfer. Keep
     /// its failure history and rate-limit these admissions across path flapping.
-    @discardableResult func networkChanged(_ path: ResiliencePath) -> Bool {
+    @discardableResult func networkChanged(_ path: ResiliencePath, measurementTicket: UUID? = nil) -> Bool {
+        if let measurementTicket { self.measurementTicket = measurementTicket }
         guard path != lastNetworkPath else { return false }
         lastNetworkPath = path
         let now = uptime()
@@ -338,6 +347,10 @@ import ArrifyCore
             return max(0, duration - (index == 0 ? position : 0))
         }
         let wantedKeys = Set(window.map { key($0) })
+        if manifestOwnerEpoch != manifest.ownerEpoch { resumable?.revoke() }
+        manifestOwnerEpoch = manifest.ownerEpoch
+        partialEligibility = wantedKeys
+        resumable?.retainOnly(wantedKeys, capacity: Int64(max(0, plan.byteLimit - downloadedBytes)))
         wantedDownloadKeys = wantedKeys
         if let active = activeDownload, !wantedKeys.contains(active.key) { active.task.cancel() }
         // An installed item that leaves the queue keeps its existing retirement
@@ -395,12 +408,13 @@ import ArrifyCore
                         try Task.checkCancellation()
                         let remote = try await api.mediaURL(item)
                         let (temporary, response) = try await self.downloadOnAvailableRoute(remote, api: api,
-                            generation: epoch, key: cacheKey, token: token, bytes: size, id: item.trackId)
+                            generation: epoch, key: cacheKey, token: token, bytes: size, id: item.trackId, media: item)
                         defer { try? FileManager.default.removeItem(at: temporary) }
                         guard self.downloadIsCurrent(epoch: epoch, key: cacheKey, token: token) else { return }
-                        guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+                        guard let http = response as? HTTPURLResponse,
+                              http.statusCode == 200 || (http.statusCode == 206 && self.resumable != nil),
                               (try FileManager.default.attributesOfItem(atPath: temporary.path)[.size] as? NSNumber)?.intValue == size else { throw APIError.invalidResponse }
-                        guard self.downloadedBytes + size <= self.plan.byteLimit,
+                        guard self.downloadedBytes + Int(self.resumable?.reservation(excluding: cacheKey) ?? 0) + size <= self.plan.byteLimit,
                               self.files.count + self.retiredFiles.count < Self.maximumEntries else {
                             self.update(item.trackId, state: "budget"); return
                         }
@@ -452,6 +466,8 @@ import ArrifyCore
         PlaybackDiagnostics.event("cache-deferred reason=transfer-failure attempt=\(attempts) seconds=\(Int(delay))")
     }
     private func canDownload(bytes: Int, id: Int) -> Bool {
+        let representation = coverageMetadata[id].map { key($0) }
+        let partialBytes = Int(resumable?.reservation(excluding: representation) ?? 0)
         guard bytes <= plan.byteLimit else { update(id, state: "budget"); return false }
         guard var available = freeSpace() else {
             update(id, state: "storage-full"); PlaybackDiagnostics.event("cache-deferred reason=storage"); return false
@@ -468,7 +484,7 @@ import ArrifyCore
             let reclaimable = candidates.reduce(0) { $0 + $1.1.bytes }
             // Do not discard usable music if even reclaiming every eligible
             // file cannot admit this item alongside protected/nearer content.
-            guard downloadedBytes - reclaimable + bytes <= plan.byteLimit,
+            guard downloadedBytes - reclaimable + partialBytes + bytes <= plan.byteLimit,
                   files.count + retiredFiles.count - candidates.count < Self.maximumEntries else {
                 update(id, state: "budget"); return false
             }
@@ -476,7 +492,7 @@ import ArrifyCore
                 update(id, state: "storage-full"); return false
             }
             for (candidate, entry) in candidates {
-                if downloadedBytes + bytes <= plan.byteLimit,
+                if downloadedBytes + partialBytes + bytes <= plan.byteLimit,
                    files.count + retiredFiles.count < Self.maximumEntries,
                    available >= reserve { break }
                 files.removeValue(forKey: candidate); retire(entry)
@@ -487,7 +503,7 @@ import ArrifyCore
                 available = remaining
             }
         }
-        guard downloadedBytes + bytes <= plan.byteLimit,
+        guard downloadedBytes + partialBytes + bytes <= plan.byteLimit,
               files.count + retiredFiles.count < Self.maximumEntries else { update(id, state: "budget"); return false }
         guard available >= reserve else {
             update(id, state: "storage-full"); PlaybackDiagnostics.event("cache-deferred reason=storage"); return false
@@ -495,8 +511,8 @@ import ArrifyCore
         return true
     }
     private func downloadOnAvailableRoute(_ url: URL, api: APIClient, generation epoch: UUID,
-                                         key: String, token: UUID, bytes: Int, id: Int) async throws -> (URL, URLResponse) {
-        var transfer: APIClient.MediaTransferObservation?
+                                         key: String, token: UUID, bytes: Int, id: Int, media: MediaItem) async throws -> (URL, URLResponse) {
+        var transferObservation: APIClient.MediaTransferObservation?
         func validate() throws {
             guard downloadIsCurrent(epoch: epoch, key: key, token: token), canDownload(bytes: bytes, id: id) else { throw CancellationError() }
         }
@@ -506,9 +522,7 @@ import ArrifyCore
             try validate()
             let multipath = NetworkResilienceSettings.current.multipath && permitted && !ProcessInfo.processInfo.isLowPowerModeEnabled
             PlaybackDiagnostics.event("cache-download-start bytes=\(bytes)")
-            transfer = try await api.beginMediaTransfer(url)
-            try validate()
-            let result = try await download(url, multipath, cellularPrefetch)
+            let result = try await transfer(url, api: api, multipath: multipath, epoch: epoch, key: key, token: token, media: media, observed: { transferObservation = $0 })
             if let response = result.1 as? HTTPURLResponse, [502, 503, 504].contains(response.statusCode) {
                 try? FileManager.default.removeItem(at: result.0)
                 throw APIError.rejected(status: response.statusCode, code: "stream_unavailable", message: "Stream unavailable")
@@ -522,41 +536,94 @@ import ArrifyCore
             else if case APIError.rejected(let status, _, _) = error, (500...599).contains(status) {
                 evidence = .serverResponse(statusCode: status)
             } else { evidence = nil }
+            // Preserve useful progress without hiding a real request outcome.
+            // Healthy checkpoint continuations never reach this catch.
+            if resumable?.hasPartial(for: key) == true {
+                if let evidence, let transferObservation {
+                    try await api.recordMediaTransferFailure(transferObservation, evidence: evidence)
+                }
+                throw error
+            }
             guard ReadRecovery.delay(error, attempt: 0) != nil,
-                  let alternate = try await api.alternateMediaURL(url, evidence: evidence, transfer: transfer) else { throw error }
+                  let alternate = try await api.alternateMediaURL(url, evidence: evidence, transfer: transferObservation) else { throw error }
             try validate()
             PlaybackDiagnostics.event("cache-download-route-retry")
             let permitted = await api.permitsMediaMultipath(alternate)
             try validate()
             let multipath = NetworkResilienceSettings.current.multipath && permitted && !ProcessInfo.processInfo.isLowPowerModeEnabled
-            return try await download(alternate, multipath, cellularPrefetch)
+            return try await transfer(alternate, api: api, multipath: multipath, epoch: epoch, key: key, token: token, media: media, observed: { transferObservation = $0 })
         }
+    }
+    private func transfer(_ url: URL, api: APIClient, multipath: Bool, epoch: UUID, key: String,
+                          token: UUID, media: MediaItem,
+                          observed: @escaping @MainActor (APIClient.MediaTransferObservation) -> Void) async throws -> (URL, URLResponse) {
+        guard let resumable else {
+            observed(try await api.beginMediaTransfer(url))
+            try Task.checkCancellation()
+            guard downloadIsCurrent(epoch: epoch, key: key, token: token) else { throw CancellationError() }
+            return try await download(url, multipath, cellularPrefetch)
+        }
+        guard let ownerEpoch = manifestOwnerEpoch, let expected = media.sizeBytes else { throw APIError.invalidResponse }
+        let identity = CachePartialIdentity(accountGeneration: epoch, representation: key, ownerEpoch: ownerEpoch,
+            playbackDeviceGeneration: epoch, expectedBytes: Int64(expected))
+        let expires = media.urlExpires.map { Date(timeIntervalSince1970: TimeInterval($0)) }
+        let policy: RequestMultipathPolicy = multipath ? .handover : .none
+        let completion = try await resumable.download(originalURL: url, expires: expires, identity: identity,
+            staging: directory, multipath: multipath, cellular: cellularPrefetch,
+            valid: { [weak self] in
+                guard let self else { return false }
+                // Intentionally independent of parent Task cancellation and
+                // pausePrefetch's wantedKeys reset: pausing need not revoke data.
+                return self.generation == epoch && self.activeDownload?.token == token &&
+                    self.manifestOwnerEpoch == ownerEpoch && self.partialEligibility.contains(key)
+            }, canRetain: { [weak self] reservation in
+                guard let self, media.sourceRevision != nil else { return false }
+                let capacity = Int64(self.plan.byteLimit), complete = Int64(self.downloadedBytes)
+                let other = resumable.reservation(excluding: key)
+                guard capacity >= complete, capacity - complete >= other else { return false }
+                return reservation <= capacity - complete - other
+            }, progress: { [weak self] written, _ in
+                Task { @MainActor in
+                    guard let self, self.downloadIsCurrent(epoch: epoch, key: key, token: token) else { return }
+                    self.update(media.trackId, state: "downloading", bytes: Int(min(max(0, written), Int64(expected))))
+                }
+            }, beforeAttempt: { actualURL in
+                observed(try await api.beginMediaTransfer(actualURL))
+            }, metricsForAttempt: { [weak self] in
+                let ticket = self?.measurementTicket ?? UUID()
+                let admittedPath = self?.lastNetworkPath
+                let observer = self?.transferMeasurement
+                return { task, metrics in
+                    for event in NetworkDiagnosticMetrics.events(task: task, metrics: metrics, source: "cache", configured: policy) {
+                        PlaybackDiagnostics.writer.record(event)
+                    }
+                    // Diagnostic events above retain failed/mixed transport
+                    // evidence; only clean successful samples inform policy.
+                    guard task.error == nil,
+                          let response = task.response as? HTTPURLResponse, [200, 206].contains(response.statusCode),
+                          let admittedPath, [.wifi, .wired, .cellular].contains(admittedPath.interface) else { return }
+                    let samples = metrics.transactionMetrics.filter { !$0.isProxyConnection }
+                    guard !samples.isEmpty, samples.allSatisfy({ value in
+                        guard let response = value.response as? HTTPURLResponse else { return false }
+                        return [200, 206].contains(response.statusCode) && !value.isMultipath &&
+                            value.isCellular == (admittedPath.interface == .cellular) &&
+                            value.isExpensive == admittedPath.expensive && value.isConstrained == admittedPath.constrained
+                    }) else { return }
+                    for value in samples {
+                        if let start = value.responseStartDate, let end = value.responseEndDate,
+                           end > start, value.countOfResponseBodyBytesReceived > 0 {
+                            observer?(value.countOfResponseBodyBytesReceived, end.timeIntervalSince(start), ticket)
+                        }
+                    }
+                }
+            })
+        return (completion.file, completion.response)
     }
     private func update(_ id: Int, state: String, bytes: Int = 0) {
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
         items[index].state = state; items[index].loadedBytes = bytes
     }
 }
-
-private final class CacheMetrics: NSObject, URLSessionTaskDelegate, Sendable {
-    let policy: RequestMultipathPolicy
-    let transfer: @Sendable (Int64, Double) -> Void
-    init(policy: RequestMultipathPolicy, transfer: @escaping @Sendable (Int64, Double) -> Void) { self.policy = policy; self.transfer = transfer }
-    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
-        completionHandler(nil)
-    }
-    func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
-        for event in NetworkDiagnosticMetrics.events(task: task, metrics: metrics, source: "cache", configured: policy) { PlaybackDiagnostics.writer.record(event) }
-        guard task.error == nil else { return }
-        for value in metrics.transactionMetrics where !value.isProxyConnection {
-            if let start = value.responseStartDate, let end = value.responseEndDate {
-                transfer(value.countOfResponseBodyBytesReceived, end.timeIntervalSince(start))
-            }
-        }
-    }
-}
-
 
 /// Process-owned disposable maintenance. Bulk I/O never executes on the caller's
 /// actor, and every live audio instance is beneath the root pruning excludes.

@@ -625,6 +625,22 @@ public actor APIClient {
         guard generation == epoch, !Task.isCancelled else { throw CancellationError() }
         return MediaTransferObservation(accountGeneration: epoch, origin: endpoint.url, observation: observation)
     }
+    /// Record a real outcome without starting another request or abandoning a
+    /// retained partial. The original observation still orders this evidence.
+    public func recordMediaTransferFailure(_ transfer: MediaTransferObservation, evidence: MediaRetryEvidence) async throws {
+        try Task.checkCancellation()
+        guard credential != nil, generation == transfer.accountGeneration else { throw CancellationError() }
+        let epoch = generation
+        let origin = try Endpoint(transfer.origin.absoluteString)
+        switch evidence {
+        case .transportFailure:
+            await router.failed(origin, observation: transfer.observation)
+        case .serverResponse(let statusCode):
+            guard (500...599).contains(statusCode) else { throw APIError.invalidResponse }
+            await router.observed(origin, seconds: 0, statusCode: statusCode, observation: transfer.observation)
+        }
+        guard generation == epoch, !Task.isCancelled else { throw CancellationError() }
+    }
     public func alternateMediaURL(_ url: URL, evidence: MediaRetryEvidence? = nil,
                                   transfer: MediaTransferObservation? = nil) async throws -> URL? {
         try Task.checkCancellation()
@@ -643,13 +659,7 @@ public actor APIClient {
             // Only the actual attempt's request-start ticket may affect health.
             // A newer successful request can make this outcome obsolete.
             guard let transfer else { throw APIError.invalidResponse }
-            switch evidence {
-            case .transportFailure:
-                await router.failed(mediaOrigin, observation: transfer.observation)
-            case .serverResponse(let statusCode):
-                guard (500...599).contains(statusCode) else { throw APIError.invalidResponse }
-                await router.observed(mediaOrigin, seconds: 0, statusCode: statusCode, observation: transfer.observation)
-            }
+            try await recordMediaTransferFailure(transfer, evidence: evidence)
         }
         guard generation == epoch else { throw CancellationError() }
         try Task.checkCancellation()
