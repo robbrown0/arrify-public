@@ -8,7 +8,14 @@ AUDIO={'.mp3','.flac','.m4a','.ogg','.opus','.wav','.wma','.aiff','.ape','.wv'}
 
 def scan_files(store, roots):
     from mutagen import File
-    stamp=now(); result=[]; errors=[]; count=0
+    stamp=now(); result=[]; errors=[]; count=0; pending=[]
+    def flush():
+        if pending:
+            # Resolve paths, stat files and parse tags before opening a write
+            # transaction. No filesystem/network work occurs inside this batch.
+            with store.db:
+                store.db.executemany('INSERT OR REPLACE INTO files VALUES(?,?,?,?,?)',pending)
+            pending.clear()
     for root in roots:
         if not os.path.isdir(root): raise RuntimeError(f'Ownership path unavailable: {root}')
         def walk_error(error):
@@ -36,12 +43,13 @@ def scan_files(store, roots):
                         payload={'artist':'','title':'','path':path,'tag_error':type(e).__name__,'owned':True}
                 if not payload.get('artist') or not payload.get('title'):
                     errors.append(path)
-                store.db.execute('INSERT OR REPLACE INTO files VALUES(?,?,?,?,?)', (path,st.st_size,st.st_mtime_ns,json.dumps(payload),stamp))
+                pending.append((path,st.st_size,st.st_mtime_ns,json.dumps(payload),stamp))
                 result.append(payload)
-                if count%250==0: store.db.commit()
+                if len(pending)>=250:flush()
                 if count%5000==0:
-                    store.db.commit(); print(f'Indexed {count} audio files',flush=True)
-    store.db.execute('DELETE FROM files WHERE seen<>?',(stamp,)); store.db.commit()
+                    print(f'Indexed {count} audio files',flush=True)
+    flush()
+    with store.db:store.db.execute('DELETE FROM files WHERE seen<>?',(stamp,))
     return result, {'audio_files':count,'missing_or_unreadable_tags':len(errors),'examples':errors[:20]}
 
 def scan(lidarr,store,roots):

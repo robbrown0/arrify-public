@@ -140,7 +140,9 @@ def search(config,query,offset=0,recording_id=None,song=None,album_selection=Non
                         if attempt or (isinstance(exc,HTTPError) and exc.code not in (429,500,502,503,504)) or deadline-time.monotonic()<3:raise
                         time.sleep(2.4);atomic(last,{'at':time.time()})
                 if len(raw)>8*1024*1024:raise ValueError('Metadata response too large.')
-                result=json.loads(raw);s.cache(url,result);return result
+                result=json.loads(raw)
+            s.cache_response(url,result)
+            return result
         if explore:
             result=explore_catalog(query,get,offset)
         elif discography:
