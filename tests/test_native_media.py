@@ -36,6 +36,40 @@ class NativeMediaHTTPTests(unittest.TestCase):
         self.s.native_media.close()
         fixtures.StreamGrantHTTPTests.tearDown(self)
 
+    def test_current_only_manifest_does_not_inspect_upcoming_files(self):
+        self.cmd('play', ids=[1, 2, 3, 4])
+        original = self.s.library.music._track_file
+        inspected = []
+
+        def current_file_only(track_id):
+            inspected.append(track_id)
+            if track_id != 1:
+                raise AssertionError('An unavailable future file must not gate the current song')
+            return original(track_id)
+
+        with patch.object(self.s.library.music, '_track_file', side_effect=current_file_only):
+            status, manifest = self.manifest(current_only=True)
+        self.assertEqual(status, 200)
+        self.assertEqual(inspected, [1])
+        self.assertEqual([item['track_id'] for item in manifest['items']], [1])
+        self.assertEqual(manifest['queue_track_ids'], [1])
+        url = manifest['items'][0]['url']
+        self.assertEqual(self.raw(url)[0], 200)
+        self.assertEqual(self.raw(url.replace('/stream/1?', '/stream/2?'))[0], 403)
+        self.cmd('takeover', device_id='b' * 32)
+        self.assertEqual(self.raw(url)[0], 403)
+
+    def test_current_only_hint_preserves_default_window_and_rejects_invalid_types(self):
+        self.cmd('play', ids=[1, 2, 3, 4])
+        for value in [1, 'true', None]:
+            with self.subTest(value=value):
+                self.assertEqual(self.manifest(current_only=value)[0], 400)
+        for data in [{}, {'current_only': False}]:
+            status, manifest = self.manifest(**data)
+            self.assertEqual(status, 200)
+            self.assertEqual(manifest['queue_track_ids'], [1, 2, 3, 4])
+            self.assertEqual([item['track_id'] for item in manifest['items']], [1, 2, 3, 4])
+
     def test_manifest_includes_current_and_three_upcoming_and_revokes_removed(self):
         self.cmd('play',ids=[1,2,3,4])
         status, manifest=self.manifest()

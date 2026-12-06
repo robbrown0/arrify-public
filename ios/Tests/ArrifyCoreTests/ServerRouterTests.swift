@@ -3,6 +3,24 @@ import CryptoKit
 @testable import ArrifyCore
 
 final class ServerRouterTests: XCTestCase {
+    func testHomeRecoveryIsNotHeldBehindCooldownWhenPublicAlsoFailed() async throws {
+        let transport = ProofTransport()
+        let subject = ServerRouter(transport: transport)
+        await subject.configure(primary: try Endpoint("https://public.test"), home: try Endpoint("https://home.test"),
+                                id: "test", key: transport.key.publicKey.derRepresentation.base64EncodedString())
+        await transport.setHomeOffline(true)
+        await transport.setPublicOffline(true)
+        do { _ = try await subject.selected(); XCTFail("Both origins are offline") } catch is URLError {}
+        await transport.setHomeOffline(false)
+        let recovered = try await subject.selected()
+        XCTAssertEqual(recovered.url.host, "home.test", "A recovered verified home must be eligible when public fallback also failed")
+        let probes = await transport.homeProofs
+        XCTAssertEqual(probes, 2, "Each coalesced selection probes each eligible origin at most once")
+        let status = await subject.snapshot()
+        XCTAssertTrue(status.connected)
+        XCTAssertTrue(status.home)
+    }
+
     func testCancelledActorInvalidationPreservesVerifiedRouteWithoutAnotherProbe() async throws {
         let transport = ProofTransport(), router = ServerRouter(transport: transport)
         let endpoint = try Endpoint("https://public.test")
