@@ -20,6 +20,7 @@ from tinytag import TinyTag, TinyTagException
 from .artwork_local import local_artwork
 from .catalog_artwork import FALLBACK
 from .errors import CatalogError
+from .catalog_lookup import mark_lookup_stage
 
 def connect(path: str, *, check_same_thread: bool = True) -> sqlite3.Connection:
     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
@@ -303,6 +304,7 @@ class Catalog:
                  extra_root: str | None = None,
                  playlists_file: str | None = None):
         self.db = connect(db_path, check_same_thread=False)
+        self.database_path = os.path.abspath(db_path)
         self.audio_exclusions_file = Path(db_path).parent / 'audio-exclusions.json'
         self.db.executescript(SCHEMA)
         # These are operator-configured mount roots. Do not touch a network
@@ -311,6 +313,8 @@ class Catalog:
         self.base_sources = {name: os.path.abspath(path) for name, path in sources.items()}
         self.extra_root = os.path.abspath(extra_root) if extra_root else None
         self.lock = threading.RLock()
+        self._playlist_refresh_lock = threading.Lock()
+        self._playlists_ready = False
         self.scan_running = False
         self.metadata_running = False
         self.last_scan = 0
@@ -321,12 +325,18 @@ class Catalog:
         self.artwork_cache: OrderedDict[tuple[int, int], tuple[str, bytes, str]] = OrderedDict()
         self.artwork_cache_bytes = 0
         self.playlists_file = playlists_file
-        self.playlist_definitions = self._load_playlists(playlists_file)
-        self.dynamic_playlists = {
-            str(item["slug"]): str(item.get("dynamic", ""))
-            for item in self.playlist_definitions if item.get("dynamic")
-        }
-        self._refresh_playlists()
+        try:
+            self.playlist_definitions = self._load_playlists(playlists_file)
+            self.dynamic_playlists = {
+                str(item["slug"]): str(item.get("dynamic", ""))
+                for item in self.playlist_definitions if item.get("dynamic")
+            }
+            self._refresh_playlists()
+        except BaseException:
+            # No coherent previous in-memory view exists during construction.
+            # A bounded initial failure must not return a partial Catalog.
+            self.db.close()
+            raise
 
     @staticmethod
     def _load_playlists(filename: str | None) -> list[dict[str, object]]:
@@ -420,73 +430,141 @@ class Catalog:
         return max(scores, default=-1)
 
 
+    def _resolve_playlists(self, base, available, exclusions):
+        """Pure matching over a detached catalog/definition snapshot."""
+        available=[r for r in available if exclusions.get((r['source'],r['relative_path'])) != (r['size'],r['modified_ns'])]
+        by_artist: dict[str, list[sqlite3.Row]] = {}
+        for row in available:
+            for artist_key in {_music_key(artist) for artist, _, _ in _playlist_path_variants(row)}:
+                by_artist.setdefault(artist_key, []).append(row)
+        resolved: list[tuple[str, int, int]] = []
+        channel_weights={}
+        radio_artists={int(r['id']):_music_key(str(r['artist'])) for r in available}
+        for playlist in base:
+            if playlist.get("dynamic"):
+                continue
+            used: set[int] = set()
+            exact_identity=playlist.get('section')=='channels' or playlist['slug']=='jazz-for-sleep'
+            for position, wanted in enumerate(playlist["tracks"]):
+                wanted=dict(wanted)
+                wanted['_allow_alternate']=('acoustic' in str(playlist['name']).casefold() or 'unplugged' in str(playlist['name']).casefold())
+                matching_rows: list[sqlite3.Row] = []
+                for artist in wanted["artists"]:
+                    matching_rows.extend(by_artist.get(_music_key(str(artist)), []))
+                candidates = [((100 if _music_key(str(row["raw_title"])) ==
+                                _music_key(str(wanted["title"])) else -1)
+                               if exact_identity
+                               else self._playlist_match(row, wanted), int(row["id"]))
+                              for row in matching_rows]
+                candidates = [item for item in candidates
+                              if item[0] >= (100 if exact_identity else 0)
+                              and (not exact_identity or self._playlist_match(next(r for r in matching_rows if int(r['id'])==item[1]),wanted)>=0)
+                              and item[1] not in used]
+                if candidates:
+                    lossless_ids={int(row['id']) for row in matching_rows
+                                  if str(row['extension']).lower() in ('.flac','.alac','.wav','.aiff','.ape','.wv')}
+                    _, track_id = max(candidates, key=lambda item: (item[0], item[1] in lossless_ids, -item[1]))
+                    resolved.append((str(playlist["slug"]), track_id, position))
+                    used.add(track_id)
+                    if playlist.get('section')=='channels':
+                        channel_weights.setdefault(str(playlist['slug']),{})[track_id]=float(wanted.get('weight',1))
+        return resolved, radio_artists, channel_weights
+
+    @staticmethod
+    def _playlist_busy(error):
+        return (getattr(error, 'sqlite_errorcode', 0) & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+
     def _refresh_playlists(self) -> None:
-        """Resolve portable artist/title definitions against this host's catalog."""
-        with self.lock:
-            base = self._load_playlists(self.playlists_file)
-            for channel_file in sorted(Path('/spectrum-channel').glob('*.json')):
-                extra = self._load_playlists(str(channel_file))
-                slugs = {p["slug"] for p in base}
-                base.extend(p for p in extra if p["slug"] not in slugs)
-                for position, entry in enumerate(base):
-                    entry["position"] = position
-            self.playlist_definitions = base
-            available = self.db.execute(
-                "SELECT " + CATALOG_COLUMNS + CATALOG_JOIN + "WHERE t.available=1"
-            ).fetchall()
-            exclusions=self._audio_exclusions()
-            available=[r for r in available if exclusions.get((r['source'],r['relative_path'])) != (r['size'],r['modified_ns'])]
-            by_artist: dict[str, list[sqlite3.Row]] = {}
-            for row in available:
-                for artist_key in {_music_key(artist) for artist, _, _ in _playlist_path_variants(row)}:
-                    by_artist.setdefault(artist_key, []).append(row)
-            resolved: list[tuple[str, int, int]] = []
-            channel_weights={}
-            self.radio_artists={int(r['id']):_music_key(str(r['artist'])) for r in available}
-            for playlist in self.playlist_definitions:
-                if playlist.get("dynamic"):
-                    continue
-                used: set[int] = set()
-                exact_identity=playlist.get('section')=='channels' or playlist['slug']=='jazz-for-sleep'
-                for position, wanted in enumerate(playlist["tracks"]):
-                    wanted=dict(wanted)
-                    wanted['_allow_alternate']=('acoustic' in str(playlist['name']).casefold() or 'unplugged' in str(playlist['name']).casefold())
-                    matching_rows: list[sqlite3.Row] = []
-                    for artist in wanted["artists"]:
-                        matching_rows.extend(by_artist.get(_music_key(str(artist)), []))
-                    candidates = [((100 if _music_key(str(row["raw_title"])) ==
-                                    _music_key(str(wanted["title"])) else -1)
-                                   if exact_identity
-                                   else self._playlist_match(row, wanted), int(row["id"]))
-                                  for row in matching_rows]
-                    candidates = [item for item in candidates
-                                  if item[0] >= (100 if exact_identity else 0)
-                                  and (not exact_identity or self._playlist_match(next(r for r in matching_rows if int(r['id'])==item[1]),wanted)>=0)
-                                  and item[1] not in used]
-                    if candidates:
-                        lossless_ids={int(row['id']) for row in matching_rows
-                                      if str(row['extension']).lower() in ('.flac','.alac','.wav','.aiff','.ape','.wv')}
-                        _, track_id = max(candidates, key=lambda item: (item[0], item[1] in lossless_ids, -item[1]))
-                        resolved.append((str(playlist["slug"]), track_id, position))
-                        used.add(track_id)
-                        if playlist.get('section')=='channels':
-                            channel_weights.setdefault(str(playlist['slug']),{})[track_id]=float(wanted.get('weight',1))
-            self.channel_weights=channel_weights
-            self.db.execute("BEGIN IMMEDIATE")
+        """Compute outside playback's lock; publish a validated snapshot atomically."""
+        with self._playlist_refresh_lock:
+            initial = not self._playlists_ready
+            busy_deadline = None
+            # This one observer sees commits made by Catalog.db AND external
+            # writers. data_version is meaningful only on the same connection.
+            observer = sqlite3.connect(Path(self.database_path).as_uri() + '?mode=rw',
+                                       uri=True, timeout=0, isolation_level=None)
+            observer.row_factory = sqlite3.Row
             try:
-                self.db.execute("DELETE FROM playlist_tracks")
-                self.db.execute("DELETE FROM playlists")
-                self.db.executemany(
-                    "INSERT INTO playlists(slug,name,description,position) VALUES(?,?,?,?)",
-                    [(item["slug"], item["name"], item["description"], item["position"])
-                     for item in self.playlist_definitions])
-                self.db.executemany(
-                    "INSERT INTO playlist_tracks(playlist_slug,track_id,position) VALUES(?,?,?)",
-                    resolved)
-                self.db.execute("COMMIT")
-            except BaseException:
-                self.db.execute("ROLLBACK")
-                raise
+                observer.execute('PRAGMA foreign_keys=ON')
+                observer.execute('PRAGMA trusted_schema=OFF')
+                observer.execute('PRAGMA synchronous=FULL')
+                for _ in range(3):
+                    base = self._load_playlists(self.playlists_file)
+                    for channel_file in sorted(Path('/spectrum-channel').glob('*.json')):
+                        extra = self._load_playlists(str(channel_file))
+                        slugs = {p['slug'] for p in base}
+                        base.extend(p for p in extra if p['slug'] not in slugs)
+                        for position, entry in enumerate(base):
+                            entry['position'] = position
+                    exclusions = self._audio_exclusions()
+                    version = observer.execute('PRAGMA data_version').fetchone()[0]
+                    observer.execute('BEGIN')
+                    try:
+                        available = observer.execute(
+                            'SELECT ' + CATALOG_COLUMNS + CATALOG_JOIN + 'WHERE t.available=1'
+                        ).fetchall()
+                        observer.execute('COMMIT')
+                    except BaseException:
+                        if observer.in_transaction: observer.execute('ROLLBACK')
+                        raise
+                    if observer.execute('PRAGMA data_version').fetchone()[0] != version:
+                        continue
+                    resolved, artists, weights = self._resolve_playlists(base, available, exclusions)
+                    busy_attempts = 0
+                    while True:
+                        stale = False
+                        # Never wait for SQLite's writer while excluding playback
+                        # reads. timeout=0 makes contention an admission decision.
+                        with self.lock:
+                            try:
+                                observer.execute('BEGIN IMMEDIATE')
+                            except sqlite3.OperationalError as error:
+                                if not self._playlist_busy(error): raise
+                            else:
+                                try:
+                                    # The writer reservation must precede this
+                                    # final check; an intervening commit invalidates
+                                    # matching even if it won the race into BEGIN.
+                                    stale = observer.execute('PRAGMA data_version').fetchone()[0] != version
+                                    if stale:
+                                        observer.execute('ROLLBACK')
+                                    else:
+                                        observer.execute('DELETE FROM playlist_tracks')
+                                        observer.execute('DELETE FROM playlists')
+                                        observer.executemany(
+                                            'INSERT INTO playlists(slug,name,description,position) VALUES(?,?,?,?)',
+                                            [(item['slug'], item['name'], item['description'], item['position']) for item in base])
+                                        observer.executemany(
+                                            'INSERT INTO playlist_tracks(playlist_slug,track_id,position) VALUES(?,?,?)', resolved)
+                                        observer.execute('COMMIT')
+                                        self.playlist_definitions = base
+                                        self.radio_artists = artists
+                                        self.channel_weights = weights
+                                        self._playlists_ready = True
+                                        return
+                                except BaseException:
+                                    if observer.in_transaction: observer.execute('ROLLBACK')
+                                    raise
+                        if stale:
+                            break
+                        busy_attempts += 1
+                        remaining = .05
+                        if initial:
+                            # Preserve the old connection's bounded writer wait;
+                            # detached definition/matching time is not BUSY time.
+                            if busy_deadline is None: busy_deadline = time.monotonic() + 10
+                            remaining = busy_deadline - time.monotonic()
+                            if remaining <= 0:
+                                raise CatalogError('catalog playlist refresh is busy; try again')
+                        elif busy_attempts >= 3:
+                            return  # Keep the complete last committed view.
+                        time.sleep(min(.05, remaining))
+                if initial:
+                    raise CatalogError('catalog changed during playlist refresh; try again')
+                # A continuously changing catalog defers this background refresh.
+                # Its previous database and in-memory views remain usable.
+            finally:
+                observer.close()
 
 
     def _extra_path(self, relative: str, *, require_directory: bool = True) -> str:
@@ -838,23 +916,29 @@ class Catalog:
 
 
     def _track_file(self, track_id: int) -> tuple[sqlite3.Row, str]:
+        mark_lookup_stage('lookup-lock')
         with self.lock:
+            mark_lookup_stage('lookup-query')
             row = self.db.execute(
                 "SELECT " + CATALOG_COLUMNS + CATALOG_JOIN +
                 "WHERE t.id=? AND t.available=1", (track_id,)).fetchone()
+        mark_lookup_stage('lookup-sources')
         sources = self._all_sources()
         if row is None or str(row["source"]) not in sources:
             raise CatalogError("track unavailable")
+        mark_lookup_stage('lookup-path')
         root = os.path.realpath(sources[str(row["source"])])
         candidate = os.path.realpath(os.path.join(root, str(row["relative_path"])))
         if os.path.commonpath((root, candidate)) != root or os.path.islink(candidate):
             raise CatalogError("track unavailable")
+        mark_lookup_stage('lookup-stat')
         try:
             stat = os.stat(candidate, follow_symlinks=False)
         except OSError as exc:
             raise CatalogError("track unavailable") from exc
         if not os.path.isfile(candidate) or int(stat.st_size) != int(row["size"]):
             raise CatalogError("track changed; catalog refresh required")
+        mark_lookup_stage('lookup-exclusions')
         if self._audio_exclusions().get((str(row['source']),str(row['relative_path']))) == (int(stat.st_size),int(stat.st_mtime_ns)):
             raise CatalogError('track unavailable')
         return row, candidate

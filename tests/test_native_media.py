@@ -36,6 +36,28 @@ class NativeMediaHTTPTests(unittest.TestCase):
         self.s.native_media.close()
         fixtures.StreamGrantHTTPTests.tearDown(self)
 
+    def test_manifest_records_lookup_substages_without_changing_lookup_contract(self):
+        from app.catalog_lookup import mark_lookup_stage
+        self.cmd('play', ids=[1])
+        original = self.s.library.music._track_file
+
+        def observed_lookup(track_id):
+            for stage in ('lookup-lock', 'lookup-query', 'lookup-sources',
+                          'lookup-path', 'lookup-stat', 'lookup-exclusions'):
+                mark_lookup_stage(stage)
+            return original(track_id)
+
+        with patch.object(self.s.library.music, '_track_file', side_effect=observed_lookup):
+            status, manifest = self.manifest(current_only=True)
+        self.assertEqual(status, 200)
+        self.assertEqual(manifest['items'][0]['state'], 'ready')
+        result = self.s.native_media.timings.snapshot()['recent'][-1]
+        for stage in ('lookup-lock', 'lookup-query', 'lookup-sources',
+                      'lookup-path', 'lookup-stat', 'lookup-exclusions'):
+            self.assertIn(stage, result['lookup_stages_ms'])
+        self.assertIn('lookup', result['stages_ms'])
+        self.assertNotIn('stages_ms', self.s.native_media.timings.health())
+
     def test_current_only_manifest_does_not_inspect_upcoming_files(self):
         self.cmd('play', ids=[1, 2, 3, 4])
         original = self.s.library.music._track_file

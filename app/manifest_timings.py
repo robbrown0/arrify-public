@@ -7,6 +7,7 @@ from pathlib import Path
 import secrets
 import threading
 import time
+from .catalog_lookup import LOOKUP_STAGES
 
 
 STAGES = frozenset(('authorization', 'admission', 'queue', 'lookup', 'revision', 'mime',
@@ -106,6 +107,9 @@ class _Trace:
         self.timestamp = int(owner.wall())
         self.stage = 'authorization'
         self.times = {}
+        self.lookup_times = {}
+        self.lookup_stage = None
+        self.lookup_changed = self.changed
 
     @staticmethod
     def _ms(seconds):
@@ -113,6 +117,9 @@ class _Trace:
 
     def _mark(self, stage):
         now = self.owner.clock()
+        if self.lookup_stage is not None:
+            self.lookup_times[self.lookup_stage] = self.lookup_times.get(self.lookup_stage, 0) + max(0, now - self.lookup_changed)
+            self.lookup_stage = None
         self.times[self.stage] = self.times.get(self.stage, 0) + max(0, now - self.changed)
         self.stage, self.changed = stage, now
 
@@ -123,11 +130,29 @@ class _Trace:
             self._mark(stage)
         self.owner.dirty.set()
 
+    def mark_lookup(self, stage):
+        if stage not in LOOKUP_STAGES:
+            raise ValueError('Unknown catalog lookup stage')
+        with self.owner.lock:
+            if self.stage != 'lookup':
+                raise ValueError('Lookup observer outside lookup stage')
+            now = self.owner.clock()
+            if self.lookup_stage is not None:
+                self.lookup_times[self.lookup_stage] = self.lookup_times.get(self.lookup_stage, 0) + max(0, now - self.lookup_changed)
+            self.lookup_stage, self.lookup_changed = stage, now
+        self.owner.dirty.set()
+
     def _snapshot(self, outcome):
         now = self.owner.clock()
         times = dict(self.times)
         times[self.stage] = times.get(self.stage, 0) + max(0, now - self.changed)
-        return {'at': self.timestamp,
+        result = {'at': self.timestamp,
                 'current_only': self.current_only, 'queue_ms': self.queue_ms, 'stage': self.stage,
                 'outcome': outcome, 'elapsed_ms': self._ms(now - self.started),
                 'stages_ms': {key: self._ms(value) for key, value in times.items()}}
+        lookup_times = dict(self.lookup_times)
+        if self.lookup_stage is not None:
+            lookup_times[self.lookup_stage] = lookup_times.get(self.lookup_stage, 0) + max(0, now - self.lookup_changed)
+        if lookup_times:
+            result['lookup_stages_ms'] = {key: self._ms(value) for key, value in lookup_times.items()}
+        return result

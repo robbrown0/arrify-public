@@ -1,6 +1,7 @@
 """Bounded native media preparation and session-family scoped capabilities."""
 from contextlib import ExitStack, nullcontext
 from .manifest_timings import ManifestTimings
+from .catalog_lookup import observe_lookup
 from .playback_work import PlaybackWorkBusy
 from .render_cache import RenderBusy
 import base64
@@ -252,7 +253,8 @@ class NativeMedia:
             if tid is None: continue
             try:
                 trace.mark('lookup')
-                row, filename = self.s.library.music._track_file(tid)
+                with observe_lookup(trace.mark_lookup):
+                    row, filename = self.s.library.music._track_file(tid)
                 trace.mark('revision')
                 revision = source_revision(filename)
                 trace.mark('mime')
