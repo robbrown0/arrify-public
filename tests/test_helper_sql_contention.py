@@ -4,6 +4,7 @@ import fcntl
 import importlib.util
 from pathlib import Path
 import sqlite3
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -113,7 +114,7 @@ class InventoryWriteContentionTests(unittest.TestCase):
                     probes.append(True)
                 return SimpleNamespace(tags={'artist': ['Artist'], 'title': [Path(path).stem], 'album': ['Album']})
 
-            with patch('mutagen.File', side_effect=reading), patch('hitdiscovery.inventory.os.walk', return_value=[(str(music), [], files)]):
+            with patch.dict(sys.modules, {'mutagen': SimpleNamespace(File=reading)}), patch('hitdiscovery.inventory.os.walk', return_value=[(str(music), [], files)]):
                 tracks, summary = scan_files(writer, [str(music)])
             self.assertEqual(probes, [True, True])
             self.assertEqual(len(tracks), 256)
@@ -134,7 +135,7 @@ class InventoryWriteContentionTests(unittest.TestCase):
                 yield str(music), [], ['one.mp3']
                 raise OSError('NAS unavailable')
 
-            with patch('mutagen.File', return_value=SimpleNamespace(tags={})), patch('hitdiscovery.inventory.os.walk', side_effect=walk):
+            with patch.dict(sys.modules, {'mutagen': SimpleNamespace(File=lambda *a, **k: SimpleNamespace(tags={}))}), patch('hitdiscovery.inventory.os.walk', side_effect=walk):
                 with self.assertRaisesRegex(OSError, 'NAS unavailable'):
                     scan_files(writer, [str(music)])
             self.assertIsNotNone(writer.db.execute("SELECT 1 FROM files WHERE path='previous.mp3'").fetchone())
