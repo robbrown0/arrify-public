@@ -1263,6 +1263,48 @@ final class PlaybackTransitionTests: XCTestCase {
 final class MusicStartupRecoveryTests: XCTestCase {
     override func setUp() { super.setUp(); executionTimeAllowance = 60 }
 
+    func testPlayerTransferUnknownIsDistinctFromAnObservedZeroByteTransfer() {
+        let absent = PlaybackTransferObservation(bytes: nil, transferDuration: nil, playhead: .nan, ranges: [])
+        XCTAssertEqual(absent.fields, "access-log=false transferred=-1 transfer-ms=-1 buffered-seconds=-1.0")
+        let unknown = PlaybackTransferObservation(bytes: -1, transferDuration: -1, playhead: 0, ranges: [])
+        XCTAssertTrue(unknown.accessLog)
+        XCTAssertEqual(unknown.transferred, -1)
+        XCTAssertEqual(unknown.transferMilliseconds, -1)
+        let zero = PlaybackTransferObservation(bytes: 0, transferDuration: 0, playhead: 0, ranges: [])
+        XCTAssertTrue(zero.accessLog)
+        XCTAssertEqual(zero.transferred, 0)
+        XCTAssertEqual(zero.transferMilliseconds, 0)
+    }
+
+    func testPlayerBufferCoverageStopsAtFirstGapInsteadOfReportingLastLoadedEnd() {
+        func range(_ start: Double, _ duration: Double) -> CMTimeRange {
+            CMTimeRange(start: CMTime(seconds: start, preferredTimescale: 1_000), duration: CMTime(seconds: duration, preferredTimescale: 1_000))
+        }
+        let snapshot = PlaybackTransferObservation(bytes: 128_000, transferDuration: 0.25, playhead: 1,
+            ranges: [range(10, 20), range(2, 2), range(0, 2), range(1, 1)])
+        XCTAssertEqual(snapshot.bufferedSeconds, 3, "Overlap/adjacency may extend coverage; the gap at4s must stop it")
+        XCTAssertEqual(snapshot.transferred, 128_000)
+        XCTAssertEqual(snapshot.transferMilliseconds, 250)
+        let inGap = PlaybackTransferObservation(bytes: nil, transferDuration: nil, playhead: 5, ranges: [range(0, 4), range(10, 20)])
+        XCTAssertEqual(inGap.bufferedSeconds, 0, "Later downloaded media cannot play from the current gap")
+        XCTAssertFalse(inGap.accessLog)
+    }
+
+    func testPlayerTransferSnapshotBoundsRangeWorkAndInvalidNumericValues() {
+        let distant = CMTimeRange(start: CMTime(seconds: 100, preferredTimescale: 1_000), duration: CMTime(seconds: 1, preferredTimescale: 1_000))
+        let covering = CMTimeRange(start: .zero, duration: CMTime(seconds: 100_000, preferredTimescale: 1_000))
+        let bounded = PlaybackTransferObservation(bytes: .max, transferDuration: .greatestFiniteMagnitude, playhead: 0,
+            ranges: Array(repeating: distant, count: 32) + [covering])
+        XCTAssertEqual(bounded.transferred, 1_000_000_000_000)
+        XCTAssertEqual(bounded.transferMilliseconds, 86_400_000)
+        XCTAssertEqual(bounded.bufferedSeconds, 0, "Do not examine unbounded framework ranges")
+        let invalid = PlaybackTransferObservation(bytes: -10, transferDuration: .nan, playhead: 0,
+            ranges: [CMTimeRange(start: .invalid, duration: .positiveInfinity)])
+        XCTAssertEqual(invalid.transferred, -1)
+        XCTAssertEqual(invalid.transferMilliseconds, -1)
+        XCTAssertEqual(invalid.bufferedSeconds, 0)
+    }
+
     func testRecoveryCausePreservesAVFoundationCategoryWithoutSensitiveErrorDetails() {
         let underlying = NSError(domain: NSURLErrorDomain, code: URLError.timedOut.rawValue,
                                  userInfo: [NSURLErrorFailingURLErrorKey: URL(string: "https://private.invalid/secret")!])

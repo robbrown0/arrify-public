@@ -14,7 +14,7 @@ final class PerformanceDiagnosticTests: XCTestCase, @unchecked Sendable {
     }
 
     func testPlaybackBoundaryRetainsFixedFailureAndBufferEvidenceWithoutPrivateData() {
-        let safe = "playback-boundary reason=progress-timeout engine=1 status=1 time=1 waiting=buffer empty=true keep-up=false airplay=true domain=AVFoundationErrorDomain code=-11800 underlying-domain=NSURLErrorDomain underlying-code=-1001"
+        let safe = "playback-boundary reason=progress-timeout engine=1 status=1 time=1 waiting=buffer empty=true keep-up=false airplay=true domain=AVFoundationErrorDomain code=-11800 underlying-domain=NSURLErrorDomain underlying-code=-1001 access-log=true transferred=2048 transfer-ms=500 buffered-seconds=2.5"
         XCTAssertEqual(PlaybackDiagnosticSanitizer.event(safe + " url=https://private.example title=private-song description=secret"), safe)
         XCTAssertEqual(PlaybackDiagnosticSanitizer.event("playback-boundary reason=private waiting=private keep-up=private airplay=private"), "playback-boundary")
         let advisory = "server-route-result stage=media-retry request=12 connected=true degraded=false local=true"

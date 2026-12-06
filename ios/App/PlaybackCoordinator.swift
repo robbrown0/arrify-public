@@ -1553,7 +1553,13 @@ struct PlaybackNetworkSnapshot: Sendable {
         case nil: waiting = "none"
         default: waiting = "other"
         }
-        PlaybackDiagnostics.event("playback-boundary \(failure.fields) engine=\(player.status.rawValue) status=\(item?.status.rawValue ?? -1) time=\(player.timeControlStatus.rawValue) waiting=\(waiting) empty=\(item?.isPlaybackBufferEmpty ?? true) keep-up=\(item?.isPlaybackLikelyToKeepUp ?? false) airplay=\(audioSession.usesAirPlay)")
+        // AVPlayer owns its media connection; app URLSession metrics cannot
+        // substitute for these optional, cumulative item access-log counters.
+        let access = item?.accessLog()?.events.last
+        let transfer = PlaybackTransferObservation(bytes: access?.numberOfBytesTransferred,
+            transferDuration: access?.transferDuration, playhead: item?.currentTime().seconds ?? .nan,
+            ranges: item?.loadedTimeRanges.prefix(32).map { $0.timeRangeValue } ?? [])
+        PlaybackDiagnostics.event("playback-boundary \(failure.fields) engine=\(player.status.rawValue) status=\(item?.status.rawValue ?? -1) time=\(player.timeControlStatus.rawValue) waiting=\(waiting) empty=\(item?.isPlaybackBufferEmpty ?? true) keep-up=\(item?.isPlaybackLikelyToKeepUp ?? false) airplay=\(audioSession.usesAirPlay) \(transfer.fields)")
         return failure
     }
     private func readyAndSeek(_ item: AVPlayerItem, position: Double) async throws {
@@ -2095,6 +2101,43 @@ struct PlaybackNetworkSnapshot: Sendable {
     }
 }
 @MainActor private final class PlaybackSeekCompletion { var finished: Bool? }
+/// Bounded numeric-only snapshot. Missing access logs are unknown, not zero transfer.
+struct PlaybackTransferObservation {
+    let accessLog: Bool
+    let transferred: Int64
+    let transferMilliseconds: Int
+    let bufferedSeconds: Double
+
+    init(bytes: Int64?, transferDuration: TimeInterval?, playhead: Double, ranges: [CMTimeRange]) {
+        accessLog = bytes != nil || transferDuration != nil
+        transferred = bytes.flatMap { $0 >= 0 ? min($0, 1_000_000_000_000) : nil } ?? -1
+        if let duration = transferDuration, duration.isFinite, duration >= 0 {
+            transferMilliseconds = Int(min(duration, 86_400) * 1_000)
+        } else { transferMilliseconds = -1 }
+        guard playhead.isFinite, playhead >= 0 else { bufferedSeconds = -1; return }
+        // These ranges can be discontinuous and unsorted. Bound work before
+        // sorting; never count later media across an unavailable interval.
+        let available = ranges.prefix(32).compactMap { range -> (start: Double, end: Double)? in
+            let start = range.start.seconds, duration = range.duration.seconds
+            let end = start + duration
+            guard start.isFinite, duration.isFinite, duration >= 0, end.isFinite else { return nil }
+            return (start, end)
+        }.sorted { $0.start < $1.start }
+        var end = playhead
+        for range in available {
+            if range.end < end { continue }
+            if range.start > end { break }
+            end = max(end, range.end)
+        }
+        // Millisecond precision is sufficient for failure diagnosis and keeps
+        // values finite/bounded without serializing framework objects.
+        bufferedSeconds = Double(Int(min(max(0, end - playhead), 86_400) * 1_000)) / 1_000
+    }
+    var fields: String {
+        "access-log=\(accessLog) transferred=\(transferred) transfer-ms=\(transferMilliseconds) buffered-seconds=\(bufferedSeconds)"
+    }
+}
+
 struct PlaybackFailure: Error {
     enum Reason: String, Sendable {
         case readinessTimeout = "readiness-timeout", itemFailed = "item-failed", itemNotReady = "item-not-ready"
