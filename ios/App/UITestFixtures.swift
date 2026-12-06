@@ -313,7 +313,11 @@ actor UITestTransport: HTTPTransport {
             value = #"{"revision":1,"total":1,"items":[{"index":0,"track":{"id":2,"title":"Family Portrait","artist":"P!nk","album":"M!ssundaztood"}}],"next_offset":null}"#
             }
         } else if path.hasSuffix("/manifest") {
-            value = #"{"owner_epoch":1,"queue_revision":1,"retry_after_seconds":5,"items":[{"track_id":1,"profile":"original","state":"queued"}]}"#
+            if ProcessInfo.processInfo.environment["ARRIFY_UI_SEARCH_LOCAL_PLAYBACK"] == "1" {
+                value = #"{"owner_epoch":1,"queue_revision":1,"retry_after_seconds":1,"items":[{"track_id":1,"profile":"original","state":"ready","size_bytes":1920044,"mime_type":"audio/wav","url":"/api/v1/stream/1","source_revision":"fixture","duration_seconds":120}]}"#
+            } else {
+                value = #"{"owner_epoch":1,"queue_revision":1,"retry_after_seconds":5,"items":[{"track_id":1,"profile":"original","state":"queued"}]}"#
+            }
         } else {
             if request.httpMethod == "POST", let data = request.httpBody,
                let body = try JSONSerialization.jsonObject(with: data) as? [String: Any] {

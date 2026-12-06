@@ -1631,6 +1631,75 @@ extension LaunchTests {
 }
 
 extension LaunchTests {
+    @MainActor func testSearchFirstFocusDuringLocalPlayback() {
+        checkSearchFirstFocus(remoteOwner: false)
+    }
+
+    @MainActor func testSearchFirstFocusWithRemotePlaybackAndTakeover() {
+        checkSearchFirstFocus(remoteOwner: true)
+    }
+
+    @MainActor private func checkSearchFirstFocus(remoteOwner: Bool) {
+        XCUIDevice.shared.orientation = .portrait
+        let app = XCUIApplication()
+        app.launchEnvironment["ARRIFY_UI_TESTING"] = "1"
+        if remoteOwner { app.launchEnvironment["ARRIFY_UI_REMOTE_OWNER"] = "1" }
+        else { app.launchEnvironment["ARRIFY_UI_SEARCH_LOCAL_PLAYBACK"] = "1" }
+        app.launch()
+        XCTAssertTrue(app.textFields["username"].waitForExistence(timeout: 10))
+        app.textFields["username"].tap(); app.textFields["username"].typeText("listener")
+        app.secureTextFields["password"].tap(); app.secureTextFields["password"].typeText("fixture")
+        app.buttons["signIn"].tap()
+        XCTAssertTrue(app.buttons["Songs"].firstMatch.waitForExistence(timeout: 10))
+        let tabletSearch = app.textFields["tabletSearch"]
+        let isTablet = tabletSearch.exists
+        if remoteOwner {
+            XCTAssertTrue(app.buttons["Play here"].waitForExistence(timeout: 10))
+            XCTAssertTrue(app.buttons["Pause"].firstMatch.waitForExistence(timeout: 10))
+        } else {
+            app.buttons["Songs"].firstMatch.tap()
+            let play = app.buttons["Play Just Like a Pill by P!nk"]
+            XCTAssertTrue(play.waitForExistence(timeout: 10)); play.tap()
+            // A finalized local WAV drives the real AVPlayer. The row's playing
+            // state reflects AVPlayer playback, rather than just server play intent.
+            expectation(for: NSPredicate(format: "value == %@", "Now playing"), evaluatedWith: play)
+            waitForExpectations(timeout: 15)
+            XCTAssertTrue(app.buttons["expandPlayer"].waitForExistence(timeout: 10))
+            app.buttons["Home"].firstMatch.tap()
+        }
+        for attempt in 0..<2 {
+            if !isTablet {
+                let searchTab = app.buttons["Search"].firstMatch
+                XCTAssertTrue(searchTab.waitForExistence(timeout: 5)); searchTab.tap()
+            }
+            let field = isTablet ? tabletSearch : app.searchFields.firstMatch
+            XCTAssertTrue(field.waitForExistence(timeout: 5)); field.tap()
+            // typeText may itself focus a field: establish keyboard presentation
+            // before typing so it cannot conceal a failed initial focus transition.
+            XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5), "One field tap must present the keyboard before any text input")
+            if attempt > 0 { field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 4)) }
+            field.typeText(attempt == 0 ? "pink" : "missing")
+            app.segmentedControls.buttons["Songs"].tap()
+            if attempt == 0 {
+                XCTAssertTrue(app.buttons["Play Just Like a Pill by P!nk"].waitForExistence(timeout: 10))
+            } else {
+                XCTAssertTrue(app.staticTexts["No matching songs"].waitForExistence(timeout: 10))
+            }
+            if app.keyboards.firstMatch.exists { field.typeText("\n") }
+            XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5))
+            if !isTablet {
+                let closeSearch = app.buttons["Close"].firstMatch
+                XCTAssertTrue(closeSearch.waitForExistence(timeout: 5)); closeSearch.tap()
+            }
+            let home = app.buttons["Home"].firstMatch
+            XCTAssertTrue(home.waitForExistence(timeout: 5)); home.tap()
+            XCTAssertTrue(app.buttons["Songs"].firstMatch.waitForExistence(timeout: 5), "Search dismissal must leave navigation responsive")
+            if remoteOwner {
+                XCTAssertTrue(app.buttons["Play here"].waitForExistence(timeout: 5), "Search must not transfer playback ownership")
+            }
+        }
+    }
+
     @MainActor func testLongTitlePlayerDismissalRestoresSearchResponsiveness() {
         XCUIDevice.shared.orientation = .portrait
         let app = XCUIApplication()

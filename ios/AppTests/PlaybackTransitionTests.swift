@@ -1263,7 +1263,23 @@ final class PlaybackTransitionTests: XCTestCase {
 final class MusicStartupRecoveryTests: XCTestCase {
     override func setUp() { super.setUp(); executionTimeAllowance = 60 }
 
-    @MainActor private func startup(position: Double = 0) async throws -> (PlaybackCoordinator, CallResumeTransitionTransport, SilentMediaConnection) {
+    func testRecoveryCausePreservesAVFoundationCategoryWithoutSensitiveErrorDetails() {
+        let underlying = NSError(domain: NSURLErrorDomain, code: URLError.timedOut.rawValue,
+                                 userInfo: [NSURLErrorFailingURLErrorKey: URL(string: "https://private.invalid/secret")!])
+        let mediaError = NSError(domain: "AVFoundationErrorDomain", code: -11800,
+                                 userInfo: [NSUnderlyingErrorKey: underlying, NSLocalizedDescriptionKey: "private media title"])
+        let failure = PlaybackFailure(reason: .itemFailed, underlying: mediaError)
+        let fields = PlaybackFailure.fields(failure)
+        XCTAssertEqual(fields, "reason=item-failed domain=AVFoundationErrorDomain code=-11800 underlying-domain=NSURLErrorDomain underlying-code=-1001")
+        XCTAssertFalse(fields.contains("private"))
+        XCTAssertFalse(fields.contains("secret"))
+        XCTAssertNotEqual(fields, PlaybackFailure(reason: .progressTimeout).fields,
+                          "A ready item with no progress is not an AVFoundation failure")
+        XCTAssertNotEqual(fields, PlaybackFailure(reason: .itemReplaced).fields,
+                          "Replacing an item must not be reported as its media failing")
+    }
+
+    @MainActor private func startup(position: Double = 0, stallRecovery: Bool = false) async throws -> (PlaybackCoordinator, CallResumeTransitionTransport, SilentMediaConnection) {
         let server = try SilentMediaConnection()
         for _ in 0..<200 where server.port == nil { try await Task.sleep(for: .milliseconds(10)) }
         let port = try XCTUnwrap(server.port)
@@ -1282,7 +1298,7 @@ final class MusicStartupRecoveryTests: XCTestCase {
         let player = PlaybackCoordinator(api: api, audioSession: UITestAudioSession(), cache: cache, makePlayerItem: { url in
             // A real accepted HTTP request with no response keeps AVPlayer's
             // first item unknown, matching the reported readiness timeout.
-            if first {
+            if first || stallRecovery {
                 first = false
                 return AVPlayerItem(url: URL(string: "http://127.0.0.1:\(port)/first.wav")!)
             }
@@ -1309,6 +1325,7 @@ final class MusicStartupRecoveryTests: XCTestCase {
     }
 
     @MainActor func testInitialReadinessTimeoutRecoversSameSongWithoutRetryOrQueueAdvance() async throws {
+        let diagnosticStart = Date().timeIntervalSince1970
         let (player, transport, server) = try await startup()
         defer { player.stop(); server.stop() }
         let first = try XCTUnwrap(player.player.currentItem)
@@ -1331,6 +1348,37 @@ final class MusicStartupRecoveryTests: XCTestCase {
         XCTAssertEqual(nextRequests, 0)
         let resumeRequests = await transport.resumeRequests
         XCTAssertEqual(resumeRequests, 1, "Media recovery must not replay the accepted control command")
+        let export = try await PlaybackDiagnostics.writer.export()
+        let report = try String(contentsOf: export, encoding: .utf8)
+        let readinessEvents = report.split(separator: "\n").filter { line in
+            guard let stamp = line.split(separator: " ").first.flatMap({ Double($0) }), stamp >= diagnosticStart else { return false }
+            return line.contains("playback-boundary reason=readiness-timeout")
+        }
+        XCTAssertFalse(readinessEvents.isEmpty, "This silent HTTP item must report readiness failure, rather than reusing a prior test's event or an opaque Swift error")
+    }
+
+    @MainActor func testReplacedRecoveryItemDoesNotPauseOrRetryItsReplacement() async throws {
+        let (player, _, server) = try await startup(stallRecovery: true)
+        defer { player.stop(); server.stop() }
+        let first = try XCTUnwrap(player.player.currentItem)
+        for _ in 0..<650 where !player.recovering || player.player.currentItem === first {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(player.recovering)
+        XCTAssertFalse(player.player.currentItem === first, "The test must reach the actual recovery readiness wait")
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
+        try UITestAudiobookAudio.data(seconds: 10).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let replacement = AVPlayerItem(url: file)
+        player.player.removeAllItems(); player.player.insert(replacement, after: nil)
+        player.player.play()
+        // Longer than retry backoff: stale recovery must neither pause the new
+        // item nor install another item, and must retire its pending deadline.
+        try await Task.sleep(for: .milliseconds(1300))
+        XCTAssertTrue(player.player.currentItem === replacement)
+        XCTAssertFalse(player.recovering)
+        XCTAssertGreaterThan(player.player.currentTime().seconds, 0.05)
+        XCTAssertFalse(player.playbackFailed)
     }
 
     @MainActor func testPauseDuringInitialReadinessWaitCannotAutoplayOnTimeout() async throws {

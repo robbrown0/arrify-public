@@ -36,7 +36,11 @@ import AVKit
         else {
         #if DEBUG
         if ProcessInfo.processInfo.environment["ARRIFY_UI_TESTING"] == "1" {
-            playback = PlaybackCoordinator(api: api, audioSession: UITestAudioSession())
+            if ProcessInfo.processInfo.environment["ARRIFY_UI_SEARCH_LOCAL_PLAYBACK"] == "1" {
+                let audio = try? UITestAudiobookAudio.make(seconds: 120)
+                playback = PlaybackCoordinator(api: api, audioSession: UITestAudioSession(),
+                    makePlayerItem: { AVPlayerItem(url: audio ?? $0) })
+            } else { playback = PlaybackCoordinator(api: api, audioSession: UITestAudioSession()) }
         } else { playback = PlaybackCoordinator(api: api) }
         #else
         playback = PlaybackCoordinator(api: api)
@@ -299,7 +303,6 @@ struct MainView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var showPlayer = false
     @State private var selectedTab = "Home"
-    @State private var keyboardVisible = false
     @State private var libraryRoot = UUID()
     var body: some View {
         ZStack {
@@ -307,8 +310,10 @@ struct MainView: View {
                 TabletShell(model: model) { showPlayer = true }
             } else { tabs }
         }.onChange(of: showPlayer) { PlaybackDiagnostics.record("player-presented=\(showPlayer)") }.onOpenURL { url in if url.scheme == "arrify", url.host == "player" { if model.books.active { model.books.presented = true } else { showPlayer = true } } }
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in keyboardVisible = true }
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in keyboardVisible = false }
+        .onChange(of: selectedTab) { old, new in
+            if old == "Search" { PlaybackDiagnostics.event("search-tab-left") }
+            if new == "Search" { PlaybackDiagnostics.event("search-tab-entered") }
+        }
         .onChange(of: scenePhase) {
             if scenePhase == .active {
                 Task { await model.books.refresh() }
@@ -337,22 +342,73 @@ struct MainView: View {
             Tab("Home", systemImage: "house", value: "Home") { withPlayer(HomeScreen(model: model)) }
             Tab("Library", systemImage: "square.stack", value: "Library") { withPlayer(LibraryHome(model: model).id(libraryRoot)) }
             Tab("Channels", systemImage: "antenna.radiowaves.left.and.right", value: "Channels") { withPlayer(NavigationStack { CollectionScreen(model: model, section: "channels", title: "Channels") }) }
-            Tab("Search", systemImage: "magnifyingglass", value: "Search", role: .search) { withPlayer(SearchScreen(model: model)) }
+            Tab("Search", systemImage: "magnifyingglass", value: "Search", role: .search) { withPlayer(SearchScreen(model: model), searchHost: true) }
             Tab("Settings", systemImage: "gearshape", value: "Settings") { withPlayer(SettingsView(model: model)) }
         }
         .tabViewStyle(.sidebarAdaptable)
     }
-    private func withPlayer<Content: View>(_ content: Content) -> some View {
+    @ViewBuilder private func withPlayer<Content: View>(_ content: Content, searchHost: Bool = false) -> some View {
         // Reserve the footer's actual height outside navigation/scroll content.
         // A fixed scroll margin cannot cover banners, wrapping text, and errors.
+        if searchHost {
+            PhoneSearchPlayerLayout(content: content, footer: phoneFooter, isActive: selectedTab == "Search")
+        } else {
+            VStack(spacing: 0) {
+                content.frame(maxWidth: .infinity, maxHeight: .infinity)
+                phoneFooter
+            }
+        }
+    }
+    private var phoneFooter: PhonePlaybackFooter {
+        PhonePlaybackFooter(model: model, openPlayer: { showPlayer = true }, browseMusic: {
+            libraryRoot = UUID(); selectedTab = "Library"
+        })
+    }
+}
+
+/// Keyboard transitions resize Search content without invalidating the TabView
+/// definition while UIKit is selecting a tab or changing its first responder.
+private struct PhoneSearchPlayerLayout<Content: View>: View {
+    let content: Content
+    let footer: PhonePlaybackFooter
+    let isActive: Bool
+    @State private var keyboardVisible = false
+    var body: some View {
         VStack(spacing: 0) {
             content.frame(maxWidth: .infinity, maxHeight: .infinity)
             // iOS places the search field directly above its keyboard. Keep
             // playback controls out of that input area and restore them afterward.
-            if selectedTab != "Search" || !keyboardVisible { playbackFooter }
+            if !isActive || !keyboardVisible { footer }
+        }
+        .onChange(of: isActive) { if !isActive { keyboardVisible = false } }
+        .onDisappear { keyboardVisible = false }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
+            guard isActive else { return }
+            PlaybackDiagnostics.event("search-keyboard-will-show")
+            keyboardVisible = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) { _ in
+            guard isActive else { return }
+            PlaybackDiagnostics.event("search-keyboard-did-show")
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+            guard isActive else { return }
+            PlaybackDiagnostics.event("search-keyboard-will-hide")
+            keyboardVisible = false
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidHideNotification)) { _ in
+            guard isActive else { return }
+            PlaybackDiagnostics.event("search-keyboard-did-hide")
         }
     }
-    private var playbackFooter: some View {
+}
+
+/// Observe fast-changing playback state below the tab-definition owner.
+private struct PhonePlaybackFooter: View {
+    let model: AppModel
+    let openPlayer: () -> Void
+    let browseMusic: () -> Void
+    var body: some View {
         VStack(spacing: 8) {
             if model.books.active { AudiobookMiniPlayer(model:model) }
             else {
@@ -371,16 +427,13 @@ struct MainView: View {
             }
             if UIDevice.current.userInterfaceIdiom != .pad {
                 if model.playback.track != nil {
-                    miniPlayer.background(.regularMaterial, in: Capsule())
+                    MiniPlayerView(playback: model.playback, expand: openPlayer).background(.regularMaterial, in: Capsule())
                 } else {
-                    EmptyPlayerView { libraryRoot = UUID(); selectedTab = "Library" }
+                    EmptyPlayerView(browse: browseMusic)
                 }
             }
             }
         }.padding(.horizontal, 16).padding(.bottom, 8)
-    }
-    private var miniPlayer: some View {
-        MiniPlayerView(playback: model.playback) { showPlayer = true }
     }
 }
 

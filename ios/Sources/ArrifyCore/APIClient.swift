@@ -594,14 +594,22 @@ public actor APIClient {
     }
     public func alternateMediaURL(_ url: URL) async throws -> URL? {
         guard let saved = credential, url.scheme == "https", let host = url.host else { return nil }
+        let epoch = generation
         var origin = URLComponents(); origin.scheme = "https"; origin.host = host; origin.port = url.port
-        let failed = try Endpoint(origin.string!)
+        let mediaOrigin = try Endpoint(origin.string!)
         let primary = try Endpoint(saved.endpoint)
         let home = try Self.homeAddress(saved.homeEndpoint, publicEndpoint: primary)
-        guard failed.url == primary.url || failed.url == home?.url else { return nil }
-        await router.failed(failed)
+        guard mediaOrigin.url == primary.url || mediaOrigin.url == home?.url else { return nil }
+        let observation = await router.beginObservation()
+        guard generation == epoch else { throw CancellationError() }
+        try Task.checkCancellation()
+        await router.reconsiderMediaRoute(mediaOrigin, observation: observation)
+        guard generation == epoch else { throw CancellationError() }
+        try Task.checkCancellation()
         let selected = try await router.selected()
-        guard selected.url != failed.url else { return nil }
+        guard generation == epoch else { throw CancellationError() }
+        try Task.checkCancellation()
+        guard selected.url != mediaOrigin.url else { return nil }
         var path = URLComponents(url: url, resolvingAgainstBaseURL: false)!
         path.scheme = nil; path.host = nil; path.port = nil
         return try path.path.hasPrefix("/api/v1/audiobooks/") ? selected.audiobookURL(path.string!) : selected.mediaURL(path.string!)

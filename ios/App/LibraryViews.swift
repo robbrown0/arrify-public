@@ -1065,6 +1065,8 @@ struct SearchScreen: View {
             .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search your music")
             .safeAreaInset(edge: .top) { SearchScopePicker(kind: $kind).padding().background(.bar) }
         }
+        .onAppear { PlaybackDiagnostics.event("search-interface-appeared") }
+        .onDisappear { PlaybackDiagnostics.event("search-interface-disappeared") }
     }
 }
 
