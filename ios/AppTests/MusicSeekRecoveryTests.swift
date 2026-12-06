@@ -39,9 +39,11 @@ import ArrifyCore
 
     func testQueuedSeekRejectsChangedTrackAndSameTrackNewPlayBeforePOST() async throws {
         for sameTrack in [false, true] {
-            let (player, transport, file) = try await fixture()
-            defer { player.stop(); try? FileManager.default.removeItem(at: file) }
+            let localSeek = ControlledLoadedSeek()
+            let (player, transport, file) = try await fixture(seek: { await localSeek.run($0, target: $1) })
+            defer { localSeek.releaseAll(); player.stop(); try? FileManager.default.removeItem(at: file) }
             let original = player.state?.playId
+            let retiredItem = try XCTUnwrap(player.player.currentItem)
             await transport.delayFreshPoll()
             let seeking = Task { await player.send("seek", seek: 47) }
             try await wait { await transport.pollWaiting }
@@ -52,7 +54,23 @@ import ArrifyCore
             await player.reconcile(report: false)
             if sameTrack { XCTAssertNotEqual(player.state?.playId, original) }
             else { XCTAssertEqual(player.state?.currentTrackId, 2) }
-            XCTAssertLessThan(player.player.currentTime().seconds, 10)
+            // Applying fresh state retires the old item and prepares its
+            // replacement asynchronously. An absent item's invalid clock does
+            // not say whether the stale slider target was applied.
+            try await wait {
+                player.player.currentItem !== retiredItem &&
+                player.player.currentItem?.status == .readyToPlay && player.playbackProgressConfirmed
+            }
+            let sample = player.player.currentTime().seconds
+            XCTAssertTrue(sample.isFinite, "The replacement must reach a usable media clock")
+            XCTAssertLessThan(sample, 10, "The replacement must start at its own position, never the stale 47-second target")
+            let finalSent = await transport.seekCommands
+            XCTAssertTrue(finalSent.isEmpty, "Replacement readiness must not revive the retired server seek")
+            XCTAssertTrue(localSeek.requests.isEmpty, "A retired play's seek must not reach the local player either")
+            XCTAssertTrue(player.ownsOutput)
+            player.stop()
+            XCTAssertEqual(player.player.rate, 0); XCTAssertTrue(player.player.items().isEmpty)
+            XCTAssertNil(player.state); XCTAssertFalse(player.cache.startupPending)
         }
     }
 
@@ -121,20 +139,37 @@ import ArrifyCore
             let seek = ControlledLoadedSeek(), audio = SeekRecoveryAudio()
             let (player, transport, file) = try await fixture(audio: audio, seek: { await seek.run($0, target: $1) })
             defer { seek.releaseAll(); player.stop(); try? FileManager.default.removeItem(at: file) }
+            let localItem = try XCTUnwrap(player.player.currentItem)
             await player.send("seek", seek: 44)
             try await wait { seek.requests.count == 1 }
             let activations = audio.activations
             if routeLoss {
-                _ = player.handleRouteChange(reason: AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue, previousWasAirPlay: true)
+                let pausing = player.handleRouteChange(reason: AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue, previousWasAirPlay: true)
+                await pausing?.value
             } else {
                 await transport.setOwner("different-owner")
                 await player.reconcile(report: false)
             }
             seek.complete(0, result: true)
-            try await Task.sleep(for: .milliseconds(100))
+            try await wait { seek.returned.contains(0) }
+            await Task.yield()
+            player.checkPlaybackProgress()
             XCTAssertEqual(player.player.rate, 0)
-            XCTAssertFalse(player.showsPauseControl)
+            XCTAssertFalse(player.isPlaying)
+            XCTAssertFalse(player.recovering); XCTAssertFalse(player.cache.startupPending)
+            if routeLoss {
+                XCTAssertTrue(player.ownsOutput)
+                XCTAssertFalse(player.showsPauseControl, "Losing the local route requires an explicit new Play")
+                XCTAssertEqual(player.state?.playing, false)
+                XCTAssertTrue(player.player.currentItem === localItem, "Route loss pauses the owner's prepared item without discarding it")
+            } else {
+                XCTAssertTrue(player.hasOtherOutput)
+                XCTAssertTrue(player.showsPauseControl, "The remote owner remains playing while this device is stopped")
+                XCTAssertEqual(player.state?.playing, true)
+                XCTAssertTrue(player.player.items().isEmpty, "A controller cannot retain an audible local item")
+            }
             XCTAssertEqual(audio.activations, activations)
+            XCTAssertEqual(seek.requests.count, 1, "A stale completion cannot initiate another seek")
         }
     }
 
