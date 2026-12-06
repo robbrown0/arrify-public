@@ -1,4 +1,5 @@
 """Public party routes never grant playback, account or host access."""
+from .playback_network import observe_provider
 import http.cookies
 import hashlib
 import json
@@ -269,11 +270,15 @@ def host_post(h,path,data,user):
     spotify_playback=re.fullmatch(r'/api/v1/parties/([a-f0-9]{32})/spotify-playback',path)
     if spotify_playback:
         service.a.rate_limit(('spotify-party-playback',uid),180,60)
-        h.json(service.spotify_playback.command(uid,spotify_playback[1],data));return True
+        result=service.spotify_playback.command(uid,spotify_playback[1],data)
+        observe_provider(h,uid,'spotify',data,result)
+        h.json(result);return True
     playback=re.fullmatch(r'/api/v1/parties/([a-f0-9]{32})/apple-playback',path)
     if playback:
         h.server.accounts.rate_limit(('apple-party-playback',user['id']),180,60)
-        h.json(h.server.parties.apple_playback.command(user['id'],playback[1],data));return True
+        result=h.server.parties.apple_playback.command(uid,playback[1],data)
+        observe_provider(h,uid,'apple',data,result)
+        h.json(result);return True
     if path=='/api/v1/parties/guest-wifi':
         service.a.rate_limit(('guest-wifi-write',uid),30,60)
         profile=service.wifi.default(uid,data)

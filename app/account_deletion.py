@@ -95,6 +95,8 @@ def restore(accounts):
 
 def finish_runtime_erasure(server, uid):
     """Clear transient output ownership after either web or native deletion."""
+    network = getattr(server, 'playback_network', None)
+    if network: network.forget(uid)
     spotify=getattr(server,'spotify',None)
     if spotify:spotify.disconnect(uid)
     live=getattr(server,'live_activities',None)

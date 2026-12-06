@@ -5,6 +5,7 @@ from .native_catalog import page as catalog_page
 from .native_playback import playback, snapshot, queue_page
 from . import native_library
 from .library import PlaybackConflict
+from .playback_network import observe_music
 
 PREFIX = '/api/v1/native/'
 
@@ -128,6 +129,7 @@ def dispatch(handler, path, data=None):
                 with a.lock:
                     before = snapshot(handler.server.listening.state(user['id'])) if data is not None else {}
                     result = snapshot(handler.server.listening.command(user['id'], data)) if expanded else playback(handler.server.listening, user['id'], data)
+                    observe_music(handler, user['id'], data)
                     live = getattr(handler.server, 'live_activities', None)
                     if live and data is not None:
                         live.local_presence.acquired(user['id'], token, before, result, data)
