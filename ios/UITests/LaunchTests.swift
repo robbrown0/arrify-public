@@ -1383,6 +1383,7 @@ extension LaunchTests {
 extension LaunchTests {
     @MainActor private func openLargeMusicFixture() -> XCUIApplication {
         let app = XCUIApplication()
+        app.launchEnvironment["ARRIFY_UI_SCROLL_EVIDENCE"] = "1"
         app.launchEnvironment["ARRIFY_UI_TESTING"] = "1"
         app.launchEnvironment["ARRIFY_UI_LARGE_LISTS"] = "1"
         app.launchEnvironment["ARRIFY_UI_PERSONAL_PLAYLIST"] = "1"

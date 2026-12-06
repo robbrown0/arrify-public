@@ -595,6 +595,15 @@ struct FollowingSongList<Content: View>: View {
             }
         }
         .scrollContentBackground(.hidden).background(Color.black)
+        .onScrollGeometryChange(for: [CGFloat].self) { geometry in
+            [geometry.contentOffset.y, geometry.contentSize.height,
+             geometry.containerSize.height, geometry.contentInsets.top,
+             geometry.contentInsets.bottom]
+        } action: { before, after in
+            if ProcessInfo.processInfo.environment["ARRIFY_UI_SCROLL_EVIDENCE"] == "1" {
+                NSLog("ARRIFY_SCROLL before=%@ after=%@", String(describing: before), String(describing: after))
+            }
+        }
         .onScrollPhaseChange { _, phase in
             if phase == .interacting || phase == .tracking { suspendFollowing() }
         }
