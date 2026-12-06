@@ -7,8 +7,8 @@ No production deployment or on-device fix is claimed by this document.
 
 The retained build 68 report separates an accepted Play command (about 380 ms)
 from media preparation: the manifest arrived about 24.2 seconds after preparation
-began. The installed item remained unknown until the outer 30-second deadline.
-Other API requests had recovered. This does not establish whether the remaining
+began. No item-ready or progress evidence was recorded before the outer
+30-second deadline. Other API requests had recovered. This does not establish whether the remaining
 media delay came from storage, transport, AVFoundation or AirPlay.
 
 Two source defects are reproducible independently of that incident:
