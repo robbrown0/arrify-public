@@ -15,7 +15,7 @@ jobs:
         run: |
           xcodebuild -version
           SDK=$(xcrun --sdk iphonesimulator --show-sdk-path)
-          rg -n -B 3 -A 3 'scrollContentOffsetAdjustmentBehavior' "$SDK/System/Library/Frameworks/SwiftUI.framework/Modules/SwiftUI.swiftmodule/arm64-apple-ios-simulator.swiftinterface"
+          grep -n -B 3 -A 3 'scrollContentOffsetAdjustmentBehavior' "$SDK/System/Library/Frameworks/SwiftUI.framework/Modules/SwiftUI.swiftmodule/arm64-apple-ios-simulator.swiftinterface"
       - name: Record strict regression twice without changing behavior
         run: |
           set -o pipefail
