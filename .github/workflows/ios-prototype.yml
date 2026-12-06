@@ -7,6 +7,10 @@ on:
     paths: ['ios/**', '.github/workflows/ios*.yml']
   workflow_dispatch:
     inputs:
+      playback_priority_only:
+        description: Explicit Play priority, cached continuity, resumable deferrals and routing
+        type: boolean
+        default: false
       search_keyboard_only:
         description: First-focus Search keyboard, recovery classification and stale-item protection
         type: boolean
@@ -36,7 +40,7 @@ on:
         type: boolean
         default: false
       music_startup_only:
-        description: Initial media readiness timeout, automatic recovery, and cancellation checks
+        description: Media startup, requested successor admission, and seek recovery checks
         type: boolean
         default: false
       navigation_refresh_only:
@@ -82,8 +86,8 @@ jobs:
       fail-fast: false
       matrix:
         device: ${{ fromJSON((inputs.ipad_only || inputs.volume_alignment_only) && '["iPad"]' || '["iPhone","iPad"]') }}
-        suite: ${{ fromJSON((inputs.diagnostic_share_only || inputs.album_grid_only || inputs.book_ui_only || inputs.book_shelf_recovery_only) && '["ui"]' || (inputs.search_keyboard_only || inputs.remote_reliability_only || inputs.carplay_only || inputs.book_artwork_only || inputs.music_startup_only || inputs.book_controls_only || inputs.book_paging_only || inputs.volume_alignment_only || inputs.navigation_refresh_only || inputs.read_recovery_only || inputs.audiobooks_only) && '["targeted"]' || '["app","ui"]') }}
-        shard: ${{ fromJSON((inputs.search_keyboard_only || inputs.diagnostic_share_only || inputs.remote_reliability_only || inputs.carplay_only || inputs.book_artwork_only || inputs.album_grid_only || inputs.book_ui_only || inputs.book_shelf_recovery_only || inputs.music_startup_only || inputs.book_controls_only || inputs.book_paging_only || inputs.volume_alignment_only || inputs.navigation_refresh_only || inputs.read_recovery_only || inputs.audiobooks_only) && '["all"]' || '["0","1"]') }}
+        suite: ${{ fromJSON((inputs.diagnostic_share_only || inputs.album_grid_only || inputs.book_ui_only || inputs.book_shelf_recovery_only) && '["ui"]' || (inputs.playback_priority_only || inputs.search_keyboard_only || inputs.remote_reliability_only || inputs.carplay_only || inputs.book_artwork_only || inputs.music_startup_only || inputs.book_controls_only || inputs.book_paging_only || inputs.volume_alignment_only || inputs.navigation_refresh_only || inputs.read_recovery_only || inputs.audiobooks_only) && '["targeted"]' || '["app","ui"]') }}
+        shard: ${{ fromJSON((inputs.playback_priority_only || inputs.search_keyboard_only || inputs.diagnostic_share_only || inputs.remote_reliability_only || inputs.carplay_only || inputs.book_artwork_only || inputs.album_grid_only || inputs.book_ui_only || inputs.book_shelf_recovery_only || inputs.music_startup_only || inputs.book_controls_only || inputs.book_paging_only || inputs.volume_alignment_only || inputs.navigation_refresh_only || inputs.read_recovery_only || inputs.audiobooks_only) && '["all"]' || '["0","1"]') }}
         exclude:
           - { suite: app, shard: '1' }
     runs-on: xcode-27
@@ -148,6 +152,7 @@ jobs:
           REMOTE_RELIABILITY_ONLY: ${{ inputs.remote_reliability_only }}
           DIAGNOSTIC_SHARE_ONLY: ${{ inputs.diagnostic_share_only }}
           SEARCH_KEYBOARD_ONLY: ${{ inputs.search_keyboard_only }}
+          PLAYBACK_PRIORITY_ONLY: ${{ inputs.playback_priority_only }}
         run: |
           DEVICE=$(xcrun simctl list devices available -j | python3 -c 'import json,os,sys; d=json.load(sys.stdin); print(next(x["udid"] for group in d["devices"].values() for x in group if x["name"].startswith(os.environ["DEVICE_FAMILY"])))')
           ONLY_TESTS=(-only-testing:ArrifyUITests)
@@ -158,7 +163,18 @@ jobs:
             while IFS= read -r flag; do ONLY_TESTS+=("$flag"); done < build/ui-test-selection.txt
           fi
           if [ "$MUSIC_STARTUP_ONLY" = "true" ]; then
-            ONLY_TESTS=(-only-testing:ArrifyAppTests/MusicStartupRecoveryTests)
+            ONLY_TESTS=(
+              -only-testing:ArrifyAppTests/MusicStartupRecoveryTests
+              -only-testing:ArrifyAppTests/MusicSeekRecoveryTests
+              -only-testing:ArrifyAppTests/SystemMediaControlTests/testQueuedSeekDoesNotGrantPlaybackAfterTakeoverRouteLoss
+              -only-testing:ArrifyAppTests/RemotePresentationCompatibilityTests/testLocalRestoreOverlapsRemoteCleanupButSignOutDrainsBeforeNewLogin
+              -only-testing:ArrifyAppTests/PlaybackTransitionTests/testCancelledActivationCannotClearReplacementDuringConflictRecovery
+              -only-testing:ArrifyAppTests/PlaybackTransitionTests/testFourthSkipUsesRefreshedWindowBeforeLaterAcknowledgementsFinish
+              -only-testing:ArrifyAppTests/PlaybackTransitionTests/testRequestedCacheAdmissionFillsOnlyItsTargetAndReplacementTokenFencesLateBytes
+              -only-testing:ArrifyAppTests/PlaybackTransitionTests/testRequestedSuccessorRetriesIntentionalDeferralAndPreparingWithoutLaterAcknowledgements
+              -only-testing:ArrifyAppTests/PlaybackTransitionTests/testPauseCancelsRequestedSuccessorPreparationRetryWithoutExtraDownloads
+              -only-testing:ArrifyAppTests/PlaybackTransitionTests/testAcknowledgementsDrainingStartsUncachedNextWithoutWaitingForTargetDownloadCancellation
+            )
           fi
           if [ "$ALBUM_GRID_ONLY" = "true" ]; then
             ONLY_TESTS=(-only-testing:ArrifyUITests/LaunchTests/testAlbumGridKeepsPositionWhenTitlePagesAppendAndRetry -only-testing:ArrifyUITests/LaunchTests/testAlbumGridKeepsPositionWhenRecentPagesAppendAndRetry)
@@ -201,6 +217,9 @@ jobs:
           fi
           if [ "$SEARCH_KEYBOARD_ONLY" = "true" ]; then
             ONLY_TESTS=(-only-testing:ArrifyAppTests/PlaybackTransitionTests -only-testing:ArrifyAppTests/PlaybackDiagnosticsTests -only-testing:ArrifyAppTests/NetworkResilienceCacheTests -only-testing:ArrifyAppTests/CachePartialRetentionTests -only-testing:ArrifyAppTests/CacheResumptionTests -only-testing:ArrifyAppTests/MusicStartupRecoveryTests -only-testing:ArrifyUITests/LaunchTests/testSearchFirstFocusDuringLocalPlayback -only-testing:ArrifyUITests/LaunchTests/testSearchFirstFocusWithRemotePlaybackAndTakeover -only-testing:ArrifyUITests/LaunchTests/testLongTitlePlayerDismissalRestoresSearchResponsiveness -only-testing:ArrifyUITests/LaunchTests/testSearchPopularityAndSongOptions)
+          fi
+          if [ "$PLAYBACK_PRIORITY_ONLY" = "true" ]; then
+            ONLY_TESTS=(-only-testing:ArrifyAppTests/PlaybackTransitionTests -only-testing:ArrifyAppTests/MusicStartupRecoveryTests -only-testing:ArrifyAppTests/NetworkResilienceCacheTests -only-testing:ArrifyAppTests/CachePartialRetentionTests -only-testing:ArrifyAppTests/CacheResumptionTests -only-testing:ArrifyAppTests/HomeScreenQuickActionTests -only-testing:ArrifyAppTests/AudiobookSessionTests -only-testing:ArrifyAppTests/AudiobookDownloadTests)
           fi
           set -o pipefail
           xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator -resultBundlePath "build/${DEVICE_FAMILY}Tests.xcresult" "${ONLY_TESTS[@]}" CODE_SIGNING_ALLOWED=NO -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 900 test | tee build/ui-test.log

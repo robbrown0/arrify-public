@@ -1,6 +1,18 @@
 import Foundation
 import ArrifyCore
 
+/// A verified server may deliberately defer speculative work for current Play.
+/// Keep this distinct from real transfer failures and authorization cooldowns.
+struct CachePlaybackPriorityDeferral: Error {
+    let seconds: TimeInterval
+    init?(response: HTTPURLResponse) {
+        guard response.statusCode == 503,
+              response.value(forHTTPHeaderField: "X-Arrify-Deferred") == "playback-priority" else { return nil }
+        let requested = response.value(forHTTPHeaderField: "Retry-After").flatMap(Double.init) ?? 1
+        seconds = requested.isFinite ? min(5, max(1, requested)) : 1
+    }
+}
+
 @MainActor final class CacheResumableDownloads {
     enum Failure: Error { case busy, invalidRepresentation, workBudget, response(Int), invalidCompletion }
     struct Completion {
@@ -72,6 +84,9 @@ import ArrifyCore
             attempts += 1
             var request = URLRequest(url: url)
             request.httpMethod = "GET"; request.networkServiceType = .background
+            // Advisory demotion only; normal grant/owner checks still apply.
+            // Foundation retains this original request in its opaque resume data.
+            request.setValue("prefetch", forHTTPHeaderField: "X-Arrify-Work")
             request.allowsCellularAccess = currentRequestPolicy.cellular
             request.allowsExpensiveNetworkAccess = currentRequestPolicy.expensive
             request.allowsConstrainedNetworkAccess = currentRequestPolicy.constrained
@@ -100,6 +115,24 @@ import ArrifyCore
             // HTTP error bodies are completed downloads too. Classify them
             // before whole-file validation, preserving actual status evidence.
             let status = result.response?.statusCode ?? 0
+            if let response = result.response, let deferred = CachePlaybackPriorityDeferral(response: response) {
+                if let file = result.file { try? FileManager.default.removeItem(at: file) }
+                // The error body supplies no media validators/resume state.
+                // Preserve the old checkpoint, but charge this actual attempt
+                // and work so repeated priority responses cannot reset its cap.
+                if let saved {
+                    guard CacheTransferBudget.permitsAttempt(activeSeconds: totalWork, attempts: attempts) else {
+                        throw Failure.workBudget
+                    }
+                    let charged = CachePartial(identity: saved.identity, originalURL: saved.originalURL,
+                        originalGrantExpires: saved.originalGrantExpires, validator: saved.validator,
+                        requestPolicy: saved.requestPolicy, resumeData: saved.resumeData,
+                        lastObservedWrittenBytes: saved.lastObservedWrittenBytes, createdUptime: saved.createdUptime,
+                        activeTransferSeconds: totalWork, attempts: attempts)
+                    if let reservation = charged.reservation, canRetain(reservation) { partial = charged }
+                }
+                throw deferred
+            }
             if status >= 300 {
                 if let file = result.file { try? FileManager.default.removeItem(at: file) }
                 if resumed, status == 416, !freshFallbackUsed {

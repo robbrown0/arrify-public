@@ -25,6 +25,10 @@ import CryptoKit
         }
     }
     private let api: APIClient
+    enum TransferAction: Equatable { case suspend, resume }
+    private let taskScheduling: @MainActor (URLSessionDownloadTask, TransferAction) -> Void
+    private let makeDownloadTask: @MainActor (URLSession, URL, Data?) -> URLSessionDownloadTask
+    private let enumerateTasks: @MainActor (URLSession) async -> [URLSessionTask]
     private let configuration: @MainActor (String) -> URLSessionConfiguration
     private var root: URL?
     private var session: URLSession?
@@ -35,6 +39,58 @@ import CryptoKit
     private(set) var working: Set<String> = []
     private(set) var errors: [String: String] = [:]
     private var transferProgress: [String: (Int64, Int64)] = [:]
+    private struct PriorityTransfer {
+        let task: URLSessionDownloadTask
+        let epoch: UUID
+        let name: String
+        let book: String
+        var suspendedForPlayback = false
+    }
+    private var explicitPlaybackPriorities: Set<UUID> = []
+    private var priorityTransfers: [Int: PriorityTransfer] = [:]
+    private var removing: [String: UUID] = [:]
+    private var removalGenerations: [String: UUID] = [:]
+    func setExplicitPlaybackPriority(_ token: UUID, enabled: Bool) {
+        if enabled { explicitPlaybackPriorities.insert(token) }
+        else { explicitPlaybackPriorities.remove(token) }
+        reconcilePriorityTransfers()
+        if explicitPlaybackPriorities.isEmpty {
+            let ticket = epoch
+            Task { [weak self] in
+                guard let self, self.epoch == ticket, self.explicitPlaybackPriorities.isEmpty else { return }
+                await self.resumeNextDeferred()
+            }
+        }
+    }
+    private func knownTransfer(_ task: URLSessionDownloadTask) -> PriorityTransfer? {
+        guard let name = task.taskDescription else { return nil }
+        let pieces = name.split(separator: "/")
+        guard pieces.count == 3, let record = records[String(pieces[0])],
+              record.transferId == String(pieces[1]),
+              record.manifest.book.parts?.contains(where: { partName($0) == String(pieces[2]) }) == true else { return nil }
+        return PriorityTransfer(task: task, epoch: epoch, name: name, book: String(pieces[0]))
+    }
+    private func reconcilePriorityTransfers() {
+        for (id, var transfer) in priorityTransfers {
+            guard transfer.epoch == epoch, transfer.task.taskDescription == transfer.name,
+                  knownTransfer(transfer.task) != nil, removing[transfer.book] == nil,
+                  ![.canceling, .completed].contains(transfer.task.state) else {
+                priorityTransfers.removeValue(forKey: id); continue
+            }
+            let policyAllows = !deferNonessential || transfer.book == priorityDownloadID
+            if !explicitPlaybackPriorities.isEmpty || records[transfer.book]?.userPaused == true {
+                if transfer.task.state == .running {
+                    taskScheduling(transfer.task, .suspend); transfer.suspendedForPlayback = true
+                }
+                // A task newly created or reattached suspended has not received
+                // suspend(). Its single pending resume is owned by this ledger.
+            } else if transfer.suspendedForPlayback, errors[transfer.book] == nil, policyAllows {
+                if transfer.task.state == .suspended { taskScheduling(transfer.task, .resume) }
+                transfer.suspendedForPlayback = false
+            }
+            priorityTransfers[id] = transfer
+        }
+    }
     private var priorityBook: Audiobook?
     private var priorityPosition = 0.0
     private var priorityRate = 1.0
@@ -42,8 +98,15 @@ import CryptoKit
     private var deferredTask: Task<Void, Never>?
     private var deferredGeneration = UUID()
     private(set) var revision = 0
-    init(api: APIClient, configuration: @escaping @MainActor (String) -> URLSessionConfiguration = { URLSessionConfiguration.background(withIdentifier:$0) }) {
-        self.api = api; self.configuration = configuration
+    init(api: APIClient, configuration: @escaping @MainActor (String) -> URLSessionConfiguration = { URLSessionConfiguration.background(withIdentifier:$0) },
+         taskScheduling: @escaping @MainActor (URLSessionDownloadTask, TransferAction) -> Void = { task, action in
+             switch action { case .suspend: task.suspend(); case .resume: task.resume() }
+         }, makeDownloadTask: @escaping @MainActor (URLSession, URL, Data?) -> URLSessionDownloadTask = { session, url, data in
+             if let data { return session.downloadTask(withResumeData: data) }
+             return session.downloadTask(with: url)
+         }, enumerateTasks: @escaping @MainActor (URLSession) async -> [URLSessionTask] = { await $0.allTasks }) {
+        self.api = api; self.configuration = configuration; self.taskScheduling = taskScheduling
+        self.makeDownloadTask = makeDownloadTask; self.enumerateTasks = enumerateTasks
     }
     func configure() async {
         guard let scope = try? await api.sessionScope() else { return }
@@ -52,7 +115,8 @@ import CryptoKit
         if root == directory { return }
         session?.invalidateAndCancel(); epoch = UUID(); let ticket = epoch
         deferredTask?.cancel(); deferredTask = nil; deferredGeneration = UUID()
-        if root != nil { priorityBook = nil }
+        if root != nil { priorityBook = nil; explicitPlaybackPriorities.removeAll() }
+        priorityTransfers.removeAll(); removing.removeAll(); removalGenerations.removeAll()
         root = directory; records = [:]; editionReads = [:]; errors = [:]; working = []; transferProgress = [:]
         do {
             try FileManager.default.createDirectory(at:directory, withIntermediateDirectories:true,
@@ -65,13 +129,14 @@ import CryptoKit
             let handler = BookDownloadDelegate(root:directory, identifier:identifier, progress:{ [weak self] name, received, expected in
                 Task { @MainActor in
                     let parts = name.split(separator:"/"); guard parts.count == 3 else { return }; let book = String(parts[0])
-                    guard let self, self.epoch == ticket, self.records[book]?.transferId == String(parts[1]) else { return }
+                    guard let self, self.epoch == ticket, self.removing[book] == nil, self.records[book]?.transferId == String(parts[1]) else { return }
                     self.transferProgress[book] = (received, expected)
                 }
             }) { [weak self] name, error in
                 Task { @MainActor in
                     let parts = name.split(separator:"/"); guard parts.count == 3 else { return }; let book = String(parts[0])
-                    guard let self, self.epoch == ticket, self.records[book]?.transferId == String(parts[1]) else { return }
+                    guard let self, self.epoch == ticket, self.removing[book] == nil, self.records[book]?.transferId == String(parts[1]) else { return }
+                    self.priorityTransfers = self.priorityTransfers.filter { $0.value.name != name }
                     self.working.remove(book); self.errors[book] = error
                     // A paused transfer keeps its last byte count for the progress
                     // pie. A resumed task replaces it with observed transfer data.
@@ -93,9 +158,15 @@ import CryptoKit
             config.multipathServiceType = .none
             let queue = OperationQueue(); queue.maxConcurrentOperationCount = 1
             let value = URLSession(configuration:config, delegate:handler, delegateQueue:queue); session = value
-            let tasks = await value.allTasks
-            guard epoch == ticket else { return }
-            working = Set(tasks.compactMap { $0.taskDescription?.split(separator:"/").first.map(String.init) })
+            let tasks = await enumerateTasks(value)
+            guard epoch == ticket, session === value else { return }
+            for case let task as URLSessionDownloadTask in tasks {
+                guard var transfer = knownTransfer(task), ![.canceling, .completed].contains(task.state) else { continue }
+                working.insert(transfer.book)
+                if task.state == .suspended { transfer.suspendedForPlayback = true }
+                priorityTransfers[task.taskIdentifier] = transfer
+            }
+            reconcilePriorityTransfers()
         } catch { errors["storage"] = "Downloads are unavailable. Free some device storage and try again." }
     }
     private func partName(_ part: AudiobookPart) -> String {
@@ -169,6 +240,7 @@ import CryptoKit
         // does not change a user's permanent-book data policy. Only an actual
         // prediction temporarily gives current listening priority over other books.
         deferNonessential = plan.deferNonessential && [.preparing, .degraded].contains(plan.mode)
+        reconcilePriorityTransfers()
         guard deferredTask == nil, working.isEmpty, records.contains(where: { id, record in
             record.networkDeferred == true && record.userPaused != true && errors[id] == nil &&
             (!deferNonessential || id == priorityDownloadID)
@@ -211,7 +283,7 @@ import CryptoKit
     private func resumeNextDeferred() async {
         // Existing in-flight parts finish normally. Resume at most one deferred
         // book after a completion, so recovery does not launch a request burst.
-        guard working.isEmpty, !Task.isCancelled else { return }
+        guard explicitPlaybackPriorities.isEmpty, working.isEmpty, !Task.isCancelled else { return }
         let ids = records.keys.sorted { first, second in
             let firstPreferred = first == priorityDownloadID, secondPreferred = second == priorityDownloadID
             if firstPreferred != secondPreferred { return firstPreferred }
@@ -228,13 +300,14 @@ import CryptoKit
         try JSONEncoder().encode(record).write(to:root.appending(path:id + ".json"), options:[.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
     func download(_ id: String) async {
-        await configure(); guard root != nil else { return }
+        await configure(); guard root != nil, removing[id] == nil else { return }
         // Deferred work is already requested. Its visible Pause action remains
         // available, and repeated calls must not refresh the same grant in a loop.
         if isDeferred(id), let saved = records[id], !needsUpdate(latestBook(for:saved.book)) {
             await schedule(id); return
         }
         let ticket = epoch
+        var removalGeneration = removalGenerations[id]
         do {
             let manifest = try await api.audiobookDownload(id)
             var urls: [String] = []
@@ -242,7 +315,7 @@ import CryptoKit
                 guard let path = part.url else { throw APIError.invalidEndpoint }
                 urls.append(try await self.api.audiobookMediaURL(path).absoluteString)
             }
-            guard epoch == ticket, let root else { return }
+            guard epoch == ticket, removing[id] == nil, removalGenerations[id] == removalGeneration, let root else { return }
             let size = (manifest.book.parts ?? []).reduce(Int64(0)) { $0 + ($1.sizeBytes ?? 0) }
             let storage = try root.resourceValues(forKeys:[.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
             let capacity = storage.volumeAvailableCapacityForImportantUsage ?? Int64(storage.volumeAvailableCapacity ?? 0)
@@ -250,7 +323,12 @@ import CryptoKit
                 errors[id] = "There isn’t enough free space to download this book."; return
             }
             if let old = records[id], !AudiobookEdition.matches(old.manifest.book,manifest.book) {
-                await remove(id)
+                // Only this removal's successful completion authorizes replacing
+                // its edition. A newer user removal or account change wins.
+                guard let completedRemoval = await remove(id), epoch == ticket,
+                      removing[id] == nil, removalGenerations[id] == completedRemoval,
+                      self.root == root else { return }
+                removalGeneration = completedRemoval
             }
             let old = records[id]
             if old?.addresses != urls || old?.manifest.lease != manifest.lease {
@@ -264,13 +342,15 @@ import CryptoKit
                 lastPosition:old?.lastPosition, remoteStamp:old?.remoteStamp, finished:old?.finished,
                 latestBook:manifest.book, userPaused:false, networkDeferred:false); errors[id] = nil
             editionReads[id] = Date()
-            try persist(id); await schedule(id)
+            try persist(id); reconcilePriorityTransfers(); await schedule(id)
         } catch where RequestCancellation.matches(error) {} catch {
-            if epoch == ticket { errors[id] = "Download paused. Your completed parts are saved. Try again when connected." }
+            if epoch == ticket, removing[id] == nil, removalGenerations[id] == removalGeneration {
+                errors[id] = "Download paused. Your completed parts are saved. Try again when connected."
+            }
         }
     }
     private func schedule(_ id: String) async {
-        guard !working.contains(id), errors[id] == nil, let record = records[id], record.userPaused != true,
+        guard removing[id] == nil, !working.contains(id), errors[id] == nil, let record = records[id], record.userPaused != true,
               let session, let root else { return }
         var parts = record.manifest.book.parts ?? []
         if let book = priorityBook, book.id == id, AudiobookEdition.matches(book, record.manifest.book) {
@@ -284,7 +364,7 @@ import CryptoKit
         guard let part = parts.first(where:{ file(record.manifest.book, part:$0) == nil }) else {
             records[id]?.networkDeferred = false; try? persist(id); revision += 1; return
         }
-        if deferNonessential && id != priorityDownloadID {
+        if !explicitPlaybackPriorities.isEmpty || (deferNonessential && id != priorityDownloadID) {
             records[id]?.networkDeferred = true; try? persist(id); revision += 1; return
         }
         guard record.addresses.indices.contains(part.index), let url = URL(string:record.addresses[part.index]) else { return }
@@ -294,18 +374,21 @@ import CryptoKit
             let name = id + "/" + record.transferId + "/" + partName(part)
             let resume = root.appending(path:name + ".resume")
             records[id]?.networkDeferred = false; try persist(id)
-            let task: URLSessionDownloadTask
-            if let data = try? Data(contentsOf:resume) { task = session.downloadTask(withResumeData:data) }
-            else { task = session.downloadTask(with:url) }
+            let task = makeDownloadTask(session, url, try? Data(contentsOf: resume))
             task.taskDescription = name; task.priority = URLSessionTask.lowPriority
-            working.insert(id); task.resume()
+            working.insert(id)
+            if var transfer = knownTransfer(task) {
+                transfer.suspendedForPlayback = !explicitPlaybackPriorities.isEmpty
+                priorityTransfers[task.taskIdentifier] = transfer
+            }
+            if explicitPlaybackPriorities.isEmpty { taskScheduling(task, .resume) }
         } catch { errors[id] = "Download paused. Check available device storage." }
     }
     func pause(_ id: String) async {
         records[id]?.userPaused = true; records[id]?.networkDeferred = false; try? persist(id)
         guard let session, let root else { return }
         let ticket = epoch
-        for task in await session.allTasks where task.taskDescription?.hasPrefix(id + "/") == true {
+        for task in await enumerateTasks(session) where task.taskDescription?.hasPrefix(id + "/") == true {
             if let download = task as? URLSessionDownloadTask {
                 let name = task.taskDescription ?? ""
                 let data = await download.cancelByProducingResumeData()
@@ -314,17 +397,30 @@ import CryptoKit
             }
         }
         guard epoch == ticket else { return }
+        priorityTransfers = priorityTransfers.filter { $0.value.book != id }
         working.remove(id)
     }
-    func remove(_ id: String) async {
-        guard let root else { return }; let ticket = epoch
-        if let session { for task in await session.allTasks where task.taskDescription?.hasPrefix(id + "/") == true { task.cancel() } }
-        guard epoch == ticket else { return }
+    @discardableResult func remove(_ id: String) async -> UUID? {
+        guard let root else { return nil }; let ticket = epoch, intent = UUID()
+        // Fence priority release and completion callbacks before enumerating.
+        // Even an outstanding grant read must not recreate the removed record.
+        removing[id] = intent; removalGenerations[id] = intent
+        records[id]?.userPaused = true; records[id]?.networkDeferred = false; try? persist(id)
+        priorityTransfers = priorityTransfers.filter { $0.value.book != id }
+        if let session {
+            let tasks = await enumerateTasks(session)
+            guard epoch == ticket, removing[id] == intent else { return nil }
+            for task in tasks where task.taskDescription?.hasPrefix(id + "/") == true { task.cancel() }
+        }
+        guard epoch == ticket, removing[id] == intent else { return nil }
         records.removeValue(forKey:id); editionReads.removeValue(forKey:id); working.remove(id); errors.removeValue(forKey:id); transferProgress.removeValue(forKey:id)
         try? FileManager.default.removeItem(at:root.appending(path:id)); try? FileManager.default.removeItem(at:root.appending(path:id + ".json")); revision += 1
+        removing[id] = nil
+        return intent
     }
     func clear() {
         deferredGeneration = UUID(); deferredTask?.cancel(); deferredTask = nil; priorityBook = nil
+        explicitPlaybackPriorities.removeAll(); priorityTransfers.removeAll(); removing.removeAll(); removalGenerations.removeAll()
         epoch = UUID(); delegate?.invalidate(); session?.invalidateAndCancel(); session = nil; delegate = nil
         if let root { try? FileManager.default.removeItem(at:root) }
         root = nil; records = [:]; editionReads = [:]; working = []; errors = [:]; transferProgress = [:]; revision += 1
@@ -396,6 +492,14 @@ private final class BookDownloadDelegate: NSObject, URLSessionDownloadDelegate, 
     static func finish(_ id: String) { handlers.removeValue(forKey:id)?() }
 }
 @MainActor final class ArrifyApplicationDelegate: NSObject, UIApplicationDelegate {
+    func application(_ application: UIApplication, configurationForConnecting connectingSceneSession: UISceneSession,
+                     options: UIScene.ConnectionOptions) -> UISceneConfiguration {
+        guard connectingSceneSession.role == .windowApplication else { return connectingSceneSession.configuration }
+        let configuration = UISceneConfiguration(name: connectingSceneSession.configuration.name,
+                                                  sessionRole: connectingSceneSession.role)
+        configuration.delegateClass = HomeScreenQuickActionSceneDelegate.self
+        return configuration
+    }
     func application(_ application: UIApplication, handleEventsForBackgroundURLSession identifier: String, completionHandler: @escaping () -> Void) {
         AudiobookBackgroundEvents.receive(identifier, handler:completionHandler)
     }

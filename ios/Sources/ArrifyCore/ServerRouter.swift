@@ -77,6 +77,14 @@ actor ServerRouter {
         status.connected = true
         status.degraded = slowResponses >= 2
     }
+    /// A deliberate supporting-work deferral supplies a newer response ordering
+    /// fence, while preserving the selected route's existing health evidence.
+    func deferred(_ endpoint: Endpoint, observation: Observation) {
+        guard status.address == endpoint.url.absoluteString, accepts(observation) else {
+            report("stale", observation: observation); return
+        }
+        report("deferred", observation: observation)
+    }
     func snapshot() -> ServerConnection { status }
     func invalidate() {
         guard !Task.isCancelled else { return }

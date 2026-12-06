@@ -7,7 +7,8 @@ public struct HTTPResult: Sendable {
     public let status: Int
     public let data: Data
     public let retryAfterSeconds: Double?
-    public init(status: Int, data: Data, retryAfterSeconds: Double? = nil) { self.status = status; self.data = data; self.retryAfterSeconds = retryAfterSeconds }
+    public let playbackPriorityDeferred: Bool
+    public init(status: Int, data: Data, retryAfterSeconds: Double? = nil, playbackPriorityDeferred: Bool = false) { self.status = status; self.data = data; self.retryAfterSeconds = retryAfterSeconds; self.playbackPriorityDeferred = status == 503 && playbackPriorityDeferred }
 }
 public protocol HTTPTransport: Sendable {
     func send(_ request: URLRequest) async throws -> HTTPResult
@@ -81,7 +82,12 @@ public final class SessionTransport: HTTPTransport, Sendable {
         let selected = artwork ? images : multipath == .interactive && multipathEnabled() ? commands : session
         let (data, response) = try await selected.data(for: request)
         guard let response = response as? HTTPURLResponse else { throw APIError.invalidResponse }
-        return HTTPResult(status: response.statusCode, data: data, retryAfterSeconds: response.value(forHTTPHeaderField: "Retry-After").flatMap(Double.init))
+        return Self.received(data, response: response)
+    }
+    static func received(_ data: Data, response: HTTPURLResponse) -> HTTPResult {
+        HTTPResult(status: response.statusCode, data: data,
+            retryAfterSeconds: response.value(forHTTPHeaderField: "Retry-After").flatMap(Double.init),
+            playbackPriorityDeferred: response.statusCode == 503 && response.value(forHTTPHeaderField: "X-Arrify-Deferred") == "playback-priority")
     }
     public func listeningEvents(_ request: URLRequest, changed: @escaping @Sendable () async -> Void) async throws {
         #if canImport(FoundationNetworking)

@@ -8,6 +8,7 @@ from unittest.mock import patch
 from app.accounts import Accounts
 from app.connections import connected_users,ActiveStreams
 from app.server import Handler,Error
+from app.playback_work import PlaybackWork
 
 class ConnectionTests(unittest.TestCase):
     def setUp(self):
@@ -62,11 +63,20 @@ class ConnectionTests(unittest.TestCase):
         with self.assertRaises(Error) as e:h.get()
         self.assertEqual(e.exception.status,403)
     def test_audio_transfer_tracker_cleans_up_on_failure_and_does_not_count_head(self):
-        for command in ('GET','HEAD'):
-            h=Handler.__new__(Handler);h.command=command;h.headers={};h.identity=lambda:{'id':2};h.server=SimpleNamespace(active_streams=self.streams)
-            def fail(*args):
-                self.assertEqual(len(self.streams.snapshot()['items']),0 if command=='HEAD' else 1)
-                raise BrokenPipeError()
-            h._stream=fail
-            with self.assertRaises(BrokenPipeError):h.stream(10,{'profile':['original']})
-            self.assertEqual(self.streams.snapshot()['items'],[])
+        for admitted in (False,True):
+            for command in ('GET','HEAD'):
+                with self.subTest(admitted=admitted,command=command):
+                    h=Handler.__new__(Handler);h.command=command;h.headers={};h.identity=lambda:{'id':2}
+                    h.server=SimpleNamespace(active_streams=self.streams)
+                    work=PlaybackWork() if admitted else None
+                    if work:
+                        h.server.playback_work=work;h.server.accounts=self.a
+                        h.server.player=SimpleNamespace(load=lambda uid:self.state)
+                    def fail(*args):
+                        self.assertEqual(len(self.streams.snapshot()['items']),0 if command=='HEAD' else 1)
+                        if work:self.assertEqual((work.media,work.accounts),(1,{2:1}))
+                        raise BrokenPipeError()
+                    h._stream=fail
+                    with self.assertRaises(BrokenPipeError):h.stream(10,{'profile':['original']})
+                    self.assertEqual(self.streams.snapshot()['items'],[])
+                    if work:self.assertEqual((work.media,work.background,work.accounts),(0,0,{}))

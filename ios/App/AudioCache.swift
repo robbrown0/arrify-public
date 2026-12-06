@@ -72,6 +72,7 @@ import ArrifyCore
         let id: Int
         let bytes: Int
         let token: UUID
+        let requestedPlayback: UUID?
         let task: Task<Void, Never>
     }
     // Cancellation is a request, not completion. Retain this slot and its byte
@@ -81,7 +82,10 @@ import ArrifyCore
     var reservedBytes: Int {
         (activeDownload?.bytes ?? 0) + Int(resumable?.reservation(excluding: activeDownload?.key) ?? 0)
     }
-    private(set) var startupPending = false
+    private var mediaStartupPending = false
+    private var commandPriority: UUID?
+    private var priorityDeferredUntil = -Double.infinity
+    var startupPending: Bool { mediaStartupPending || commandPriority != nil }
     var items: [BufferEntry] = []
     var downloadedBytes: Int { files.values.reduce(0) { $0 + $1.bytes } + retiredFiles.values.reduce(0, +) }
     init(download: (@Sendable (URL) async throws -> (URL, URLResponse))? = nil,
@@ -114,6 +118,7 @@ import ArrifyCore
             }
             self.download = { url, multipath, cellular in
                 var request = URLRequest(url: url)
+                request.setValue("prefetch", forHTTPHeaderField: "X-Arrify-Work")
                 request.allowsCellularAccess = cellular
                 request.allowsExpensiveNetworkAccess = cellular
                 request.allowsConstrainedNetworkAccess = false
@@ -271,7 +276,7 @@ import ArrifyCore
         measurementTicket = UUID()
         resumable?.revoke(); partialEligibility = []; manifestOwnerEpoch = nil
         generation = UUID(); fillGeneration = UUID()
-        startupPending = false
+        mediaStartupPending = false; commandPriority = nil; priorityDeferredUntil = -Double.infinity
         failedTransfers = [:]
         lastNetworkPath = nil; lastRecoveryAdmission = -Double.infinity
         activeDownload?.task.cancel(); wantedDownloadKeys = []
@@ -281,14 +286,14 @@ import ArrifyCore
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     }
     func prioritizePlaybackStartup() {
-        startupPending = true
+        mediaStartupPending = true
         pausePrefetch()
     }
     /// The player has already verified a complete local successor. Pause new
     /// scheduling, but do not discard a useful transfer to protect nonexistent
     /// streaming traffic. The caller supplies the witnessed remaining queue.
     func prioritizeCachedTransition(keeping ids: Set<Int>) {
-        startupPending = true
+        mediaStartupPending = true
         fillGeneration = UUID()
         if let active = activeDownload, ids.contains(active.id) {
             wantedDownloadKeys = [active.key]
@@ -312,7 +317,33 @@ import ArrifyCore
         resumable?.revoke()
         partialEligibility = []; manifestOwnerEpoch = nil
     }
-    func playbackStarted() { startupPending = false }
+    /// A command can wait for state/ownership without a new media item yet.
+    /// Its token must not release a newer command or an unrelated media startup.
+    func prioritizePlaybackCommand(_ token: UUID, retainingActiveDownload: Bool) {
+        commandPriority = token
+        if retainingActiveDownload {
+            fillGeneration = UUID()
+            wantedDownloadKeys = activeDownload.map { [$0.key] } ?? []
+        } else { pausePrefetch() }
+    }
+    func permitsRequestedPlayback(_ token: UUID) -> Bool {
+        !mediaStartupPending && commandPriority == token
+    }
+    func cancelRequestedPlayback(_ token: UUID) {
+        guard let active = activeDownload, active.requestedPlayback == token else { return }
+        // Keep the real worker/reservation until it drains, but do not join it
+        // when the server is ready to authorize streaming the requested song.
+        fillGeneration = UUID(); wantedDownloadKeys.remove(active.key); active.task.cancel()
+    }
+    func requestedPlaybackRetryDelay(for media: MediaItem, token: UUID) -> TimeInterval? {
+        guard permitsRequestedPlayback(token), let failure = failedTransfers[media.trackId],
+              failure.key == key(media), failure.bytes == media.sizeBytes else { return nil }
+        return max(0, failure.retryAfter - uptime())
+    }
+    func finishPlaybackCommand(_ token: UUID) {
+        if commandPriority == token { commandPriority = nil }
+    }
+    func playbackStarted() { mediaStartupPending = false }
     /// A genuinely different eligible path may recover a failed transfer. Keep
     /// its failure history and rate-limit these admissions across path flapping.
     @discardableResult func networkChanged(_ path: ResiliencePath, measurementTicket: UUID? = nil) -> Bool {
@@ -334,8 +365,13 @@ import ArrifyCore
             attempts: previous.attempts, retryAfter: now)
         return true
     }
-    func fill(_ manifest: Manifest, api: APIClient, prioritizing ids: [Int]? = nil, position: Double = 0, currentDuration: Double = 0, onReady: (() async -> Void)? = nil) async {
-        guard !startupPending, plan.allowDownloads else { return }
+    func fill(_ manifest: Manifest, api: APIClient, prioritizing ids: [Int]? = nil, position: Double = 0, currentDuration: Double = 0,
+              requestedPlayback: (token: UUID, trackId: Int)? = nil, onReady: (() async -> Void)? = nil) async {
+        func admissionIsCurrent() -> Bool {
+            if let request = requestedPlayback { return permitsRequestedPlayback(request.token) }
+            return !startupPending
+        }
+        guard admissionIsCurrent(), plan.allowDownloads, uptime() >= priorityDeferredUntil else { return }
         let epoch = generation
         let pass = UUID(); fillGeneration = pass
         let preferred = ids ?? []
@@ -346,7 +382,11 @@ import ArrifyCore
         order = requested + order.filter { !wanted.contains($0) && files[$0] != nil }
         coverageItems = ordered
         updateCoverageMetadata(ordered)
-        let window = Array(ordered.prefix(min(Self.maximumEntries, max(0, plan.windowCount))))
+        // Explicit Next can need one newly witnessed successor while earlier
+        // cached acknowledgements drain. This is the requested media, not a
+        // permission to restart the rest of the speculative window.
+        let eligible = requestedPlayback.map { request in ordered.filter { $0.trackId == request.trackId } } ?? ordered
+        let window = Array(eligible.prefix(min(Self.maximumEntries, max(0, plan.windowCount))))
         var covered = 0.0
         func completedSeconds(_ item: MediaItem, index: Int) -> Double {
             let duration = item.durationSeconds.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
@@ -373,8 +413,8 @@ import ArrifyCore
                                totalBytes: min(256 * 1024 * 1024, max(0, item.sizeBytes ?? 0)), state: ready ? "ready" : "queued")
         }
         for (index, item) in window.enumerated() {
-            guard index < plan.windowCount else { return }
-            guard epoch == generation, fillGeneration == pass, !Task.isCancelled, plan.allowDownloads, !startupPending else { return }
+            guard index < plan.windowCount, uptime() >= priorityDeferredUntil else { return }
+            guard epoch == generation, fillGeneration == pass, !Task.isCancelled, plan.allowDownloads, admissionIsCurrent() else { return }
             // A prediction target counts completed usable files, never a long
             // unavailable/oversized/failed candidate that prevented later work.
             if let target = plan.targetSeconds, covered >= target {
@@ -391,10 +431,10 @@ import ArrifyCore
             while let active = activeDownload {
                 await active.task.value
                 guard epoch == generation, fillGeneration == pass, !Task.isCancelled,
-                      plan.allowDownloads, !startupPending, index < plan.windowCount else { return }
+                      plan.allowDownloads, admissionIsCurrent(), index < plan.windowCount else { return }
             }
             guard epoch == generation, fillGeneration == pass, !Task.isCancelled,
-                  plan.allowDownloads, !startupPending, wantedDownloadKeys.contains(cacheKey) else { return }
+                  plan.allowDownloads, admissionIsCurrent(), wantedDownloadKeys.contains(cacheKey) else { return }
             if file(for: item) != nil { covered += completedSeconds(item, index: index); await onReady?(); continue }
             if let failure = failedTransfers[item.trackId], failure.key == cacheKey,
                failure.bytes == size, uptime() < failure.retryAfter {
@@ -443,13 +483,18 @@ import ArrifyCore
                     } catch {
                         guard self.downloadIsCurrent(epoch: epoch, key: cacheKey, token: token),
                               !RequestCancellation.matches(error) else { return }
-                        self.deferFailedTransfer(id: item.trackId, key: cacheKey, bytes: size)
-                        self.update(item.trackId, state: "retrying")
-                        PlaybackDiagnostics.event("cache-download-failed \(DiagnosticError.fields(error))")
+                        if let deferral = error as? CachePlaybackPriorityDeferral {
+                            self.deferForPlaybackPriority(id: item.trackId, key: cacheKey, bytes: size, seconds: deferral.seconds)
+                            self.update(item.trackId, state: "retrying")
+                        } else {
+                            self.deferFailedTransfer(id: item.trackId, key: cacheKey, bytes: size)
+                            self.update(item.trackId, state: "retrying")
+                            PlaybackDiagnostics.event("cache-download-failed \(DiagnosticError.fields(error))")
+                        }
                     }
                 }
                 // No await separates admission, reservation and publication.
-                activeDownload = Download(key: cacheKey, id: item.trackId, bytes: size, token: token, task: task)
+                activeDownload = Download(key: cacheKey, id: item.trackId, bytes: size, token: token, requestedPlayback: requestedPlayback?.token, task: task)
                 await task.value
             }
             // Cancellation of a stale queue reader does not cancel a useful
@@ -461,6 +506,18 @@ import ArrifyCore
     private func downloadIsCurrent(epoch: UUID, key: String, token: UUID) -> Bool {
         generation == epoch && activeDownload?.token == token && wantedDownloadKeys.contains(key) &&
             !Task.isCancelled && plan.allowDownloads
+    }
+    private func deferForPlaybackPriority(id: Int, key: String, bytes: Int, seconds: TimeInterval) {
+        priorityDeferredUntil = max(priorityDeferredUntil, uptime() + seconds)
+        let previous = failedTransfers[id]
+        let attempts = previous?.key == key && previous?.bytes == bytes ? previous?.attempts ?? 0 : 0
+        failedTransfers[id] = FailedTransfer(key: key, bytes: bytes, attempts: attempts,
+            retryAfter: uptime() + seconds)
+        if failedTransfers.count > Self.maximumEntries,
+           let oldest = failedTransfers.min(by: { $0.value.retryAfter < $1.value.retryAfter })?.key {
+            failedTransfers.removeValue(forKey: oldest)
+        }
+        PlaybackDiagnostics.event("cache-deferred reason=priority seconds=\(Int(seconds.rounded(.up)))")
     }
     private func deferFailedTransfer(id: Int, key: String, bytes: Int) {
         let previous = failedTransfers[id]
@@ -531,6 +588,11 @@ import ArrifyCore
             let multipath = NetworkResilienceSettings.current.multipath && permitted && !ProcessInfo.processInfo.isLowPowerModeEnabled
             PlaybackDiagnostics.event("cache-download-start bytes=\(bytes)")
             let result = try await transfer(url, api: api, multipath: multipath, epoch: epoch, key: key, token: token, media: media, observed: { transferObservation = $0 })
+            if let response = result.1 as? HTTPURLResponse,
+               let deferred = CachePlaybackPriorityDeferral(response: response) {
+                try? FileManager.default.removeItem(at: result.0)
+                throw deferred
+            }
             if let response = result.1 as? HTTPURLResponse, [502, 503, 504].contains(response.statusCode) {
                 try? FileManager.default.removeItem(at: result.0)
                 throw APIError.rejected(status: response.statusCode, code: "stream_unavailable", message: "Stream unavailable")
@@ -538,6 +600,9 @@ import ArrifyCore
             return result
         } catch {
             guard downloadIsCurrent(epoch: epoch, key: key, token: token), !RequestCancellation.matches(error) else { throw CancellationError() }
+            // Deliberate supporting-work admission is not route failure and
+            // must never create alternate-route traffic or extend failure backoff.
+            if error is CachePlaybackPriorityDeferral { throw error }
             // The download is an idempotent GET. Alternate origins still require the pinned server proof.
             let evidence: APIClient.MediaRetryEvidence?
             if error is URLError { evidence = .transportFailure }

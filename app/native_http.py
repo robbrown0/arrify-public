@@ -81,6 +81,8 @@ def dispatch(handler, path, data=None):
                 user = a.identity(token, kind)
             except PermissionError:
                 raise NativeError(401, 'unauthenticated', 'Sign in again.') from None
+            work=getattr(handler.server,'playback_work',None)
+            if work:work.bind(user['id'])
             if getattr(handler, 'headers', {}).get('X-Arrify-Foreground') == '1':
                 service.activity(token)
             if path == PREFIX + 'remote-media/discovery' and data is None:

@@ -191,7 +191,7 @@ final class PlaybackTransitionTests: XCTestCase {
         executionTimeAllowance = 60
     }
 
-    @MainActor func fixture(cachedNext: Bool = false, windowSize: Int = 2, queueSize: Int? = nil, extendedCache: Bool = false, preloadCachedAssets: Bool = false, downloadProbe: StartupCacheProbe? = nil, makePlayerItem: @escaping (URL) -> AVPlayerItem = { AVPlayerItem(url: $0) }, onHistoryRecorded: (@MainActor () -> Void)? = nil, audioSession: any PlaybackAudioSession = UITestAudioSession(), backgroundTasks: any PlaybackBackgroundTasks = SystemPlaybackBackgroundTasks(), audioLifecycle: AudioSessionLifecycleObservation.Mode = .automatic, currentOnlyStartup: Bool = false, restrictDownloadsAfterWarmup: Bool = false, holdFutureManifest: Bool = false) async throws -> (PlaybackCoordinator, CallResumeTransitionTransport) {
+    @MainActor func fixture(cachedNext: Bool = false, windowSize: Int = 2, queueSize: Int? = nil, extendedCache: Bool = false, preloadCachedAssets: Bool = false, downloadProbe: StartupCacheProbe? = nil, makePlayerItem: ((URL) -> AVPlayerItem)? = nil, onHistoryRecorded: (@MainActor () -> Void)? = nil, audioSession: any PlaybackAudioSession = UITestAudioSession(), backgroundTasks: any PlaybackBackgroundTasks = SystemPlaybackBackgroundTasks(), audioLifecycle: AudioSessionLifecycleObservation.Mode = .automatic, currentOnlyStartup: Bool = false, restrictDownloadsAfterWarmup: Bool = false, holdFutureManifest: Bool = false) async throws -> (PlaybackCoordinator, CallResumeTransitionTransport) {
         let transport = CallResumeTransitionTransport()
         if currentOnlyStartup { await transport.honorCurrentOnlyStartup() }
         let api = APIClient(transport: transport, store: UITestStore())
@@ -211,10 +211,18 @@ final class PlaybackTransitionTests: XCTestCase {
         if extendedCache { cache.configure(PredictiveCachePlan(mode: .fill, windowCount: 64), cellular: false) }
         var initialItem: AVPlayerItem?, arranging = true
         var preparedAssets: [URL: AVURLAsset] = [:]
+        let streamingFixtureFiles = FixtureStreamingMediaFiles()
         var requestedNonlocalAsset = false
         let coordinator = PlaybackCoordinator(api: api, audioSession: audioSession, cache: cache, backgroundTasks: backgroundTasks, audioLifecycle: audioLifecycle, makePlayerItem: { url in
             if arranging && !url.isFileURL { requestedNonlocalAsset = true }
-            let item = preparedAssets[url].map { AVPlayerItem(asset: $0) } ?? makePlayerItem(url)
+            let item: AVPlayerItem
+            if let asset = preparedAssets[url] { item = AVPlayerItem(asset: asset) }
+            else if let makePlayerItem { item = makePlayerItem(url) }
+            else if !arranging, !url.isFileURL, let id = Int(url.lastPathComponent), let file = streamingFixtureFiles.file(for: id) {
+                // Exercise uncached URL selection with real media progress,
+                // without a new speculative cache fill inside the Play ACK.
+                item = AVPlayerItem(url: file)
+            } else { item = AVPlayerItem(url: url) }
             if arranging, initialItem == nil { initialItem = item }
             return item
         })
@@ -224,6 +232,7 @@ final class PlaybackTransitionTests: XCTestCase {
         await transport.setOwner(coordinator.deviceId)
         let manifest = try await api.manifest(deviceId: coordinator.deviceId, epoch: 1, profile: "original", windowCount: extendedCache ? 64 : 4)
         await cache.fill(manifest, api: api)
+        for id in 1...(queueSize ?? windowSize) { try streamingFixtureFiles.add(id, bytes: bytes) }
         let assetPreparationStarted = ProcessInfo.processInfo.systemUptime
         for media in manifest.items {
             let file = try XCTUnwrap(cache.file(for:media))
@@ -269,9 +278,8 @@ final class PlaybackTransitionTests: XCTestCase {
             // Exercise server-confirmed navigation without invalidating the audio
             // already queued in AVPlayer. AVPlayer may open that file lazily.
             if let queuedURL { try bytes.write(to: queuedURL) }
-            // Simulate the download completing while the command is in flight.
-            // The tap must use the server path, but preparation needs real audio.
-            await transport.restoreAudioOnAcknowledgement { await cache.fill(manifest, api: api) }
+            // The item provider supplies the same real WAV for the uncached
+            // URL. Cache membership remains absent throughout the command.
         }
         fixtureReady = true
         return (coordinator, transport)
@@ -515,6 +523,49 @@ final class PlaybackTransitionTests: XCTestCase {
         XCTAssertEqual(player.state?.currentTrackId,2,"The late acknowledgement must not replay or skip another song")
     }
 
+    @MainActor func testActivationWaitRetainsOnlyVerifiedCachedNextTransfer() async throws {
+        for cached in [true, false] {
+            let session = DelayedActivationSession(), probe = StartupCacheProbe()
+            let (player, transport) = try await fixture(cachedNext: true, windowSize: 3,
+                downloadProbe: probe, audioSession: session, audioLifecycle: .legacy)
+            defer { player.stop(); Task { await probe.releaseDownloads() } }
+            let manifest = try await player.api.manifest(deviceId: player.deviceId, epoch: 1, profile: "original")
+            player.cache.invalidate(3)
+            await probe.holdDownloads()
+            let background = Task { await player.cache.fill(manifest, api: player.api) }
+            for _ in 0..<200 { if await probe.waiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+            let heldDownload = await probe.waiting
+            XCTAssertTrue(heldDownload)
+            if !cached { player.cache.invalidate(2) }
+            NotificationCenter.default.post(name: AVAudioSession.interruptionNotification, object: nil,
+                userInfo: [AVAudioSessionInterruptionTypeKey: AVAudioSession.InterruptionType.began.rawValue])
+            for _ in 0..<100 where player.showsPauseControl { try await Task.sleep(for: .milliseconds(10)) }
+            session.hold = true
+            let next = Task { await player.send("next") }
+            for _ in 0..<200 where !session.waiting { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertTrue(session.waiting, "The session activation must remain held during transfer assertions")
+            if cached {
+                let cancellations = await probe.cancellations, stillHeld = await probe.waiting
+                XCTAssertEqual(cancellations, 0, "Complete authorized local Next need not cancel useful future bytes")
+                XCTAssertTrue(stillHeld)
+            } else {
+                for _ in 0..<200 { if await probe.cancellations > 0 { break }; try await Task.sleep(for: .milliseconds(10)) }
+                let cancellations = await probe.cancellations
+                XCTAssertEqual(cancellations, 1, "Uncached Next must cancel speculative bytes BEFORE activation is released")
+            }
+            XCTAssertTrue(player.cache.startupPending)
+            XCTAssertEqual(player.state?.currentTrackId, 1, "Activation is not permission to advance before it completes")
+            session.release()
+            for _ in 0..<300 { if await transport.nextWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+            await transport.allowTransitionsImmediately(); await transport.releaseNext()
+            await next.value
+            for _ in 0..<500 where player.state?.currentTrackId != 2 || !player.playbackProgressConfirmed { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertEqual(player.state?.currentTrackId, 2)
+            XCTAssertTrue(player.playbackProgressConfirmed)
+            await probe.releaseDownloads(); await background.value
+        }
+    }
+
     @MainActor func testPauseAndRapidNextDuringInterruptionActivationCannotAdvance() async throws {
         let session = DelayedActivationSession()
         let (player,transport) = try await fixture(cachedNext:true,audioSession:session,audioLifecycle:.legacy)
@@ -564,8 +615,41 @@ final class PlaybackTransitionTests: XCTestCase {
         XCTAssertEqual(player.state?.currentTrackId, 2)
     }
 
+    @MainActor func testRequestedCacheAdmissionFillsOnlyItsTargetAndReplacementTokenFencesLateBytes() async throws {
+        let transport = CallResumeTransitionTransport(), probe = StartupCacheProbe()
+        let api = APIClient(transport: transport, store: UITestStore())
+        try await api.login(endpoint: "https://fixture.invalid", username: "fixture", password: "fixture", deviceName: "Test")
+        let bytes = UITestAudiobookAudio.data(seconds: 1)
+        await transport.setSize(bytes.count); await transport.setWindowSize(4)
+        let manifest = try await api.manifest(deviceId: "fixture", epoch: 1, profile: "original")
+        let media = try XCTUnwrap(manifest.items.first { $0.trackId == 2 })
+        let cache = AudioCache(download: { try await probe.download($0, bytes: bytes) })
+        defer { cache.reset() }
+        let priority = UUID(); cache.prioritizePlaybackCommand(priority, retainingActiveDownload: false)
+        await cache.fill(manifest, api: api, requestedPlayback: (UUID(), 2))
+        let ignored = await probe.calls; XCTAssertEqual(ignored, 0)
+        await probe.holdDownloads(ignoringCancellation: true)
+        let filling = Task { await cache.fill(manifest, api: api, requestedPlayback: (priority, 2)) }
+        for _ in 0..<200 { if await probe.waiting { break }; try await Task.sleep(for: .milliseconds(5)) }
+        let requested = await probe.requestedIDs; XCTAssertEqual(requested, [2])
+        let replacement = UUID(); cache.prioritizePlaybackCommand(replacement, retainingActiveDownload: false)
+        await probe.releaseDownloads(); await filling.value
+        XCTAssertNil(cache.file(for: media), "Old completion cannot install bytes after its command is superseded")
+        cache.finishPlaybackCommand(priority)
+        XCTAssertTrue(cache.startupPending, "Old cleanup cannot open the replacement barrier")
+        cache.finishPlaybackCommand(replacement)
+        XCTAssertFalse(cache.startupPending)
+    }
+
     @MainActor func testFourthSkipUsesRefreshedWindowBeforeLaterAcknowledgementsFinish() async throws {
-        let (player, transport) = try await fixture(cachedNext: true, windowSize: 4, queueSize: 7)
+        try await exerciseRequestedFourthSkip()
+    }
+    @MainActor func testRequestedSuccessorRetriesIntentionalDeferralAndPreparingWithoutLaterAcknowledgements() async throws {
+        for preparing in [false, true] { try await exerciseRequestedFourthSkip(preparingFault: preparing) }
+    }
+    @MainActor private func exerciseRequestedFourthSkip(preparingFault: Bool? = nil) async throws {
+        let downloads = StartupCacheProbe()
+        let (player, transport) = try await fixture(cachedNext: true, windowSize: 4, queueSize: 7, downloadProbe: downloads)
         defer { player.stop() }
         for expected in 2...4 {
             for _ in 0..<500 where player.navigationPending { try await Task.sleep(for: .milliseconds(10)) }
@@ -573,6 +657,8 @@ final class PlaybackTransitionTests: XCTestCase {
             XCTAssertEqual(player.state?.currentTrackId, expected)
         }
         for _ in 0..<500 where player.navigationPending { try await Task.sleep(for: .milliseconds(10)) }
+        if let preparingFault { await transport.failRequestedSuccessor(preparing: preparingFault) }
+        let probesBefore = await transport.capabilityRequests
         var completed = false
         let start = ProcessInfo.processInfo.systemUptime
         let fourth = Task { await player.send("next"); completed = true }
@@ -584,6 +670,11 @@ final class PlaybackTransitionTests: XCTestCase {
         XCTAssertFalse(player.navigationPending, "Measure real media progress, not just the command returning")
         XCTAssertTrue(player.isPlaying)
         XCTAssertEqual(commitsBeforeRelease, 1)
+        let requested = await downloads.requestedIDs
+        XCTAssertEqual(requested.filter { $0 > 4 }, [5], "Only the requested successor may bypass speculative admission")
+        let probesAfter = await transport.capabilityRequests
+        XCTAssertEqual(probesAfter, probesBefore, "Intentional admission/preparation cannot poison the selected route")
+        if preparingFault != nil { let faults = await transport.requestedManifestFaults; XCTAssertEqual(faults, 1) }
         XCTAssertEqual(player.state?.currentTrackId, 5)
         print("NEXT_LATENCY refreshed-window actual_progress_ms=\(Int(elapsed*1000)) previous_acknowledgements_remaining=2")
         await transport.allowTransitionsImmediately(); await transport.releaseNext()
@@ -592,6 +683,61 @@ final class PlaybackTransitionTests: XCTestCase {
         let commits = await transport.nextCommits
         XCTAssertEqual(commits, 4)
         XCTAssertEqual(player.state?.currentTrackId, 5, "Acknowledgements must preserve the audible queue order")
+    }
+
+    @MainActor func testAcknowledgementsDrainingStartsUncachedNextWithoutWaitingForTargetDownloadCancellation() async throws {
+        let downloads = StartupCacheProbe()
+        let (player, transport) = try await fixture(cachedNext: true, windowSize: 4, queueSize: 7, downloadProbe: downloads)
+        defer { player.stop(); Task { await downloads.releaseDownloads(); await transport.allowTransitionsImmediately(); await transport.releaseNext() } }
+        for _ in 2...4 {
+            for _ in 0..<500 where player.navigationPending { try await Task.sleep(for: .milliseconds(10)) }
+            await player.send("next")
+        }
+        for _ in 0..<500 where player.navigationPending { try await Task.sleep(for: .milliseconds(10)) }
+        await downloads.holdDownloads(ignoringCancellation: true)
+        var completed = false
+        let fourth = Task { await player.send("next"); completed = true }
+        await transport.releaseNext()
+        for _ in 0..<200 { if await downloads.waiting { break }; try await Task.sleep(for: .milliseconds(5)) }
+        let waiting = await downloads.waiting; XCTAssertTrue(waiting)
+        await transport.allowTransitionsImmediately(); await transport.releaseNext()
+        for _ in 0..<500 where !completed || !player.playbackProgressConfirmed || player.state?.currentTrackId != 5 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(completed, "The command must not join a cancellation-insensitive target transfer")
+        XCTAssertEqual(player.state?.currentTrackId, 5); XCTAssertTrue(player.playbackProgressConfirmed)
+        let stillHeld = await downloads.waiting; XCTAssertTrue(stillHeld)
+        let requests = await transport.nextRequests; XCTAssertEqual(requests, 4, "Three cached transitions and one normal Next are sent exactly once")
+        await downloads.releaseDownloads(); await fourth.value
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(player.state?.currentTrackId, 5)
+        let after = await transport.nextRequests; XCTAssertEqual(after, requests)
+    }
+
+    @MainActor func testPauseCancelsRequestedSuccessorPreparationRetryWithoutExtraDownloads() async throws {
+        let downloads = StartupCacheProbe()
+        let (player, transport) = try await fixture(cachedNext: true, windowSize: 4, queueSize: 7, downloadProbe: downloads)
+        defer { player.stop(); Task { await transport.allowTransitionsImmediately(); await transport.releaseNext() } }
+        for _ in 2...4 {
+            for _ in 0..<500 where player.navigationPending { try await Task.sleep(for: .milliseconds(10)) }
+            await player.send("next")
+        }
+        for _ in 0..<500 where player.navigationPending { try await Task.sleep(for: .milliseconds(10)) }
+        await transport.failRequestedSuccessor(preparing: true, attempts: 100)
+        var completed = false
+        let fourth = Task { await player.send("next"); completed = true }
+        await transport.releaseNext()
+        for _ in 0..<200 { if await transport.requestedManifestFaults > 0 { break }; try await Task.sleep(for: .milliseconds(5)) }
+        let beforePause = await transport.requestedManifestFaults; XCTAssertEqual(beforePause, 1)
+        let pause = Task { await player.send("pause") }
+        for _ in 0..<100 where !completed { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertTrue(completed, "Pause must cancel the target's retry wait promptly")
+        XCTAssertEqual(player.player.rate, 0)
+        let requested = await downloads.requestedIDs; XCTAssertTrue(requested.filter { $0 > 4 }.isEmpty)
+        let afterPause = await transport.requestedManifestFaults; XCTAssertEqual(afterPause, beforePause)
+        await transport.allowTransitionsImmediately(); await transport.releaseNext()
+        await fourth.value; await pause.value
+        XCTAssertFalse(player.showsPauseControl)
     }
 
     @MainActor func testPauseCancelsSkipWaitingForCachedAcknowledgements() async throws {
@@ -746,6 +892,173 @@ final class PlaybackTransitionTests: XCTestCase {
         XCTAssertEqual(calls, 1, "A queue refresh must adopt, not restart, a useful download")
         XCTAssertNotNil(cache.file(for: manifest.items[0]))
         XCTAssertEqual(cache.items.first?.state, "ready")
+    }
+
+    @MainActor func testServerPriorityDeferralKeepsRouteHealthyAndRetriesAfterShortAdmissionDelay() async throws {
+        let transport = PriorityDeferralAPITransport()
+        let api = APIClient(transport: transport, store: UITestStore())
+        try await api.login(endpoint: "https://fixture.invalid", username: "fixture", password: "fixture", deviceName: "Test")
+        let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let manifest = try decoder.decode(Manifest.self, from: Data("""
+        {"owner_epoch":1,"queue_revision":1,"retry_after_seconds":1,"items":[{"track_id":1,"profile":"original","state":"ready","size_bytes":4,"mime_type":"audio/mpeg","url":"/api/v1/stream/1"},{"track_id":2,"profile":"original","state":"ready","size_bytes":4,"mime_type":"audio/mpeg","url":"/api/v1/stream/2"}]}
+        """.utf8))
+        var now = 0.0, requests = 0
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let driver = CacheResumableDownloads(perform: { _, request, _, _, _ in
+            requests += 1
+            try! Data([1, 2, 3, 4]).write(to: file)
+            let response = HTTPURLResponse(url: request.url!, statusCode: requests == 1 ? 503 : 200,
+                httpVersion: "HTTP/1.1", headerFields: requests == 1
+                    ? ["X-Arrify-Deferred": "playback-priority", "Retry-After": "999"] : [:])!
+            return .init(file: file, response: response, error: nil, resumeData: nil,
+                totalWritten: 4, resumedOffset: 0, elapsed: 1, secondsSinceProgress: 0)
+        })
+        let cache = AudioCache(uptime: { now }, resumableDownloads: driver)
+        defer { cache.reset(); driver.shutdown(); try? FileManager.default.removeItem(at: file) }
+        let probesBefore = await transport.probes
+        await cache.fill(manifest, api: api)
+        XCTAssertEqual(requests, 1, "A deliberate admission response defers the entire speculative pass, not just one asset")
+        XCTAssertNil(cache.file(for: manifest.items[0]))
+        XCTAssertEqual(cache.reservedBytes, 0)
+        let connection = await api.connection()
+        XCTAssertTrue(connection.connected)
+        XCTAssertFalse(connection.degraded, "An intentional priority503 is not a backend/transport failure")
+        let probesAfter = await transport.probes
+        XCTAssertEqual(probesAfter, probesBefore, "No alternate-route probe may be emitted for intentional admission")
+        now = 4.9
+        await cache.fill(manifest, api: api)
+        XCTAssertEqual(requests, 1, "Honor the bounded5-second admission hint without immediately spinning")
+        now = 5.1
+        await cache.fill(manifest, api: api)
+        XCTAssertEqual(requests, 3, "Resume both eligible assets promptly without a30-second transfer-failure penalty")
+        XCTAssertNotNil(cache.file(for: manifest.items[0]))
+        XCTAssertNotNil(cache.file(for: manifest.items[1]))
+        XCTAssertEqual(cache.reservedBytes, 0)
+    }
+
+    @MainActor func testNewSelectionPreemptsPrefetchBeforeStateAndKeepsPriorityUntilTargetProgress() async throws {
+        let probe = StartupCacheProbe()
+        let (player, transport) = try await fixture(cachedNext: true, windowSize: 3, downloadProbe: probe)
+        defer { player.stop(); Task { await probe.releaseDownloads() } }
+        let manifest = try await player.api.manifest(deviceId: player.deviceId, epoch: 1, profile: "original")
+        player.cache.invalidate(3)
+        await probe.holdDownloads()
+        let background = Task { await player.cache.fill(manifest, api: player.api) }
+        for _ in 0..<200 { if await probe.waiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+        let downloading = await probe.waiting
+        XCTAssertTrue(downloading, "Hold an actual speculative transfer before accepting the new Play")
+        let original = try XCTUnwrap(player.player.currentItem)
+        await transport.holdStateRequests()
+        let selection = Task { await player.play(source: LibrarySource(kind: "albums", id: "fixture"), trackId: 2) }
+        for _ in 0..<200 { if await transport.stateRequestWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+        let reading = await transport.stateRequestWaiting
+        XCTAssertTrue(reading)
+        for _ in 0..<200 { if await probe.cancellations > 0 { break }; try await Task.sleep(for: .milliseconds(10)) }
+        let cancelled = await probe.cancellations
+        XCTAssertEqual(cancelled, 1, "Predictive transfer must yield before state, activation or command ACK")
+        XCTAssertTrue(player.cache.startupPending)
+        XCTAssertTrue(player.player.currentItem === original, "A priority request must not replace old audio before authorization")
+        let oldTime = player.player.currentTime().seconds
+        try await Task.sleep(for: .milliseconds(300))
+        player.checkPlaybackProgress()
+        XCTAssertGreaterThan(player.player.currentTime().seconds, oldTime + 0.05)
+        XCTAssertTrue(player.cache.startupPending, "Old-song progress must not release the new selection's priority")
+        let calls = await probe.calls
+        await player.cache.fill(manifest, api: player.api)
+        let callsWhileHeld = await probe.calls
+        XCTAssertEqual(callsWhileHeld, calls, "No new predictive request may enter while the command is blocked")
+        await transport.holdCommittedSelection()
+        await transport.releaseStateRequests()
+        for _ in 0..<200 { if await transport.selectionResponseWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+        let committed = await transport.selectionResponseWaiting
+        XCTAssertTrue(committed)
+        XCTAssertTrue(player.cache.startupPending, "Priority must cover the command's actual network wait")
+        await transport.releaseCommittedSelection()
+        await selection.value
+        for _ in 0..<500 where player.cache.startupPending || !player.playbackProgressConfirmed || player.state?.currentTrackId != 2 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(player.state?.currentTrackId, 2)
+        XCTAssertTrue(player.playbackProgressConfirmed)
+        XCTAssertFalse(player.cache.startupPending, "Only matching target progress releases the startup barrier")
+        await probe.releaseDownloads()
+        await background.value
+    }
+
+    @MainActor func testSupersededSelectionCannotReleaseReplacementPriority() async throws {
+        let (player, transport) = try await fixture(cachedNext: true, windowSize: 3)
+        defer { player.stop() }
+        await transport.holdStateRequests()
+        let first = Task { await player.play(source: LibrarySource(kind: "albums", id: "old"), trackId: 2) }
+        for _ in 0..<200 { if await transport.stateRequestWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+        await transport.holdCommittedSelection()
+        let replacement = Task { await player.play(source: LibrarySource(kind: "albums", id: "new"), trackId: 3) }
+        for _ in 0..<200 where player.selectingTrackID != 3 { try await Task.sleep(for: .milliseconds(10)) }
+        await transport.releaseStateRequests()
+        await first.value
+        for _ in 0..<200 { if await transport.selectionResponseWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+        let held = await transport.selectionResponseWaiting
+        XCTAssertTrue(held)
+        XCTAssertTrue(player.cache.startupPending, "The stale first command's defer cannot clear its replacement's barrier")
+        let selected = await transport.selectedTracks
+        XCTAssertEqual(selected, [3], "Superseded Play cannot send a mutation")
+        await transport.releaseCommittedSelection()
+        await replacement.value
+        for _ in 0..<500 where player.cache.startupPending || !player.playbackProgressConfirmed { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(player.state?.currentTrackId, 3)
+        XCTAssertTrue(player.playbackProgressConfirmed)
+        XCTAssertFalse(player.cache.startupPending)
+    }
+
+    @MainActor func testPauseReleasesSelectionPriorityWhileItsStateReadIsStillHeld() async throws {
+        let (player, transport) = try await fixture(cachedNext: true)
+        defer { player.stop() }
+        await transport.holdStateRequests()
+        let selection = Task { await player.play(source: LibrarySource(kind: "albums", id: "fixture"), trackId: 2) }
+        for _ in 0..<200 { if await transport.stateRequestWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(player.cache.startupPending)
+        let pause = Task { await player.send("pause") }
+        for _ in 0..<200 where player.cache.startupPending { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertFalse(player.cache.startupPending, "Pause must release the priority synchronously, without waiting for held transport")
+        XCTAssertEqual(player.player.rate, 0)
+        await transport.releaseStateRequests()
+        await selection.value; await pause.value
+        XCTAssertEqual(player.player.rate, 0)
+        XCTAssertFalse(player.cache.startupPending)
+        let selected = await transport.selectedTracks
+        XCTAssertTrue(selected.isEmpty)
+    }
+
+    @MainActor func testCancelledSelectionReleasesPriorityBeforeCancellationInsensitiveStateDrains() async throws {
+        let (player, transport) = try await fixture(cachedNext: true)
+        defer { player.stop() }
+        await transport.holdStateRequests()
+        let selection = Task { await player.play(source: LibrarySource(kind: "albums", id: "fixture"), trackId: 2) }
+        for _ in 0..<200 { if await transport.stateRequestWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(player.cache.startupPending)
+        selection.cancel()
+        for _ in 0..<200 where player.cache.startupPending { try await Task.sleep(for: .milliseconds(10)) }
+        let stillReading = await transport.stateRequestWaiting
+        XCTAssertTrue(stillReading, "The held transport intentionally ignores cancellation")
+        XCTAssertFalse(player.cache.startupPending, "Cancellation releases command priority before the old operation drains")
+        await transport.releaseStateRequests()
+        await selection.value
+        let selected = await transport.selectedTracks
+        XCTAssertTrue(selected.isEmpty)
+        XCTAssertEqual(player.state?.currentTrackId, 1)
+    }
+
+    @MainActor func testRejectedUncachedNextReleasesPriorityForExistingQueue() async throws {
+        let (player, transport) = try await fixture()
+        defer { player.stop() }
+        await transport.rejectTransitions()
+        await player.send("next")
+        XCTAssertEqual(player.state?.currentTrackId, 1)
+        XCTAssertFalse(player.cache.startupPending, "A rejected command has no authorized media startup to retain priority")
+        let manifest = try await player.api.manifest(deviceId: player.deviceId, epoch: 1, profile: "original")
+        await player.cache.fill(manifest, api: player.api)
+        let next = try XCTUnwrap(manifest.items.first { $0.trackId == 2 })
+        XCTAssertNotNil(player.cache.file(for: next), "Predictive work must be admitted again for the current valid queue")
     }
 
     @MainActor func testSelectionFeedbackAppearsBeforeSlowStateRequestAndClearsOnStop() async throws {
@@ -1540,7 +1853,9 @@ final class MusicStartupRecoveryTests: XCTestCase {
         var requestedURLs: [URL] = []
         let (player, _, server) = try await startup(stallRecovery: true, recordItemURL: { requestedURLs.append($0) })
         defer { player.stop(); server.stop() }
-        let manifest = try await player.api.manifest(deviceId: player.deviceId, epoch: 1, profile: "original")
+        // Inspect the requested current item without admitting speculative
+        // lookahead behind a deliberately stalled playback-priority barrier.
+        let manifest = try await player.api.manifest(deviceId: player.deviceId, epoch: 1, profile: "original", currentOnly: true)
         let media = try XCTUnwrap(manifest.items.first { $0.trackId == 1 })
         let cachedFile = try XCTUnwrap(player.cache.file(for: media))
         let first = try XCTUnwrap(player.player.currentItem)
@@ -1574,7 +1889,9 @@ final class MusicStartupRecoveryTests: XCTestCase {
         var requestedURLs: [URL] = []
         let (player, _, server) = try await startup(recordItemURL: { requestedURLs.append($0) }, audioSession: audio)
         defer { audio.release(); player.stop(); server.stop() }
-        let manifest = try await player.api.manifest(deviceId: player.deviceId, epoch: 1, profile: "original")
+        // Inspect the requested current item without admitting speculative
+        // lookahead behind a deliberately stalled playback-priority barrier.
+        let manifest = try await player.api.manifest(deviceId: player.deviceId, epoch: 1, profile: "original", currentOnly: true)
         let media = try XCTUnwrap(manifest.items.first { $0.trackId == 1 })
         let cachedFile = try XCTUnwrap(player.cache.file(for: media))
         audio.hold = true
@@ -1759,6 +2076,10 @@ private final class SilentMediaConnection: @unchecked Sendable {
 }
 
 actor CallResumeTransitionTransport: HTTPTransport {
+    private var requestedManifestFailure: Bool?
+    private var requestedFailuresRemaining = 0
+    private(set) var requestedManifestFaults = 0
+    func failRequestedSuccessor(preparing: Bool, attempts: Int = 1) { requestedManifestFailure = preparing; requestedFailuresRemaining = attempts }
     private var honorsCurrentOnly = false
     private(set) var currentOnlyHints: [Bool] = []
     func honorCurrentOnlyStartup() { honorsCurrentOnly = true }
@@ -1810,6 +2131,17 @@ actor CallResumeTransitionTransport: HTTPTransport {
     func allowTransitionsImmediately() { immediateTransitions = true }
     func rejectTransitions() { rejectedTransitions = true }
     private var positionSeconds = 0.0
+    private var seekTargetSeconds = 0.0
+    private var seekCounter = 0
+    private var playOverride: Int?
+    private(set) var seekCommands: [Double] = []
+    private var returnsFreshPoll = false
+    func delayFreshPoll() { returnsFreshPoll = true; delayOnePoll = true }
+    func replaceSameTrackPlay() { revision += 1; playOverride = (playOverride ?? current) + 100 }
+    private var holdsCurrentManifest = false
+    private(set) var currentManifestWaiting = false
+    func holdCurrentManifest() { holdsCurrentManifest = true }
+    func releaseCurrentManifest() { holdsCurrentManifest = false }
     func setPosition(_ seconds: Double) { positionSeconds = seconds }
     private var revision = 1
     private var playing = true
@@ -1859,7 +2191,7 @@ actor CallResumeTransitionTransport: HTTPTransport {
             "partial": false, "current_track_id": current, "position_seconds": positionSeconds,
             "server_time": revision, "queue_revision": revision, "owner_device_id": owner,
             "owner_epoch": 1, "intent": revision, "playing": playing, "observed": "playing",
-            "seek_target_seconds": 0, "seek_intent": current, "play_id": current,
+            "seek_target_seconds": seekTargetSeconds, "seek_intent": current + seekCounter, "play_id": playOverride ?? current,
             "last_transition_id": lastTransition as Any? ?? NSNull(),
             "context": context.map { ["kind": $0.kind, "id": $0.id, "name": "Fixture collection"] } as Any? ?? NSNull(),
             "shuffle": shuffled,
@@ -1874,6 +2206,16 @@ actor CallResumeTransitionTransport: HTTPTransport {
                let value = try JSONSerialization.jsonObject(with: body) as? [String: Any] {
                 let action = value["action"] as? String
                 if action == "resume" { resumeRequests += 1 }
+                if action == "seek" {
+                    let target = value["position"] as? Double ?? 0
+                    let expectedCurrent = value["expected_current"] as? Int
+                    let expectedRevision = value["expected_revision"] as? Int
+                    seekCommands.append(target)
+                    if expectedCurrent != current || expectedRevision != revision {
+                        return HTTPResult(status: 409, data: Data(#"{"error":{"code":"playback_changed","message":"Playback changed"}}"#.utf8))
+                    }
+                    seekTargetSeconds = target; positionSeconds = target; seekCounter += 1; revision += 1
+                }
                 if let action, ["resume", "shuffle"].contains(action) { genericSourceCommands.append((action, context)) }
                 if action == "next" {
                     nextRequests += 1
@@ -1927,6 +2269,7 @@ actor CallResumeTransitionTransport: HTTPTransport {
                 let old = try state()
                 pollWaiting = true
                 await withCheckedContinuation { pendingPoll = $0 }
+                if returnsFreshPoll { returnsFreshPoll = false; return try state() }
                 return old
             }
             return try state()
@@ -1944,17 +2287,31 @@ actor CallResumeTransitionTransport: HTTPTransport {
             let input = request.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
             let currentOnly = input?["current_only"] as? Bool ?? false
             currentOnlyHints.append(currentOnly)
+            if currentOnly && holdsCurrentManifest {
+                currentManifestWaiting = true
+                defer { currentManifestWaiting = false }
+                while holdsCurrentManifest { try await Task.sleep(for: .milliseconds(10)) }
+            }
             if !currentOnly && holdsFutureManifest {
                 futureManifestWaiting = true
                 defer { futureManifestWaiting = false }
                 while holdsFutureManifest { try await Task.sleep(for: .milliseconds(10)) }
+            }
+            var prepareRequested = false
+            if current == 2, !currentOnly, requestedFailuresRemaining > 0, let preparing = requestedManifestFailure {
+                requestedFailuresRemaining -= 1; requestedManifestFaults += 1
+                if !preparing {
+                    return HTTPResult(status: 503, data: Data(#"{"error":{"code":"playback_priority","message":"Playback has priority."}}"#.utf8),
+                        retryAfterSeconds: 1, playbackPriorityDeferred: true)
+                }
+                prepareRequested = true
             }
             let requested = input?["window_count"] as? Int ?? 4
             let count = extendedManifest ? min(64, max(4, requested)) : 4
             let ids = honorsCurrentOnly && currentOnly ? [current] : Array((rollingWindow ? current : 1)...min(windowSize, rollingWindow ? current + count - 1 : windowSize))
             var result: [String: Any] = [
                 "owner_epoch": 1, "queue_revision": revision, "retry_after_seconds": 1,
-                "items": ids.map { ["track_id": $0, "profile": "original", "state": "ready",
+                "items": ids.map { ["track_id": $0, "profile": "original", "state": prepareRequested && $0 == 5 ? "queued" : "ready",
                     "url": "/api/v1/stream/\($0)", "mime_type": "audio/wav", "size_bytes": size, "source_revision": "fixture", "duration_seconds": 180] as [String: Any] }
             ]
             if extendedManifest || honorsCurrentOnly { result["window_count"] = count; result["queue_track_ids"] = ids }
@@ -2082,6 +2439,30 @@ private actor CacheDownloadProbe {
     }
 }
 
+/// Real streaming-fixture media has its own lifetime. Cache retirement must not
+/// delete the source backing an intentionally uncached AVPlayer URL request.
+private final class FixtureStreamingMediaFiles {
+    private let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    private var files: [Int: URL] = [:]
+    func add(_ id: Int, bytes: Data) throws {
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let file = root.appendingPathComponent(String(id) + ".wav")
+        try bytes.write(to: file)
+        files[id] = file
+    }
+    func file(for id: Int) -> URL? { files[id] }
+    deinit { try? FileManager.default.removeItem(at: root) }
+}
+
+private actor PriorityDeferralAPITransport: HTTPTransport {
+    private let fallback = UITestTransport()
+    private(set) var probes = 0
+    func send(_ request: URLRequest) async throws -> HTTPResult {
+        if request.url?.path.hasSuffix("/capabilities") == true || request.url?.path.hasSuffix("/server-proof") == true { probes += 1 }
+        return try await fallback.send(request)
+    }
+}
+
 actor StartupCacheProbe {
     private var held = false
     private var ignoringCancellation = false
@@ -2089,10 +2470,12 @@ actor StartupCacheProbe {
     private(set) var waiting = false
     private(set) var cancellations = 0
     private(set) var calls = 0
+    private(set) var requestedIDs: [Int] = []
     func holdDownloads(ignoringCancellation: Bool = false) { held = true; self.ignoringCancellation = ignoringCancellation }
     func releaseDownloads() { held = false; let previous = releaseWaiter; releaseWaiter = nil; previous?.resume() }
     func download(_ url: URL, bytes: Data) async throws -> (URL, URLResponse) {
         calls += 1
+        if let id = Int(url.lastPathComponent) { requestedIDs.append(id) }
         if held {
             waiting = true
             if ignoringCancellation {
