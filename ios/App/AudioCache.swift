@@ -580,7 +580,14 @@ final class CacheStartupMaintenance: @unchecked Sendable {
             options: [.skipsSubdirectoryDescendants, .skipsHiddenFiles]) else { return }
         // Stream the complete top level: a once-owned job must not permanently
         // strand stale media behind unrelated entries or an arbitrary count cap.
-        for case let url as URL in entries { visit(url) }
+        while true {
+            let more = autoreleasepool {
+                guard let url = entries.nextObject() as? URL else { return false }
+                visit(url)
+                return true
+            }
+            if !more { return }
+        }
     }
     /// A test/maintenance drain; constructors and playback never await this.
     func waitForIdle() async {
