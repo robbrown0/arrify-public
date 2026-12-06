@@ -401,6 +401,137 @@ final class NetworkResilienceCacheTests: XCTestCase {
         XCTAssertEqual(cache.downloadedBytes, 8)
     }
 
+    @MainActor func testPredictionTargetDoesNotCountOversizedOrFailedMediaAsReadyCoverage() async throws {
+        for oversized in [false, true] {
+            let api = try await api()
+            let manifest = try manifest([1, 2, 3], duration: 600, sizes: [1: oversized ? 257 << 20 : 4])
+            let probe = TimedOutCacheProbe()
+            let cache = AudioCache(download: { try await probe.download($0) }, freeSpace: { 2 << 30 })
+            defer { cache.reset() }
+            cache.configure(PredictiveCachePlan(mode: .preparing, windowCount: 64, targetSeconds: 300), cellular: true)
+            await cache.fill(manifest, api: api)
+            let calls = await probe.calls
+            XCTAssertEqual(calls, oversized ? [2] : [1, 2], "A long unusable item cannot satisfy the prediction target")
+            XCTAssertNotNil(cache.file(for: manifest.items[1]))
+            XCTAssertNil(cache.file(for: manifest.items[2]), "Completed useful audio still bounds prediction work")
+            XCTAssertEqual(cache.coverage(current: 1, position: 0, currentDuration: 600), 0,
+                           "Saving later media must not invent contiguous coverage over a gap")
+        }
+    }
+
+    @MainActor func testWarmBaselineGraduallyCachesUsefulCellularSuccessorsWithoutFastSamples() async throws {
+        let api = try await api(), manifest = try manifest(Array(1...8))
+        let probe = ResilienceDownloadProbe()
+        let cache = AudioCache(download: { try await probe.download($0) }, freeSpace: { 2 << 30 })
+        defer { cache.reset() }
+        let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let data = try JSONSerialization.data(withJSONObject: [
+            "partial": false, "current_track_id": 1, "position_seconds": 0, "server_time": 1,
+            "queue_revision": 1, "owner_device_id": "fixture", "owner_epoch": 1, "intent": 1,
+            "playing": true, "observed": "playing", "seek_target_seconds": 0, "seek_intent": 0,
+            "play_id": 1, "upcoming_track_ids": Array(2...8)])
+        let state = try decoder.decode(PlaybackState.self, from: data)
+        await cache.fill(manifest, api: api)
+        XCTAssertEqual(cache.readyPrefixCount(state: state), 4)
+        let cellular = ResiliencePath(.cellular, expensive: true)
+        var options = NetworkResilienceOptions(); options.cellularPrefetch = true
+        var policy = NetworkResiliencePolicy()
+        var now = Date(timeIntervalSince1970: 1_800_000_000)
+        for count in 5...8 {
+            let plan = policy.plan(options: options, path: cellular, lowPower: false, lowBattery: false,
+                                   now: now, readyPrefix: cache.readyPrefixCount(state: state))
+            XCTAssertEqual(plan.windowCount, count)
+            cache.configure(plan, cellular: true)
+            await cache.fill(manifest, api: api)
+            XCTAssertEqual(cache.readyPrefixCount(state: state), count)
+            // Simulate completed useful transfers at2Mbps, below the old5Mbps
+            // fill floor. Growth resumes after cooldown without fake probes.
+            policy.transfer(bytes: 2_000_000, seconds: 8, at: now)
+            now = now.addingTimeInterval(31)
+        }
+        let calls = await probe.calls, maximum = await probe.maximumActive
+        XCTAssertEqual(calls, Array(1...8), "Completed assets must never be redownloaded just to obtain measurements")
+        XCTAssertEqual(maximum, 1)
+        XCTAssertEqual(cache.downloadedBytes, 32)
+    }
+
+    @MainActor func testTransferMetricsRequireCurrentPathAndLifecycleAdmissionTicket() {
+        var options = NetworkResilienceOptions(); options.predictions = false; options.cellularPrefetch = true
+        let resilience = NetworkResilience(options: options, subscribe: { _ in })
+        defer { resilience.stop() }
+        resilience.networkChanged(.init(.wifi)); resilience.start()
+        let wifiTicket = resilience.measurementTicket
+        for _ in 0..<2 { resilience.measuredTransfer(bytes: 2_000_000, seconds: 1, ticket: wifiTicket) }
+        XCTAssertEqual(resilience.plan.mode, .fill)
+        let cellular = ResiliencePath(.cellular, expensive: true)
+        resilience.networkChanged(cellular)
+        let cellularTicket = resilience.measurementTicket
+        XCTAssertNotEqual(cellularTicket, wifiTicket)
+        for _ in 0..<2 { resilience.measuredTransfer(bytes: 2_000_000, seconds: 1, ticket: wifiTicket) }
+        XCTAssertEqual(resilience.plan.mode, .baseline, "A late old-path completion cannot qualify cellular fill")
+        resilience.measuredTransfer(bytes: 2_000_000, seconds: 1, ticket: cellularTicket)
+        XCTAssertEqual(resilience.plan.mode, .baseline)
+        resilience.measuredTransfer(bytes: 2_000_000, seconds: 1, ticket: cellularTicket)
+        XCTAssertEqual(resilience.plan.mode, .fill)
+        resilience.networkChanged(cellular)
+        XCTAssertEqual(resilience.measurementTicket, cellularTicket, "Equivalent path observations must preserve valid measurements")
+        resilience.stop(); resilience.start(); resilience.networkChanged(cellular)
+        XCTAssertNotEqual(resilience.measurementTicket, cellularTicket)
+        for _ in 0..<2 { resilience.measuredTransfer(bytes: 2_000_000, seconds: 1, ticket: cellularTicket) }
+        XCTAssertEqual(resilience.plan.mode, .baseline, "Previous account/lifecycle completions cannot qualify a new cache")
+    }
+
+    @MainActor func testStoragePressureSkipsLargeCandidateWhenLaterSmallFileFits() async throws {
+        let api = try await api(), manifest = try manifest([1, 2], sizes: [1: 8])
+        let probe = ResilienceDownloadProbe()
+        let cache = AudioCache(download: { try await probe.download($0) }, freeSpace: { (128 << 20) + 4 })
+        defer { cache.reset() }
+        await cache.fill(manifest, api: api)
+        let calls = await probe.calls
+        XCTAssertEqual(calls, [2])
+        XCTAssertEqual(cache.items.first?.state, "storage-full")
+        XCTAssertEqual(cache.downloadedBytes, 4)
+        XCTAssertNotNil(cache.file(for: manifest.items[1]))
+    }
+
+    @MainActor func testRealPathRestorationAdmitsOneRetryWithoutEquivalentCallbackStorms() async throws {
+        let api = try await api(), manifest = try manifest([1])
+        let probe = TimedOutCacheProbe(), clock = CacheRetryClock()
+        let cache = AudioCache(download: { try await probe.download($0) }, freeSpace: { 2 << 30 }, uptime: { clock.now })
+        defer { cache.reset() }
+        cache.configure(PredictiveCachePlan(), cellular: true)
+        let cellular = ResiliencePath(.cellular, expensive: true), wifi = ResiliencePath(.wifi)
+        cache.networkChanged(cellular)
+        await cache.fill(manifest, api: api)
+        cache.networkChanged(wifi)
+        await cache.fill(manifest, api: api)
+        for _ in 0..<10 { cache.networkChanged(wifi); await cache.fill(manifest, api: api) }
+        cache.networkChanged(.init(.unavailable)); cache.networkChanged(cellular)
+        await cache.fill(manifest, api: api)
+        let beforeCooldown = await probe.calls
+        XCTAssertEqual(beforeCooldown, [1, 1], "Equivalent updates and rapid flapping cannot reset backoff")
+        clock.now = 31
+        cache.networkChanged(wifi)
+        await cache.fill(manifest, api: api)
+        clock.now = 61
+        await cache.fill(manifest, api: api)
+        let afterRestoration = await probe.calls
+        XCTAssertEqual(afterRestoration, [1, 1, 1], "Restoration admits work but preserves increasing failure history")
+    }
+
+    @MainActor func testRestoredPathRetriesOnlyNearestCoolingAsset() async throws {
+        let api = try await api(), manifest = try manifest([1, 2])
+        let probe = TimedOutCacheProbe(failing: [1, 2]), clock = CacheRetryClock()
+        let cache = AudioCache(download: { try await probe.download($0) }, freeSpace: { 2 << 30 }, uptime: { clock.now })
+        defer { cache.reset() }
+        cache.networkChanged(.init(.cellular, expensive: true))
+        await cache.fill(manifest, api: api)
+        cache.networkChanged(.init(.wifi))
+        await cache.fill(manifest, api: api)
+        let calls = await probe.calls
+        XCTAssertEqual(calls, [1, 2, 1], "Restoration must not release every failed asset into a retry burst")
+    }
+
     @MainActor func testTimedOutLargeAssetBacksOffWhileSmallSuccessorsBecomeReady() async throws {
         let api = try await api(), manifest = try manifest([1, 2, 3], sizes: [1: 108_347_819])
         let probe = TimedOutCacheProbe(), clock = CacheRetryClock()
@@ -915,10 +1046,12 @@ final class NetworkResilienceCacheTests: XCTestCase {
 
 private actor TimedOutCacheProbe {
     private(set) var calls: [Int] = []
+    private let failing: Set<Int>
+    init(failing: Set<Int> = [1]) { self.failing = failing }
     func download(_ url: URL) throws -> (URL, URLResponse) {
         let id = Int(url.lastPathComponent) ?? -1
         calls.append(id)
-        if id == 1 { throw URLError(.timedOut) }
+        if failing.contains(id) { throw URLError(.timedOut) }
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try Data([1, 2, 3, 4]).write(to: file)
         return (file, try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)))
@@ -1054,9 +1187,15 @@ private final class CacheRouteEvidenceEvents: @unchecked Sendable {
 private actor CacheRouteEvidenceDownload {
     let status: Int?
     private(set) var hosts: [String] = []
-    init(status: Int?) { self.status = status }
-    func download(_ url: URL) throws -> (URL, URLResponse) {
+    private let entered: (@Sendable () -> Void)?
+    private var gate: CheckedContinuation<Void, Never>?
+    init(status: Int?, entered: (@Sendable () -> Void)? = nil) { self.status = status; self.entered = entered }
+    func release() { gate?.resume(); gate = nil }
+    func download(_ url: URL) async throws -> (URL, URLResponse) {
         hosts.append(url.host ?? "missing")
+        if url.host == "home.test", let entered {
+            await withCheckedContinuation { gate = $0; entered() }
+        }
         if url.host == "home.test", status == nil { throw URLError(.timedOut) }
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try Data([1, 2, 3, 4]).write(to: file)
@@ -1086,6 +1225,7 @@ private actor CacheRouteEvidenceTransport: HTTPTransport {
             let signature = try key.signature(for: Data("arrify-server-proof-v1\ntest\n\(nonce)".utf8))
             return try result(["server_id": "test", "nonce": nonce, "signature": signature.derRepresentation.base64EncodedString()])
         }
+        if path.hasSuffix("catalog") { return try result(["revision": "fixture", "items": []]) }
         return try result(["access_token": "access", "refresh_token": "refresh", "expires_in": 900,
                            "refresh_expires_in": 9000, "session_id": "fixture"])
     }
@@ -1123,4 +1263,35 @@ private final class StartupMaintenanceGate: @unchecked Sendable {
     func release() { lock.lock(); released = true; lock.unlock(); gate.signal() }
     var ranOnMainThread: Bool { lock.lock(); defer { lock.unlock() }; return onMain }
     var calls: Int { lock.lock(); defer { lock.unlock() }; return count }
+}
+
+
+extension NetworkResilienceCacheTests {
+    @MainActor func testOldCacheTransferFailurePreservesNewerSuccessfulConnectionWhileAlternateVerifies() async throws {
+        let bodyHeld = expectation(description: "Actual old cache GET is held")
+        let proofHeld = expectation(description: "Alternate proof is held after old transfer fails")
+        let transport = CacheRouteEvidenceTransport(entered: { proofHeld.fulfill() })
+        let client = APIClient(transport: transport, store: UITestStore())
+        try await client.login(endpoint: "https://public.test", homeEndpoint: "https://home.test",
+                               username: "fixture", password: "fixture", deviceName: "Test")
+        let probe = CacheRouteEvidenceDownload(status: nil, entered: { bodyHeld.fulfill() })
+        let cache = AudioCache(download: { try await probe.download($0) }, freeSpace: { 2 << 30 })
+        defer { cache.reset(); Task { await probe.release(); await transport.release() } }
+        let media = try manifest([1])
+        let fill = Task { await cache.fill(media, api: client) }
+        await fulfillment(of: [bodyHeld], timeout: 3)
+        _ = try await client.catalog(query: "newer-success")
+        let newer = await client.connection()
+        XCTAssertTrue(newer.connected); XCTAssertFalse(newer.degraded); XCTAssertTrue(newer.home)
+        await probe.release()
+        await fulfillment(of: [proofHeld], timeout: 3)
+        let whileHeld = await client.connection()
+        XCTAssertEqual(whileHeld, newer, "An older real GET failure cannot overwrite newer successful reachability")
+        await transport.release(); await fill.value
+        let hosts = await probe.hosts
+        XCTAssertEqual(hosts, ["home.test", "public.test"])
+        XCTAssertEqual(cache.items.first?.state, "ready")
+        let file = try XCTUnwrap(cache.file(for: media.items[0]))
+        XCTAssertEqual(try Data(contentsOf: file), Data([1, 2, 3, 4]))
+    }
 }

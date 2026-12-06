@@ -82,6 +82,7 @@ public struct NetworkResiliencePolicy: Sendable {
     private var healthySamples = 0
     private var lastPath = ResiliencePath()
     private var cooldownUntil = Date.distantPast
+    private var admittedWindow = 4
     public init() {}
     public mutating func replacePredictions(_ values: [NetworkPrediction], at now: Date) {
         // The sequence is a snapshot: an empty array withdraws every prediction.
@@ -93,6 +94,7 @@ public struct NetworkResiliencePolicy: Sendable {
         guard path != lastPath else { return }
         if lastPath.interface == .unavailable { cooldownUntil = now.addingTimeInterval(30) }
         lastPath = path; healthySamples = 0; bytesPerSecond = nil
+        admittedWindow = 4
     }
     public mutating func transfer(bytes: Int64, seconds: Double, at now: Date) {
         guard bytes >= 256 * 1024, seconds.isFinite, seconds > 0, seconds < 300 else { return }
@@ -103,7 +105,7 @@ public struct NetworkResiliencePolicy: Sendable {
         else { healthySamples = 0; cooldownUntil = now.addingTimeInterval(30) }
     }
     public mutating func plan(options: NetworkResilienceOptions, path: ResiliencePath, lowPower: Bool,
-                              lowBattery: Bool, now: Date) -> PredictiveCachePlan {
+                              lowBattery: Bool, now: Date, readyPrefix: Int = 0) -> PredictiveCachePlan {
         pathChanged(path, at: now)
         if predictions.contains(where: { $0.end <= now }) {
             predictions.removeAll { $0.end <= now }
@@ -120,6 +122,17 @@ public struct NetworkResiliencePolicy: Sendable {
         if restricted {
             plan.mode = .restricted; plan.allowDownloads = false; plan.deferNonessential = true; return plan
         }
+        let unmetered = !path.expensive && [.wifi, .wired].contains(path.interface)
+        let optedInCellular = path.interface == .cellular && options.cellularPrefetch
+        let mayExpand = !lowPower && !lowBattery && (unmetered || optedInCellular)
+        let ready = min(64, max(0, readyPrefix))
+        if ready < 4 { admittedWindow = 4 }
+        else if mayExpand, cooldownUntil <= now {
+            // Learn from useful queued audio, not synthetic probe traffic. A
+            // fully cached baseline otherwise cannot produce a speed sample.
+            admittedWindow = min(64, max(admittedWindow, ready + 1))
+        }
+        if mayExpand { plan.windowCount = admittedWindow }
         let useful = options.predictions ? predictions.filter { $0.credible(at: now) } : []
         if let earliest = useful.map(\.start).min(), let end = useful.map(\.end).max(), !lowPower, !lowBattery {
             // Never add durations of overlapping events. Round the target upwards
@@ -134,10 +147,9 @@ public struct NetworkResiliencePolicy: Sendable {
         // Two observed >=5Mbps transfers, no extra probe traffic. Cellular fill
         // requires the user's explicit caching opt-in. Restrictions above and
         // the selected byte budget still apply to every eligible path.
-        let unmetered = !path.expensive && [.wifi, .wired].contains(path.interface)
-        let optedInCellular = path.interface == .cellular && options.cellularPrefetch
-        if !lowPower, !lowBattery, unmetered || optedInCellular, healthySamples >= 2 {
-            plan.mode = .fill; plan.windowCount = 64
+        if mayExpand, healthySamples >= 2 {
+            admittedWindow = 64
+            plan.mode = .fill; plan.windowCount = admittedWindow
         }
         return plan
     }

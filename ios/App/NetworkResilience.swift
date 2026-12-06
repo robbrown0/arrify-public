@@ -37,8 +37,10 @@ typealias PredictionSubscription = @MainActor @Sendable (@escaping PredictionCon
     } }
     private(set) var plan = PredictiveCachePlan()
     private(set) var path = ResiliencePath()
+    private(set) var measurementTicket = UUID()
     private(set) var predictionStatus = "Waiting for supported cellular predictions"
     var onPlan: ((PredictiveCachePlan) -> Void)?
+    var readyCachedPrefix: (() -> Int)?
     var onTransfer: ((Int64, Double) -> Void)?
     @ObservationIgnored private var policy = NetworkResiliencePolicy()
     @ObservationIgnored private let subscribe: PredictionSubscription
@@ -58,12 +60,14 @@ typealias PredictionSubscription = @MainActor @Sendable (@escaping PredictionCon
     deinit { task?.cancel(); deadline?.cancel() }
     func start() {
         guard !started else { return }; started = true
+        measurementTicket = UUID()
         previousBatteryMonitoring = UIDevice.current.isBatteryMonitoringEnabled
         UIDevice.current.isBatteryMonitoringEnabled = true
         subscriptionChanged(); refresh()
     }
     func stop() {
         started = false; generation = UUID(); task?.cancel(); deadline?.cancel(); deadline = nil
+        measurementTicket = UUID()
         policy = NetworkResiliencePolicy(); path = ResiliencePath()
         UIDevice.current.isBatteryMonitoringEnabled = previousBatteryMonitoring
     }
@@ -72,7 +76,12 @@ typealias PredictionSubscription = @MainActor @Sendable (@escaping PredictionCon
         executable = allowed; subscriptionChanged(); refresh()
     }
     func networkChanged(_ value: ResiliencePath) {
+        if value != path { measurementTicket = UUID() }
         path = value; policy.pathChanged(value, at: Date()); subscriptionChanged(); refresh()
+    }
+    func measuredTransfer(bytes: Int64, seconds: Double, ticket: UUID) {
+        guard started, ticket == measurementTicket else { return }
+        measuredTransfer(bytes: bytes, seconds: seconds)
     }
     func measuredTransfer(bytes: Int64, seconds: Double) {
         policy.transfer(bytes: bytes, seconds: seconds, at: Date()); refresh()
@@ -129,7 +138,8 @@ typealias PredictionSubscription = @MainActor @Sendable (@escaping PredictionCon
         guard started else { return }
         let now = Date(), battery = UIDevice.current.batteryLevel
         let value = policy.plan(options: options, path: path, lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled,
-            lowBattery: battery >= 0 && battery < 0.2 && UIDevice.current.batteryState != .charging && UIDevice.current.batteryState != .full, now: now)
+            lowBattery: battery >= 0 && battery < 0.2 && UIDevice.current.batteryState != .charging && UIDevice.current.batteryState != .full,
+            now: now, readyPrefix: readyCachedPrefix?() ?? 0)
         let changed = !value.sameWork(as: plan); plan = value
         if changed || force {
             PlaybackDiagnostics.event("cache-policy policy=\(value.mode.rawValue) bytes=\(value.byteLimit) seconds=\(value.targetSeconds ?? 0)")

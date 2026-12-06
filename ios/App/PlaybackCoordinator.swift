@@ -606,6 +606,10 @@ struct PlaybackNetworkSnapshot: Sendable {
     @ObservationIgnored private var receivedNetworkPath = false
     func start() {
         guard pollTask == nil else { return }
+        resilience.readyCachedPrefix = { [weak self] in
+            guard let self, self.ownsOutput else { return 0 }
+            return self.cache.readyPrefixCount(state: self.state)
+        }
         resilience.onPlan = { [weak self] plan in
             guard let self else { return }
             self.protectInstalledCache()
@@ -668,6 +672,11 @@ struct PlaybackNetworkSnapshot: Sendable {
         remoteActivity.applyNetworkAvailability(wifi: snapshot.wifi)
         PlaybackDiagnostics.event("network-path interface=\(snapshot.path.interface.rawValue) expensive=\(snapshot.path.expensive) constrained=\(snapshot.path.constrained)")
         resilience.networkChanged(snapshot.path)
+        if cache.networkChanged(snapshot.path) {
+            // Retry admission should not wait for an obsolete reader's10s
+            // sleep. Its useful active transfer still owns the cache worker.
+            aheadTask?.cancel(); aheadTask = nil; aheadCompletedRevision = nil
+        }
         pendingNetworkPath = (snapshot, networkPathGeneration, invalidate)
         startNetworkPathWorker()
     }
@@ -1995,6 +2004,7 @@ struct PlaybackNetworkSnapshot: Sendable {
                     await self.cache.fill(manifest, api: self.api, prioritizing: [state.currentTrackId].compactMap { $0 } + (state.upcomingTrackIds ?? []), position: self.position, currentDuration: self.duration) { [weak self] in
                         guard let self, self.acceptsReadAhead(manifest, expected: state) else { return }
                         try? await self.enqueueAhead(manifest, expectedRevision: state.queueRevision)
+                        self.resilience.refresh()
                     }
                     guard self.acceptsReadAhead(manifest, expected: state) else { return }
                     try await self.refreshCachedSuccessors(manifest, expectedRevision: state.queueRevision)

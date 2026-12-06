@@ -58,6 +58,8 @@ import ArrifyCore
     // Temporary, representation-scoped retry history. A slow large file must
     // not restart from zero every scheduler pass and starve later small files.
     private var failedTransfers: [Int: FailedTransfer] = [:]
+    private var lastNetworkPath: ResiliencePath?
+    private var lastRecoveryAdmission = -Double.infinity
     private var generation = UUID()
     private var fillGeneration = UUID()
     private struct Download {
@@ -163,6 +165,18 @@ import ArrifyCore
         else { ids = [current] + (state.upcomingTrackIds ?? []) }
         return coverage(current: current, position: position, currentDuration: currentDuration, queue: ids)
     }
+    /// Readiness admission uses verified local representations, independent of
+    /// optional duration metadata. Compact state cannot invent a queue proof.
+    func readyPrefixCount(state: PlaybackState?) -> Int {
+        guard let state, let current = state.currentTrackId else { return 0 }
+        let verified = coverageWindow?.ids(matching: state)
+        guard !state.partial || verified != nil else { return 0 }
+        let ids = state.repeatMode == "one" ? [current] : verified ?? [current] + (state.upcomingTrackIds ?? [])
+        return ids.prefix(Self.maximumEntries).prefix { id in
+            guard let media = coverageMetadata[id] else { return false }
+            return file(for: media) != nil
+        }.count
+    }
     func coverageKey(state: PlaybackState?, position: Double, currentDuration: Double) -> CoverageKey {
         CoverageKey(metadata: coverageRevision, owner: state?.ownerDeviceId, epoch: state?.ownerEpoch,
                     revision: state?.queueRevision, current: state?.currentTrackId, play: state?.playId,
@@ -251,6 +265,7 @@ import ArrifyCore
         generation = UUID(); fillGeneration = UUID()
         startupPending = false
         failedTransfers = [:]
+        lastNetworkPath = nil; lastRecoveryAdmission = -Double.infinity
         activeDownload?.task.cancel(); wantedDownloadKeys = []
         files = [:]; items = []; coverageItems = []; coverageMetadata = [:]; coverageWindow = nil
         coverageRevision = UUID(); order = []; protectedFiles = []; retiredFiles = [:]; bypassedFiles = []
@@ -282,6 +297,26 @@ import ArrifyCore
         for index in items.indices where items[index].state == "downloading" { items[index].state = "queued" }
     }
     func playbackStarted() { startupPending = false }
+    /// A genuinely different eligible path may recover a failed transfer. Keep
+    /// its failure history and rate-limit these admissions across path flapping.
+    @discardableResult func networkChanged(_ path: ResiliencePath) -> Bool {
+        guard path != lastNetworkPath else { return false }
+        lastNetworkPath = path
+        let now = uptime()
+        guard plan.allowDownloads, !path.constrained,
+              ![.unknown, .unavailable].contains(path.interface),
+              now - lastRecoveryAdmission >= 30,
+              let id = order.first(where: { id in
+                  guard let failure = failedTransfers[id], let media = coverageMetadata[id] else { return false }
+                  return failure.retryAfter > now && media.state == "ready" &&
+                      failure.key == key(media) && failure.bytes == media.sizeBytes
+              }),
+              let previous = failedTransfers[id] else { return false }
+        lastRecoveryAdmission = now
+        failedTransfers[id] = FailedTransfer(key: previous.key, bytes: previous.bytes,
+            attempts: previous.attempts, retryAfter: now)
+        return true
+    }
     func fill(_ manifest: Manifest, api: APIClient, prioritizing ids: [Int]? = nil, position: Double = 0, currentDuration: Double = 0, onReady: (() async -> Void)? = nil) async {
         guard !startupPending, plan.allowDownloads else { return }
         let epoch = generation
@@ -294,15 +329,13 @@ import ArrifyCore
         order = requested + order.filter { !wanted.contains($0) && files[$0] != nil }
         coverageItems = ordered
         updateCoverageMetadata(ordered)
-        var window: [MediaItem] = [], covered = 0.0
-        for item in ordered.prefix(min(Self.maximumEntries, max(0, plan.windowCount))) {
-            // Unknown durations never create fictitious minutes. Byte limits
-            // still bound fill and preparation when metadata is incomplete.
-            if let target = plan.targetSeconds, covered >= target { break }
-            window.append(item)
-            if let duration = item.durationSeconds, duration.isFinite, duration > 0 {
-                covered += max(0, duration - (window.count == 1 ? position : 0))
-            } else if window.count == 1, currentDuration.isFinite, currentDuration > 0 { covered += max(0, currentDuration - position) }
+        let window = Array(ordered.prefix(min(Self.maximumEntries, max(0, plan.windowCount))))
+        var covered = 0.0
+        func completedSeconds(_ item: MediaItem, index: Int) -> Double {
+            let duration = item.durationSeconds.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+                ?? (index == 0 ? currentDuration : 0)
+            guard duration.isFinite, duration > 0 else { return 0 }
+            return max(0, duration - (index == 0 ? position : 0))
         }
         let wantedKeys = Set(window.map { key($0) })
         wantedDownloadKeys = wantedKeys
@@ -321,7 +354,12 @@ import ArrifyCore
         for (index, item) in window.enumerated() {
             guard index < plan.windowCount else { return }
             guard epoch == generation, fillGeneration == pass, !Task.isCancelled, plan.allowDownloads, !startupPending else { return }
-            if file(for: item) != nil { await onReady?(); continue }
+            // A prediction target counts completed usable files, never a long
+            // unavailable/oversized/failed candidate that prevented later work.
+            if let target = plan.targetSeconds, covered >= target {
+                items = Array(items.prefix(index)); return
+            }
+            if file(for: item) != nil { covered += completedSeconds(item, index: index); await onReady?(); continue }
             guard item.state == "ready", let size = item.sizeBytes, size > 0 else { continue }
             guard size <= 256 * 1024 * 1024 else { update(item.trackId, state: "oversized"); continue }
             let cacheKey = key(item)
@@ -336,14 +374,15 @@ import ArrifyCore
             }
             guard epoch == generation, fillGeneration == pass, !Task.isCancelled,
                   plan.allowDownloads, !startupPending, wantedDownloadKeys.contains(cacheKey) else { return }
-            if file(for: item) != nil { await onReady?(); continue }
+            if file(for: item) != nil { covered += completedSeconds(item, index: index); await onReady?(); continue }
             if let failure = failedTransfers[item.trackId], failure.key == cacheKey,
                failure.bytes == size, uptime() < failure.retryAfter {
                 update(item.trackId, state: "retrying")
                 continue
             }
             guard canDownload(bytes: size, id: item.trackId) else {
-                if items.first(where: { $0.id == item.trackId })?.state == "storage-full" { break }
+                // A large file may not fit while a later smaller one can still
+                // satisfy the same reserve. Every candidate is admitted anew.
                 continue
             }
             do {
@@ -394,7 +433,7 @@ import ArrifyCore
             // Cancellation of a stale queue reader does not cancel a useful
             // current/next download. reset() and window eviction do cancel it.
             guard epoch == generation, fillGeneration == pass, !Task.isCancelled else { return }
-            if file(for: item) != nil { await onReady?() }
+            if file(for: item) != nil { covered += completedSeconds(item, index: index); await onReady?() }
         }
     }
     private func downloadIsCurrent(epoch: UUID, key: String, token: UUID) -> Bool {
@@ -457,6 +496,7 @@ import ArrifyCore
     }
     private func downloadOnAvailableRoute(_ url: URL, api: APIClient, generation epoch: UUID,
                                          key: String, token: UUID, bytes: Int, id: Int) async throws -> (URL, URLResponse) {
+        var transfer: APIClient.MediaTransferObservation?
         func validate() throws {
             guard downloadIsCurrent(epoch: epoch, key: key, token: token), canDownload(bytes: bytes, id: id) else { throw CancellationError() }
         }
@@ -466,6 +506,8 @@ import ArrifyCore
             try validate()
             let multipath = NetworkResilienceSettings.current.multipath && permitted && !ProcessInfo.processInfo.isLowPowerModeEnabled
             PlaybackDiagnostics.event("cache-download-start bytes=\(bytes)")
+            transfer = try await api.beginMediaTransfer(url)
+            try validate()
             let result = try await download(url, multipath, cellularPrefetch)
             if let response = result.1 as? HTTPURLResponse, [502, 503, 504].contains(response.statusCode) {
                 try? FileManager.default.removeItem(at: result.0)
@@ -481,7 +523,7 @@ import ArrifyCore
                 evidence = .serverResponse(statusCode: status)
             } else { evidence = nil }
             guard ReadRecovery.delay(error, attempt: 0) != nil,
-                  let alternate = try await api.alternateMediaURL(url, evidence: evidence) else { throw error }
+                  let alternate = try await api.alternateMediaURL(url, evidence: evidence, transfer: transfer) else { throw error }
             try validate()
             PlaybackDiagnostics.event("cache-download-route-retry")
             let permitted = await api.permitsMediaMultipath(alternate)

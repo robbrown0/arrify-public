@@ -603,29 +603,62 @@ public actor APIClient {
         case transportFailure
         case serverResponse(statusCode: Int)
     }
-    public func alternateMediaURL(_ url: URL, evidence: MediaRetryEvidence? = nil) async throws -> URL? {
-        guard let saved = credential, url.scheme == "https", let host = url.host else { return nil }
+    /// Opaque request-start evidence. Callers cannot manufacture or inspect its
+    /// account/router identity, and it contains no media URL, grant or credential.
+    public struct MediaTransferObservation: Sendable {
+        fileprivate let accountGeneration: UUID
+        fileprivate let origin: URL
+        fileprivate let observation: ServerRouter.Observation
+    }
+    /// Capture immediately before the actual transfer attempt, not in its catch.
+    public func beginMediaTransfer(_ url: URL) async throws -> MediaTransferObservation {
+        try Task.checkCancellation()
+        guard let saved = credential else { throw APIError.signInRequired }
         let epoch = generation
+        guard url.scheme == "https", let host = url.host else { throw APIError.invalidEndpoint }
+        var origin = URLComponents(); origin.scheme = "https"; origin.host = host; origin.port = url.port
+        let endpoint = try Endpoint(origin.string!)
+        let primary = try Endpoint(saved.endpoint)
+        let home = try Self.homeAddress(saved.homeEndpoint, publicEndpoint: primary)
+        guard endpoint.url == primary.url || endpoint.url == home?.url else { throw APIError.invalidEndpoint }
+        let observation = await router.beginObservation()
+        guard generation == epoch, !Task.isCancelled else { throw CancellationError() }
+        return MediaTransferObservation(accountGeneration: epoch, origin: endpoint.url, observation: observation)
+    }
+    public func alternateMediaURL(_ url: URL, evidence: MediaRetryEvidence? = nil,
+                                  transfer: MediaTransferObservation? = nil) async throws -> URL? {
+        try Task.checkCancellation()
+        let epoch = generation
+        if let transfer {
+            guard transfer.accountGeneration == epoch else { throw CancellationError() }
+        }
+        guard let saved = credential, url.scheme == "https", let host = url.host else { return nil }
         var origin = URLComponents(); origin.scheme = "https"; origin.host = host; origin.port = url.port
         let mediaOrigin = try Endpoint(origin.string!)
         let primary = try Endpoint(saved.endpoint)
         let home = try Self.homeAddress(saved.homeEndpoint, publicEndpoint: primary)
         guard mediaOrigin.url == primary.url || mediaOrigin.url == home?.url else { return nil }
-        let observation = await router.beginObservation()
-        guard generation == epoch else { throw CancellationError() }
-        try Task.checkCancellation()
-        switch evidence {
-        case .transportFailure:
-            await router.failed(mediaOrigin, observation: observation)
-        case .serverResponse(let statusCode):
-            guard (500...599).contains(statusCode) else { throw APIError.invalidResponse }
-            await router.observed(mediaOrigin, seconds: 0, statusCode: statusCode, observation: observation)
-        case nil:
-            break
+        if let transfer, transfer.origin != mediaOrigin.url { throw APIError.invalidResponse }
+        if let evidence {
+            // Only the actual attempt's request-start ticket may affect health.
+            // A newer successful request can make this outcome obsolete.
+            guard let transfer else { throw APIError.invalidResponse }
+            switch evidence {
+            case .transportFailure:
+                await router.failed(mediaOrigin, observation: transfer.observation)
+            case .serverResponse(let statusCode):
+                guard (500...599).contains(statusCode) else { throw APIError.invalidResponse }
+                await router.observed(mediaOrigin, seconds: 0, statusCode: statusCode, observation: transfer.observation)
+            }
         }
         guard generation == epoch else { throw CancellationError() }
         try Task.checkCancellation()
-        await router.reconsiderMediaRoute(mediaOrigin, observation: observation)
+        // Current retry intent is separate from historical transfer health.
+        // Even an obsolete failure may request a verified alternate without
+        // relabeling the newer successful connection as offline/degraded.
+        let advisory = await router.beginObservation()
+        guard generation == epoch, !Task.isCancelled else { throw CancellationError() }
+        await router.reconsiderMediaRoute(mediaOrigin, observation: advisory)
         guard generation == epoch else { throw CancellationError() }
         try Task.checkCancellation()
         let selected = try await router.selected()
