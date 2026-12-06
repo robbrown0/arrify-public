@@ -72,6 +72,7 @@ import ArrifyCore
         let id: Int
         let bytes: Int
         let token: UUID
+        let requestedPlayback: UUID?
         let task: Task<Void, Never>
     }
     // Cancellation is a request, not completion. Retain this slot and its byte
@@ -325,6 +326,20 @@ import ArrifyCore
             wantedDownloadKeys = activeDownload.map { [$0.key] } ?? []
         } else { pausePrefetch() }
     }
+    func permitsRequestedPlayback(_ token: UUID) -> Bool {
+        !mediaStartupPending && commandPriority == token
+    }
+    func cancelRequestedPlayback(_ token: UUID) {
+        guard let active = activeDownload, active.requestedPlayback == token else { return }
+        // Keep the real worker/reservation until it drains, but do not join it
+        // when the server is ready to authorize streaming the requested song.
+        fillGeneration = UUID(); wantedDownloadKeys.remove(active.key); active.task.cancel()
+    }
+    func requestedPlaybackRetryDelay(for media: MediaItem, token: UUID) -> TimeInterval? {
+        guard permitsRequestedPlayback(token), let failure = failedTransfers[media.trackId],
+              failure.key == key(media), failure.bytes == media.sizeBytes else { return nil }
+        return max(0, failure.retryAfter - uptime())
+    }
     func finishPlaybackCommand(_ token: UUID) {
         if commandPriority == token { commandPriority = nil }
     }
@@ -350,8 +365,13 @@ import ArrifyCore
             attempts: previous.attempts, retryAfter: now)
         return true
     }
-    func fill(_ manifest: Manifest, api: APIClient, prioritizing ids: [Int]? = nil, position: Double = 0, currentDuration: Double = 0, onReady: (() async -> Void)? = nil) async {
-        guard !startupPending, plan.allowDownloads, uptime() >= priorityDeferredUntil else { return }
+    func fill(_ manifest: Manifest, api: APIClient, prioritizing ids: [Int]? = nil, position: Double = 0, currentDuration: Double = 0,
+              requestedPlayback: (token: UUID, trackId: Int)? = nil, onReady: (() async -> Void)? = nil) async {
+        func admissionIsCurrent() -> Bool {
+            if let request = requestedPlayback { return permitsRequestedPlayback(request.token) }
+            return !startupPending
+        }
+        guard admissionIsCurrent(), plan.allowDownloads, uptime() >= priorityDeferredUntil else { return }
         let epoch = generation
         let pass = UUID(); fillGeneration = pass
         let preferred = ids ?? []
@@ -362,7 +382,11 @@ import ArrifyCore
         order = requested + order.filter { !wanted.contains($0) && files[$0] != nil }
         coverageItems = ordered
         updateCoverageMetadata(ordered)
-        let window = Array(ordered.prefix(min(Self.maximumEntries, max(0, plan.windowCount))))
+        // Explicit Next can need one newly witnessed successor while earlier
+        // cached acknowledgements drain. This is the requested media, not a
+        // permission to restart the rest of the speculative window.
+        let eligible = requestedPlayback.map { request in ordered.filter { $0.trackId == request.trackId } } ?? ordered
+        let window = Array(eligible.prefix(min(Self.maximumEntries, max(0, plan.windowCount))))
         var covered = 0.0
         func completedSeconds(_ item: MediaItem, index: Int) -> Double {
             let duration = item.durationSeconds.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
@@ -390,7 +414,7 @@ import ArrifyCore
         }
         for (index, item) in window.enumerated() {
             guard index < plan.windowCount, uptime() >= priorityDeferredUntil else { return }
-            guard epoch == generation, fillGeneration == pass, !Task.isCancelled, plan.allowDownloads, !startupPending else { return }
+            guard epoch == generation, fillGeneration == pass, !Task.isCancelled, plan.allowDownloads, admissionIsCurrent() else { return }
             // A prediction target counts completed usable files, never a long
             // unavailable/oversized/failed candidate that prevented later work.
             if let target = plan.targetSeconds, covered >= target {
@@ -407,10 +431,10 @@ import ArrifyCore
             while let active = activeDownload {
                 await active.task.value
                 guard epoch == generation, fillGeneration == pass, !Task.isCancelled,
-                      plan.allowDownloads, !startupPending, index < plan.windowCount else { return }
+                      plan.allowDownloads, admissionIsCurrent(), index < plan.windowCount else { return }
             }
             guard epoch == generation, fillGeneration == pass, !Task.isCancelled,
-                  plan.allowDownloads, !startupPending, wantedDownloadKeys.contains(cacheKey) else { return }
+                  plan.allowDownloads, admissionIsCurrent(), wantedDownloadKeys.contains(cacheKey) else { return }
             if file(for: item) != nil { covered += completedSeconds(item, index: index); await onReady?(); continue }
             if let failure = failedTransfers[item.trackId], failure.key == cacheKey,
                failure.bytes == size, uptime() < failure.retryAfter {
@@ -470,7 +494,7 @@ import ArrifyCore
                     }
                 }
                 // No await separates admission, reservation and publication.
-                activeDownload = Download(key: cacheKey, id: item.trackId, bytes: size, token: token, task: task)
+                activeDownload = Download(key: cacheKey, id: item.trackId, bytes: size, token: token, requestedPlayback: requestedPlayback?.token, task: task)
                 await task.value
             }
             // Cancellation of a stale queue reader does not cancel a useful

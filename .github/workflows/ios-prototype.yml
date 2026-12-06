@@ -40,7 +40,7 @@ on:
         type: boolean
         default: false
       music_startup_only:
-        description: Initial media readiness timeout, automatic recovery, and cancellation checks
+        description: Media startup, requested successor admission, and seek recovery checks
         type: boolean
         default: false
       navigation_refresh_only:
@@ -163,7 +163,16 @@ jobs:
             while IFS= read -r flag; do ONLY_TESTS+=("$flag"); done < build/ui-test-selection.txt
           fi
           if [ "$MUSIC_STARTUP_ONLY" = "true" ]; then
-            ONLY_TESTS=(-only-testing:ArrifyAppTests/MusicStartupRecoveryTests)
+            ONLY_TESTS=(
+              -only-testing:ArrifyAppTests/MusicStartupRecoveryTests
+              -only-testing:ArrifyAppTests/MusicSeekRecoveryTests
+              -only-testing:ArrifyAppTests/SystemMediaControlTests/testQueuedSeekDoesNotGrantPlaybackAfterTakeoverRouteLoss
+              -only-testing:ArrifyAppTests/PlaybackTransitionTests/testFourthSkipUsesRefreshedWindowBeforeLaterAcknowledgementsFinish
+              -only-testing:ArrifyAppTests/PlaybackTransitionTests/testRequestedCacheAdmissionFillsOnlyItsTargetAndReplacementTokenFencesLateBytes
+              -only-testing:ArrifyAppTests/PlaybackTransitionTests/testRequestedSuccessorRetriesIntentionalDeferralAndPreparingWithoutLaterAcknowledgements
+              -only-testing:ArrifyAppTests/PlaybackTransitionTests/testPauseCancelsRequestedSuccessorPreparationRetryWithoutExtraDownloads
+              -only-testing:ArrifyAppTests/PlaybackTransitionTests/testAcknowledgementsDrainingStartsUncachedNextWithoutWaitingForTargetDownloadCancellation
+            )
           fi
           if [ "$ALBUM_GRID_ONLY" = "true" ]; then
             ONLY_TESTS=(-only-testing:ArrifyUITests/LaunchTests/testAlbumGridKeepsPositionWhenTitlePagesAppendAndRetry -only-testing:ArrifyUITests/LaunchTests/testAlbumGridKeepsPositionWhenRecentPagesAppendAndRetry)

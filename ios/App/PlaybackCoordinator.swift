@@ -234,6 +234,27 @@ struct PlaybackNetworkSnapshot: Sendable {
     private var lastProgressPosition = 0.0
     private var progressVerifiedKey: String?
     private var mediaWindow: [Int: MediaItem] = [:]
+    private struct PlaybackIdentity: Equatable {
+        let track: Int?, play: Int, owner: String?, epoch: Int
+        init(_ state: PlaybackState) { track = state.currentTrackId; play = state.playId; owner = state.ownerDeviceId; epoch = state.ownerEpoch }
+    }
+    private struct OwnershipTransfer {
+        let operation: Int; let session: UUID; let before: PlaybackIdentity; let after: PlaybackIdentity
+    }
+    private var inFlightOwnershipTransfer: Int?
+    private var completedOwnershipTransfer: OwnershipTransfer?
+    private struct SeekCheckpoint {
+        let key: String; let identity: PlaybackIdentity; let target: Double; let item: AVPlayerItem
+        let session: UUID; let token: UUID; let priority: UUID?
+        var started: TimeInterval; var completed: Bool? = nil; var baseline: Double? = nil
+    }
+    private var seekCheckpoint: SeekCheckpoint?
+    private var seekTask: Task<Void, Never>?
+    private var pendingSeekRecovery = false
+    typealias PreparedSeek = @MainActor (AVPlayer, Double, @escaping @MainActor (Bool) -> Void) -> Void
+    private let preparedSeek: PreparedSeek
+    private var seekGeneration = UUID()
+    private let seekPlayer: @MainActor (AVPlayer, Double) async -> Bool
     private var resumeCheckpoint: Double?
     private var endedRetryAfter: TimeInterval?
     private var recoveryRetryAfter: TimeInterval?
@@ -300,8 +321,17 @@ struct PlaybackNetworkSnapshot: Sendable {
     }
 
     @ObservationIgnored private let waitForPreparationDeadline: @MainActor () async throws -> Void
-    init(api: APIClient, audioSession: any PlaybackAudioSession = SystemPlaybackAudioSession(), cache: AudioCache? = nil, backgroundTasks: any PlaybackBackgroundTasks = SystemPlaybackBackgroundTasks(), audioLifecycle: AudioSessionLifecycleObservation.Mode = .automatic, makePlayerItem: @escaping (URL) -> AVPlayerItem = { AVPlayerItem(url: $0) }, remoteActivity: RemotePlaybackActivity? = nil, updateLocalPresence: (@MainActor (APIClient, PlaybackState, Bool) async -> Void)? = nil, monitorNetwork: Bool = true, invalidateNetwork: (@Sendable () async -> Void)? = nil, waitForPreparationDeadline: @escaping @MainActor () async throws -> Void = { try await Task.sleep(for: .seconds(30)) }) {
+    init(api: APIClient, audioSession: any PlaybackAudioSession = SystemPlaybackAudioSession(), cache: AudioCache? = nil, backgroundTasks: any PlaybackBackgroundTasks = SystemPlaybackBackgroundTasks(), audioLifecycle: AudioSessionLifecycleObservation.Mode = .automatic, makePlayerItem: @escaping (URL) -> AVPlayerItem = { AVPlayerItem(url: $0) }, remoteActivity: RemotePlaybackActivity? = nil, updateLocalPresence: (@MainActor (APIClient, PlaybackState, Bool) async -> Void)? = nil, monitorNetwork: Bool = true, invalidateNetwork: (@Sendable () async -> Void)? = nil, waitForPreparationDeadline: @escaping @MainActor () async throws -> Void = { try await Task.sleep(for: .seconds(30)) },
+         seekPlayer: @escaping @MainActor (AVPlayer, Double) async -> Bool = { player, target in
+             await player.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+         }, preparedSeek: PreparedSeek? = nil) {
         self.waitForPreparationDeadline = waitForPreparationDeadline
+        self.seekPlayer = seekPlayer
+        self.preparedSeek = preparedSeek ?? { player, target, complete in
+            player.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { result in
+                Task { @MainActor in complete(result) }
+            }
+        }
         self.makePlayerItem = makePlayerItem
         self.updateLocalPresence = updateLocalPresence
         self.backgroundTasks = backgroundTasks
@@ -594,11 +624,42 @@ struct PlaybackNetworkSnapshot: Sendable {
         if now >= cachedSyncAfter, !cachedTransitions.isEmpty || cachedReconcileRequired {
             synchronizeCachedTransitions()
         }
+        if pendingSeekRecovery, let checkpoint = seekCheckpoint,
+           checkpoint.session == sessionGeneration, checkpoint.key == loadedKey,
+           checkpoint.item === player.currentItem, state.map(PlaybackIdentity.init) == checkpoint.identity,
+           now >= routeSettlingUntil, !busy, !recovering,
+           permission.allowsPlayback(ownsOutput: ownsOutput, serverPlaying: state?.playing == true, mediaReady: true) {
+            // A failed seek can arrive during a continuing AirPlay route change.
+            // It is pending until admission, rather than a terminal failed state
+            // that the normal watchdog would never revisit.
+            recoverServerRoute()
+        }
         guard ownsOutput, loadedKey != nil, loadedKey != completedKey, !busy, !recovering, !playbackFailed,
               permission.allowsPlayback(ownsOutput: ownsOutput, serverPlaying: state?.playing == true, mediaReady: true),
               let item = player.currentItem else { resetProgressClock(); return }
         if item.status == .failed { recoverServerRoute(); return }
         let sample = player.currentTime().seconds
+        if let checkpoint = seekCheckpoint, checkpoint.key == loadedKey, checkpoint.item !== item {
+            // An independent replacement owns playback now. Retire only the old
+            // seek and its matching barrier; never pause/recover the new item.
+            seekGeneration = UUID(); seekTask?.cancel(); seekTask = nil
+            seekCheckpoint = nil; resumeCheckpoint = nil
+            if let priority = checkpoint.priority { endPlaybackPriority(priority) }
+        }
+        if let checkpoint = seekCheckpoint, checkpoint.key == loadedKey {
+            let advanced = checkpoint.completed == true && checkpoint.item === item && sample.isFinite &&
+                checkpoint.baseline.map { sample > $0 + 0.1 } == true
+            if advanced {
+                seekCheckpoint = nil; resumeCheckpoint = nil
+                PlaybackDiagnostics.event("seek-progress-confirmed")
+            } else {
+                if now - checkpoint.started >= 8 {
+                    _ = playbackFailure(.progressTimeout, item: item)
+                    recoverServerRoute()
+                }
+                return
+            }
+        }
         if navigationPending, navigationTarget == loadedKey, sample.isFinite, sample > lastProgressPosition + 0.1 { finishNavigation() }
         if sample.isFinite, sample < lastProgressPosition - 0.5 {
             // A confirmed seek/repeat may move backward; establish a new baseline.
@@ -773,7 +834,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         routeCancelledStartIntent = nil
         externalOutput = false
         endedGeneration = UUID(); endedTask?.cancel(); endedTask = nil; endedInFlight = false
-        cancelRecovery(); resumeCheckpoint = nil; preparationSeeking = false; playbackFailed = false; recoveryUsed = false; mediaWindow = [:]; pendingPause = false; reportedHistoryKey = nil; historyRequestKey = nil
+        cancelRecovery(); resumeCheckpoint = nil; seekCheckpoint = nil; completedOwnershipTransfer = nil; inFlightOwnershipTransfer = nil; preparationSeeking = false; playbackFailed = false; recoveryUsed = false; mediaWindow = [:]; pendingPause = false; reportedHistoryKey = nil; historyRequestKey = nil
         networkMonitor?.cancel(); networkMonitor = nil; serverConnection = ServerConnection()
         networkMonitorGeneration = UUID(); networkPathGeneration = UUID()
         pendingNetworkPath = nil; networkPolicyPending = false
@@ -968,6 +1029,20 @@ struct PlaybackNetworkSnapshot: Sendable {
     }
     func send(_ action: String, ids: [Int]? = nil, seek: Double? = nil, automatic: Bool = false,
               source: LibrarySource? = nil, trackId: Int? = nil, shuffle: Bool? = nil, mode: String? = nil, index: Int? = nil, from: Int? = nil, to: Int? = nil, revision: Int? = nil, selection: UUID? = nil, expectedSource: LibrarySource? = nil, routeLoss: RouteLossPause? = nil) async {
+        let seekIdentity = action == "seek" ? state.map(PlaybackIdentity.init) : nil
+        let seekSession = sessionGeneration
+        let awaitedOwnershipTransfer = action == "seek" ? inFlightOwnershipTransfer : nil
+        var seekUserIntent: UUID?
+        func seekStillMatches(_ state: PlaybackState?) -> Bool {
+            guard action == "seek" else { return true }
+            guard seekUserIntent == nil || seekUserIntent == explicitPlaybackIntent,
+                  let seekIdentity, let state, seekSession == sessionGeneration else { return false }
+            let current = PlaybackIdentity(state)
+            if current == seekIdentity { return true }
+            guard let expected = awaitedOwnershipTransfer, let receipt = completedOwnershipTransfer else { return false }
+            return receipt.operation == expected && receipt.session == seekSession && receipt.before == seekIdentity &&
+                receipt.after == current && current.track == seekIdentity.track && current.play == seekIdentity.play
+        }
         commandSequence += 1
         let operation = commandSequence
         var routeRevision = routeLoss?.controlRevision
@@ -976,7 +1051,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         defer { endUncommittedPlaybackPriority(priorityToken) }
         func trace(_ value: String) { PlaybackDiagnostics.event("\(value) op=\(operation)") }
         func requestIsCurrent() -> Bool {
-            (selection == nil || selection == selectionToken) &&
+            (selection == nil || selection == selectionToken) && seekStillMatches(state) &&
                 (localStart.map { pendingLocalStarts.contains($0) } ?? true)
         }
         func routePauseIsCurrent(_ fresh: PlaybackState? = nil) -> Bool {
@@ -992,6 +1067,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         if userPlaybackRequest {
             onUserPlaybackIntent?()
             explicitPlaybackIntent = UUID(); routeCancelledStartIntent = nil
+            if action == "seek" { seekUserIntent = explicitPlaybackIntent }
             pendingUserPlaybackRequests += 1
         }
         defer { if userPlaybackRequest { pendingUserPlaybackRequests -= 1 } }
@@ -1002,7 +1078,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         }
         // Begin the replacement before the music/book handoff releases an older
         // token, so no supporting request can slip through that boundary.
-        if explicitPlayback {
+        if explicitPlayback || (!automatic && action == "seek") {
             priorityToken = beginPlaybackPriority(retainingActiveDownload:
                 navigation && action == "next" && cachedSuccessor(automatic: false) != nil)
         }
@@ -1072,9 +1148,24 @@ struct PlaybackNetworkSnapshot: Sendable {
             synchronizeCachedTransitions()
             let syncStarted = ProcessInfo.processInfo.systemUptime
             trace("navigation-sync-start pending=\(cachedTransitions.count)")
+            var replenishedConfirmedRevision: Int?
+            var requestedSuccessorTask: Task<Void, Never>?
+            var requestedSuccessorFinished = true
+            defer {
+                requestedSuccessorTask?.cancel()
+                if let priorityToken { cache.cancelRequestedPlayback(priorityToken) }
+            }
             while cachedSyncTask != nil {
                 guard requestGeneration == sessionGeneration, requestIsCurrent(), routePauseIsCurrent(), !Task.isCancelled else { return }
                 if navigation, controlRevision != navigationRevision { finishNavigation(); return }
+                if navigation, action == "next", let priorityToken, requestedSuccessorFinished,
+                   let confirmed = cachedConfirmedRevision, replenishedConfirmedRevision != confirmed {
+                    replenishedConfirmedRevision = confirmed; requestedSuccessorFinished = false
+                    requestedSuccessorTask = Task { [weak self] in
+                        defer { requestedSuccessorFinished = true }
+                        await self?.replenishRequestedSuccessor(priority: priorityToken, session: requestGeneration, revision: navigationRevision)
+                    }
+                }
                 // One acknowledged transition can authorize a refreshed cache window.
                 // A manual skip need not wait for every later acknowledgement if its
                 // exact successor is now verified locally and the journal has room.
@@ -1114,7 +1205,9 @@ struct PlaybackNetworkSnapshot: Sendable {
         routeRevision = controlRevision
         let commandRevision = controlRevision
         commandInFlight = true
+        if action == "takeover" { inFlightOwnershipTransfer = operation }
         defer {
+            if inFlightOwnershipTransfer == operation { inFlightOwnershipTransfer = nil }
             commandInFlight = false
             if pendingPause {
                 pendingPause = false
@@ -1140,7 +1233,7 @@ struct PlaybackNetworkSnapshot: Sendable {
                 fresh = try await withPlaybackPriority(priorityToken) { try await self.api.state() }
                 trace("command-state-ready")
             }
-            guard generation == sessionGeneration, requestIsCurrent(), routePauseIsCurrent(fresh), !Task.isCancelled else { return }
+            guard generation == sessionGeneration, requestIsCurrent(), seekStillMatches(fresh), routePauseIsCurrent(fresh), !Task.isCancelled else { return }
             mergeState(fresh)
             if let expectedSource, state?.context?.matches(expectedSource) != true {
                 // A previously sent selection may already have committed. Do
@@ -1195,6 +1288,11 @@ struct PlaybackNetworkSnapshot: Sendable {
             guard routePauseIsCurrent(), !Task.isCancelled else { return }
             let update = try await withPlaybackPriority(priorityToken) { try await self.api.command(command) }
             trace("command-ack")
+            if action == "takeover", generation == sessionGeneration, update.ownerDeviceId == deviceId,
+               update.currentTrackId == fresh.currentTrackId, update.playId == fresh.playId, update.ownerEpoch > fresh.ownerEpoch {
+                completedOwnershipTransfer = OwnershipTransfer(operation: operation, session: generation,
+                    before: PlaybackIdentity(fresh), after: PlaybackIdentity(update))
+            }
             if generation == sessionGeneration, localStart != nil, !requestIsCurrent(),
                routeCancelledStartIntent == explicitPlaybackIntent,
                !externalOutput, permission.needsUserResume, !update.partial,
@@ -1336,7 +1434,10 @@ struct PlaybackNetworkSnapshot: Sendable {
         }
         // Fence audio immediately, before any metadata/artwork await can yield.
         if !ownsOutput || !metadataState.playing || (loadedKey != nil && incomingKey != loadedKey) {
-            cancelRecovery()
+            let unchangedPausedSeek = !metadataState.playing && previous?.playing == false &&
+                previous?.intent == metadataState.intent && incomingKey == loadedKey &&
+                seekCheckpoint?.identity == PlaybackIdentity(metadataState)
+            if !unchangedPausedSeek { cancelRecovery() }
             player.pause()
             if !ownsOutput { cancelPreparation() }
         }
@@ -1406,7 +1507,7 @@ struct PlaybackNetworkSnapshot: Sendable {
             aheadTask?.cancel(); aheadTask = nil
             cancelPreparation(); prepareTask = nil; player.pause(); player.removeAllItems(); queuedTracks = [:]
             protectInstalledCache()
-            loadedKey = nil; desiredKey = nil; busy = false
+            loadedKey = nil; desiredKey = nil; seekCheckpoint = nil; resumeCheckpoint = nil; busy = false
             systemSession.clear()
             nowPlayingGate = NowPlayingUpdateGate()
             return
@@ -1414,7 +1515,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         let key = "\(id):\(state.ownerEpoch):\(state.playId)"
         if desiredKey != key {
             endedRetryAfter = nil
-            cancelRecovery(); resumeCheckpoint = nil; playbackFailed = false; recoveryUsed = false; resetProgressClock()
+            cancelRecovery(); resumeCheckpoint = nil; seekCheckpoint = nil; playbackFailed = false; recoveryUsed = false; resetProgressClock()
         }
         if desiredKey != key, endedInFlight, profile == loadedProfile, queuedEpoch == state.ownerEpoch,
            let next = player.items().dropFirst().first, queuedTracks[ObjectIdentifier(next)] == id {
@@ -1448,17 +1549,60 @@ struct PlaybackNetworkSnapshot: Sendable {
             let preparationToken = preparationGeneration
             prepareTask = Task { [weak self] in await self?.prepare(key: key, id: id, epoch: state.ownerEpoch, token: preparationToken) }
         }
-        if loadedKey == key, seekIntent != state.seekIntent {
-            cancelRecovery(); resumeCheckpoint = nil; resetProgressClock()
+        let applyingSeek = loadedKey == key && seekIntent != state.seekIntent
+        if applyingSeek {
+            cancelRecovery()
             seekIntent = state.seekIntent
-            position = max(0, state.seekTargetSeconds)
-            player.seek(to: CMTime(seconds: max(0, state.seekTargetSeconds), preferredTimescale: 600), completionHandler: { _ in })
+            beginLoadedSeek(state: state, key: key)
         }
-        if !state.playing { cancelRecovery(); player.pause(); aheadTask?.cancel(); aheadTask = nil } else { playIfAllowed() }
+        if !state.playing {
+            if !applyingSeek, seekCheckpoint == nil { cancelRecovery() }
+            player.pause(); aheadTask?.cancel(); aheadTask = nil
+        } else { playIfAllowed() }
         synchronizeQueuedItems()
         if loadedKey != nil, state.playing { startReadAhead() }
         publishNowPlaying()
     }
+    private func beginLoadedSeek(state: PlaybackState, key: String) {
+        guard let item = player.currentItem else { return }
+        let target = max(0, state.seekTargetSeconds), token = UUID(), session = sessionGeneration
+        seekGeneration = token; pendingSeekRecovery = false
+        resumeCheckpoint = target; position = target; progressVerifiedKey = nil; playbackFailed = false; recoveryUsed = false
+        seekCheckpoint = SeekCheckpoint(key: key, identity: PlaybackIdentity(state), target: target, item: item,
+            session: session, token: token, priority: playbackPriority?.token, started: ProcessInfo.processInfo.systemUptime)
+        PlaybackDiagnostics.event("seek-start target=\(target) playing=\(state.playing)")
+        seekTask = Task { [weak self] in
+            guard let self else { return }
+            let completed = await self.seekPlayer(self.player, target)
+            guard !Task.isCancelled, self.seekGeneration == token, self.sessionGeneration == session,
+                  self.loadedKey == key, self.player.currentItem === item,
+                  self.seekCheckpoint?.token == token, self.state.map(PlaybackIdentity.init) == PlaybackIdentity(state) else { return }
+            self.seekTask = nil
+            let sample = self.player.currentTime().seconds
+            let elapsed = max(0, ProcessInfo.processInfo.systemUptime - (self.seekCheckpoint?.started ?? ProcessInfo.processInfo.systemUptime))
+            let landed = sample.isFinite && sample >= target - 0.25 && sample <= target + elapsed + 0.25
+            self.seekCheckpoint?.completed = completed && landed
+            self.seekCheckpoint?.started = ProcessInfo.processInfo.systemUptime
+            PlaybackDiagnostics.event("seek-completed completed=\(completed) landed=\(landed) playing=\(self.state?.playing == true)")
+            if completed && landed {
+                self.seekCheckpoint?.baseline = max(target, sample)
+                self.resetProgressClock()
+                if self.state?.playing != true, let priority = self.seekCheckpoint?.priority { self.endPlaybackPriority(priority) }
+                self.playIfAllowed()
+            } else {
+                self.playbackFailed = true
+                if self.permission.allowsPlayback(ownsOutput: self.ownsOutput, serverPlaying: self.state?.playing == true, mediaReady: true) {
+                    self.pendingSeekRecovery = true
+                    self.recoveryUsed = false; self.recoverServerRoute()
+                } else {
+                    self.pendingSeekRecovery = false
+                    if let priority = self.seekCheckpoint?.priority { self.endPlaybackPriority(priority) }
+                    self.publishNowPlaying()
+                }
+            }
+        }
+    }
+
     private func finishRecoveryBackgroundTask() {
         if recoveryBackgroundTask != .invalid {
             backgroundTasks.end(recoveryBackgroundTask); recoveryBackgroundTask = .invalid
@@ -1482,6 +1626,13 @@ struct PlaybackNetworkSnapshot: Sendable {
         message = "This song could not be prepared. Tap Retry or choose another song."
     }
     private func cancelRecovery() {
+        pendingSeekRecovery = false
+        if seekTask != nil {
+            seekGeneration = UUID(); seekTask?.cancel(); seekTask = nil
+            player.currentItem?.cancelPendingSeeks()
+            seekCheckpoint?.completed = false
+            playbackFailed = true
+        }
         recoveryRetryAfter = nil
         if recovering { PlaybackDiagnostics.event("recovery-cancelled"); playbackFailed = true; player.currentItem?.cancelPendingSeeks() }
         recoveryGeneration = UUID()
@@ -1546,7 +1697,7 @@ struct PlaybackNetworkSnapshot: Sendable {
               let current = player.currentItem, let id = state?.currentTrackId,
               queuedTracks[ObjectIdentifier(current)] == id, let epoch = state?.ownerEpoch else { return }
         guard !recoveryUsed else { failRecovery(); return }
-        recoveryRetryAfter = nil
+        pendingSeekRecovery = false; recoveryRetryAfter = nil
         recoveryUsed = true; recoveryStableSince = nil; recovering = true; playbackFailed = false; progressVerifiedKey = nil
         let token = UUID(); recoveryGeneration = token
         recoveryBackgroundTask = backgroundTasks.begin("Recover current song") { [weak self] in
@@ -1561,7 +1712,9 @@ struct PlaybackNetworkSnapshot: Sendable {
         let resumePosition = resumeCheckpoint ?? (current.status != .failed && sample.isFinite ? max(0, sample) : position)
         resumeCheckpoint = resumePosition
         let originalURL = (current.asset as? AVURLAsset)?.url
-        if let originalURL, originalURL.isFileURL { cache.bypass(id, matching: originalURL) }
+        let localSeekRetry = seekCheckpoint?.key == key && current.status == .readyToPlay && current.error == nil && player.error == nil
+        seekGeneration = UUID(); seekTask?.cancel(); seekTask = nil; current.cancelPendingSeeks()
+        if let originalURL, originalURL.isFileURL, !localSeekRetry { cache.bypass(id, matching: originalURL) }
         aheadTask?.cancel(); aheadTask = nil; aheadGeneration = UUID(); aheadCompletedRevision = nil
         player.pause(); message = "Reconnecting playback…"
         PlaybackDiagnostics.event("recovery-start cached=\(mediaWindow[id].flatMap { cache.file(for: $0) } != nil)")
@@ -1573,6 +1726,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         routeRecoveryTask = Task { @MainActor [weak self] in
             guard let self else { return }
             var retryURL = originalURL
+            var skipLocalSeekRetry = false
             for attempt in 0..<3 {
                 // Fence errors from manifest/activation awaits to the item this
                 // attempt owned, updating the fence when it installs a new item.
@@ -1580,7 +1734,7 @@ struct PlaybackNetworkSnapshot: Sendable {
                 do {
                     try Task.checkCancellation()
                     let url: URL
-                    if let media = self.mediaWindow[id], let local = self.cache.file(for: media) {
+                    if !skipLocalSeekRetry, let media = self.mediaWindow[id], let local = self.cache.file(for: media) {
                         url = local
                     } else if attempt == 2, let retryURL, !retryURL.isFileURL,
                               let alternate = try await self.api.alternateMediaURL(retryURL) {
@@ -1613,7 +1767,11 @@ struct PlaybackNetworkSnapshot: Sendable {
                         // integrity. Preserve useful local media for its next use.
                         if RequestCancellation.matches(error) || Task.isCancelled { throw error }
                         guard self.recoveryGeneration == token, self.player.currentItem === replacement else { throw CancellationError() }
-                        if url.isFileURL { self.cache.bypass(id, matching: url) }
+                        if url.isFileURL {
+                            if localSeekRetry, replacement.status != .failed, replacement.error == nil, self.player.error == nil {
+                                skipLocalSeekRetry = true
+                            } else { self.cache.bypass(id, matching: url) }
+                        }
                         throw error
                     }
                     PlaybackDiagnostics.event("recovery-item-ready ms=\(Int((ProcessInfo.processInfo.systemUptime - itemStarted) * 1000))")
@@ -1628,6 +1786,8 @@ struct PlaybackNetworkSnapshot: Sendable {
                     self.player.play()
                     // Ready/seek success is not proof of recovered playback. Observe actual progress
                     // before ending the retry cycle, so a failed cache can fall through to streaming.
+                    let clockAfterSeek = self.player.currentTime().seconds
+                    let progressBaseline = max(resumePosition, clockAfterSeek.isFinite ? clockAfterSeek : resumePosition)
                     let progressDeadline = ProcessInfo.processInfo.systemUptime + 8
                     while true {
                         try Task.checkCancellation()
@@ -1635,14 +1795,14 @@ struct PlaybackNetworkSnapshot: Sendable {
                         guard replacement.status != .failed else { throw self.playbackFailure(.itemFailed, item: replacement) }
                         guard ProcessInfo.processInfo.systemUptime < progressDeadline else { throw self.playbackFailure(.progressTimeout, item: replacement) }
                         let progress = self.player.currentTime().seconds
-                        if progress.isFinite && progress > resumePosition + 0.05 { break }
+                        if progress.isFinite && progress > progressBaseline + 0.05 { break }
                         try await Task.sleep(for: .milliseconds(100))
                     }
                     guard self.recoveryGeneration == token, !Task.isCancelled else { return }
                     self.recoveryDeadlineTask?.cancel(); self.recoveryDeadlineTask = nil
                     self.finishRecoveryBackgroundTask()
                     self.routeRecoveryTask = nil; self.recovering = false; self.message = nil
-                    self.position = resumePosition; self.resumeCheckpoint = nil; self.resetProgressClock()
+                    self.position = resumePosition; self.resumeCheckpoint = nil; self.seekCheckpoint = nil; self.resetProgressClock()
                     self.updateReceiverMetadata(); self.playerStateChanged(); self.publishNowPlaying(); self.startReadAhead()
                     PlaybackDiagnostics.event("recovery-ready attempt=\(attempt + 1) cached=\(url.isFileURL)")
                     return
@@ -1657,8 +1817,11 @@ struct PlaybackNetworkSnapshot: Sendable {
                         return
                     }
                     self.player.pause()
-                    if let failedURL = (self.player.currentItem?.asset as? AVURLAsset)?.url, failedURL.isFileURL {
-                        self.cache.bypass(id, matching: failedURL)
+                    if let failedItem = self.player.currentItem,
+                       let failedURL = (failedItem.asset as? AVURLAsset)?.url, failedURL.isFileURL {
+                        if localSeekRetry, failedItem.status != .failed, failedItem.error == nil, self.player.error == nil {
+                            skipLocalSeekRetry = true
+                        } else { self.cache.bypass(id, matching: failedURL) }
                     }
                     PlaybackDiagnostics.event("recovery-attempt-failed attempt=\(attempt + 1) \(PlaybackFailure.fields(error))")
                     do { try await Task.sleep(for: .seconds(1)) } catch { return }
@@ -1715,9 +1878,7 @@ struct PlaybackNetworkSnapshot: Sendable {
             return
         }
         let completion = PlaybackSeekCompletion()
-        player.seek(to: CMTime(seconds: max(0, position), preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { finished in
-            Task { @MainActor in completion.finished = finished }
-        }
+        preparedSeek(player, max(0, position)) { finished in completion.finished = finished }
         while completion.finished == nil {
             try Task.checkCancellation()
             guard player.currentItem === item else { item.cancelPendingSeeks(); _ = playbackFailure(.itemReplaced, item: item); throw CancellationError() }
@@ -2107,6 +2268,63 @@ struct PlaybackNetworkSnapshot: Sendable {
         }
         try await enqueueAhead(manifest,expectedRevision:expectedRevision)
     }
+    private func replenishRequestedSuccessor(priority: UUID, session: UUID, revision: Int) async {
+        guard let expected = state, let id = expected.upcomingTrackIds?.first,
+              expected.advancingCached(to: id, automatic: false) != nil,
+              !cachedTransitions.isEmpty, cachedConfirmedRevision != nil,
+              mediaWindow[id].flatMap({ cache.file(for: $0) }) == nil else { return }
+        func isCurrent() -> Bool {
+            playbackPriority?.token == priority && playbackPriority?.target == nil &&
+                sessionGeneration == session && controlRevision == revision && navigationPending &&
+                !pendingPause && !externalOutput && !busy && !recovering && !playbackFailed &&
+                ownsOutput && permission.enabled && state?.playing == true &&
+                state?.ownerEpoch == expected.ownerEpoch && state?.currentTrackId == expected.currentTrackId &&
+                state?.playId == expected.playId && state?.queueRevision == expected.queueRevision &&
+                state?.upcomingTrackIds?.first == id && !Task.isCancelled
+        }
+        // Retry admission is bounded independently of the existing network-call
+        // timeout. Real transfer failures retain their longer cache cooldown;
+        // only short intentional deferrals/preparation are retried here.
+        let retryDeadline = ProcessInfo.processInfo.systemUptime + 10
+        for attempt in 0..<3 {
+            guard isCurrent(), ProcessInfo.processInfo.systemUptime < retryDeadline else { return }
+            let retry: TimeInterval
+            do {
+                let manifest = try await api.manifest(deviceId: deviceId, epoch: expected.ownerEpoch,
+                    profile: loadedProfile, windowCount: 4, forPlayback: true)
+                guard isCurrent(), acceptsReadAhead(manifest, expected: expected, requestedPlayback: priority),
+                      let media = manifest.items.first(where: { $0.trackId == id }) else { return }
+                if media.state == "ready" {
+                    remember(manifest)
+                    protectInstalledCache()
+                    await cache.fill(manifest, api: api, prioritizing: [id], requestedPlayback: (priority, id))
+                    guard isCurrent() else { return }
+                    if cache.file(for: media) != nil {
+                        PlaybackDiagnostics.event("cache-requested-successor-finished")
+                        return
+                    }
+                    guard let delay = cache.requestedPlaybackRetryDelay(for: media, token: priority) else { return }
+                    retry = delay
+                } else {
+                    guard ["queued", "preparing"].contains(media.state) else { return }
+                    retry = TimeInterval(min(5, max(1, manifest.retryAfterSeconds)))
+                }
+            } catch where RequestCancellation.matches(error) || Task.isCancelled { return }
+            catch {
+                PlaybackDiagnostics.event("cache-requested-successor-deferred \(DiagnosticError.fields(error))")
+                guard case APIError.retryDeferred(let until) = error else { return }
+                retry = max(0, until.timeIntervalSinceNow)
+            }
+            let now = ProcessInfo.processInfo.systemUptime
+            guard attempt < 2, retry <= 5, now + retry <= retryDeadline else { return }
+            let wake = now + retry
+            while ProcessInfo.processInfo.systemUptime < wake {
+                guard isCurrent() else { return }
+                do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
+            }
+        }
+    }
+
     private func startReadAhead() {
         let needsSuccessorMetadata = (state?.upcomingTrackIds ?? []).prefix(3).contains { mediaWindow[$0] == nil }
         guard cache.plan.allowDownloads || needsSuccessorMetadata else { return }
@@ -2166,9 +2384,10 @@ struct PlaybackNetworkSnapshot: Sendable {
             }
         }
     }
-    private func acceptsReadAhead(_ manifest: Manifest, expected: PlaybackState) -> Bool {
+    private func acceptsReadAhead(_ manifest: Manifest, expected: PlaybackState, requestedPlayback: UUID? = nil) -> Bool {
+        let admission = requestedPlayback.map { cache.permitsRequestedPlayback($0) } ?? !cache.startupPending
         guard !Task.isCancelled, !endedInFlight, ownsOutput, !cachedReconcileRequired,
-              !cache.startupPending, state?.currentTrackId == expected.currentTrackId,
+              admission, state?.currentTrackId == expected.currentTrackId,
               state?.ownerEpoch == expected.ownerEpoch, state?.queueRevision == expected.queueRevision,
               manifest.ownerEpoch == expected.ownerEpoch,
               manifest.items.contains(where: { $0.trackId == expected.currentTrackId }) else { return false }
@@ -2178,7 +2397,8 @@ struct PlaybackNetworkSnapshot: Sendable {
     }
     private func playIfAllowed() {
         guard !externalOutput else { return }
-        guard loadedKey != completedKey, !busy, !preparationSeeking, !recovering, !playbackFailed else { return }
+        guard loadedKey != completedKey, !busy, !preparationSeeking, !recovering, !playbackFailed,
+              seekCheckpoint?.key != loadedKey || seekCheckpoint?.completed == true else { return }
         if player.currentItem?.status == .failed { recoverServerRoute(); return }
         guard permission.allowsPlayback(ownsOutput: ownsOutput, serverPlaying: state?.playing == true, mediaReady: loadedKey != nil) else { return }
         guard player.timeControlStatus == .paused else { return }

@@ -571,9 +571,25 @@ public actor APIClient {
     public func command(_ command: PlaybackCommand) async throws -> PlaybackState {
         try await call("/api/v1/native/playback", method: "POST", body: Self.encoder().encode(command))
     }
-    public func manifest(deviceId: String, epoch: Int, profile: String, retry: Bool = false, windowCount: Int = 4, currentOnly: Bool = false) async throws -> Manifest {
+    /// Explicit acquisition of one witnessed successor may bypass the client
+    /// support gate using the ordinary bounded server window. The caller must
+    /// retain ownership/token fences and download only its requested target.
+    public func manifest(deviceId: String, epoch: Int, profile: String, retry: Bool = false, windowCount: Int = 4, currentOnly: Bool = false, forPlayback: Bool = false) async throws -> Manifest {
         struct Input: Encodable { let deviceId: String; let ownerEpoch: Int; let profile: String; let retry: Bool; let windowCount: Int; let currentOnly: Bool }
-        return try await call("/api/v1/native/playback/manifest", method: "POST", body: Self.encoder().encode(Input(deviceId: deviceId, ownerEpoch: epoch, profile: profile, retry: retry, windowCount: min(64, max(4, windowCount)), currentOnly: currentOnly)), supporting: !currentOnly)
+        let response = try await authorizedResponse("/api/v1/native/playback/manifest", method: "POST",
+            body: Self.encoder().encode(Input(deviceId: deviceId, ownerEpoch: epoch, profile: profile, retry: retry,
+                windowCount: forPlayback ? 4 : min(64, max(4, windowCount)), currentOnly: currentOnly)),
+            supporting: !currentOnly && !forPlayback)
+        if forPlayback, Self.playbackPriorityDeferral(response) || response.status == 429 {
+            let candidate = response.retryAfterSeconds ?? 1
+            let delay = candidate.isFinite ? max(1, candidate) : 1
+            // The private admission signal is a short yield, while a genuine
+            // rate-limit response retains its own longer server cooldown.
+            let bounded = min(Self.playbackPriorityDeferral(response) ? 5 : 3600, delay)
+            throw APIError.retryDeferred(until: Date().addingTimeInterval(bounded))
+        }
+        do { return try Self.decode(response, as: Manifest.self) }
+        catch is DecodingError { throw APIError.invalidResponse }
     }
     public func permitsMediaMultipath(_ url: URL) -> Bool {
         MultipathPolicy.eligible(url, publicAddress: credential?.endpoint, homeAddress: credential?.homeEndpoint)

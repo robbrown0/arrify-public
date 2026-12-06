@@ -101,9 +101,12 @@ final class SupportingWorkAPIIntegrationTests: XCTestCase {
         // real transport boundary proves they do not wait behind the held GET.
         _ = try? await client.state()
         _ = try? await client.manifest(deviceId: "fixture", epoch: 1, profile: "original", currentOnly: true)
+        _ = try? await client.manifest(deviceId: "fixture", epoch: 1, profile: "original", windowCount: 64, forPlayback: true)
         _ = try? await client.setFavorite(1, liked: true)
         let books = try await client.continueAudiobooks(forPlayback: true)
         XCTAssertTrue(books.isEmpty)
+        let windows = await transport.manifestWindows
+        XCTAssertEqual(windows, [4, 4], "Explicit successor acquisition must not expand into a 64-file speculative request")
         let paths = await transport.sent
         XCTAssertTrue(paths.contains("GET /api/v1/native/playback"))
         XCTAssertTrue(paths.contains("POST /api/v1/native/playback/manifest"))
@@ -126,6 +129,29 @@ final class SupportingWorkAPIIntegrationTests: XCTestCase {
         XCTAssertFalse(connection.degraded)
     }
 
+    func testExplicitSuccessorReceivesShortAdmissionDelayWithoutShorteningRealRateLimit() async throws {
+        let transport = PriorityProbeTransport(), client = APIClient(transport: transport, store: MemoryStore())
+        try await client.login(endpoint: "https://public.test", username: "test", password: "test", deviceName: "test")
+        let token = UUID(); client.beginPlaybackPriority(token)
+        defer { client.endPlaybackPriority(token) }
+        for (status, expected) in [(503, 5.0), (429, 900.0)] {
+            await transport.setManifestResponse(HTTPResult(status: status, data: Data(),
+                retryAfterSeconds: 900, playbackPriorityDeferred: true))
+            let started = Date()
+            do {
+                _ = try await client.manifest(deviceId: "fixture", epoch: 1, profile: "original", forPlayback: true)
+                XCTFail("Expected explicit retry date")
+            } catch APIError.retryDeferred(let until) {
+                XCTAssertGreaterThanOrEqual(until.timeIntervalSince(started), expected)
+                XCTAssertLessThan(until.timeIntervalSinceNow, expected + 1)
+            }
+            let connection = await client.connection()
+            XCTAssertTrue(connection.connected); XCTAssertFalse(connection.degraded)
+        }
+        let count = await transport.manifestCount
+        XCTAssertEqual(count, 2, "Delays are surfaced, never automatically replayed")
+    }
+
     func testSupportingManifestCannotBeReplayedAfterAnAmbiguousSentFailure() async throws {
         let transport = PriorityProbeTransport(), client = APIClient(transport: transport, store: MemoryStore())
         try await client.login(endpoint: "https://public.test", username: "test", password: "test", deviceName: "test")
@@ -146,7 +172,10 @@ private actor PriorityProbeTransport: HTTPTransport {
     private let authentication = ProofTransport()
     var sent: [String] = []
     var catalogCount = 0, manifestCount = 0
+    var manifestWindows: [Int] = []
     private var shouldHoldCatalog = false, shouldHoldManifest = false
+    private var manifestResponse: HTTPResult?
+    func setManifestResponse(_ response: HTTPResult) { manifestResponse = response }
     private var catalogBarrier: CheckedContinuation<Void, Never>?
     private var manifestBarrier: CheckedContinuation<Void, Never>?
     var catalogReturned = false
@@ -173,6 +202,9 @@ private actor PriorityProbeTransport: HTTPTransport {
         }
         if path == "/api/v1/native/playback/manifest" {
             manifestCount += 1
+            if let data = request.httpBody, let fields = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let window = fields["window_count"] as? Int { manifestWindows.append(window) }
+            if let manifestResponse { return manifestResponse }
             if shouldHoldManifest {
                 shouldHoldManifest = false
                 await withCheckedContinuation { manifestBarrier = $0 }

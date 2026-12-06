@@ -2,6 +2,18 @@ import XCTest
 @testable import ArrifyCore
 
 final class PerformanceDiagnosticTests: XCTestCase, @unchecked Sendable {
+    func testSeekAndRequestedSuccessorEventsKeepOnlyBoundedPublicMeasurements() {
+        let events = ["seek-start target=123.5 playing=true", "seek-completed completed=false landed=false playing=true",
+                      "seek-progress-confirmed", "cache-requested-successor-finished",
+                      "cache-requested-successor-deferred domain=NSURLErrorDomain code=-1001"]
+        for event in events {
+            let raw = event + " title=private-media endpoint=https://private.invalid token=secret account=private"
+            XCTAssertEqual(PlaybackDiagnosticSanitizer.event(raw), event)
+            XCTAssertEqual(PlaybackDiagnosticSanitizer.exportedLine(Substring("1000 " + raw)), "1000 " + event + "\n")
+        }
+        XCTAssertEqual(PlaybackDiagnosticSanitizer.event("seek-start target=nan playing=private completed=2"), "seek-start")
+    }
+
     func testSearchKeyboardMilestonesRetainNoSearchTextOrAccountData() {
         let events = ["search-tab-entered", "search-tab-left", "search-interface-appeared",
                       "search-interface-disappeared", "search-keyboard-will-show",
