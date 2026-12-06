@@ -11,7 +11,8 @@ struct ArrifyRemoteMedia: RemoteMediaSessionExtension {
     }
     func session(_ attributes: RemoteMediaState) async throws -> ArrifyRemoteSession {
         let model=ArrifyRemoteSession(attributes)
-        try await model.refresh()
+        do { try await model.refresh() }
+        catch { throw RemoteControlBoundaryError.sanitized(error) }
         model.observeToken()
         return model
     }
@@ -36,7 +37,10 @@ struct ArrifyRemoteMedia: RemoteMediaSessionExtension {
         guard verified else { return nil }
         let data=state.artwork.flatMap { Data(base64Encoded:$0) }
         let artwork: Artwork?=data.map { bytes in
-            Artwork(id:state.trackID) { _ in try ArtworkRepresentation(data:bytes) }
+            Artwork(id:state.trackID) { _ in
+                do { return try ArtworkRepresentation(data:bytes) }
+                catch { throw RemoteControlBoundaryError.sanitized(error) }
+            }
         }
         let duration: MediaDuration? = state.duration > 0 ? .finite(state.duration) : nil
         if state.isAudiobook {
@@ -58,28 +62,32 @@ struct ArrifyRemoteMedia: RemoteMediaSessionExtension {
     var commands: [MediaCommand] {
         let expected=state // Capture displayed identity, not a later item at delivery time.
         var result: [MediaCommand] = [
-            .play { try await self.refresh(command:"resume", expected:expected) }.enabled(verified),
-            .pause { try await self.refresh(command:"pause", expected:expected) }.enabled(verified)
+            .play { try await self.performCommand(command:"resume", expected:expected) }.enabled(verified),
+            .pause { try await self.performCommand(command:"pause", expected:expected) }.enabled(verified)
         ]
         if state.isAudiobook {
             result += [
-                .skipBackward(preferredIntervals:[state.backInterval ?? 30]) { _ in try await self.refresh(command:"back",expected:expected) }.enabled(verified),
-                .skipForward(preferredIntervals:[state.forwardInterval ?? 30]) { _ in try await self.refresh(command:"forward",expected:expected) }.enabled(verified),
+                .skipBackward(preferredIntervals:[state.backInterval ?? 30]) { _ in try await self.performCommand(command:"back",expected:expected) }.enabled(verified),
+                .skipForward(preferredIntervals:[state.forwardInterval ?? 30]) { _ in try await self.performCommand(command:"forward",expected:expected) }.enabled(verified),
                 .changePlaybackRate(supported:[0.5,0.75,1,1.25,1.5,1.75,2,2.5,3]) { rate in
-                    try await self.refresh(command:"rate",expected:expected,value:Double(rate))
+                    try await self.performCommand(command:"rate",expected:expected,value:Double(rate))
                 }.enabled(verified)
             ]
         } else {
             result += [
-                .previous { try await self.refresh(command:"previous") }.enabled(verified),
-                .next { try await self.refresh(command:"next") }.enabled(verified)
+                .previous { try await self.performCommand(command:"previous") }.enabled(verified),
+                .next { try await self.performCommand(command:"next") }.enabled(verified)
             ]
         }
         result.append(.seekToPosition { position in
-            guard let position=RemoteControlPolicy.seek(position,duration:expected.duration) else { throw URLError(.badURL) }
-            try await self.refresh(command:"seek",expected:expected,value:position)
+            guard let position=RemoteControlPolicy.seek(position,duration:expected.duration) else { throw RemoteControlBoundaryError.sanitized(URLError(.badURL)) }
+            try await self.performCommand(command:"seek",expected:expected,value:position)
         }.enabled(verified && state.duration > 0))
         return result
+    }
+    private func performCommand(command: String, expected: RemoteMediaState? = nil, value: Double? = nil) async throws {
+        do { try await refresh(command: command, expected: expected, value: value) }
+        catch { throw RemoteControlBoundaryError.sanitized(error) }
     }
     func update(_ attributes: RemoteMediaState) {
         // Coalesce hints. Never cancel a sent command because a push arrived.
