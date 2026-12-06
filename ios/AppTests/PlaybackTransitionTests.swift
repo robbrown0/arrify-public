@@ -1622,6 +1622,8 @@ final class MusicStartupRecoveryTests: XCTestCase {
         for _ in 0..<750 where !audio.waiting { try await Task.sleep(for: .milliseconds(20)) }
         XCTAssertTrue(audio.waiting)
         XCTAssertTrue(player.recovering)
+        let recovered = try XCTUnwrap(player.player.currentItem)
+        XCTAssertEqual(recovered.status, .readyToPlay)
         XCTAssertEqual(player.player.rate, 0)
         XCTAssertEqual(player.player.currentTime().seconds, 37.25, accuracy: 0.1,
                        "Recovery must seek to the requested checkpoint before starting playback")
@@ -1636,6 +1638,7 @@ final class MusicStartupRecoveryTests: XCTestCase {
         XCTAssertFalse(player.recovering)
         XCTAssertFalse(player.playbackFailed)
         XCTAssertNil(player.message)
+        XCTAssertTrue(player.player.currentItem === recovered)
         let progress = player.player.currentTime().seconds
         let elapsed = ProcessInfo.processInfo.systemUptime - released
         XCTAssertGreaterThan(progress, 37.30)
