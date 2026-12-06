@@ -255,7 +255,9 @@ struct PlaybackNetworkSnapshot: Sendable {
         }
     }
 
-    init(api: APIClient, audioSession: any PlaybackAudioSession = SystemPlaybackAudioSession(), cache: AudioCache? = nil, backgroundTasks: any PlaybackBackgroundTasks = SystemPlaybackBackgroundTasks(), audioLifecycle: AudioSessionLifecycleObservation.Mode = .automatic, makePlayerItem: @escaping (URL) -> AVPlayerItem = { AVPlayerItem(url: $0) }, remoteActivity: RemotePlaybackActivity? = nil, updateLocalPresence: (@MainActor (APIClient, PlaybackState, Bool) async -> Void)? = nil, monitorNetwork: Bool = true, invalidateNetwork: (@Sendable () async -> Void)? = nil) {
+    @ObservationIgnored private let waitForPreparationDeadline: @MainActor () async throws -> Void
+    init(api: APIClient, audioSession: any PlaybackAudioSession = SystemPlaybackAudioSession(), cache: AudioCache? = nil, backgroundTasks: any PlaybackBackgroundTasks = SystemPlaybackBackgroundTasks(), audioLifecycle: AudioSessionLifecycleObservation.Mode = .automatic, makePlayerItem: @escaping (URL) -> AVPlayerItem = { AVPlayerItem(url: $0) }, remoteActivity: RemotePlaybackActivity? = nil, updateLocalPresence: (@MainActor (APIClient, PlaybackState, Bool) async -> Void)? = nil, monitorNetwork: Bool = true, invalidateNetwork: (@Sendable () async -> Void)? = nil, waitForPreparationDeadline: @escaping @MainActor () async throws -> Void = { try await Task.sleep(for: .seconds(30)) }) {
+        self.waitForPreparationDeadline = waitForPreparationDeadline
         self.makePlayerItem = makePlayerItem
         self.updateLocalPresence = updateLocalPresence
         self.backgroundTasks = backgroundTasks
@@ -1187,7 +1189,14 @@ struct PlaybackNetworkSnapshot: Sendable {
     /// If a heartbeat returns full state, it may carry only the normal three
     /// successors; current servers generally return compact heartbeat replies.
     private func mergeState(_ update: PlaybackState) {
+        let previousEpoch = state?.ownerEpoch
         state = PlaybackState.merging(update, into: state)
+        if !ownsOutput || (previousEpoch != nil && previousEpoch != state?.ownerEpoch) {
+            // The cache worker intentionally survives parent-task cancellation
+            // for useful same-owner skips; changed authorization must revoke it
+            // explicitly, including music polling while a book owns the output.
+            cache.revokePrefetchAuthorization()
+        }
         if let current = state, let window = authorizedQueue {
             if let extended = window.expanding(current) { state = extended }
             else { authorizedQueue = nil }
@@ -1470,7 +1479,7 @@ struct PlaybackNetworkSnapshot: Sendable {
                         url = alternate
                     } else {
                         PlaybackDiagnostics.event("recovery-manifest-start attempt=\(attempt + 1)")
-                        let manifest = try await self.api.manifest(deviceId: self.deviceId, epoch: epoch, profile: self.loadedProfile, retry: true)
+                        let manifest = try await self.api.manifest(deviceId: self.deviceId, epoch: epoch, profile: self.loadedProfile, retry: true, currentOnly: true)
                         guard manifest.ownerEpoch == epoch,
                               let media = manifest.items.first(where: { $0.trackId == id && $0.state == "ready" }) else { throw self.playbackFailure(.manifestUnavailable) }
                         guard self.recoveryGeneration == token, !Task.isCancelled else { return }
@@ -1620,8 +1629,12 @@ struct PlaybackNetworkSnapshot: Sendable {
         let started = ProcessInfo.processInfo.systemUptime
         PlaybackDiagnostics.event("preparation-start")
         let deadline = Task { @MainActor [weak self] in
-            do { try await Task.sleep(for: .seconds(30)) } catch { return }
-            guard let self, self.desiredKey == key, self.preparationGeneration == preparationToken else { return }
+            guard let wait = self?.waitForPreparationDeadline else { return }
+            do { try await wait() } catch { return }
+            guard let self, !Task.isCancelled, self.desiredKey == key, self.preparationGeneration == preparationToken else { return }
+            let stage = self.loadedKey == key ? (self.preparationSeeking ? "stream-open" : "progress") : "manifest"
+            let failure = self.playbackFailure(.preparationTimeout)
+            PlaybackDiagnostics.event("preparation-failed stage=\(stage) \(failure.fields)")
             self.failPreparation()
         }
         defer {
@@ -1639,7 +1652,7 @@ struct PlaybackNetworkSnapshot: Sendable {
                 }) {
                     // An explicit transcode retry is sent once; subsequent reads only observe it.
                     let retry = retryFailedTranscode; retryFailedTranscode = false
-                    return try await self.api.manifest(deviceId: self.deviceId, epoch: epoch, profile: requestedProfile, retry: retry)
+                    return try await self.api.manifest(deviceId: self.deviceId, epoch: epoch, profile: requestedProfile, retry: retry, currentOnly: true)
                 }
                 guard !Task.isCancelled, desiredKey == key, ownsOutput,
                       manifest.ownerEpoch == epoch else { return }
@@ -1972,7 +1985,9 @@ struct PlaybackNetworkSnapshot: Sendable {
         try await enqueueAhead(manifest,expectedRevision:expectedRevision)
     }
     private func startReadAhead() {
-        guard !externalOutput, !networkPolicyPending, !cachedReconcileRequired, !cache.startupPending, cache.plan.allowDownloads,
+        let needsSuccessorMetadata = (state?.upcomingTrackIds ?? []).prefix(3).contains { mediaWindow[$0] == nil }
+        guard cache.plan.allowDownloads || needsSuccessorMetadata else { return }
+        guard !externalOutput, !networkPolicyPending, !cachedReconcileRequired, !cache.startupPending,
               cachedTransitions.isEmpty || cachedConfirmedRevision != nil else { return }
         guard aheadTask == nil, !endedInFlight, !recovering, !playbackFailed, !busy, ownsOutput, permission.enabled, state?.playing == true, aheadCompletedRevision != state?.queueRevision else { return }
         let generation = UUID(); aheadGeneration = generation
@@ -1982,9 +1997,18 @@ struct PlaybackNetworkSnapshot: Sendable {
             while !Task.isCancelled, !self.externalOutput, self.ownsOutput, let state = self.state, state.playing {
                 do {
                     let cachePlan = self.cache.plan
-                    let manifest = try await self.api.manifest(deviceId: self.deviceId, epoch: state.ownerEpoch, profile: self.loadedProfile, windowCount: max(self.cache.plan.windowCount, (state.upcomingTrackIds?.count ?? 0) + 1))
+                    let windowCount = cachePlan.allowDownloads ? max(cachePlan.windowCount, (state.upcomingTrackIds?.count ?? 0) + 1) : 4
+                    let manifest = try await self.api.manifest(deviceId: self.deviceId, epoch: state.ownerEpoch, profile: self.loadedProfile, windowCount: windowCount)
                     guard self.acceptsReadAhead(manifest, expected: state) else { return }
                     self.remember(manifest)
+                    // Streaming and reuse of already-cached successors remain
+                    // useful when extra downloads are disabled. Only metadata is
+                    // refreshed here; recheck policy after the network await.
+                    if !self.cache.plan.allowDownloads {
+                        try await self.refreshCachedSuccessors(manifest, expectedRevision: state.queueRevision)
+                        self.aheadCompletedRevision = state.queueRevision
+                        return
+                    }
                     // Artwork is independently best-effort; it never gates audio downloads.
                     self.artworkPrefetchTask?.cancel()
                     self.artworkPrefetchTask = Task { [artworkStore = self.artworkStore] in
@@ -2154,6 +2178,7 @@ struct PlaybackFailure: Error {
         case itemReplaced = "item-replaced", progressTimeout = "progress-timeout"
         case seekTimeout = "seek-timeout", seekFailed = "seek-failed"
         case manifestUnavailable = "manifest-unavailable", manifestExhausted = "manifest-exhausted"
+        case preparationTimeout = "preparation-timeout"
     }
     let reason: Reason
     // Store sanitized text rather than retaining NSError userInfo/media URLs.

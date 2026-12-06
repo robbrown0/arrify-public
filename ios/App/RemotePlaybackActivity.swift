@@ -255,7 +255,7 @@ extension RemotePlaybackNativeSession {
                 return
             } catch {
                 guard requestedGeneration==generation, !Task.isCancelled else { return }
-                PlaybackDiagnostics.event("remote-controls-connect-failed reason=\(ReadRecovery.reason(error))")
+                PlaybackDiagnostics.event("remote-controls-connect-failed reason=\(ReadRecovery.reason(error)) \(DiagnosticError.fields(error))")
                 active=native.active; refreshNativePresentation(native)
                 self.error="Arrify couldn’t verify its remote connection. Keep both devices on the same network and tap Retry connection."
                 guard error is RemotePlaybackPresentationError else { return }

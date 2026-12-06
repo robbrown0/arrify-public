@@ -56,6 +56,25 @@ class NativeChannelCacheTests(unittest.TestCase):
         with self.a.lock:
             return copy.deepcopy(self.p.load(1))
 
+    def test_current_only_startup_skips_channel_extension_and_future_files(self):
+        before = self.saved()
+        original = self.music._track_file
+        inspected = []
+
+        def current_file_only(track_id):
+            inspected.append(track_id)
+            self.assertEqual(track_id, before['current'])
+            return original(track_id)
+
+        with patch.object(self.p, 'extend_channel', side_effect=AssertionError('Optional lookahead must not block startup')), \
+             patch.object(self.music, '_track_file', side_effect=current_file_only):
+            code, manifest = self.manifest(current_only=True, window_count=64)
+        self.assertEqual(code, 200)
+        self.assertEqual(inspected, [before['current']])
+        self.assertEqual(manifest['queue_track_ids'], [before['current']])
+        self.assertEqual(manifest['window_count'], 4)
+        self.assertEqual(self.saved(), before)
+
     def test_owner_manifest_extends_real_channel_without_changing_playback_or_existing_prefix(self):
         before = self.saved()
         prefix = [before['current']] + before['upcoming']

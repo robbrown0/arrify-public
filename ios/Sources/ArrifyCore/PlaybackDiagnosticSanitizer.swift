@@ -24,7 +24,7 @@ public enum PlaybackDiagnosticSanitizer {
         "interface": ["wifi", "cellular", "wired", "other", "unavailable"],
         "kind": ["music", "audiobook", "failed-to-end", "stalled", "ended", "detail", "tracks", "albums", "artists", "playlists", "channels", "moods"],
         "stage": ["probe", "response", "transport", "media-retry", "stale", "metadata", "ownership", "manifest", "preparation", "local", "server", "local-check", "resume-read", "local-open", "progress", "begin", "stream-open"],
-        "reason": ["none", "transfer-failure", "network", "authorization", "unavailable", "cancelled", "unknown", "unexpected-local-pause", "no-progress", "timeout", "server", "source", "conflict", "playback-failure", "window-changed", "priority", "reset", "storage", "authentication", "invalid-response", "progress-pending", "edition-changed", "media", "readiness-timeout", "item-failed", "item-not-ready", "item-replaced", "progress-timeout", "seek-timeout", "seek-failed", "manifest-unavailable", "manifest-exhausted"],
+        "reason": ["none", "transfer-failure", "network", "authorization", "unavailable", "cancelled", "unknown", "unexpected-local-pause", "no-progress", "timeout", "server", "source", "conflict", "playback-failure", "window-changed", "priority", "reset", "storage", "authentication", "invalid-response", "progress-pending", "edition-changed", "media", "readiness-timeout", "item-failed", "item-not-ready", "item-replaced", "progress-timeout", "seek-timeout", "seek-failed", "manifest-unavailable", "manifest-exhausted", "preparation-timeout", "cooldown", "identity", "other"],
         "scene": ["active", "inactive", "background"],
         "player-presented": ["true", "false"], "queue-presented": ["true", "false"],
         "artwork-presented": ["true", "false"], "search-focused": ["true", "false"]
@@ -36,6 +36,7 @@ public enum PlaybackDiagnosticSanitizer {
         if choices[key]?.contains(raw) == true { return String(value) }
         if booleans.contains(key), raw == "true" || raw == "false" { return String(value) }
         if numeric.contains(key), let number = Double(raw), number.isFinite, abs(number) <= 1e16 { return "\(key)=\(raw)" }
+        if key == "reason", raw.hasPrefix("http-"), let status = Int(raw.dropFirst(5)), (100...599).contains(status) { return "reason=http-\(status)" }
         if key == "reason", raw.hasPrefix("network-"), let code = Int(raw.dropFirst(8)), (-99999...99999).contains(code) { return "reason=network-\(code)" }
         return nil
     }

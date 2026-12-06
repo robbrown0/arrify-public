@@ -110,6 +110,19 @@ final class PerformanceDiagnosticTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(PlaybackDiagnosticSanitizer.event("remote-controls-connect-failed reason=network--1001 endpoint=private"), "remote-controls-connect-failed reason=network--1001")
         XCTAssertEqual(PlaybackDiagnosticSanitizer.event("item-failed \(fields)"), "item-failed \(fields)")
     }
+    func testReadRecoveryFailureCategoriesSurviveExportWithoutPrivateErrorText() {
+        let fields = "domain=unknown code=4 underlying-domain=NSURLErrorDomain underlying-code=-1005"
+        for reason in ["http-401", "http-409", "http-429", "http-503", "cooldown", "identity", "other", "network--1001"] {
+            let raw = "remote-controls-connect-failed reason=\(reason) \(fields) endpoint=https://private/token message=secret account=private"
+            let safe = "remote-controls-connect-failed reason=\(reason) \(fields)"
+            XCTAssertEqual(PlaybackDiagnosticSanitizer.event(raw), safe)
+            XCTAssertEqual(PlaybackDiagnosticSanitizer.exportedLine(Substring("1796561146 \(raw)")), "1796561146 \(safe)\n")
+        }
+        for reason in ["http-0", "http-600", "http-999999", "http-private", "private-server-error"] {
+            XCTAssertEqual(PlaybackDiagnosticSanitizer.event("remote-controls-connect-failed reason=\(reason)"), "remote-controls-connect-failed")
+        }
+    }
+
     func testFrequentStateTransitionsRetainCrashEvidence() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

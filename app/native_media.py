@@ -177,6 +177,9 @@ class NativeMedia:
         device, epoch = data.get('device_id'), data.get('owner_epoch')
         profile = data.get('profile', 'original')
         window_count = data.get('window_count', self.DEFAULT_WINDOW)
+        current_only = data.get('current_only', False)
+        if type(current_only) is not bool:
+            raise NativeError(400, 'invalid_request', 'Provide a Boolean current-only hint.')
         if not isinstance(device, str) or type(epoch) is not int or profile not in ('original', 'aac', 'mp3'):
             raise NativeError(400, 'invalid_request', 'Provide the output device, epoch and a supported profile.')
         if data.get('level', 'off') != 'off':
@@ -184,8 +187,12 @@ class NativeMedia:
         with self.a.transaction():
             family = self.family(uid, access)
             queue_ids = self.queue_window(uid, device, epoch, window_count)
+            if current_only:
+                # Do not widen a startup grant merely because a caller also
+                # supplied a large speculative-cache window.
+                window_count = self.DEFAULT_WINDOW
             state = self.s.player.load(uid)
-            if state.get('channel') and state.get('current') is not None and len(queue_ids) < window_count:
+            if not current_only and state.get('channel') and state.get('current') is not None and len(queue_ids) < window_count:
                 try:
                     self.s.player.extend_channel(state, window_count - 1)
                 except CatalogError:
@@ -199,6 +206,12 @@ class NativeMedia:
                         # prepared against that prefix must remain valid.
                         self.s.player.save(uid, state)
                         queue_ids = self.queue_window(uid, device, epoch, window_count)
+            # Initial media readiness must not wait for optional channel choices
+            # or filesystem/header reads of future assets on a slow mount.
+            # Keep the existing grant/owner checks; this response proves only
+            # the current position, not an expanded cached-transition window.
+            if current_only:
+                queue_ids = queue_ids[:1]
             ids = list(dict.fromkeys(queue_ids))
             queue_revision = state.get('listening', {}).get('revision', 0)
         expires = min(int(self.now()) + self.TTL, family['expires'])

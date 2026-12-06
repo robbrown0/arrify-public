@@ -8,6 +8,7 @@ import CryptoKit
     static func wait(_ seconds: Double) async throws { try await Task.sleep(for: .seconds(seconds)) }
     static func reason(_ error: Error) -> String {
         if let network = error as? URLError { return "network-\(network.code.rawValue)" }
+        if let remote = error as? RemoteMediaHTTPError { return "http-\(remote.status)" }
         if case APIError.rejected(let status,_,_) = error { return "http-\(status)" }
         if case APIError.retryDeferred = error { return "cooldown" }
         if case APIError.invalidResponse = error { return "invalid-response" }
