@@ -162,6 +162,25 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
     private var generation = UUID()
     private var accountGeneration = UUID()
     private var operation: Task<Void, Never>?
+    private struct ExplicitPlaybackPriority { let token: UUID; let musicToken: UUID? }
+    private var explicitPlaybackPriority: ExplicitPlaybackPriority?
+    private func beginExplicitPlaybackPriority() -> ExplicitPlaybackPriority {
+        // The API gate retains the newest token. Establish the temporary music
+        // preparation token first; the book token must survive music handoff.
+        let musicToken = music?.beginAudiobookPreparationPriority(), token = UUID()
+        api.beginPlaybackPriority(token)
+        downloads.setExplicitPlaybackPriority(token, enabled: true)
+        return ExplicitPlaybackPriority(token: token, musicToken: musicToken)
+    }
+    private func endExplicitPlaybackPriority() {
+        guard let value = explicitPlaybackPriority else { return }
+        explicitPlaybackPriority = nil
+        api.endPlaybackPriority(value.token)
+        downloads.setExplicitPlaybackPriority(value.token, enabled: false)
+        if let token = value.musicToken { music?.endAudiobookPreparationPriority(token) }
+    }
+    @ObservationIgnored var onUserPlaybackIntent: (() -> Void)?
+    @ObservationIgnored var onInstalledBook: ((String) -> Void)?
     private var heartbeat: Task<Void, Never>?
     private var remoteOwnerTask: Task<Void, Never>?
     private var remoteOwnerTaskGeneration = UUID()
@@ -614,14 +633,69 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
             }
         }
     }
+    /// Home Screen resume needs local checkpoints and one book, not a full
+    /// provider/library refresh. Existing play still owns lease, edition and
+    /// offline authorization checks and chooses the durable saved cursor.
+    func resumeLastFromQuickAction(lastBookID: String?) async -> Bool {
+        let account = accountGeneration
+        guard await restoreLocalState(), account == accountGeneration, !Task.isCancelled else { return false }
+        let selected: Audiobook
+        do {
+            if let id = lastBookID {
+                if let book, book.id == id { selected = presentation(book) }
+                else if let local = downloads.records[id]?.book { selected = presentation(local) }
+                else { selected = try await api.audiobook(id) }
+            } else if let book, active { selected = presentation(book) }
+            else {
+                // Upgrade users without a shortcut history can use the canonical
+                // Continue Listening cursor, with local unfinished books offline.
+                do {
+                    let recent = try await api.continueAudiobooks(forPlayback: true)
+                    guard account == accountGeneration, !Task.isCancelled else { return false }
+                    continueListening = recent
+                    canonicalLoaded = true
+                } catch where RequestCancellation.matches(error) || Task.isCancelled { throw CancellationError() }
+                catch {
+                    if AudiobookPlaybackIssue.classify(error) == .authentication { throw error }
+                }
+                guard let recent = resumeBooks.max(by: { ($0.progress?.lastUpdate ?? 0) < ($1.progress?.lastUpdate ?? 0) }) else {
+                    message = "Choose an audiobook to start listening."; return false
+                }
+                selected = recent
+            }
+        } catch where RequestCancellation.matches(error) || Task.isCancelled { return false }
+        catch { message = AudiobookPlaybackIssue.classify(error).message; return false }
+        guard account == accountGeneration, !Task.isCancelled else { return false }
+        // Explicitly play here rather than controlling the previous owner. play
+        // captures a live paused cursor before choosing journal/server progress.
+        play(selected)
+        let ticket = generation
+        return await withTaskCancellationHandler {
+            do {
+                while account == accountGeneration, ticket == generation, preparing, !Task.isCancelled {
+                    try await Task.sleep(for: .milliseconds(50))
+                }
+            } catch { return false }
+            guard account == accountGeneration, ticket == generation, !Task.isCancelled else { return false }
+            return active && book?.id == selected.id && playing && !conflict
+        } onCancel: { [weak self] in
+            Task { @MainActor in
+                guard let self, self.accountGeneration == account, self.generation == ticket else { return }
+                self.pause(capturingPosition: true)
+            }
+        }
+    }
     func play(_ value: Audiobook, restart: Bool = false, useRemote: Bool = false, previousLease: String? = nil, startingAt: Double? = nil) {
+        onUserPlaybackIntent?()
         guard !unreadBooks.contains(value.id) else { return }
         // An earlier successful activation is not proof that the car still gives
         // this app audio focus after disconnect/suspension. Activation itself
         // remains after the existing ownership checks and media preparation.
         audioSession.invalidate()
+        let priority = beginExplicitPlaybackPriority()
         let earlierPlace = book?.id == value.id ? recoveryCheckpoint : nil
-        pause(); systemSession.clear(); active = false; book = value
+        pause(); explicitPlaybackPriority = priority
+        systemSession.clear(); active = false; book = value
         automaticDownloadCandidate = automaticDownloads && downloads.records[value.id] == nil ? value.id : nil
         let saved = pending[value.id]?.dirty == true ? pending[value.id]?.checkpoint.position : value.progress?.currentTime
         let chapterStart = startingAt.map { min(value.duration,max(0,$0)) }
@@ -687,7 +761,7 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
                 } else { await self.synchronize(force:true, bookID:value.id) }
                 guard ticket == self.generation, account == self.accountGeneration, !Task.isCancelled else { return }
                 if self.pending[value.id]?.dirty == true && !useRemote {
-                    if self.conflict { self.preparing = false; self.message = "Your place changed on another device. Choose which position to keep."; return }
+                    if self.conflict { self.endExplicitPlaybackPriority(); self.preparing = false; self.message = "Your place changed on another device. Choose which position to keep."; return }
                     // Connectivity failure is not a progress conflict. Let the
                     // downloaded fallback keep playing from the durable journal.
                     throw self.syncIssues[value.id] ?? AudiobookPlaybackIssue.progressPending
@@ -751,6 +825,7 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
             pending[value.id] = Pending(checkpoint:checkpoint, lease:manifest?.lease, playing:true, dirty:false)
         }
         persist(); systemControls()
+        onInstalledBook?(value.id)
         PlaybackDiagnostics.event(offline ? "audiobook-open-offline" : "audiobook-open-stream")
     }
     private func open(at target: Double, token: UUID) async throws {
@@ -831,9 +906,11 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
     }
 
     func pause() {
+        onUserPlaybackIntent?()
         pause(capturingPosition:true)
     }
     private func pause(capturingPosition: Bool) {
+        endExplicitPlaybackPriority()
         let hadPlaybackIntent = wantsPlayback || playing || preparing
         if interrupted { resumeAfterInterruption = false }
         explicitActivationGeneration = nil
@@ -844,6 +921,7 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
         if active { if hadPlaybackIntent { save() }; publish(); Task { await synchronize() } }
     }
     func resume() {
+        onUserPlaybackIntent?()
         let rebuild = recoveryAttempts > 0 || player.status == .failed || player.currentItem?.status == .failed
         recoveryAttempts = 0
         resume(rebuildingPlayer:rebuild)
@@ -860,10 +938,13 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
             .flatMap({ localMedia?(book,$0) ?? downloads.file(book,part:$0) }) != nil
         let localRecovery = rebuildingPlayer && wantsPlayback && currentURL?.isFileURL == true
             && localAvailable
+        let priority = beginExplicitPlaybackPriority()
+        endExplicitPlaybackPriority(); explicitPlaybackPriority = priority
         operation?.cancel()
         wantsPlayback = true; let ticket = UUID(); generation = ticket; preparing = true
         explicitActivationGeneration = explicit ? ticket : nil
-        lastAudioProgress = Date(); recoveryStableSince = nil
+        lastAudioPosition = currentAudioPosition() ?? position
+        progressConfirmed = false; lastAudioProgress = Date(); recoveryStableSince = nil
         if rebuildingPlayer { resetPlayer() }
         operation = Task { [weak self] in
             guard let self else { return }
@@ -907,6 +988,7 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
         }
     }
     func seek(_ target: Double, resumePlayback: Bool = false) {
+        onUserPlaybackIntent?()
         guard let book, !unreadBooks.contains(book.id), !conflict else { return }; let wasPlaying = wantsPlayback || resumePlayback
         pause(); finishing = false; position = min(book.duration, max(0,target)); save(); wantsPlayback = wasPlaying
         let ticket = UUID(); generation = ticket; preparing = true
@@ -937,6 +1019,7 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
             lastAudioProgress = Date(); lastAudioPosition = position
             if !progressConfirmed {
                 progressConfirmed = true
+                endExplicitPlaybackPriority()
                 PlaybackDiagnostics.event("audiobook-progress-confirmed")
             }
             if recoveryAttempts > 0 {
@@ -1321,6 +1404,9 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
         localRestoreTask?.cancel(); localRestoreTask=nil; localRestoreReady=false
         remoteOwnerTaskGeneration = UUID(); remoteOwnerTask?.cancel(); remoteOwnerTask = nil; remoteOwnerRetry = .distantPast
         remoteOwnerArtwork = nil
+        // Invalidate transfer ownership before releasing playback tokens. Logout
+        // must not briefly resume a previously suspended account's task.
+        downloads.clear()
         pause(); shelf.clear(); accountGeneration = UUID(); syncGate.reset(); heartbeat?.cancel(); heartbeat = nil
         interrupted = false; resumeAfterInterruption = false
         maintenance?.cancel(); maintenance = nil
@@ -1329,7 +1415,7 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
         active = false; presented = false; book = nil; manifest = nil; part = nil; enabled = false
         systemArtwork = nil; receiverArtwork = nil
         canonicalLoaded = false
-        player.replaceCurrentItem(with:nil); downloads.clear(); pending = [:]; continueListening = []; queue = []; bookmarks = []
+        player.replaceCurrentItem(with:nil); pending = [:]; continueListening = []; queue = []; bookmarks = []
         if let journal { try? FileManager.default.removeItem(at:journal) }; journal = nil
         if let preferencesFile { try? FileManager.default.removeItem(at:preferencesFile) }; preferencesFile = nil; preferencesPending = false
         if let placesFile { try? FileManager.default.removeItem(at:placesFile) }; placesFile = nil; savedPlaces = []; loadingRecovery = false

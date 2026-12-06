@@ -86,8 +86,11 @@ struct PlaybackNetworkSnapshot: Sendable {
     }
     private var playbackPriority: PlaybackPriority?
     private func beginPlaybackPriority(retainingActiveDownload: Bool) -> UUID {
-        let token = UUID()
+        let token = UUID(), previous = playbackPriority?.token
+        api.beginPlaybackPriority(token)
+        onPlaybackPriority?(token, true)
         playbackPriority = PlaybackPriority(token: token, target: nil)
+        if let previous { api.endPlaybackPriority(previous); onPlaybackPriority?(previous, false) }
         aheadTask?.cancel(); aheadTask = nil; aheadGeneration = UUID(); aheadCompletedRevision = nil
         artworkPrefetchTask?.cancel(); artworkPrefetchTask = nil
         cache.prioritizePlaybackCommand(token, retainingActiveDownload: retainingActiveDownload)
@@ -96,6 +99,8 @@ struct PlaybackNetworkSnapshot: Sendable {
     private func endPlaybackPriority(_ token: UUID? = nil) {
         guard let priority = playbackPriority, token == nil || priority.token == token else { return }
         playbackPriority = nil
+        api.endPlaybackPriority(priority.token)
+        onPlaybackPriority?(priority.token, false)
         cache.finishPlaybackCommand(priority.token)
     }
     private func handPlaybackPriorityToMedia(_ token: UUID?) {
@@ -627,6 +632,8 @@ struct PlaybackNetworkSnapshot: Sendable {
         if transitionTask != .invalid { backgroundTasks.end(transitionTask); transitionTask = .invalid }
     }
     var onNetworkAvailable: (() -> Void)?
+    var onPlaybackPriority: ((UUID, Bool) -> Void)?
+    var onUserPlaybackIntent: (() -> Void)?
     var onExplicitMusic: (() -> Void)?
     var onPlaybackState: ((PlaybackState) -> Void)?
     var externalControl: ((String, Double?) -> Bool)?
@@ -925,6 +932,36 @@ struct PlaybackNetworkSnapshot: Sendable {
             await play(source: source, shuffle: true)
         }
     }
+    func beginAudiobookPreparationPriority() -> UUID { beginPlaybackPriority(retainingActiveDownload: false) }
+    func endAudiobookPreparationPriority(_ token: UUID) { endUncommittedPlaybackPriority(token) }
+    func prioritizeHomeScreenResume(_ resume: @MainActor () async -> Bool) async -> Bool {
+        let priority = beginPlaybackPriority(retainingActiveDownload: false)
+        defer { endUncommittedPlaybackPriority(priority) }
+        return await resume()
+    }
+    /// Home Screen Resume selects the existing music queue, never the last
+    /// audiobook. Fresh ownership is checked before stopping a local book.
+    func resumeMusicFromQuickAction() async -> Bool {
+        let session = sessionGeneration
+        let priority = beginPlaybackPriority(retainingActiveDownload: false)
+        defer { endUncommittedPlaybackPriority(priority) }
+        do {
+            let fresh = try await withPlaybackPriority(priority) { try await self.api.state() }
+            guard session == sessionGeneration, !Task.isCancelled else { return false }
+            guard fresh.currentTrackId != nil else {
+                message = "Choose some music to start your listening queue."
+                return false
+            }
+            await send(fresh.ownerDeviceId != nil && fresh.ownerDeviceId != deviceId ? "takeover" : "resume")
+            guard session == sessionGeneration, !Task.isCancelled, ownsOutput, let target = desiredKey else { return false }
+            while session == sessionGeneration, desiredKey == target, ownsOutput, !Task.isCancelled {
+                if playbackProgressConfirmed { return true }
+                if playbackFailed || state?.playing != true { return false }
+                try await Task.sleep(for: .milliseconds(50))
+            }
+        } catch where RequestCancellation.matches(error) || Task.isCancelled {} catch { message = error.localizedDescription }
+        return false
+    }
     func cycleRepeat() async {
         let next = state?.repeatMode == "off" ? "all" : state?.repeatMode == "all" ? "one" : "off"
         await send("repeat", mode: next)
@@ -953,21 +990,28 @@ struct PlaybackNetworkSnapshot: Sendable {
         let explicitPlayback = !automatic && ["play", "resume", "takeover", "next", "previous", "queue_jump"].contains(action)
         let userPlaybackRequest = explicitPlayback || (!automatic && ["seek", "pause"].contains(action))
         if userPlaybackRequest {
+            onUserPlaybackIntent?()
             explicitPlaybackIntent = UUID(); routeCancelledStartIntent = nil
             pendingUserPlaybackRequests += 1
         }
         defer { if userPlaybackRequest { pendingUserPlaybackRequests -= 1 } }
+        let navigation = !automatic && ["next", "previous"].contains(action)
+        if navigation && (navigationPending || endedInFlight) {
+            trace("navigation-coalesced")
+            return
+        }
+        // Begin the replacement before the music/book handoff releases an older
+        // token, so no supporting request can slip through that boundary.
+        if explicitPlayback {
+            priorityToken = beginPlaybackPriority(retainingActiveDownload:
+                navigation && action == "next" && cachedSuccessor(automatic: false) != nil)
+        }
         if explicitPlayback || (!automatic && action == "seek") {
             onExplicitMusic?(); externalOutput = false
             let commands = systemSession.commands
             commands.nextTrackCommand.isEnabled = true; commands.previousTrackCommand.isEnabled = true
             commands.skipBackwardCommand.isEnabled = false; commands.skipForwardCommand.isEnabled = false
             commands.changePlaybackRateCommand.isEnabled = false
-        }
-        let navigation = !automatic && ["next", "previous"].contains(action)
-        if navigation && (navigationPending || endedInFlight) {
-            trace("navigation-coalesced")
-            return
         }
         if explicitPlayback {
             // Ownership can change while any start waits behind a command or
@@ -1000,12 +1044,6 @@ struct PlaybackNetworkSnapshot: Sendable {
             if commandInFlight, routeLoss == nil { pendingPause = true; return }
         } else if explicitPlayback || (!automatic && action == "seek") {
             cancelRecovery()
-        }
-        // Claim bandwidth before any command/state await. A verified cached
-        // Next retains useful transfer work; a miss escalates before HTTP work.
-        if explicitPlayback {
-            priorityToken = beginPlaybackPriority(retainingActiveDownload:
-                navigation && action == "next" && cachedSuccessor(automatic: false) != nil)
         }
         var activatedForNavigation = false
         if navigation, action == "next", !commandInFlight {
@@ -1211,6 +1249,7 @@ struct PlaybackNetworkSnapshot: Sendable {
     }
     func retry() {
         guard !recovering else { return }
+        onUserPlaybackIntent?()
         explicitPlaybackIntent = UUID(); routeCancelledStartIntent = nil
         let generation = sessionGeneration, revision = controlRevision, token = UUID()
         pendingLocalStarts.insert(token)

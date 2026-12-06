@@ -9,6 +9,11 @@ import AVKit
     let favorites: FavoritesStore
     let artwork: ArtworkStore
     let books: AudiobookStore
+    let homeQuickActions: HomeScreenQuickActionInbox
+    private let resumeHistory: HomeScreenResumeHistory
+    private var resumeHistoryScope: String?
+    private var resumeHistoryWrite: Task<Void, Never>?
+    var quickActionMessage: String?
     var brandIcon: UIImage?
     var signedIn = false
     var restoring = true
@@ -20,7 +25,10 @@ import AVKit
     private var restored = false
     private var authenticationGeneration=UUID()
     private var signingOut=false
-    init(api suppliedAPI: APIClient? = nil, playback suppliedPlayback: PlaybackCoordinator? = nil) {
+    init(api suppliedAPI: APIClient? = nil, playback suppliedPlayback: PlaybackCoordinator? = nil,
+         books suppliedBooks: AudiobookStore? = nil, quickActions: HomeScreenQuickActionInbox = .shared,
+         resumeHistory: HomeScreenResumeHistory = HomeScreenResumeHistory()) {
+        homeQuickActions = quickActions; self.resumeHistory = resumeHistory
         if let suppliedAPI { api = suppliedAPI }
         else if let existing = RemoteControlRuntime.api { api = existing }
         else {
@@ -49,6 +57,8 @@ import AVKit
         favorites = FavoritesStore(api: api)
         library = LibraryStore(api: api)
         artwork = playback.artworkStore
+        if let suppliedBooks { books = suppliedBooks }
+        else {
         #if DEBUG
         if ProcessInfo.processInfo.environment["ARRIFY_UI_AUDIOBOOKS"] == "1" {
             let audio = try? UITestAudiobookAudio.make()
@@ -60,6 +70,16 @@ import AVKit
         #else
         books = AudiobookStore(api:api, music:playback)
         #endif
+        }
+        playback.onPlaybackPriority = { [weak books] token, enabled in
+            books?.downloads.setExplicitPlaybackPriority(token, enabled: enabled)
+        }
+        playback.onUserPlaybackIntent = { [weak homeQuickActions] in homeQuickActions?.userPlaybackIntent() }
+        books.onUserPlaybackIntent = { [weak homeQuickActions] in homeQuickActions?.userPlaybackIntent() }
+        books.onInstalledBook = { [weak self] id in self?.recordInstalledBook(id) }
+        homeQuickActions.bind(authentication: authenticationGeneration, executor: { [weak self] action, ticket in
+            await self?.performHomeQuickAction(action, authentication: ticket) ?? false
+        }, report: { [weak self] message in self?.quickActionMessage = message })
         playback.onExplicitMusic = { [weak books] in books?.stopForMusic() }
         playback.onPlaybackState = { [weak books] state in books?.observe(state) }
         playback.externalControl = { [weak books] action, position in books?.remote(action, position:position) ?? false }
@@ -75,6 +95,48 @@ import AVKit
             Task { await self?.recoverReads() }
         }
         RemoteControlRuntime.api = api
+    }
+    private func configureResumeScope(authentication ticket: UUID) async {
+        let stable = await api.artworkCacheScope()
+        let session = try? await api.sessionScope()
+        guard ticket == authenticationGeneration, signedIn else { return }
+        resumeHistoryScope = stable ?? session
+    }
+    private func recordInstalledBook(_ id: String) {
+        guard signedIn, let scope = resumeHistoryScope else { return }
+        let previous = resumeHistoryWrite, history = resumeHistory
+        resumeHistoryWrite = Task {
+            await previous?.value
+            await history.installedBook(id, scope: scope)
+        }
+    }
+    private func performHomeQuickAction(_ action: HomeScreenQuickAction, authentication ticket: UUID) async -> Bool {
+        guard ticket == authenticationGeneration, signedIn, !restoring, !Task.isCancelled else { return false }
+        let succeeded: Bool
+        switch action {
+        case .music:
+            succeeded = await playback.resumeMusicFromQuickAction()
+            if !succeeded, ticket == authenticationGeneration, !Task.isCancelled {
+                quickActionMessage = playback.message ?? "Choose some music to start your listening queue."
+            }
+        case .audiobook:
+            succeeded = await playback.prioritizeHomeScreenResume { [self] in
+                await resumeHistoryWrite?.value
+                let last = if let scope = resumeHistoryScope { await resumeHistory.lastBook(scope: scope) } else { nil as String? }
+                guard ticket == authenticationGeneration, signedIn, !Task.isCancelled else { return false }
+                return await books.resumeLastFromQuickAction(lastBookID: last)
+            }
+            if !succeeded, ticket == authenticationGeneration, !Task.isCancelled {
+                quickActionMessage = books.message ?? "Choose an audiobook to start listening."
+            }
+        }
+        guard ticket == authenticationGeneration, signedIn, !Task.isCancelled else { return false }
+        // Optional book/provider warming follows the explicit resume operation.
+        Task { [weak self] in
+            guard let self, self.authenticationGeneration == ticket, self.signedIn else { return }
+            await self.books.restore()
+        }
+        return succeeded
     }
     func refreshHome() async {
         async let home: Void = library.refresh()
@@ -101,7 +163,8 @@ import AVKit
             return
         }
         guard event == "sign-in-required" else { return }
-        authenticationGeneration=UUID()
+        authenticationGeneration=UUID(); homeQuickActions.authenticationChanged(authenticationGeneration); resumeHistoryScope = nil
+        homeQuickActions.restored(authentication: authenticationGeneration, signedIn: false)
         books.clear(); playback.stop(); library.clear(); favorites.clear(); artwork.clear()
         signedIn = false; error = "Your session has ended. Please sign in again."
         await playback.remoteActivity.stop()
@@ -125,7 +188,10 @@ import AVKit
                 endpoint = addresses["public"] ?? endpoint
                 homeEndpoint = addresses["home"] ?? ""
             }
-            if ticket==authenticationGeneration { restoring = false }
+            if ticket==authenticationGeneration {
+                restoring = false
+                homeQuickActions.restored(authentication: ticket, signedIn: signedIn)
+            }
         }
         do {
             if let saved = try await api.restore() {
@@ -134,10 +200,14 @@ import AVKit
                 endpoint=saved; homeEndpoint=home; signedIn=true; restoring=false; error=nil
                 playback.remoteActivity.beginRestoringForSession()
                 guard ticket==authenticationGeneration, signedIn else { return false }
+                await configureResumeScope(authentication: ticket)
+                guard ticket==authenticationGeneration, signedIn else { return false }
                 playback.start()
-                Task { [weak self] in
-                    guard let self, self.authenticationGeneration==ticket, self.signedIn else { return }
-                    await self.books.restore()
+                if !homeQuickActions.hasPendingAction {
+                    Task { [weak self] in
+                        guard let self, self.authenticationGeneration==ticket, self.signedIn else { return }
+                        await self.books.restore()
+                    }
                 }
             }
             return true
@@ -149,17 +219,28 @@ import AVKit
     func login(username: String, password: String) async {
         guard !signingOut else { return }
         authenticationGeneration=UUID(); let ticket=authenticationGeneration
+        homeQuickActions.authenticationChanged(ticket); resumeHistoryScope = nil
         do {
             try await api.login(endpoint: endpoint, homeEndpoint: homeEndpoint, username: username, password: password, deviceName: UIDevice.current.model)
             guard ticket==authenticationGeneration else { return }
             signedIn = true; restoring=false; error = nil; playback.remoteActivity.beginRestoringForSession()
             guard ticket==authenticationGeneration, signedIn else { return }
+            await configureResumeScope(authentication: ticket)
+            guard ticket==authenticationGeneration, signedIn else { return }
+            homeQuickActions.restored(authentication: ticket, signedIn: true)
             playback.start()
-            Task { [weak self] in
-                guard let self, self.authenticationGeneration==ticket, self.signedIn else { return }
-                await self.books.restore()
+            if !homeQuickActions.hasPendingAction {
+                Task { [weak self] in
+                    guard let self, self.authenticationGeneration==ticket, self.signedIn else { return }
+                    await self.books.restore()
+                }
             }
-        } catch { if ticket==authenticationGeneration { self.error = error.localizedDescription } }
+        } catch {
+            if ticket==authenticationGeneration {
+                self.error = error.localizedDescription
+                homeQuickActions.restored(authentication: ticket, signedIn: false)
+            }
+        }
     }
     func refreshBranding() async {
         let scope = await api.artworkCacheScope()
@@ -178,13 +259,20 @@ import AVKit
         await PlaybackDiagnostics.writer.clear()
         await PerformanceDiagnostics.archive.clear()
         await RemoteControlDiagnostics.clear()
+        await resumeHistoryWrite?.value
+        if let scope = resumeHistoryScope { await resumeHistory.remove(scope: scope) }
         await logout()
         accountDeleted = true
     }
     func logout() async {
         guard !signingOut else { return }
         signingOut=true; authenticationGeneration=UUID(); signedIn=false; restoring=true
-        defer { signingOut=false; restoring=false }
+        homeQuickActions.authenticationChanged(authenticationGeneration); resumeHistoryScope = nil
+        quickActionMessage = nil
+        defer {
+            signingOut=false; restoring=false
+            homeQuickActions.restored(authentication: authenticationGeneration, signedIn: false)
+        }
         books.clear(); brandIcon = nil; playback.stop(); library.clear(); favorites.clear(); artwork.clear()
         let remoteCleanup = playback.remoteActivity.beginSignOutCleanup()
         await api.logout()
@@ -219,6 +307,9 @@ import AVKit
             .alert("Account deleted", isPresented: $model.accountDeleted) {
                 Button("OK", role: .cancel) {}
             } message: { Text("Your account and personal data have been deleted. You are signed out on all devices.") }
+            .alert("Resume playback", isPresented: Binding(get: { model.quickActionMessage != nil }, set: { if !$0 { model.quickActionMessage = nil } })) {
+                Button("OK", role: .cancel) { model.quickActionMessage = nil }
+            } message: { Text(model.quickActionMessage ?? "") }
             .task {
                 PlaybackDiagnostics.event("launch build=" + (Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "unknown"))
                 PlaybackDiagnostics.configure(active: scenePhase == .active)

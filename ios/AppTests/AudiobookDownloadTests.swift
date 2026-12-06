@@ -4,6 +4,141 @@ import ArrifyCore
 @testable import Arrify
 
 final class AudiobookDownloadTests: XCTestCase {
+    @MainActor func testRealBookTransferStopsReceivingDuringPriorityAndSameTaskCompletesIdenticalBytes() async throws {
+        let server = try RangeDownloadFixture()
+        defer { server.stop() }
+        for _ in 0..<200 where server.port == nil { try await Task.sleep(for: .milliseconds(10)) }
+        let port = try XCTUnwrap(server.port)
+        let local = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/fixture"))
+        let api = APIClient(transport: AdvisoryBookTransport(singlePartByteCount: server.payloadSize), store: UITestStore())
+        try await api.login(endpoint: "https://book-download.invalid", username: "fixture", password: "fixture", deviceName: "Test")
+        var created: [URLSessionDownloadTask] = []
+        let downloads = AudiobookDownloads(api: api, configuration: { _ in .ephemeral }, makeDownloadTask: { session, _, resume in
+            // Only the injectable fixture transport rewrites the validated URL.
+            XCTAssertNil(resume)
+            let task = session.downloadTask(with: local); created.append(task); return task
+        })
+        defer { downloads.clear() }
+        await downloads.download("book-one")
+        let task = try XCTUnwrap(created.first)
+        for _ in 0..<300 where task.countOfBytesReceived < 128 * 1024 { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertGreaterThanOrEqual(task.countOfBytesReceived, 128 * 1024)
+        let priority = UUID(); downloads.setExplicitPlaybackPriority(priority, enabled: true)
+        XCTAssertEqual(task.state, .suspended)
+        // Let an already-delivered delegate update drain before comparing bytes.
+        try await Task.sleep(for: .milliseconds(150))
+        let paused = task.countOfBytesReceived
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertEqual(task.countOfBytesReceived, paused, "A suspended system task must yield transfer work to immediate playback")
+        XCTAssertFalse(downloads.complete("book-one"))
+        downloads.setExplicitPlaybackPriority(priority, enabled: false)
+        for _ in 0..<600 where !downloads.complete("book-one") && downloads.errors["book-one"] == nil { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(downloads.complete("book-one"), downloads.errors["book-one"] ?? "Transfer failed to resume")
+        XCTAssertEqual(created.count, 1, "The app must retain one system download task across priority")
+        let book = try XCTUnwrap(downloads.records["book-one"]?.book), part = try XCTUnwrap(book.parts?.first)
+        let file = try XCTUnwrap(downloads.file(book, part: part))
+        XCTAssertEqual(try Data(contentsOf: file), server.expectedPayload)
+    }
+
+    @MainActor func testExplicitPrioritySuspendsSameTaskOnceAndOnlyFinalTokenResumesIt() async throws {
+        let (api, unused, _, probe) = try await makeAdvisoryDownloads(hold: true)
+        unused.clear()
+        var scheduling: [(URLSessionDownloadTask, AudiobookDownloads.TransferAction)] = []
+        let downloads = AudiobookDownloads(api: api, configuration: Self.advisoryConfiguration(probe), taskScheduling: { task, action in
+            scheduling.append((task, action))
+            switch action { case .suspend: task.suspend(); case .resume: task.resume() }
+        })
+        defer { downloads.clear(); AdvisoryBookProtocol.registry.remove(probe.key) }
+        await downloads.download("book-one")
+        for _ in 0..<200 where downloads.fraction("book-one") == 0 { try await Task.sleep(for: .milliseconds(10)) }
+        let original = try XCTUnwrap(scheduling.first?.0), progress = downloads.fraction("book-one")
+        let first = UUID(), replacement = UUID()
+        downloads.setExplicitPlaybackPriority(first, enabled: true)
+        downloads.setExplicitPlaybackPriority(first, enabled: true)
+        downloads.setExplicitPlaybackPriority(replacement, enabled: true)
+        XCTAssertEqual(scheduling.map(\.1), [.resume, .suspend])
+        XCTAssertEqual(original.state, .suspended)
+        downloads.setExplicitPlaybackPriority(first, enabled: false)
+        XCTAssertEqual(scheduling.count, 2, "An older end cannot open replacement priority")
+        downloads.setExplicitPlaybackPriority(replacement, enabled: false)
+        XCTAssertEqual(scheduling.map(\.1), [.resume, .suspend, .resume])
+        XCTAssertTrue(scheduling.allSatisfy { $0.0 === original }, "Priority resumes the existing system task, not a replacement download")
+        XCTAssertGreaterThanOrEqual(downloads.fraction("book-one"), progress)
+        XCTAssertEqual(downloads.records["book-one"]?.userPaused, false)
+    }
+
+    @MainActor func testRemovalIntentPreventsPriorityReleaseWhileTaskEnumerationIsHeld() async throws {
+        let (api, unused, _, probe) = try await makeAdvisoryDownloads(hold: true)
+        unused.clear()
+        let enumeration = HeldDownloadTaskEnumeration()
+        var scheduling: [AudiobookDownloads.TransferAction] = []
+        let downloads = AudiobookDownloads(api: api, configuration: Self.advisoryConfiguration(probe), taskScheduling: { task, event in
+            scheduling.append(event)
+            switch event { case .suspend: task.suspend(); case .resume: task.resume() }
+        }, enumerateTasks: { await enumeration.tasks($0) })
+        defer { enumeration.release(); downloads.clear(); AdvisoryBookProtocol.registry.remove(probe.key) }
+        await downloads.download("book-one")
+        for _ in 0..<200 where downloads.fraction("book-one") == 0 { try await Task.sleep(for: .milliseconds(10)) }
+        let priority = UUID(); downloads.setExplicitPlaybackPriority(priority, enabled: true)
+        enumeration.hold = true
+        let removal = Task { await downloads.remove("book-one") }
+        for _ in 0..<200 where !enumeration.waiting { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertTrue(enumeration.waiting)
+        downloads.setExplicitPlaybackPriority(priority, enabled: false)
+        XCTAssertEqual(scheduling, [.resume, .suspend], "Removal intent must fence resumption before allTasks returns")
+        XCTAssertEqual(downloads.records["book-one"]?.userPaused, true)
+        enumeration.release(); await removal.value
+        XCTAssertNil(downloads.records["book-one"])
+        XCTAssertFalse(downloads.working.contains("book-one"))
+        XCTAssertEqual(scheduling, [.resume, .suspend])
+    }
+
+    @MainActor func testPriorityEndCannotResumeUserPausedRemovedOrOldAccountTasks() async throws {
+        for action in ["pause", "remove", "account"] {
+            let (api, unused, _, probe) = try await makeAdvisoryDownloads(hold: true)
+            unused.clear()
+            var scheduling: [AudiobookDownloads.TransferAction] = []
+            let downloads = AudiobookDownloads(api: api, configuration: Self.advisoryConfiguration(probe), taskScheduling: { task, event in
+                scheduling.append(event)
+                switch event { case .suspend: task.suspend(); case .resume: task.resume() }
+            })
+            defer { downloads.clear(); AdvisoryBookProtocol.registry.remove(probe.key) }
+            await downloads.download("book-one")
+            for _ in 0..<200 where downloads.fraction("book-one") == 0 { try await Task.sleep(for: .milliseconds(10)) }
+            let priority = UUID(); downloads.setExplicitPlaybackPriority(priority, enabled: true)
+            if action == "pause" { await downloads.pause("book-one") }
+            else if action == "remove" { await downloads.remove("book-one") }
+            else { downloads.clear(); await api.logout(); await downloads.configure() }
+            downloads.setExplicitPlaybackPriority(priority, enabled: false)
+            try await Task.sleep(for: .milliseconds(30))
+            XCTAssertEqual(scheduling, [.resume, .suspend], action)
+            XCTAssertFalse(downloads.working.contains("book-one"), action)
+        }
+    }
+
+    @MainActor func testPriorityDefersNewPartsAndPolicyStillFencesSuspendedTaskResume() async throws {
+        let (api, unused, _, probe) = try await makeAdvisoryDownloads(hold: true)
+        unused.clear()
+        var scheduling: [AudiobookDownloads.TransferAction] = []
+        let downloads = AudiobookDownloads(api: api, configuration: Self.advisoryConfiguration(probe), taskScheduling: { task, event in
+            scheduling.append(event)
+            switch event { case .suspend: task.suspend(); case .resume: task.resume() }
+        })
+        defer { downloads.clear(); AdvisoryBookProtocol.registry.remove(probe.key) }
+        let initial = UUID(); downloads.setExplicitPlaybackPriority(initial, enabled: true)
+        await downloads.download("book-one")
+        XCTAssertTrue(scheduling.isEmpty); XCTAssertTrue(probe.requests.isEmpty)
+        downloads.setExplicitPlaybackPriority(initial, enabled: false)
+        for _ in 0..<200 where downloads.fraction("book-one") == 0 { try await Task.sleep(for: .milliseconds(10)) }
+        let second = UUID(); downloads.setExplicitPlaybackPriority(second, enabled: true)
+        downloads.updatePlaybackPriority(book: nil, position: 0, rate: 1,
+            plan: PredictiveCachePlan(mode: .degraded, deferNonessential: true))
+        downloads.setExplicitPlaybackPriority(second, enabled: false)
+        XCTAssertEqual(scheduling, [.resume, .suspend], "Ending explicit priority cannot bypass the active network policy")
+        downloads.updatePlaybackPriority(book: nil, position: 0, rate: 1, plan: PredictiveCachePlan())
+        XCTAssertEqual(scheduling, [.resume, .suspend, .resume])
+    }
+
     @MainActor func testPredictionDoesNotCreateAnUnrequestedBookDownload() async throws {
         let (api, downloads, transport, probe) = try await makeAdvisoryDownloads()
         defer { downloads.clear(); AdvisoryBookProtocol.registry.remove(probe.key) }
@@ -931,6 +1066,8 @@ private actor DownloadContractTransport: HTTPTransport {
 
 private actor AdvisoryBookTransport: HTTPTransport {
     private let base = DownloadContractTransport(fail:false)
+    private let singlePartByteCount: Int?
+    init(singlePartByteCount: Int? = nil) { self.singlePartByteCount = singlePartByteCount }
     private(set) var downloadRequests = 0
     func send(_ request: URLRequest) async throws -> HTTPResult {
         let result = try await base.send(request)
@@ -944,8 +1081,8 @@ private actor AdvisoryBookTransport: HTTPTransport {
         var book = isDownload ? try XCTUnwrap(object["book"] as? [String:Any]) : object
         let lease = String(repeating:"a",count:43)
         book["id"] = id; book["duration"] = 360
-        book["parts"] = (0..<3).map { index -> [String:Any] in
-            ["index":index,"start":index*120,"duration":120,"size_bytes":BookAudioProtocol.audio.count,
+        book["parts"] = (0..<(singlePartByteCount == nil ? 3 : 1)).map { index -> [String:Any] in
+            ["index":index,"start":index*120,"duration":120,"size_bytes":singlePartByteCount ?? BookAudioProtocol.audio.count,
              "mime":"audio/wav","url":"/api/v1/audiobooks/stream/"+lease+"/"+String(index)]
         }
         if isDownload { object["book"] = book } else { object = book }
@@ -1081,4 +1218,16 @@ private final class StalledBookPlayer: AVPlayer, @unchecked Sendable {
     func release() { continuation?.resume(); continuation = nil }
     func deactivate() async throws {}
     func invalidate() {}
+}
+
+@MainActor private final class HeldDownloadTaskEnumeration {
+    var hold = false
+    private var continuation: CheckedContinuation<Void, Never>?
+    var waiting: Bool { continuation != nil }
+    func tasks(_ session: URLSession) async -> [URLSessionTask] {
+        let result = await session.allTasks
+        if hold { await withCheckedContinuation { continuation = $0 } }
+        return result
+    }
+    func release() { hold = false; continuation?.resume(); continuation = nil }
 }

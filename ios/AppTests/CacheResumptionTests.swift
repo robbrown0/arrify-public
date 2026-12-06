@@ -37,8 +37,11 @@ final class CacheResumptionTests: XCTestCase {
         let first = CacheDownloadAttempt(pool: pool, staging: staging, progress: { written, _ in
             if written >= 128 * 1024, once.claim() { partialWritten?.fulfill() }
         }, metrics: { _, _ in })
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
-        request.setValue("prefetch", forHTTPHeaderField: "X-Arrify-Work")
+        let request: URLRequest = {
+            var value = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
+            value.setValue("prefetch", forHTTPHeaderField: "X-Arrify-Work")
+            return value
+        }()
         let initial = Task { await first.run(request: request, resumeData: nil, multipath: false, cellular: false) }
         defer { initial.cancel(); first.stop(preservingPartial: false) }
         if let partialWritten {
@@ -112,7 +115,7 @@ private final class DownloadExpectationOnce: @unchecked Sendable {
 
 /// A real socket fixture exercises Foundation's opaque resume handling. It is
 /// deliberately separate from production origin/authorization policy.
-private final class RangeDownloadFixture: @unchecked Sendable {
+final class RangeDownloadFixture: @unchecked Sendable {
     private let queue = DispatchQueue(label: "cache-resumption-http-fixture")
     private let listener: NWListener
     private let lock = NSLock()

@@ -5,6 +5,78 @@ import ArrifyCore
 @testable import Arrify
 
 final class AudiobookSessionTests: XCTestCase {
+    @MainActor func testBookPriorityKeepsSupportingReadsBehindActualProgressAcrossMusicHandoff() async throws {
+        let transport = BookSessionTransport(), audio = LifecycleAudioSession()
+        let api = APIClient(transport: transport, store: UITestStore())
+        try await api.login(endpoint: "https://fixture.invalid", username: "fixture", password: "fixture", deviceName: "Test")
+        let music = PlaybackCoordinator(api: api, audioSession: UITestAudioSession())
+        await transport.owner(music.deviceId)
+        let file = try UITestAudiobookAudio.make()
+        let books = AudiobookStore(api: api, music: music, audioSession: audio, localMedia: { _, _ in file })
+        defer { audio.release(); books.clear(); music.stop(); try? FileManager.default.removeItem(at: file) }
+        audio.hold = true
+        books.play(try await api.audiobook("book-one"))
+        for _ in 0..<500 where !audio.waiting { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(audio.waiting); XCTAssertTrue(books.active, "Exercise installation's real music handoff before activation")
+        let reading = Task { await books.shelf.load() }
+        try await Task.sleep(for: .milliseconds(100))
+        let premature = await transport.libraryRequests
+        XCTAssertEqual(premature, 0, "Ending the older music token cannot admit support work while the book awaits progress")
+        audio.release()
+        for _ in 0..<500 where books.position < 0.25 { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(books.playing); XCTAssertGreaterThanOrEqual(books.position, 0.25)
+        await reading.value
+        let completed = await transport.libraryRequests
+        XCTAssertEqual(completed, 1, "Actual book progress releases the surviving book token")
+    }
+
+    @MainActor func testHomeResumeBookUsesItsSavedCursorAfterMusicHandoffWithoutProviderWarmup() async throws {
+        let transport = BookSessionTransport()
+        let client = APIClient(transport: transport, store: UITestStore())
+        try await client.login(endpoint: "https://fixture.invalid", username: "fixture", password: "fixture", deviceName: "Test")
+        let music = PlaybackCoordinator(api: client, audioSession: UITestAudioSession())
+        await transport.owner(music.deviceId)
+        let file = try UITestAudiobookAudio.make()
+        let books = AudiobookStore(api: client, music: music, audioSession: UITestAudioSession(), localMedia: { _, _ in file })
+        let automatic = books.automaticDownloads; books.automaticDownloads = false
+        defer { books.automaticDownloads = automatic; books.clear(); music.stop(); try? FileManager.default.removeItem(at: file) }
+        await transport.setResumePosition(42.25)
+        await transport.holdLibraryRead()
+        let warming = Task { await books.shelf.load() }
+        defer { warming.cancel() }
+        await transport.waitForLibraryRead()
+        let resumed = await books.resumeLastFromQuickAction(lastBookID: "book-one")
+        XCTAssertTrue(resumed, books.message ?? "Book did not resume")
+        XCTAssertEqual(books.book?.id, "book-one")
+        XCTAssertGreaterThanOrEqual(books.position, 42.20)
+        XCTAssertLessThan(books.position, 45)
+        let begins = await transport.beginRequests
+        XCTAssertEqual(begins, 1)
+        await transport.releaseLibraryRead(); await warming.value
+    }
+
+    @MainActor func testCancelledHomeBookResumeCannotInstallLateOwnershipResponse() async throws {
+        let transport = BookSessionTransport()
+        let api = APIClient(transport: transport, store: UITestStore())
+        try await api.login(endpoint: "https://fixture.invalid", username: "fixture", password: "fixture", deviceName: "Test")
+        let music = PlaybackCoordinator(api: api, audioSession: UITestAudioSession())
+        await transport.owner(music.deviceId)
+        let file = try UITestAudiobookAudio.make(), audio = BookSessionAudio()
+        let books = AudiobookStore(api: api, music: music, audioSession: audio, localMedia: { _, _ in file })
+        defer { books.clear(); music.stop(); try? FileManager.default.removeItem(at: file) }
+        await transport.holdBeginResponse()
+        let resume = Task { await books.resumeLastFromQuickAction(lastBookID: "book-one") }
+        for _ in 0..<200 { if await transport.beginWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+        let waiting = await transport.beginWaiting; XCTAssertTrue(waiting)
+        resume.cancel()
+        for _ in 0..<200 where books.preparing { try await Task.sleep(for: .milliseconds(5)) }
+        await transport.releaseBeginResponse()
+        let result = await resume.value
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertFalse(result); XCTAssertFalse(books.active); XCTAssertFalse(books.playing)
+        XCTAssertEqual(audio.activationAttempts, 0, "A canceled shortcut must never activate late playback")
+    }
+
     @MainActor private func lifecycleBook(audio: any PlaybackAudioSession) async throws -> (AudiobookStore, PlaybackCoordinator, BookSessionTransport, URL) {
         let transport = BookSessionTransport()
         let api = APIClient(transport: transport, store: UITestStore())
@@ -849,6 +921,7 @@ private actor BookSessionTransport: HTTPTransport {
     func holdBeginResponse() { holdBegin = true }
     func releaseBeginResponse() { holdBegin = false; beginWaiter?.resume(); beginWaiter = nil }
     private(set) var offlinePositions: [Double] = []
+    private(set) var libraryRequests = 0
     private var holdLibrary = false
     private var libraryWaiting = false
     private var libraryWaiter: CheckedContinuation<Void,Never>?
@@ -861,6 +934,8 @@ private actor BookSessionTransport: HTTPTransport {
     let multipart: Bool
     let splitChapters: Bool
     init(multipart: Bool = false, splitChapters: Bool = false) { self.multipart = multipart; self.splitChapters = splitChapters }
+    private var resumePosition = 0.0
+    func setResumePosition(_ value: Double) { resumePosition = value }
     private var rejectProgress = false
     private var rejectEdition = false
     private var source = "fixture"
@@ -911,6 +986,7 @@ private actor BookSessionTransport: HTTPTransport {
         if path.hasSuffix("/offline-progress"), let data = request.httpBody,
            let payload = try JSONSerialization.jsonObject(with:data) as? [String:Any], let position = payload["position"] as? Double { offlinePositions.append(position) }
         if path.hasSuffix("/library") {
+            libraryRequests += 1
             var stale = book; stale["progress"] = ["currentTime":40,"lastUpdate":0,"isFinished":false]
             if holdLibrary {
                 libraryWaiting = true; libraryObserver?.resume(); libraryObserver = nil
@@ -924,7 +1000,7 @@ private actor BookSessionTransport: HTTPTransport {
         }
         else if path.hasSuffix("/status") { object = ["enabled":true,"preferences":preferences] }
         else if path.hasSuffix("/continue") { object = ["items":[]] }
-        else if path.hasSuffix("/play") { object = ["book":book,"position":0,"lease":String(repeating:"a",count:43),"revision":1,"preferences":preferences,"music_epoch":1,"music_intent":1] }
+        else if path.hasSuffix("/play") { object = ["book":book,"position":resumePosition,"lease":String(repeating:"a",count:43),"revision":1,"preferences":preferences,"music_epoch":1,"music_intent":1] }
         else if path.hasSuffix("/state") { object = ["active":true,"book_id":"book-one","lease":stateLease,"position":0,"preferences":preferences,"queue":[]] }
         else { object = ["saved":true,"pending":false,"active":true,"remote_stamp":0] }
         return HTTPResult(status:200,data:try JSONSerialization.data(withJSONObject:object))
