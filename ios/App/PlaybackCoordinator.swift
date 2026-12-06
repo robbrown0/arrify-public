@@ -1978,6 +1978,8 @@ struct PlaybackNetworkSnapshot: Sendable {
         try await enqueueAhead(manifest,expectedRevision:expectedRevision)
     }
     private func startReadAhead() {
+        let needsSuccessorMetadata = (state?.upcomingTrackIds ?? []).prefix(3).contains { mediaWindow[$0] == nil }
+        guard cache.plan.allowDownloads || needsSuccessorMetadata else { return }
         guard !externalOutput, !networkPolicyPending, !cachedReconcileRequired, !cache.startupPending,
               cachedTransitions.isEmpty || cachedConfirmedRevision != nil else { return }
         guard aheadTask == nil, !endedInFlight, !recovering, !playbackFailed, !busy, ownsOutput, permission.enabled, state?.playing == true, aheadCompletedRevision != state?.queueRevision else { return }
