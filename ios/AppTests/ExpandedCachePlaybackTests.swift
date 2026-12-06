@@ -77,20 +77,39 @@ extension PlaybackTransitionTests {
     @MainActor func testCancelledActivationCannotClearReplacementDuringConflictRecovery() async throws {
         let audio = ReconciliationActivationSession()
         let (player, transport) = try await fixture(cachedNext: true, windowSize: 3, audioSession: audio)
-        defer { audio.releaseAll(); player.stop() }
+        defer { audio.releaseAll(); player.stop(); Task { await transport.releaseStateRequests() } }
         try await settleSourceFixture(player)
         audio.hold = true
         player.player.pause()
         await player.reconcile(report: false)
         for _ in 0..<500 where audio.waiting.count != 1 { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertEqual(audio.waiting.count, 1)
+        let retiredActivation = audio.calls
         await transport.conflictNextWithAuthority(current: 2, revision: 2)
+        // Establish the conflict's paused verification boundary before allowing
+        // confirmation to create the replacement activation. A cached advance
+        // calls play() immediately; AVFoundation settles its time-control state
+        // asynchronously, independently of this fixture's immediate HTTP reply.
+        await transport.holdStateRequests()
         await player.send("next")
+        for _ in 0..<500 { if await transport.stateRequestWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+        let verifying = await transport.stateRequestWaiting
+        XCTAssertTrue(verifying)
+        for _ in 0..<500 where player.player.timeControlStatus != .paused { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(player.player.timeControlStatus, .paused)
+        XCTAssertEqual(player.player.rate, 0)
+        XCTAssertFalse(player.showsPauseControl)
+        XCTAssertEqual(audio.waiting.count, 1, "Verification cannot activate output before confirming authorization")
+        XCTAssertEqual(audio.calls, retiredActivation)
+        await transport.releaseStateRequests()
         for _ in 0..<500 where audio.waiting.count != 2 { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertEqual(audio.waiting.count, 2)
         let before = audio.calls
         audio.releaseFirst()
-        try await Task.sleep(for: .milliseconds(50))
+        for _ in 0..<500 where !audio.completed.contains(retiredActivation) { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(audio.cancelled.contains(retiredActivation), "Exercise the cancelled task's defer, not an unrelated activation")
+        XCTAssertFalse(audio.completed.contains(before), "The replacement activation must remain held while the retired task returns")
+        XCTAssertEqual(audio.waiting.count, 1)
         player.handleAudioSessionLifecycle(.inactive(.system))
         player.handleAudioSessionLifecycle(.resumption(shouldResume: true))
         try await Task.sleep(for: .milliseconds(100))
@@ -553,9 +572,14 @@ extension PlaybackTransitionTests {
     var hold = false
     private(set) var calls = 0
     private(set) var waiting: [CheckedContinuation<Void, Never>] = []
+    private(set) var completed: Set<Int> = []
+    private(set) var cancelled: Set<Int> = []
     func activate() async throws {
         calls += 1
+        let call = calls
         if hold { await withCheckedContinuation { waiting.append($0) } }
+        completed.insert(call)
+        if Task.isCancelled { cancelled.insert(call) }
     }
     func deactivate() async throws {}
     func releaseFirst() { if !waiting.isEmpty { waiting.removeFirst().resume() } }

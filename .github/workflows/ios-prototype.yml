@@ -167,6 +167,8 @@ jobs:
               -only-testing:ArrifyAppTests/MusicStartupRecoveryTests
               -only-testing:ArrifyAppTests/MusicSeekRecoveryTests
               -only-testing:ArrifyAppTests/SystemMediaControlTests/testQueuedSeekDoesNotGrantPlaybackAfterTakeoverRouteLoss
+              -only-testing:ArrifyAppTests/RemotePresentationCompatibilityTests/testLocalRestoreOverlapsRemoteCleanupButSignOutDrainsBeforeNewLogin
+              -only-testing:ArrifyAppTests/PlaybackTransitionTests/testCancelledActivationCannotClearReplacementDuringConflictRecovery
               -only-testing:ArrifyAppTests/PlaybackTransitionTests/testFourthSkipUsesRefreshedWindowBeforeLaterAcknowledgementsFinish
               -only-testing:ArrifyAppTests/PlaybackTransitionTests/testRequestedCacheAdmissionFillsOnlyItsTargetAndReplacementTokenFencesLateBytes
               -only-testing:ArrifyAppTests/PlaybackTransitionTests/testRequestedSuccessorRetriesIntentionalDeferralAndPreparingWithoutLaterAcknowledgements
