@@ -1,10 +1,9 @@
 # Arrify application architecture
 
-Source-backed overview, 2026-12-05. The picture describes the implemented solution
-through stability candidate `338c131`, including the existing native and web
-applications. It is not a proposed rewrite or a statement that all source has
-been deployed. The current remote/cache corrections remain an unreleased
-candidate; physical validation is separate from compilation and simulator tests.
+Source-backed overview, 2026-12-05, covering the native and web applications,
+internal build 66, and the qualified cache/startup corrections merged in
+`44a2bd7`. Release availability is recorded separately. Physical validation
+remains separate from compilation and simulator qualification.
 
 ![Arrify implemented application architecture](diagrams/arrify-application-architecture.png)
 
@@ -94,7 +93,8 @@ remote session still waits for that drain. Network changes revoke ineligible
 remote work and apply data restrictions immediately. One route-invalidation
 worker processes the latest pending snapshot, including callbacks whose coarse
 interface flags match, while generation checks reject obsolete lifecycle work.
-This is unreleased source until its qualification and distribution are complete.
+Physical route transitions and system-control presentation still require
+device acceptance; source qualification does not establish those results.
 Explicit sign-out starts server credential revocation alongside remote cleanup,
 and admits a new account only after that cleanup finishes.
 
@@ -105,8 +105,9 @@ remain deliberate safety barriers. Speculative downloads retain one worker and
 yield to uncached playback startup.
 
 The server's reviewed optional-artwork correction uses bounded workers outside
-the account lock. Its deployment must preserve the actual private runtime; an
-iOS release does not deploy that server correction. Further audit found serial
+the account lock. The authorized server update was applied separately from iOS;
+operational verification and remaining audit limitations are retained in private
+deployment receipts. Further audit found serial
 future-asset descriptor preparation and serial APNs delivery with a fresh
 connection per push. Bounded descriptor work and persistent HTTP/2 push delivery
 are follow-up candidates requiring their own tests, freshness fences and runtime
