@@ -1,8 +1,9 @@
 # Adaptive listening cache and network resilience
 
 The initial implementation and expanded channel lookahead shipped in the internal
-[0.4.0 (64) release](../docs/releases/0.4.0-64.md). The cache-retention correction
-described below is a follow-up candidate, not yet distributed.
+[0.4.0 (64) release](../docs/releases/0.4.0-64.md). Completed-file retention is
+present in build 67's source. The additional resumable-transfer and cache-policy
+corrections described below are candidates, not yet distributed.
 Checked against Apple documentation and the hosted Xcode 27.1 SDK on
 2026-12-04 UTC. This complements the [stability investigation](../docs/PLAYBACK-STABILITY-20261204.md);
 the historical crash incidents are not closed by this implementation.
@@ -23,7 +24,7 @@ ceiling remain additional limits. Failure to measure free space stops prefetch.
 
 ### Cache retention correction after build 64
 
-The follow-up candidate separates completed-file retention from the current
+Current source separates completed-file retention from the current
 download window. A short manifest or a slower-connection policy does not itself
 discard completed, reusable music under the selected budget. Unrequested files
 are reclaimed first when new downloads need capacity; installed player files
@@ -40,8 +41,8 @@ refresh replaced an expanded manifest with the default four-item response, then
 read-ahead returned that shorter window. The prior policy-downshift regression
 reused the long manifest and did not exercise this contraction. The user's
 same-song cache shrink is consistent with this path; its exact trigger remains
-unverified without a contemporaneous diagnostic export. This candidate is not
-yet qualified or distributed.
+unverified without a contemporaneous diagnostic export. Retention alone does not
+resolve the separate harsh-network download weaknesses found after build 67.
 
 Apple's [file-system guidance](https://developer.apple.com/documentation/foundation/using-the-file-system-effectively)
 permits temporary storage for files that need not survive app launches and requires
@@ -51,10 +52,17 @@ supports local file URLs; the existing installed-file protection and on-access
 validation remain in place. Documentation checked 2026-12-04. No new Apple API,
 background execution or OS availability requirement is introduced by this fix.
 
-Two completed transfers of at least 256 KiB, each at >=5 Mbps, allow healthy
-unmetered Wi-Fi/wired connections to fill the selected byte budget. One slow
-sample returns to a 30-second cooldown; a path change discards old throughput
-history. No synthetic speed test is run. Transfers remain serial and low priority.
+Two clean successful transfers of at least 256 KiB, each at >=5 Mbps, accelerate
+eligible Wi-Fi/wired or explicitly opted-in cellular fill to the bounded window.
+The candidate also admits one useful next asset after the initial four positions
+are verified locally, growing with completed work. This avoids requiring a new
+speed sample when the baseline is already cached, and permits useful slower
+connections to make progress. A slow sample pauses expansion for 30 seconds;
+already admitted work is retained. Meaningful path changes discard throughput
+history, and admission tickets reject late samples from an older path/lifecycle.
+Failed, mixed-interface and Multipath samples remain diagnostic evidence rather
+than qualifying clean-path speed samples. No synthetic speed test is run.
+Transfers remain serial and low priority.
 Fill is bounded to the known next 64 queue positions per manifest; short queues,
 large tracks and unavailable assets can leave space unused. This is neither a
 whole-library download nor a guarantee of persistent offline music.
@@ -69,6 +77,57 @@ durations, subtract current position, and preserve repeated queue occurrences.
 Missing duration or a missing file ends the estimate. File inspection occurs
 outside the settings render pass. Do not label a requested cache target as
 achieved coverage, or a complete file as media-integrity/decoding proof.
+
+### Candidate: resumable music prefetch
+
+The existing single speculative worker owns a reusable foreground download-task
+bridge. Supported opaque URLSession resume data is retained only in memory and
+never parsed, rewritten or exported. A retained prefix must match the current
+cache/account generation, output-owner epoch, representation/profile, expected
+size and authorized window. It resumes the original, still-valid signed URL;
+receiving a new manifest token alone does not invalidate an unchanged asset.
+An expired grant, changed identity/origin or stricter request data policy requires
+a fresh eligible request. This never extends playback or command authorization.
+
+The 30-second idle limit remains. A progressing transfer reaching its 180-second
+resource boundary can continue from supported resume data inside the same worker,
+without entering exponential failure backoff. Active work is bounded to 3,300
+seconds and 20 attempts, the original grant's expiry, and a one-hour partial
+lifetime. Each full transfer slice must fit the remaining work budget; terminal
+partials cannot keep capacity reserved without an eligible next attempt. New
+resume data returned by a pre-header resumed failure can retain its prior
+validated representation metadata; missing new resume data cannot reuse an old
+blob by assumption. Unsupported resumption has at most one fresh fallback before ordinary
+failure handling; a resumed HTTP 416 also permits one fresh request. Real HTTP
+5xx responses retain their status for recovery and diagnostics. These are finite
+limits, not a guarantee that any size file finishes on any connection.
+
+Partials never count as playable audio or ready-ahead minutes. Capacity admission
+reserves their entire expected representation plus opaque metadata, alongside
+completed/in-use media and the active transfer. Nearer retained progress survives
+a later asset's successful transfer. Impossible admissions must not evict useful
+completed files. Final installation requires a complete expected-size file;
+resumed HTTP 206 additionally requires matching validators and range offset/total.
+System-owned temporary partial paths remain opaque; dropping metadata is not a
+claim of immediate forensic erasure of Foundation's temporary storage.
+
+Prediction work targets count completed useful files, not unavailable, oversized
+or failed candidates. Later fitting assets can still be considered within the
+64-position bound, while the displayed ready-ahead estimate remains contiguous.
+A real eligible path change can re-admit the nearest cooling failure, at most once
+per 30 seconds; equivalent callbacks do not reset backoff. Other failures retain
+their bounded history. The cache continues to prioritize active playback and
+commands over speculative work; no second speculative worker is added.
+
+Cold-launch disposal of stale audio directories and obsolete artwork runs on a
+utility worker. Each live audio instance has a unique child beneath an excluded
+process root, so delayed maintenance cannot delete another live instance. The
+worker streams all top-level candidates rather than permanently skipping stale
+files behind an arbitrary enumeration cutoff. Permanent audiobooks are separate.
+
+These changes require exact-source hosted SDK/tests and physical impairment
+acceptance. Simulator range/timeout tests do not establish cellular handoff,
+AirPlay audibility, battery improvement or achieved latency percentiles.
 
 ## Wireless Insights contract
 

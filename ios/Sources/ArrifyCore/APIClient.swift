@@ -78,22 +78,27 @@ public actor APIClient {
         return saved.endpoint
     }
     public func login(endpoint text: String, homeEndpoint homeText: String? = nil, username: String, password: String, deviceName: String) async throws {
+        try Task.checkCancellation()
         generation = UUID(); let epoch = generation
         refreshTask?.cancel(); refreshTask = nil; credential = nil
         let endpoint = try Endpoint(text); let caps = try await capabilities(endpoint)
+        // Capabilities may complete after a newer login or logout. Reject the
+        // obsolete result before it can replace that lifecycle's shared router.
+        guard generation == epoch, !Task.isCancelled else { throw CancellationError() }
         let home = try Self.homeAddress(homeText, publicEndpoint: endpoint)
         await router.configure(primary: endpoint, home: home, id: caps.serverId, key: caps.serverPublicKey)
+        guard generation == epoch, !Task.isCancelled else { throw CancellationError() }
         let selected = try await router.selected()
-        guard generation == epoch else { throw CancellationError() }
+        guard generation == epoch, !Task.isCancelled else { throw CancellationError() }
         struct Login: Encodable { let username: String; let password: String; let deviceName: String }
         let body = try Self.encoder().encode(Login(username: username, password: password, deviceName: deviceName))
         let response = try await transport.send(Self.request(endpoint: selected, path: "/api/v1/native/sessions", method: "POST", body: body))
         let pair = try Self.decode(response, as: TokenPair.self)
         var value = Credential(endpoint: endpoint.url.absoluteString, serverId: caps.serverId, tokens: pair, homeEndpoint: home?.url.absoluteString, serverPublicKey: caps.serverPublicKey)
-        guard generation == epoch else { throw CancellationError() }
+        guard generation == epoch, !Task.isCancelled else { throw CancellationError() }
         value.artworkAccount = username.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         try await store.save(value)
-        guard generation == epoch else { throw CancellationError() }
+        guard generation == epoch, !Task.isCancelled else { throw CancellationError() }
         credential = value; refreshFailures = 0; retryAfter = .distantPast; serverRetryAfter = .distantPast
     }
     private func access(force: Bool = false) async throws -> Credential {
@@ -592,16 +597,84 @@ public actor APIClient {
         guard credential != nil else { throw APIError.signInRequired }
         return try await router.selected().audiobookURL(path)
     }
-    public func alternateMediaURL(_ url: URL) async throws -> URL? {
-        guard let saved = credential, url.scheme == "https", let host = url.host else { return nil }
+    /// Only a completed transfer supplies reachability evidence. AVPlayer's
+    /// lack of progress remains advisory when no transfer result is available.
+    public enum MediaRetryEvidence: Sendable {
+        case transportFailure
+        case serverResponse(statusCode: Int)
+    }
+    /// Opaque request-start evidence. Callers cannot manufacture or inspect its
+    /// account/router identity, and it contains no media URL, grant or credential.
+    public struct MediaTransferObservation: Sendable {
+        fileprivate let accountGeneration: UUID
+        fileprivate let origin: URL
+        fileprivate let observation: ServerRouter.Observation
+    }
+    /// Capture immediately before the actual transfer attempt, not in its catch.
+    public func beginMediaTransfer(_ url: URL) async throws -> MediaTransferObservation {
+        try Task.checkCancellation()
+        guard let saved = credential else { throw APIError.signInRequired }
+        let epoch = generation
+        guard url.scheme == "https", let host = url.host else { throw APIError.invalidEndpoint }
         var origin = URLComponents(); origin.scheme = "https"; origin.host = host; origin.port = url.port
-        let failed = try Endpoint(origin.string!)
+        let endpoint = try Endpoint(origin.string!)
         let primary = try Endpoint(saved.endpoint)
         let home = try Self.homeAddress(saved.homeEndpoint, publicEndpoint: primary)
-        guard failed.url == primary.url || failed.url == home?.url else { return nil }
-        await router.failed(failed)
+        guard endpoint.url == primary.url || endpoint.url == home?.url else { throw APIError.invalidEndpoint }
+        let observation = await router.beginObservation()
+        guard generation == epoch, !Task.isCancelled else { throw CancellationError() }
+        return MediaTransferObservation(accountGeneration: epoch, origin: endpoint.url, observation: observation)
+    }
+    /// Record a real outcome without starting another request or abandoning a
+    /// retained partial. The original observation still orders this evidence.
+    public func recordMediaTransferFailure(_ transfer: MediaTransferObservation, evidence: MediaRetryEvidence) async throws {
+        try Task.checkCancellation()
+        guard credential != nil, generation == transfer.accountGeneration else { throw CancellationError() }
+        let epoch = generation
+        let origin = try Endpoint(transfer.origin.absoluteString)
+        switch evidence {
+        case .transportFailure:
+            await router.failed(origin, observation: transfer.observation)
+        case .serverResponse(let statusCode):
+            guard (500...599).contains(statusCode) else { throw APIError.invalidResponse }
+            await router.observed(origin, seconds: 0, statusCode: statusCode, observation: transfer.observation)
+        }
+        guard generation == epoch, !Task.isCancelled else { throw CancellationError() }
+    }
+    public func alternateMediaURL(_ url: URL, evidence: MediaRetryEvidence? = nil,
+                                  transfer: MediaTransferObservation? = nil) async throws -> URL? {
+        try Task.checkCancellation()
+        let epoch = generation
+        if let transfer {
+            guard transfer.accountGeneration == epoch else { throw CancellationError() }
+        }
+        guard let saved = credential, url.scheme == "https", let host = url.host else { return nil }
+        var origin = URLComponents(); origin.scheme = "https"; origin.host = host; origin.port = url.port
+        let mediaOrigin = try Endpoint(origin.string!)
+        let primary = try Endpoint(saved.endpoint)
+        let home = try Self.homeAddress(saved.homeEndpoint, publicEndpoint: primary)
+        guard mediaOrigin.url == primary.url || mediaOrigin.url == home?.url else { return nil }
+        if let transfer, transfer.origin != mediaOrigin.url { throw APIError.invalidResponse }
+        if let evidence {
+            // Only the actual attempt's request-start ticket may affect health.
+            // A newer successful request can make this outcome obsolete.
+            guard let transfer else { throw APIError.invalidResponse }
+            try await recordMediaTransferFailure(transfer, evidence: evidence)
+        }
+        guard generation == epoch else { throw CancellationError() }
+        try Task.checkCancellation()
+        // Current retry intent is separate from historical transfer health.
+        // Even an obsolete failure may request a verified alternate without
+        // relabeling the newer successful connection as offline/degraded.
+        let advisory = await router.beginObservation()
+        guard generation == epoch, !Task.isCancelled else { throw CancellationError() }
+        await router.reconsiderMediaRoute(mediaOrigin, observation: advisory)
+        guard generation == epoch else { throw CancellationError() }
+        try Task.checkCancellation()
         let selected = try await router.selected()
-        guard selected.url != failed.url else { return nil }
+        guard generation == epoch else { throw CancellationError() }
+        try Task.checkCancellation()
+        guard selected.url != mediaOrigin.url else { return nil }
         var path = URLComponents(url: url, resolvingAgainstBaseURL: false)!
         path.scheme = nil; path.host = nil; path.port = nil
         return try path.path.hasPrefix("/api/v1/audiobooks/") ? selected.audiobookURL(path.string!) : selected.mediaURL(path.string!)

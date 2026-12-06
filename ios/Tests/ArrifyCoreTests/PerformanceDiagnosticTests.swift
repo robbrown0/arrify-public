@@ -2,6 +2,25 @@ import XCTest
 @testable import ArrifyCore
 
 final class PerformanceDiagnosticTests: XCTestCase, @unchecked Sendable {
+    func testSearchKeyboardMilestonesRetainNoSearchTextOrAccountData() {
+        let events = ["search-tab-entered", "search-tab-left", "search-interface-appeared",
+                      "search-interface-disappeared", "search-keyboard-will-show",
+                      "search-keyboard-did-show", "search-keyboard-will-hide", "search-keyboard-did-hide"]
+        for event in events {
+            let raw = event + " query=private-song account=private token=secret endpoint=https://private.example"
+            XCTAssertEqual(PlaybackDiagnosticSanitizer.event(raw), event)
+            XCTAssertEqual(PlaybackDiagnosticSanitizer.exportedLine(Substring("1000 " + raw)), "1000 " + event + "\n")
+        }
+    }
+
+    func testPlaybackBoundaryRetainsFixedFailureAndBufferEvidenceWithoutPrivateData() {
+        let safe = "playback-boundary reason=progress-timeout engine=1 status=1 time=1 waiting=buffer empty=true keep-up=false airplay=true domain=AVFoundationErrorDomain code=-11800 underlying-domain=NSURLErrorDomain underlying-code=-1001 access-log=true transferred=2048 transfer-ms=500 buffered-seconds=2.5"
+        XCTAssertEqual(PlaybackDiagnosticSanitizer.event(safe + " url=https://private.example title=private-song description=secret"), safe)
+        XCTAssertEqual(PlaybackDiagnosticSanitizer.event("playback-boundary reason=private waiting=private keep-up=private airplay=private"), "playback-boundary")
+        let advisory = "server-route-result stage=media-retry request=12 connected=true degraded=false local=true"
+        XCTAssertEqual(PlaybackDiagnosticSanitizer.event(advisory), advisory)
+    }
+
     func testAudioSessionContextAndAppDeactivationSurviveSanitizedExport() {
         let events = [
             "audio-session-context source=unknown context=false interruption=unknown reason=none",

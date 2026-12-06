@@ -89,6 +89,17 @@ actor ServerRouter {
         if endpoint.url == home?.url { homeRetry = Date().addingTimeInterval(30) }
         if status.address == endpoint.url.absoluteString { status.connected = false; status.degraded = true; lastCheck = .distantPast }
     }
+    /// A media player making no progress is not evidence that an HTTP request
+    /// failed. Reconsider the selected route with the existing fallback timing,
+    /// retaining its last reachability evidence until a real probe completes.
+    func reconsiderMediaRoute(_ endpoint: Endpoint, observation: Observation) {
+        guard !Task.isCancelled, status.address == endpoint.url.absoluteString,
+              endpoint.url == primary?.url || endpoint.url == home?.url,
+              accepts(observation) else { return }
+        if endpoint.url == home?.url { homeRetry = Date().addingTimeInterval(30) }
+        lastCheck = .distantPast
+        report("media-retry", observation: observation)
+    }
     func selected() async throws -> Endpoint {
         if let selection { return try await selection.value }
         if status.connected, Date().timeIntervalSince(lastCheck) < 30, let address = status.address { return try Endpoint(address) }

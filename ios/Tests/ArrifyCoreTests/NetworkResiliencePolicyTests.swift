@@ -17,8 +17,9 @@ final class NetworkResiliencePolicyTests: XCTestCase {
         NetworkPrediction(start: now.addingTimeInterval(lead), duration: duration, impact: .high, confidence: confidence)
     }
     func plan(_ policy: inout NetworkResiliencePolicy, options: NetworkResilienceOptions = .init(),
-              path: ResiliencePath? = nil, lowPower: Bool = false, lowBattery: Bool = false, at: Date? = nil) -> PredictiveCachePlan {
-        policy.plan(options: options, path: path ?? wifi, lowPower: lowPower, lowBattery: lowBattery, now: at ?? now)
+              path: ResiliencePath? = nil, lowPower: Bool = false, lowBattery: Bool = false, at: Date? = nil,
+              readyPrefix: Int = 0) -> PredictiveCachePlan {
+        policy.plan(options: options, path: path ?? wifi, lowPower: lowPower, lowBattery: lowBattery, now: at ?? now, readyPrefix: readyPrefix)
     }
     func testHighConfidenceUsesMinutesAndDoesNotSumOverlappingOutages() {
         var policy = NetworkResiliencePolicy()
@@ -70,6 +71,40 @@ final class NetworkResiliencePolicyTests: XCTestCase {
         XCTAssertEqual(plan(&policy, options: options).byteLimit, 1024 << 20)
         policy.transfer(bytes: 2_000_000, seconds: 10, at: now)
         XCTAssertEqual(plan(&policy).mode, .cooldown)
+    }
+    func testVerifiedBaselineAdmitsUsefulWorkWithoutSpeedSamples() {
+        var policy = NetworkResiliencePolicy()
+        XCTAssertEqual(plan(&policy, readyPrefix: 3).windowCount, 4)
+        XCTAssertEqual(plan(&policy, readyPrefix: 4).windowCount, 5)
+        for _ in 0..<10 { XCTAssertEqual(plan(&policy, readyPrefix: 4).windowCount, 5) }
+        XCTAssertEqual(plan(&policy, readyPrefix: 5).windowCount, 6)
+        XCTAssertEqual(plan(&policy, readyPrefix: .max).windowCount, 64)
+        XCTAssertNil(policy.bytesPerSecond, "Useful admission must not fabricate a network probe or throughput sample")
+    }
+    func testSlowerUsefulTransfersGrowAfterCooldownWithoutRetractingAdmittedWork() {
+        var options = NetworkResilienceOptions(); options.cellularPrefetch = true
+        let cellular = ResiliencePath(.cellular, expensive: true)
+        var policy = NetworkResiliencePolicy()
+        XCTAssertEqual(plan(&policy, options: options, path: cellular, readyPrefix: 4).windowCount, 5)
+        policy.transfer(bytes: 2_000_000, seconds: 8, at: now)
+        let cooling = plan(&policy, options: options, path: cellular, readyPrefix: 5)
+        XCTAssertEqual(cooling.mode, .cooldown)
+        XCTAssertEqual(cooling.windowCount, 5, "A slow completion cannot discard the admitted useful window")
+        let next = plan(&policy, options: options, path: cellular, at: now.addingTimeInterval(31), readyPrefix: 5)
+        XCTAssertEqual(next.windowCount, 6)
+        XCTAssertEqual(next.byteLimit, options.cacheSize.bytes)
+    }
+    func testCachedBaselineCannotOverrideExpansionRestrictions() {
+        for constraint in ["cellularOff", "constrained", "lowPower", "lowBattery", "cacheOff"] {
+            var options = NetworkResilienceOptions(); options.cellularPrefetch = constraint != "cellularOff"
+            if constraint == "cacheOff" { options.cacheSize = .off }
+            var policy = NetworkResiliencePolicy()
+            let result = plan(&policy, options: options,
+                path: .init(.cellular, expensive: true, constrained: constraint == "constrained"),
+                lowPower: constraint == "lowPower", lowBattery: constraint == "lowBattery", readyPrefix: 64)
+            XCTAssertLessThanOrEqual(result.windowCount, 4, constraint)
+            if ["cellularOff", "constrained", "cacheOff"].contains(constraint) { XCTAssertFalse(result.allowDownloads, constraint) }
+        }
     }
     func testCellularPreferencesExpensiveAndConstrainedPaths() {
         for path in [ResiliencePath(.cellular, expensive: true), ResiliencePath(.wifi, expensive: true), ResiliencePath(.wifi, constrained: true), ResiliencePath(.unavailable), ResiliencePath()] {
