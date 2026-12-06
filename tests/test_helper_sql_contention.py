@@ -141,8 +141,54 @@ class InventoryWriteContentionTests(unittest.TestCase):
             self.assertIsNotNone(writer.db.execute("SELECT 1 FROM files WHERE path='previous.mp3'").fetchone())
             metadata.cache('after-failed-scan', {})
 
+    def test_failed_scan_after_committed_batch_preserves_prior_ownership(self):
+        with tempfile.TemporaryDirectory() as name:
+            directory = Path(name)
+            music = directory / 'music'
+            music.mkdir()
+            files = [f'{i:03d}.mp3' for i in range(256)]
+            for item in files:
+                (music / item).write_bytes(b'fixture')
+            writer, metadata = self.stores(directory)
+            writer.db.execute('INSERT INTO files VALUES(?,?,?,?,?)',
+                              ('previous.mp3', 1, 1, json.dumps({'owned': True}), 'previous'))
+            writer.db.commit()
+
+            def walk(*args, **kwargs):
+                yield str(music), [], files
+                raise OSError('NAS unavailable after committed batch')
+
+            with patch.dict(sys.modules, {'mutagen': SimpleNamespace(File=lambda *a, **k: SimpleNamespace(tags={}))}), patch('hitdiscovery.inventory.os.walk', side_effect=walk):
+                with self.assertRaisesRegex(OSError, 'after committed batch'):
+                    scan_files(writer, [str(music)])
+            self.assertEqual(writer.db.execute("SELECT seen FROM files WHERE path='previous.mp3'").fetchone()[0], 'previous')
+            self.assertEqual(writer.db.execute('SELECT COUNT(*) FROM files').fetchone()[0], 251,
+                             'Only the completed 250-file batch is durable; failure must not prune prior ownership')
+            self.assertFalse(writer.db.in_transaction)
+            metadata.cache('after-partial-committed-scan', {'ok': True})
+            self.assertEqual(metadata.cached('after-partial-committed-scan'), {'ok': True})
+
 
 class MetadataCacheContentionTests(unittest.TestCase):
+    def test_busy_optional_response_does_not_silently_drop_mandatory_selection(self):
+        with tempfile.TemporaryDirectory() as name:
+            path = Path(name) / 'discovery.sqlite3'
+            writer, caller = Store(path), Store(path)
+            self.addCleanup(writer.db.close)
+            self.addCleanup(caller.db.close)
+            caller.db.execute('PRAGMA busy_timeout=0')
+            writer.db.execute('INSERT INTO audit(time,event,payload) VALUES(?,?,?)', ('now', 'busy', '{}'))
+            self.assertFalse(caller.cache_response('provider-url', {'optional': True}))
+            selection = {'selection': 'must-remain-durable'}
+            with self.assertRaises(sqlite3.OperationalError) as raised:
+                caller.cache('arrify-selection:fixture', selection)
+            self.assertIn(raised.exception.sqlite_errorcode & 255, (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED))
+            caller.db.rollback()
+            self.assertIsNone(caller.cached('arrify-selection:fixture'))
+            writer.db.rollback()
+            caller.cache('arrify-selection:fixture', selection)
+            self.assertEqual(caller.cached('arrify-selection:fixture'), selection)
+
     def test_busy_optional_cache_preserves_caller_transaction_and_can_retry(self):
         with tempfile.TemporaryDirectory() as name:
             path = Path(name) / 'discovery.sqlite3'
