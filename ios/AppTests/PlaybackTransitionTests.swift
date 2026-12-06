@@ -1613,8 +1613,20 @@ final class MusicStartupRecoveryTests: XCTestCase {
     }
 
     @MainActor func testInitialReadinessRecoveryPreservesTheRequestedResumePosition() async throws {
-        let (player, transport, server) = try await startup(position: 37.25)
-        defer { player.stop(); server.stop() }
+        let audio = DelayedActivationSession()
+        let (player, transport, server) = try await startup(position: 37.25, audioSession: audio)
+        defer { audio.release(); player.stop(); server.stop() }
+        // Recovery activates only after readyAndSeek. Hold that boundary so the
+        // actual seek is measured before media can advance during test scheduling.
+        audio.hold = true
+        for _ in 0..<750 where !audio.waiting { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertTrue(audio.waiting)
+        XCTAssertTrue(player.recovering)
+        XCTAssertEqual(player.player.rate, 0)
+        XCTAssertEqual(player.player.currentTime().seconds, 37.25, accuracy: 0.1,
+                       "Recovery must seek to the requested checkpoint before starting playback")
+        let released = ProcessInfo.processInfo.systemUptime
+        audio.release()
         for _ in 0..<750 {
             if player.isPlaying, !player.recovering, player.player.currentTime().seconds > 37.30 { break }
             try await Task.sleep(for: .milliseconds(20))
@@ -1624,8 +1636,11 @@ final class MusicStartupRecoveryTests: XCTestCase {
         XCTAssertFalse(player.recovering)
         XCTAssertFalse(player.playbackFailed)
         XCTAssertNil(player.message)
-        XCTAssertEqual(player.player.currentTime().seconds, 37.25, accuracy: 2,
-                       "Recovering an unready item must not replace the requested resume point with its initial zero clock")
+        let progress = player.player.currentTime().seconds
+        let elapsed = ProcessInfo.processInfo.systemUptime - released
+        XCTAssertGreaterThan(progress, 37.30)
+        XCTAssertLessThanOrEqual(progress, 37.25 + elapsed + 0.25,
+                                "Recovered media may advance with elapsed time, but cannot jump forward")
         XCTAssertEqual(player.state?.currentTrackId, 1)
         let requests = await transport.resumeRequests
         XCTAssertEqual(requests, 1)
