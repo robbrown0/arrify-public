@@ -160,16 +160,24 @@ final class PlaybackTransitionTests: XCTestCase {
         XCTAssertFalse(player.cache.plan.allowDownloads)
         let downloadsBefore = await probe.calls
         XCTAssertEqual(downloadsBefore, 2)
-        await transport.allowTransitionsImmediately()
-        await player.send("next")
+        let cachedNext = player.player.items()[1]
+        let returned = expectation(description: "Cached Next returns before its server acknowledgment")
+        let skip = Task { await player.send("next"); returned.fulfill() }
+        await fulfillment(of: [returned], timeout: 2)
         for _ in 0..<250 {
-            if player.state?.currentTrackId == 2, player.player.currentTime().seconds > 0.05 { break }
+            if await transport.nextWaiting, player.state?.currentTrackId == 2,
+               player.player.currentTime().seconds > 0.05 { break }
             try await Task.sleep(for: .milliseconds(20))
         }
+        let waitingForAcknowledgment = await transport.nextWaiting
+        XCTAssertTrue(waitingForAcknowledgment)
         XCTAssertEqual(player.state?.currentTrackId, 2)
-        XCTAssertGreaterThan(player.player.currentTime().seconds, 0.05)
+        XCTAssertTrue(player.player.currentItem === cachedNext)
+        XCTAssertGreaterThan(player.player.currentTime().seconds, 0.05, "Local audio must advance while reconciliation is still held")
+        await transport.releaseNext()
+        await skip.value
         let nextCommands = await transport.nextRequests, downloadsAfter = await probe.calls
-        XCTAssertEqual(nextCommands, 0, "The verified cached successor must keep its local-first path")
+        XCTAssertEqual(nextCommands, 1, "One asynchronous reconciliation is required; it must not gate local playback")
         XCTAssertEqual(downloadsAfter, downloadsBefore, "Metadata refresh cannot enable restricted prefetch")
     }
 

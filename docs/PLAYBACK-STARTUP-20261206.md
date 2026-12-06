@@ -53,7 +53,7 @@ verification failures.
 Focused regressions cover recovered-home selection, a held future-file lookup
 while two accounts open their current signed streams, strict hint/grant bounds,
 current WAV progress while future metadata is held, subsequent cached Next with
-no new download or Next POST, uncached same-song recovery, and deadline export
+no new download and progress before its asynchronous server acknowledgment, uncached same-song recovery, and deadline export
 contents. Full server, app, core, UI and SDK qualification remains a separate gate.
 Synthetic localhost and simulator media results do not establish cellular,
 production signed-stream or AirPlay performance.
