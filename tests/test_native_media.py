@@ -59,6 +59,55 @@ class NativeMediaHTTPTests(unittest.TestCase):
         self.cmd('takeover', device_id='b' * 32)
         self.assertEqual(self.raw(url)[0], 403)
 
+    def test_held_future_file_does_not_block_current_start_for_either_account(self):
+        self.cmd('play', ids=[1, 2, 3, 4])
+        self.a.register('secondlistener', 'a-strong-password', email='second@example.invalid')
+        self.a.approve('secondlistener')
+        other_uid = self.a.db.execute("SELECT id FROM users WHERE username='secondlistener'").fetchone()[0]
+        other = self.s.listening.command(other_uid, {'action': 'play', 'ids': [3, 4],
+            'device_id': 'b' * 32, 'device_name': 'iPad', 'owner_epoch': 0, 'expected_revision': 0})
+        other_pair = self.auth.login({'username': 'secondlistener', 'password': 'a-strong-password', 'device_name': 'iPad'})
+        entered, release = threading.Event(), threading.Event()
+        original = self.s.library.music._track_file
+        results, errors = [], []
+
+        def held_future(track_id):
+            if track_id == 2:
+                entered.set()
+                if not release.wait(15):
+                    raise AssertionError('Test future-file gate was never released')
+            return original(track_id)
+
+        def request_future():
+            try:
+                results.append(self.manifest())
+            except BaseException as error:
+                errors.append(error)
+
+        with patch.object(self.s.library.music, '_track_file', side_effect=held_future):
+            worker = threading.Thread(target=request_future)
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(3), 'Ordinary lookahead must reach the held future file')
+                code, current = self.manifest(current_only=True)
+                self.assertEqual((code, current['queue_track_ids']), (200, [1]))
+                code, second = self.manifest(current_only=True, token=other_pair['access_token'],
+                    device_id='b' * 32, owner_epoch=other['listening']['epoch'])
+                self.assertEqual((code, second['queue_track_ids']), (200, [3]))
+                self.assertFalse(release.is_set(), 'Both starts must complete before future work is released')
+                self.assertTrue(worker.is_alive())
+                # The signed links remain account/output scoped while the other
+                # account and a slow speculative request share the same server.
+                self.assertEqual(self.raw(current['items'][0]['url'])[0], 200)
+                self.assertEqual(self.raw(second['items'][0]['url'])[0], 200)
+                self.assertEqual(self.raw(current['items'][0]['url'].replace('device_id='+'a'*32, 'device_id='+'b'*32))[0], 403)
+            finally:
+                release.set()
+                worker.join(6)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(results[0][0], 200)
+
     def test_current_only_hint_preserves_default_window_and_rejects_invalid_types(self):
         self.cmd('play', ids=[1, 2, 3, 4])
         for value in [1, 'true', None]:
