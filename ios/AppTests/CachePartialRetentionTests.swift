@@ -3,6 +3,84 @@ import ArrifyCore
 @testable import Arrify
 
 final class CachePartialRetentionTests: XCTestCase {
+    @MainActor func testPreHeaderResumedFailurePreservesOnlyNewlyReturnedOpaqueData() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let original = URL(string: "https://fixture.invalid/original-grant")!
+        let fresh = URL(string: "https://fixture.invalid/fresh-grant")!
+        let file = root.appendingPathComponent("whole"), bytes = Data([1, 2, 3, 4])
+        let firstOpaque = Data([7]), updatedOpaque = Data([8])
+        var calls = 0
+        let driver = CacheResumableDownloads(perform: { _, request, resume, _, _ in
+            calls += 1
+            XCTAssertEqual(request.url, original, "A transient pre-header failure must not force a whole fresh-grant download")
+            if calls == 1 {
+                return .init(file: nil, response: self.response(original, etag: "a"), error: URLError(.networkConnectionLost),
+                    resumeData: firstOpaque, totalWritten: 2, resumedOffset: 0, elapsed: 1, secondsSinceProgress: 0)
+            }
+            if calls == 2 {
+                XCTAssertEqual(resume, firstOpaque)
+                return .init(file: nil, response: nil, error: URLError(.networkConnectionLost),
+                    resumeData: updatedOpaque, totalWritten: 0, resumedOffset: 0, elapsed: 1, secondsSinceProgress: 1)
+            }
+            XCTAssertEqual(resume, updatedOpaque, "Use only the new state returned by Foundation, never fabricate or edit it")
+            try! bytes.write(to: file)
+            return .init(file: file, response: self.response(original, code: 206, etag: "a"), error: nil,
+                resumeData: nil, totalWritten: 4, resumedOffset: 2, elapsed: 1, secondsSinceProgress: 0)
+        })
+        defer { driver.shutdown() }
+        let context = identity("a", scope: UUID())
+        func download(_ url: URL) async throws -> CacheResumableDownloads.Completion {
+            try await driver.download(originalURL: url, expires: Date().addingTimeInterval(3600), identity: context,
+                staging: root, multipath: false, cellular: false, valid: { true }, canRetain: { _ in true },
+                progress: { _, _ in }, beforeAttempt: { _ in }, metricsForAttempt: { { _, _ in } })
+        }
+        for url in [original, fresh] {
+            do { _ = try await download(url); XCTFail("The controlled transport attempt must fail") }
+            catch { XCTAssertEqual((error as? URLError)?.code, .networkConnectionLost) }
+            XCTAssertTrue(driver.hasPartial(for: "a"))
+        }
+        let result = try await download(fresh)
+        XCTAssertEqual(calls, 3)
+        XCTAssertEqual(try Data(contentsOf: result.file), bytes)
+    }
+
+    @MainActor func testFullAttemptBudgetStopsBeforeNineteenthSliceAndReleasesTerminalReservation() async throws {
+        for finishLastAllowed in [false, true] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let url = URL(string: "https://fixture.invalid/grant")!, file = root.appendingPathComponent("whole")
+            let bytes = Data(repeating: 0x31, count: 4096)
+            var calls = 0
+            let driver = CacheResumableDownloads(perform: { _, _, _, _, _ in
+                calls += 1
+                if finishLastAllowed, calls == 18 {
+                    try! bytes.write(to: file)
+                    let response = HTTPURLResponse(url: url, statusCode: 206, httpVersion: nil,
+                        headerFields: ["ETag": "\"a\"", "Content-Range": "bytes 1700-4095/4096"])!
+                    return .init(file: file, response: response, error: nil, resumeData: nil,
+                        totalWritten: 4096, resumedOffset: 1700, elapsed: 180, secondsSinceProgress: 0)
+                }
+                return .init(file: nil, response: self.response(url, etag: "a"), error: URLError(.timedOut),
+                    resumeData: Data([7]), totalWritten: Int64(calls * 100), resumedOffset: Int64((calls - 1) * 100),
+                    elapsed: 180, secondsSinceProgress: 0)
+            }, checkpointPause: {})
+            defer { driver.shutdown() }
+            let context = CachePartialIdentity(accountGeneration: UUID(), representation: "a", ownerEpoch: 3,
+                playbackDeviceGeneration: UUID(), expectedBytes: Int64(bytes.count))
+            do {
+                let result = try await driver.download(originalURL: url, expires: Date().addingTimeInterval(3600),
+                    identity: context, staging: root, multipath: false, cellular: false, valid: { true },
+                    canRetain: { _ in true }, progress: { _, _ in }, beforeAttempt: { _ in }, metricsForAttempt: { { _, _ in } })
+                XCTAssertTrue(finishLastAllowed)
+                XCTAssertEqual(try Data(contentsOf: result.file), bytes)
+            } catch CacheResumableDownloads.Failure.workBudget { XCTAssertFalse(finishLastAllowed) }
+            XCTAssertEqual(calls, 18, "A nineteenth full slice would exceed the active-work budget")
+            XCTAssertEqual(driver.reservedPartialBytes, 0, "A terminal prefix must not remain permanently reserved but inadmissible")
+        }
+    }
     @MainActor func testPartialReservationPreventsEvictingCompletedAudioForImpossibleAdmission() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

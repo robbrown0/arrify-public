@@ -9,10 +9,14 @@ import ArrifyCore
         let resumedWholeFile: Bool
     }
     typealias AttemptOperation = @MainActor (CacheDownloadAttempt, URLRequest, Data?, Bool, Bool) async -> CacheDownloadAttemptResult
+    typealias CheckpointPause = @MainActor () async throws -> Void
     private let perform: AttemptOperation
+    private let checkpointPause: CheckpointPause
     init(perform: @escaping AttemptOperation = { attempt, request, resumeData, multipath, cellular in
         await attempt.run(request: request, resumeData: resumeData, multipath: multipath, cellular: cellular)
-    }) { self.perform = perform }
+    }, checkpointPause: @escaping CheckpointPause = { try await Task.sleep(for: .seconds(1)) }) {
+        self.perform = perform; self.checkpointPause = checkpointPause
+    }
     nonisolated let pool = CacheDownloadPool()
     nonisolated func shutdown() { pool.shutdown() }
     private var partial: CachePartial?
@@ -63,7 +67,7 @@ import ArrifyCore
         while true {
             try Task.checkCancellation()
             guard revocation == ticket, valid() else { throw CancellationError() }
-            guard totalWork < 3300, attempts < 20 else { throw Failure.workBudget }
+            guard CacheTransferBudget.permitsAttempt(activeSeconds: totalWork, attempts: attempts) else { throw Failure.workBudget }
             if let grantExpiry, grantExpiry.timeIntervalSinceNow <= 30 { throw Failure.invalidRepresentation }
             attempts += 1
             var request = URLRequest(url: url)
@@ -81,12 +85,16 @@ import ArrifyCore
             let resumed = saved != nil
             let result = await perform(attempt, request, saved?.resumeData, multipath, cellular)
             active = nil // callback+download task are drained; no new transfer is started yet
-            totalWork += min(max(0, result.elapsed), 180)
+            totalWork += min(max(0, result.elapsed), CacheTransferBudget.attemptSeconds)
             guard revocation == ticket, valid() else {
                 if let file = result.file { try? FileManager.default.removeItem(at: file) }
                 throw CancellationError()
             }
-            let etag = result.response?.value(forHTTPHeaderField: "ETag")
+            // A failed resumed connection may return new opaque data before
+            // any headers. Carry forward only its already validated metadata;
+            // a response with changed/missing validators never inherits it.
+            let priorWithoutHeaders = result.response == nil ? saved : nil
+            let etag = result.response?.value(forHTTPHeaderField: "ETag") ?? priorWithoutHeaders?.validator
             let strongETag = etag.flatMap { !$0.isEmpty && !$0.hasPrefix("W/") ? $0 : nil }
             let sameValidator = saved == nil || strongETag == saved?.validator
             // HTTP error bodies are completed downloads too. Classify them
@@ -112,18 +120,20 @@ import ArrifyCore
             }
             if let file = result.file { try? FileManager.default.removeItem(at: file) }
             let code = result.response?.statusCode ?? 0
-            let wasAuthorizedResponse = code == 200 || code == 206
+            let wasAuthorizedResponse = code == 200 || code == 206 || priorWithoutHeaders != nil
+            let rangeSupported = result.response?.value(forHTTPHeaderField: "Accept-Ranges")?.lowercased() == "bytes" || priorWithoutHeaders != nil
+            let retainedWritten = max(result.totalWritten, priorWithoutHeaders?.lastObservedWrittenBytes ?? 0)
             var retained: CachePartial?
             if let data = result.resumeData, let grantExpiry, let strongETag,
                wasAuthorizedResponse, sameValidator,
-               result.response?.value(forHTTPHeaderField: "Accept-Ranges")?.lowercased() == "bytes",
-               result.totalWritten > 0, totalWork < 3300, attempts < 20 {
+               rangeSupported, retainedWritten > 0,
+               CacheTransferBudget.permitsAttempt(activeSeconds: totalWork, attempts: attempts) {
                 let candidate = CachePartial(identity: identity, originalURL: url,
                     originalGrantExpires: grantExpiry, validator: strongETag,
                     // A less-restricted new preference must not falsely label
                     // the old opaque request as more permissive than it was.
                     requestPolicy: saved?.requestPolicy ?? CachePartialNetworkPolicy(request: request), resumeData: data,
-                    lastObservedWrittenBytes: result.totalWritten, createdUptime: created,
+                    lastObservedWrittenBytes: retainedWritten, createdUptime: created,
                     activeTransferSeconds: totalWork, attempts: attempts)
                 if let bytes = candidate.reservation, canRetain(bytes) { retained = candidate }
             }
@@ -137,7 +147,7 @@ import ArrifyCore
                 result.secondsSinceProgress < 30 && result.newBytes > 0
             if checkpoint, let retained {
                 saved = retained
-                try await Task.sleep(for: .seconds(1)) // retain through cancellation while yielding
+                try await checkpointPause() // retain through cancellation while yielding
                 if partial?.identity.representation == identity.representation { partial = nil }
                 continue
             }

@@ -146,8 +146,8 @@ final class CacheDownloadAttempt: NSObject, URLSessionDownloadDelegate, @uncheck
 /// scheduler; this pool only dispatches callbacks to their exact attempt object.
 final class CacheDownloadPool: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
     private let resourceTimeout: TimeInterval
-    init(resourceTimeout: TimeInterval = 180) {
-        self.resourceTimeout = resourceTimeout.isFinite ? max(0.1, min(180, resourceTimeout)) : 180
+    init(resourceTimeout: TimeInterval = CacheTransferBudget.attemptSeconds) {
+        self.resourceTimeout = resourceTimeout.isFinite ? max(0.1, min(CacheTransferBudget.attemptSeconds, resourceTimeout)) : CacheTransferBudget.attemptSeconds
         super.init()
     }
     private struct Key: Hashable { let multipath: Bool; let cellular: Bool }

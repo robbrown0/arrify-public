@@ -1,5 +1,15 @@
 import Foundation
 
+enum CacheTransferBudget {
+    static let attemptSeconds: TimeInterval = 180
+    static let activeSeconds: TimeInterval = 3300
+    static let maximumAttempts = 20
+    static func permitsAttempt(activeSeconds used: TimeInterval, attempts: Int) -> Bool {
+        used.isFinite && used >= 0 && used + attemptSeconds <= activeSeconds &&
+            attempts >= 0 && attempts < maximumAttempts
+    }
+}
+
 /// Private, memory-only lifetime proof. Never export these values or resume data.
 struct CachePartialIdentity: Equatable, Sendable {
     let accountGeneration: UUID // AudioCache.reset generation, not an account ID.
@@ -59,8 +69,7 @@ struct CachePartial: Sendable {
               !resumeData.isEmpty, !validator.isEmpty, !validator.hasPrefix("W/"),
               originalGrantExpires.timeIntervalSince(now) > 30,
               nowUptime >= createdUptime, nowUptime - createdUptime < 3600,
-              activeTransferSeconds.isFinite, activeTransferSeconds >= 0,
-              activeTransferSeconds < 3300, attempts >= 0, attempts < 20,
+              CacheTransferBudget.permitsAttempt(activeSeconds: activeTransferSeconds, attempts: attempts),
               otherReservations >= 0, capacity >= otherReservations,
               let reservation, reservation <= capacity - otherReservations else { return false }
         return true
