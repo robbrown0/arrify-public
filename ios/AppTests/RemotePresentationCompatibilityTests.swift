@@ -180,6 +180,24 @@ final class RemotePresentationCompatibilityTests: XCTestCase {
         XCTAssertEqual(access.current, replacement)
     }
 
+    @MainActor func testNativeRemoteHTTPFailureKeepsStatusInActualExport() async throws {
+        let since = Date().timeIntervalSince1970
+        try await withFixture { remote, native, api, transport in
+            native.failure = .remoteHTTP
+            await remote.update(state: try await api.state(), track: nil, destination: "", ownsOutput: false)
+            XCTAssertNotNil(remote.error)
+            XCTAssertEqual(native.fallbackStops, 0, "Authorization rejection must not trigger presentation fallback")
+            let grants = await transport.grants
+            XCTAssertEqual(grants, 0)
+            let file = try await PlaybackDiagnostics.writer.export()
+            let report = try String(contentsOf: file, encoding: .utf8)
+            let recent = report.split(separator: "\n").filter {
+                ($0.split(separator: " ").first.flatMap { Double($0) } ?? 0) >= since
+            }
+            XCTAssertTrue(recent.contains { $0.contains("remote-controls-connect-failed reason=http-403 domain=unknown code=") })
+        }
+    }
+
     @MainActor func testNativePresentationHandlesBothMusicAndAudiobookDiscovery() async throws {
         for kind in ["music", "audiobook"] {
             try await withFixture(kind: kind) { remote, native, api, _ in
@@ -567,7 +585,7 @@ private actor HeldRemoteEndTransport: HTTPTransport {
 }
 
 private enum PresentationFailure: Equatable {
-    case system, network, signIn, owner, proofExpired, cancelled, invalidData
+    case system, network, signIn, owner, proofExpired, cancelled, invalidData, remoteHTTP
     func raise() throws {
         switch self {
         case .system: throw RemotePlaybackPresentationError.unavailable
@@ -577,6 +595,7 @@ private enum PresentationFailure: Equatable {
         case .proofExpired: throw APIError.rejected(status: 403, code: "proof_expired", message: "Proof expired")
         case .cancelled: throw CancellationError()
         case .invalidData: throw APIError.invalidResponse
+        case .remoteHTTP: throw RemoteMediaHTTPError(status: 403)
         }
     }
 }
