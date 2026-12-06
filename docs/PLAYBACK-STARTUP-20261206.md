@@ -40,6 +40,14 @@ The 30-second outer and 8-second item-readiness limits are unchanged. An outer
 preparation failure now records its bounded stage and item evidence before
 cancellation, rather than silently losing the failure boundary.
 
+Paired device reports also exposed a diagnostics gap: remote connection failure
+categories produced by read recovery were removed by the export allowlist.
+Reports now retain bounded HTTP status, cooldown/identity/other categories and
+existing coarse numeric error summaries. Descriptions, private domains, URLs,
+identifiers and credentials remain excluded. This improves the next incident's
+evidence; it does not establish or correct the cause of the retained remote
+verification failures.
+
 ## Regression and acceptance boundaries
 
 Focused regressions cover recovered-home selection, a held future-file lookup
