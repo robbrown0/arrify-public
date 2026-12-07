@@ -277,7 +277,9 @@ final class PlaybackTransitionTests: XCTestCase {
             cache.invalidate(2)
             // Exercise server-confirmed navigation without invalidating the audio
             // already queued in AVPlayer. AVPlayer may open that file lazily.
-            if let queuedURL { try bytes.write(to: queuedURL) }
+            if let queuedURL {
+                XCTAssertTrue(FileManager.default.fileExists(atPath: queuedURL.path), "Invalidation must retain an installed protected file")
+            }
             // The item provider supplies the same real WAV for the uncached
             // URL. Cache membership remains absent throughout the command.
         }
@@ -1324,11 +1326,10 @@ final class PlaybackTransitionTests: XCTestCase {
     }
 
     @MainActor func testNextItemWaitsForServerConfirmationAndDelayedPollCannotRestoreOldSong() async throws {
-        let (player, transport) = try await fixture()
+        let (player, transport) = try await fixture(restrictDownloadsAfterWarmup: true)
         defer { player.stop() }
         XCTAssertEqual(player.player.actionAtItemEnd, .pause)
         let first = try XCTUnwrap(player.player.currentItem)
-        let next = player.player.items()[1]
         // Wait for the real-start heartbeat to finish so the deliberately held
         // GET belongs to this task, not a coalesced background reconciliation.
         for _ in 0..<500 where player.reconciling || player.historyRevision == 0 {
@@ -1337,6 +1338,11 @@ final class PlaybackTransitionTests: XCTestCase {
         }
         XCTAssertFalse(player.reconciling)
         XCTAssertGreaterThan(player.historyRevision, 0)
+        let next = player.player.items()[1]
+        let manifest = try await player.api.manifest(deviceId: player.deviceId, epoch: 1, profile: "original")
+        let successor = try XCTUnwrap(manifest.items.first { $0.trackId == 2 })
+        XCTAssertNil(player.cache.file(for: successor), "This regression requires an uncached successor")
+        XCTAssertNotEqual(next.status, .failed)
         await transport.delayPoll()
         let poll = Task { await player.reconcile() }
         for _ in 0..<500 { if await transport.pollWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
@@ -1351,6 +1357,8 @@ final class PlaybackTransitionTests: XCTestCase {
         for _ in 0..<100 { if await transport.nextWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
         let waiting = await transport.nextWaiting
         XCTAssertTrue(waiting)
+        XCTAssertNil(player.cache.file(for: successor))
+        XCTAssertTrue(player.player.items().contains { $0 === next })
         XCTAssertTrue(player.player.currentItem === first, "Never play the next item before its command is acknowledged")
         await transport.releaseNext()
         for _ in 0..<100 where player.player.currentItem !== next { try await Task.sleep(for: .milliseconds(20)) }
