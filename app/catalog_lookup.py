@@ -3,7 +3,7 @@ from contextlib import contextmanager
 import threading
 
 
-LOOKUP_STAGES = frozenset(('lookup-lock', 'lookup-query', 'lookup-sources',
+LOOKUP_STAGES = frozenset(('lookup-lock', 'lookup-open', 'lookup-query', 'lookup-sources',
                            'lookup-path', 'lookup-stat', 'lookup-exclusions'))
 _local = threading.local()
 
