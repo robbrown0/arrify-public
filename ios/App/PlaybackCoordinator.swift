@@ -282,6 +282,7 @@ struct PlaybackNetworkSnapshot: Sendable {
     private var recoveryUsed = false
     private var recoveryStableSince: TimeInterval?
     private var pendingPause = false
+    private var commandMutationInFlight = false
     private var preparationSeeking = false
     private(set) var recovering = false
     private(set) var playbackFailed = false
@@ -872,6 +873,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         sourceActionToken = UUID(); pendingSourceAction = nil
         cachedSyncGeneration = UUID(); cachedSyncTask?.cancel(); cachedSyncTask = nil; cachedSyncAfter = 0; cachedSyncFailures = 0
         cachedTransitions = []; cachedReconcileRequired = false; cachedResumeCandidate = nil; cachedConfirmedRevision = nil; cachedMetadata = [:]; offlinePausePending = false
+        commandMutationInFlight = false
         retireCachedControl()
         authorizationRevision = 0
         endPlaybackPriority()
@@ -1156,7 +1158,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         // A remote controller, a new owner, and an unknown file use the normal
         // authorization path. Do not reinterpret a book handoff as local music.
         if !automatic, !wasExternalOutput, ["pause", "resume"].contains(action),
-           !commandInFlight, !pendingPause, !permission.reconciling, !cachedReconcileRequired,
+           !commandMutationInFlight, !pendingPause, !permission.reconciling, !cachedReconcileRequired,
            expectedSource.map({ state?.context?.matches($0) == true }) ?? true,
            let file = cachedCurrentFile(), let before = state, let cachedID = before.currentTrackId {
             selectionToken = selection ?? UUID(); selectingTrackID = nil
@@ -1336,6 +1338,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         commandInFlight = true
         if action == "takeover" { inFlightOwnershipTransfer = operation }
         defer {
+            if requestGeneration == sessionGeneration { commandMutationInFlight = false }
             if inFlightOwnershipTransfer == operation { inFlightOwnershipTransfer = nil }
             commandInFlight = false
             if pendingPause {
@@ -1415,6 +1418,7 @@ struct PlaybackNetworkSnapshot: Sendable {
             }
             trace("command-send")
             guard routePauseIsCurrent(), !Task.isCancelled else { return }
+            commandMutationInFlight = true
             let update = try await withPlaybackPriority(priorityToken) { try await self.api.command(command) }
             trace("command-ack")
             if generation == sessionGeneration, requestAuthorization == authorizationRevision {
@@ -1640,7 +1644,7 @@ struct PlaybackNetworkSnapshot: Sendable {
                                              destination: self.displayOutputName, ownsOutput: self.ownsOutput)
         }
         if hasOtherOutput { position = state.positionSeconds; duration = state.durationSeconds ?? 0 }
-        guard ownsOutput, permission.enabled, let id = state.currentTrackId else {
+        guard ownsOutput, permission.enabled, !permission.authorizationRevoked, let id = state.currentTrackId else {
             cancelRecovery(); mediaWindow = [:]
             aheadTask?.cancel(); aheadTask = nil
             cancelPreparation(); prepareTask = nil; player.pause(); player.removeAllItems(); queuedTracks = [:]
@@ -2151,7 +2155,10 @@ struct PlaybackNetworkSnapshot: Sendable {
     }
     private func revokePlaybackAuthorization() {
         authorizationRevision += 1
-        permission.revokeAuthorization(); player.pause(); cancelRecovery(); endPlaybackPriority()
+        permission.revokeAuthorization(); player.pause(); cancelRecovery(); cancelPreparation(); prepareTask = nil
+        activationTask?.cancel(); activationTask = nil
+        busy = false; preparationSeeking = false
+        cache.playbackStarted(); endPlaybackPriority()
     }
     @discardableResult private func handlePlaybackAccessFailure(_ error: Error) -> Bool {
         guard case APIError.rejected(let status, _, _) = error, [401, 403].contains(status) else { return false }

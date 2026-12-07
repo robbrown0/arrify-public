@@ -717,20 +717,20 @@ extension PlaybackTransitionTests {
     }
 
     @MainActor func testLaterCollectionInvalidatesQueuedCurrentSourceResume() async throws {
-        let (player, transport) = try await fixture(cachedNext: true, windowSize: 3)
-        defer { player.stop(); Task { await transport.releasePoll() } }
+        let audio = ReconciliationActivationSession()
+        let (player, transport) = try await fixture(cachedNext: true, windowSize: 3, audioSession: audio)
+        defer { audio.releaseAll(); player.stop() }
         try await settleSourceFixture(player)
         let current = LibrarySource(kind: "albums", id: "current"), latestSource = LibrarySource(kind: "favorites", id: "liked")
         await transport.setContext(current, playing: false)
         await player.reconcile(report: false)
-        await transport.delayPoll()
+        audio.hold = true
         let resume = Task { await player.toggleSource(current) }
-        for _ in 0..<300 { if await transport.pollWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
-        let waiting = await transport.pollWaiting
-        XCTAssertTrue(waiting)
+        for _ in 0..<300 where audio.waiting.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertFalse(audio.waiting.isEmpty, "Hold the actual local activation; cached Resume must never issue a state preflight")
         let latest = Task { await player.toggleSource(latestSource) }
         for _ in 0..<100 where !player.isSourceActionPending(latestSource) { await Task.yield() }
-        await transport.releasePoll(); await resume.value; await latest.value
+        audio.releaseAll(); await resume.value; await latest.value
         let commands = await transport.genericSourceCommands.filter { $0.1 == current }
         XCTAssertTrue(commands.isEmpty)
         let sources = await transport.selectedSources

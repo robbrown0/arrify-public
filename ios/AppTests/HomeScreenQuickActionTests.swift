@@ -146,8 +146,8 @@ extension PlaybackTransitionTests {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { player.stop(); try? FileManager.default.removeItem(at: directory) }
         await player.send("pause")
-        var result: Bool?
-        inbox.receive(UIApplicationShortcutItem(type: HomeScreenQuickAction.music.rawValue, localizedTitle: "Resume Music")) { result = $0 }
+        var result: Bool?, completions = 0
+        inbox.receive(UIApplicationShortcutItem(type: HomeScreenQuickAction.music.rawValue, localizedTitle: "Resume Music")) { result = $0; completions += 1 }
         let model = AppModel(api: player.api, playback: player, quickActions: inbox,
             resumeHistory: HomeScreenResumeHistory(directory: directory))
         defer { model.books.clear() }
@@ -163,7 +163,8 @@ extension PlaybackTransitionTests {
         XCTAssertTrue(player.playbackProgressConfirmed)
         XCTAssertEqual(player.state?.currentTrackId, 1)
         let resumed = await transport.resumeRequests
-        XCTAssertEqual(resumed, before + 1, "Authenticated restoration executes the pending shortcut once")
+        XCTAssertEqual(resumed, before, "Restored authentication must not turn a warm cached Resume into a server mutation")
+        XCTAssertEqual(completions, 1, "Authenticated restoration executes the pending shortcut once")
     }
 
     @MainActor func testReplacementMusicPriorityBeginsBeforeExplicitBookHandoff() async throws {
