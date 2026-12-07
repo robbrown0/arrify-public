@@ -145,6 +145,35 @@ extension PlaybackTransitionTests {
         XCTAssertNil(player.message)
     }
 
+    @MainActor func testLostOlderNextAcknowledgementBindsOnlyTheNewUnsentCachedSelection() async throws {
+        let (player, transport) = try await fixture(cachedNext: false, windowSize: 4, queueSize: 12,
+                                                    extendedCache: true, restrictDownloadsAfterWarmup: true)
+        defer { player.stop(); Task { await transport.releaseNext() } }
+        try await settleSourceFixture(player)
+        let target = try await player.api.track(9)
+        await transport.dropNextAcknowledgement()
+        let older = Task { await player.send("next") }
+        for _ in 0..<500 { if await transport.nextWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+        let waiting = await transport.nextWaiting
+        XCTAssertTrue(waiting)
+        await player.play(target, in: [target])
+        for _ in 0..<500 where !player.playbackProgressConfirmed { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(player.playbackProgressConfirmed)
+        let item = player.player.currentItem, clock = player.player.currentTime().seconds
+        await transport.releaseNext(); await older.value
+        for _ in 0..<1500 {
+            XCTAssertTrue(player.player.currentItem === item)
+            if await transport.cachedSelectionCommits == 1 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let commits = await transport.cachedSelectionCommits, nexts = await transport.nextCommits
+        XCTAssertEqual(commits, 1); XCTAssertEqual(nexts, 1, "The older ambiguous Next must never replay")
+        XCTAssertEqual(player.state?.currentTrackId, 9)
+        XCTAssertTrue(player.playbackProgressConfirmed)
+        XCTAssertGreaterThan(player.player.currentTime().seconds, clock)
+        XCTAssertNil(player.message)
+    }
+
     @MainActor func testImmediatePauseAfterCachedSelectionCanDrainBeforeFirstProgress() async throws {
         let (player, transport) = try await fixture(cachedNext: true, windowSize: 4, queueSize: 12, extendedCache: true)
         defer { player.stop() }

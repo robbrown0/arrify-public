@@ -2360,7 +2360,7 @@ struct PlaybackNetworkSnapshot: Sendable {
     /// Only unsent operations may bind to a causally known older acknowledgement.
     /// An ambiguous request is never rebased; its exact frozen body is retried.
     private func rebindUnsentCachedSelection(after anchor: PlaybackState) {
-        guard !externalOutput, cachedMutationDependency != nil, !anchor.partial,
+        guard !externalOutput, !permission.authorizationRevoked, cachedMutationDependency != nil, !anchor.partial,
               anchor.ownerDeviceId == deviceId, anchor.ownerEpoch == state?.ownerEpoch,
               cachedTransitions.first?.action == "play", let audible = state else { return }
         var projected = anchor, rebound: [PlaybackCommand] = [], expected: [String: PlaybackState] = [:]
@@ -2586,16 +2586,14 @@ struct PlaybackNetworkSnapshot: Sendable {
             }
             do {
                 if let dependency = self.cachedMutationDependency {
-                    // The previous mutation's response was lost. Before the new
-                    // Play has ever been submitted, an unchanged full state can
-                    // safely bind it: strict CAS makes a late older commit lose.
+                    // The previous response was lost. This NEW Play has never
+                    // been submitted. Bind it once to the fresh same-owner state,
+                    // like ordinary explicit Play; strict CAS fences a late older
+                    // commit. A submitted/ambiguous body is never changed.
                     let fresh = try await self.api.state()
                     guard self.cachedSyncGeneration == generation, !Task.isCancelled else { return }
                     guard fresh.ownerDeviceId == dependency.before.ownerDeviceId,
-                          fresh.ownerEpoch == dependency.before.ownerEpoch,
-                          fresh.queueRevision == dependency.before.queueRevision,
-                          fresh.intent == dependency.before.intent, fresh.playId == dependency.before.playId,
-                          fresh.currentTrackId == dependency.before.currentTrackId else {
+                          fresh.ownerEpoch == dependency.before.ownerEpoch else {
                         throw APIError.rejected(status: 409, code: "playback_changed", message: Self.changedQueueMessage)
                     }
                     self.rebindUnsentCachedSelection(after: fresh)
