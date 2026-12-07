@@ -10,7 +10,7 @@ extension PlaybackTransitionTests {
         defer { player.stop() }
         try await settleSourceFixture(player)
         let targetMedia = try XCTUnwrap(player.cache.completedMedia(9))
-        let fallback = try await player.api.track(9)
+        let fallback = try await fixtureTrack(9, player: player, transport: transport)
         let target = targetMedia.track ?? fallback
         await transport.setNetworkUnavailable(true)
         await player.play(target, in: [target])
@@ -47,7 +47,7 @@ extension PlaybackTransitionTests {
         let (player, transport) = try await fixture(cachedNext: true, windowSize: 4, queueSize: 12, extendedCache: true)
         defer { player.stop(); Task { await transport.releaseCommittedSelection() } }
         try await settleSourceFixture(player)
-        let seven = try await player.api.track(7), eight = try await player.api.track(8), nine = try await player.api.track(9)
+        let seven = try await fixtureTrack(7, player: player, transport: transport), eight = try await fixtureTrack(8, player: player, transport: transport), nine = try await fixtureTrack(9, player: player, transport: transport)
         let tracks = [seven, eight, nine]
         await transport.holdCommittedSelection()
         await player.play(tracks[0], in: tracks)
@@ -93,7 +93,7 @@ extension PlaybackTransitionTests {
             player.recoverServerRoute()
             for _ in 0..<1000 where player.recovering || !player.playbackProgressConfirmed { try await Task.sleep(for: .milliseconds(10)) }
             XCTAssertTrue(player.playbackProgressConfirmed)
-            let target = try await player.api.track(9)
+            let target = try await fixtureTrack(9, player: player, transport: transport)
             player.cache.invalidate(1); player.cache.invalidate(2)
             await transport.setNetworkUnavailable(true)
             await player.play(target, in: [target])
@@ -121,7 +121,7 @@ extension PlaybackTransitionTests {
                                                     extendedCache: true, restrictDownloadsAfterWarmup: true)
         defer { player.stop(); Task { await transport.releaseNext() } }
         try await settleSourceFixture(player)
-        let seven = try await player.api.track(7), eight = try await player.api.track(8), nine = try await player.api.track(9)
+        let seven = try await fixtureTrack(7, player: player, transport: transport), eight = try await fixtureTrack(8, player: player, transport: transport), nine = try await fixtureTrack(9, player: player, transport: transport)
         let target = seven
         let older = Task { await player.send("next") }
         for _ in 0..<500 { if await transport.nextWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
@@ -161,7 +161,7 @@ extension PlaybackTransitionTests {
                                                     extendedCache: true, restrictDownloadsAfterWarmup: true)
         defer { player.stop(); Task { await transport.releaseNext() } }
         try await settleSourceFixture(player)
-        let target = try await player.api.track(9)
+        let target = try await fixtureTrack(9, player: player, transport: transport)
         await transport.dropNextAcknowledgement()
         let older = Task { await player.send("next") }
         for _ in 0..<500 { if await transport.nextWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
@@ -189,7 +189,7 @@ extension PlaybackTransitionTests {
         let (player, transport) = try await fixture(cachedNext: true, windowSize: 4, queueSize: 12, extendedCache: true)
         defer { player.stop() }
         try await settleSourceFixture(player)
-        let target = try await player.api.track(9)
+        let target = try await fixtureTrack(9, player: player, transport: transport)
         await player.play(target, in: [target])
         await player.send("pause")
         XCTAssertEqual(player.player.rate, 0)
@@ -209,7 +209,7 @@ extension PlaybackTransitionTests {
                                                     extendedCache: true, restrictDownloadsAfterWarmup: true)
         defer { player.stop(); Task { await transport.releaseNext() } }
         try await settleSourceFixture(player)
-        let target = try await player.api.track(9)
+        let target = try await fixtureTrack(9, player: player, transport: transport)
         let older = Task { await player.send("next") }
         for _ in 0..<500 { if await transport.nextWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
         let waiting = await transport.nextWaiting
@@ -237,7 +237,7 @@ extension PlaybackTransitionTests {
                                                     extendedCache: true, restrictDownloadsAfterWarmup: true)
         defer { player.stop(); Task { await transport.releaseNext() } }
         try await settleSourceFixture(player)
-        let target = try await player.api.track(9)
+        let target = try await fixtureTrack(9, player: player, transport: transport)
         let older = Task { await player.send("next") }
         for _ in 0..<500 { if await transport.nextWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
         let waiting = await transport.nextWaiting
@@ -268,7 +268,7 @@ extension PlaybackTransitionTests {
         let (player, transport) = try await fixture(cachedNext: true, windowSize: 4, queueSize: 12, extendedCache: true)
         defer { player.stop(); Task { await transport.releaseCachedSelectionRejection() } }
         try await settleSourceFixture(player)
-        let target = try await player.api.track(9)
+        let target = try await fixtureTrack(9, player: player, transport: transport)
         await transport.holdCachedSelectionRejection(404)
         await player.play(source: LibrarySource(kind: "albums", id: "removed"), trackId: 7)
         for _ in 0..<500 { if await transport.selectionRejectionWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
@@ -296,7 +296,7 @@ extension PlaybackTransitionTests {
         let (player, transport) = try await fixture(cachedNext: true, windowSize: 4, queueSize: 12, extendedCache: true)
         defer { player.stop() }
         try await settleSourceFixture(player)
-        let target = try await player.api.track(9)
+        let target = try await fixtureTrack(9, player: player, transport: transport)
         await player.play(target, in: [target])
         player.cache.invalidate(9)
         await player.send("pause")
@@ -319,7 +319,7 @@ extension PlaybackTransitionTests {
         try await settleSourceFixture(player)
         let media = try XCTUnwrap(player.cache.completedMedia(9))
         let file = try XCTUnwrap(player.cache.file(for: media))
-        let target = try await player.api.track(9)
+        let target = try await fixtureTrack(9, player: player, transport: transport)
         let length = try Data(contentsOf: file).count
         try Data(repeating: 0, count: length).write(to: file, options: .atomic)
         XCTAssertNotNil(player.cache.file(for: media), "Exercise a same-length unplayable asset, not a cache miss")
@@ -339,7 +339,7 @@ extension PlaybackTransitionTests {
         let (player, transport) = try await fixture(cachedNext: true, windowSize: 4, queueSize: 12, extendedCache: true)
         defer { player.stop() }
         try await settleSourceFixture(player)
-        let seven = try await player.api.track(7), eight = try await player.api.track(8), nine = try await player.api.track(9)
+        let seven = try await fixtureTrack(7, player: player, transport: transport), eight = try await fixtureTrack(8, player: player, transport: transport), nine = try await fixtureTrack(9, player: player, transport: transport)
         let choices = [seven,eight,nine]
         await transport.setNetworkUnavailable(true)
         for index in 0..<140 {
@@ -555,6 +555,7 @@ extension PlaybackTransitionTests {
         let (player, transport) = try await fixture(cachedNext: true, windowSize: 4)
         defer { player.stop(); Task { await transport.releaseNext() } }
         try await settleSourceFixture(player)
+        requireUncachedSelectionTargets([3], player: player)
         await player.send("next")
         for _ in 0..<300 { if await transport.nextWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
         let selection = Task { await player.play(source: LibrarySource(kind: "albums", id: "other"), trackId: 3) }
@@ -639,6 +640,7 @@ extension PlaybackTransitionTests {
         let (player, transport) = try await fixture(cachedNext: true, windowSize: 4)
         defer { player.stop(); Task { await transport.releaseHeartbeats(); await transport.releaseCommittedSelection() } }
         try await settleSourceFixture(player)
+        requireUncachedSelectionTargets([2], player: player)
         await transport.holdHeartbeat("paused")
         await player.send("pause")
         for _ in 0..<300 { if await transport.heartbeatWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
@@ -1004,9 +1006,14 @@ extension PlaybackTransitionTests {
             for _ in 0..<100 { try await Task.sleep(for: .milliseconds(10)) }
             XCTAssertEqual(player.player.rate, 0)
             XCTAssertFalse(player.showsPauseControl)
+            let readsBeforeResume = await transport.stateRequests
             await player.send("resume")
             for _ in 0..<500 where !player.isPlaying { try await Task.sleep(for: .milliseconds(10)) }
-            XCTAssertTrue(player.isPlaying)
+            XCTAssertTrue(player.isPlaying, audiobook ? "Explicit music Resume must survive a cancelled audiobook-handoff verification" : "Explicit Resume must survive an interruption")
+            if audiobook {
+                let readsAfterResume = await transport.stateRequests
+                XCTAssertGreaterThan(readsAfterResume, readsBeforeResume, "The new request must expedite a fresh canonical ownership read")
+            }
         }
     }
 

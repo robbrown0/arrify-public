@@ -9,7 +9,8 @@ import Network
 final class PlaybackTransitionTests: XCTestCase {
     @MainActor func testOnlyLatestQueuedTrackSelectionIsSent() async throws {
         let (player, transport) = try await fixture(cachedNext: true, windowSize: 3)
-        defer { player.stop() }
+        defer { player.stop(); Task { await transport.releasePoll(); await transport.releaseStateRequests(); await transport.releaseCommittedSelection() } }
+        requireUncachedSelectionTargets([1, 2, 3], player: player)
         await transport.delayPoll()
         let first = Task { await player.play(source: LibrarySource(kind: "favorites", id: "liked"), trackId: 1) }
         for _ in 0..<200 { if await transport.pollWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
@@ -28,7 +29,8 @@ final class PlaybackTransitionTests: XCTestCase {
 
     @MainActor func testPauseRevokesSelectionWaitingForState() async throws {
         let (player, transport) = try await fixture(cachedNext: true)
-        defer { player.stop() }
+        defer { player.stop(); Task { await transport.releasePoll(); await transport.releaseStateRequests(); await transport.releaseCommittedSelection() } }
+        requireUncachedSelectionTargets([2], player: player)
         await transport.delayPoll()
         let selection = Task { await player.play(source: LibrarySource(kind: "favorites", id: "liked"), trackId: 2) }
         for _ in 0..<200 { if await transport.pollWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
@@ -189,6 +191,27 @@ final class PlaybackTransitionTests: XCTestCase {
     override func setUp() {
         super.setUp()
         executionTimeAllowance = 60
+    }
+
+    @MainActor func fixtureTrack(_ id: Int, player: PlaybackCoordinator, transport: CallResumeTransitionTransport) async throws -> Track {
+        do {
+            let track = try await player.api.track(id)
+            XCTAssertEqual(track.id, id, "Fixture metadata must describe the requested asset")
+            return track
+        } catch {
+            let requests = await transport.metadataRequestIds, responses = await transport.metadataResponseIds
+            let value = error as NSError
+            XCTFail("FIXTURE_METADATA_BOUNDARY target=\(id) request=\(requests.contains(id)) response=\(responses.contains(id)) cancelled=\(Task.isCancelled) domain=\(value.domain) code=\(value.code)")
+            throw error
+        }
+    }
+
+    @MainActor func requireUncachedSelectionTargets(_ ids: [Int], player: PlaybackCoordinator) {
+        player.cache.configure(PredictiveCachePlan(mode: .restricted, allowDownloads: false), cellular: false)
+        for id in ids {
+            player.cache.invalidate(id)
+            XCTAssertNil(player.cache.completedMedia(id), "This regression must exercise an uncached selection")
+        }
     }
 
     @MainActor func fixture(cachedNext: Bool = false, windowSize: Int = 2, queueSize: Int? = nil, extendedCache: Bool = false, preloadCachedAssets: Bool = false, downloadProbe: StartupCacheProbe? = nil, makePlayerItem: ((URL) -> AVPlayerItem)? = nil, onHistoryRecorded: (@MainActor () -> Void)? = nil, audioSession: any PlaybackAudioSession = UITestAudioSession(), backgroundTasks: any PlaybackBackgroundTasks = SystemPlaybackBackgroundTasks(), audioLifecycle: AudioSessionLifecycleObservation.Mode = .automatic, currentOnlyStartup: Bool = false, restrictDownloadsAfterWarmup: Bool = false, holdFutureManifest: Bool = false, source: LibrarySource? = nil) async throws -> (PlaybackCoordinator, CallResumeTransitionTransport) {
@@ -942,7 +965,7 @@ final class PlaybackTransitionTests: XCTestCase {
     @MainActor func testNewSelectionPreemptsPrefetchBeforeStateAndKeepsPriorityUntilTargetProgress() async throws {
         let probe = StartupCacheProbe()
         let (player, transport) = try await fixture(cachedNext: true, windowSize: 3, downloadProbe: probe)
-        defer { player.stop(); Task { await probe.releaseDownloads() } }
+        defer { player.stop(); Task { await transport.releaseStateRequests(); await transport.releaseCommittedSelection(); await probe.releaseDownloads() } }
         let manifest = try await player.api.manifest(deviceId: player.deviceId, epoch: 1, profile: "original")
         player.cache.invalidate(3)
         await probe.holdDownloads()
@@ -950,6 +973,8 @@ final class PlaybackTransitionTests: XCTestCase {
         for _ in 0..<200 { if await probe.waiting { break }; try await Task.sleep(for: .milliseconds(10)) }
         let downloading = await probe.waiting
         XCTAssertTrue(downloading, "Hold an actual speculative transfer before accepting the new Play")
+        player.cache.invalidate(2)
+        XCTAssertNil(player.cache.completedMedia(2), "The new request must be uncached while transfer 3 remains held")
         let original = try XCTUnwrap(player.player.currentItem)
         await transport.holdStateRequests()
         let selection = Task { await player.play(source: LibrarySource(kind: "albums", id: "fixture"), trackId: 2) }
@@ -990,7 +1015,8 @@ final class PlaybackTransitionTests: XCTestCase {
 
     @MainActor func testSupersededSelectionCannotReleaseReplacementPriority() async throws {
         let (player, transport) = try await fixture(cachedNext: true, windowSize: 3)
-        defer { player.stop() }
+        defer { player.stop(); Task { await transport.releasePoll(); await transport.releaseStateRequests(); await transport.releaseCommittedSelection() } }
+        requireUncachedSelectionTargets([2, 3], player: player)
         await transport.holdStateRequests()
         let first = Task { await player.play(source: LibrarySource(kind: "albums", id: "old"), trackId: 2) }
         for _ in 0..<200 { if await transport.stateRequestWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
@@ -1015,7 +1041,8 @@ final class PlaybackTransitionTests: XCTestCase {
 
     @MainActor func testPauseReleasesSelectionPriorityWhileItsStateReadIsStillHeld() async throws {
         let (player, transport) = try await fixture(cachedNext: true)
-        defer { player.stop() }
+        defer { player.stop(); Task { await transport.releasePoll(); await transport.releaseStateRequests(); await transport.releaseCommittedSelection() } }
+        requireUncachedSelectionTargets([2], player: player)
         await transport.holdStateRequests()
         let selection = Task { await player.play(source: LibrarySource(kind: "albums", id: "fixture"), trackId: 2) }
         for _ in 0..<200 { if await transport.stateRequestWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
@@ -1034,7 +1061,8 @@ final class PlaybackTransitionTests: XCTestCase {
 
     @MainActor func testCancelledSelectionReleasesPriorityBeforeCancellationInsensitiveStateDrains() async throws {
         let (player, transport) = try await fixture(cachedNext: true)
-        defer { player.stop() }
+        defer { player.stop(); Task { await transport.releasePoll(); await transport.releaseStateRequests(); await transport.releaseCommittedSelection() } }
+        requireUncachedSelectionTargets([2], player: player)
         await transport.holdStateRequests()
         let selection = Task { await player.play(source: LibrarySource(kind: "albums", id: "fixture"), trackId: 2) }
         for _ in 0..<200 { if await transport.stateRequestWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
@@ -2148,6 +2176,8 @@ actor CallResumeTransitionTransport: HTTPTransport {
     struct Observation: Sendable { let current: Int; let observed: String; let afterNext: Bool }
     private let fallback = UITestTransport()
     private(set) var capabilityRequests = 0
+    private(set) var metadataRequestIds: Set<Int> = []
+    private(set) var metadataResponseIds: Set<Int> = []
     private(set) var nextRequests = 0
     private(set) var resumeRequests = 0
     private var holdMetadata = false
@@ -2247,6 +2277,7 @@ actor CallResumeTransitionTransport: HTTPTransport {
     func send(_ request: URLRequest) async throws -> HTTPResult {
         if networkUnavailable { offlineRequests += 1; throw URLError(.notConnectedToInternet) }
         let path = request.url!.path
+        if path.hasPrefix("/api/v1/tracks/"), let id = Int(request.url!.lastPathComponent) { metadataRequestIds.insert(id) }
         if path.hasSuffix("/native/playback"), request.httpMethod != "POST" { stateRequests += 1 }
         if accountForbidden, path.hasSuffix("/native/playback") {
             return HTTPResult(status: 403, data: Data(#"{"error":{"code":"account_disabled","message":"Account unavailable."}}"#.utf8))
@@ -2447,6 +2478,11 @@ actor CallResumeTransitionTransport: HTTPTransport {
         if path == "/api/v1/tracks/2", holdMetadata {
             holdMetadata = false; metadataWaiting = true
             await withCheckedContinuation { pendingMetadata = $0 }
+        }
+        if path.hasPrefix("/api/v1/tracks/"), let id = Int(request.url!.lastPathComponent), id > 2, id <= windowSize {
+            metadataResponseIds.insert(id)
+            return HTTPResult(status: 200, data: try JSONSerialization.data(withJSONObject:
+                ["track": ["id": id, "title": "Fixture song \(id)", "artist": "Fixture artist", "album": "Fixture album"]]))
         }
         return try await fallback.send(request)
     }

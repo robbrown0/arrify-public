@@ -1305,6 +1305,10 @@ struct PlaybackNetworkSnapshot: Sendable {
             cache.prioritizePlaybackCommand(priorityToken, retainingActiveDownload: false)
         }
         if !cachedTransitions.isEmpty || cachedSyncTask != nil || cachedReconcileRequired {
+            // A new explicit request can expedite canonical verification after
+            // a cancelled handoff read. This never retries an ambiguous mutation
+            // early or removes the ownership/account reconciliation barrier.
+            if explicitPlayback, cachedReconcileRequired { cachedSyncAfter = 0 }
             synchronizeCachedTransitions()
             let syncStarted = ProcessInfo.processInfo.systemUptime
             trace("navigation-sync-start pending=\(cachedTransitions.count)")
