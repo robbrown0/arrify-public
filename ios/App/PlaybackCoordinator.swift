@@ -2388,12 +2388,15 @@ struct PlaybackNetworkSnapshot: Sendable {
         if let control = cachedControl {
             retireCachedControl(); cachedControl = CachedControl(state: projected, playing: control.playing)
         }
-        if desiredKey == oldKey { desiredKey = newKey }
-        loadedKey = newKey; seekIntent = projected.seekIntent
-        if completedKey == oldKey { completedKey = newKey }
-        if hadProgress { progressVerifiedKey = newKey }
-        if playbackPriority?.target == oldKey { playbackPriority?.target = newKey }
-        if navigationTarget == oldKey { navigationTarget = newKey }
+        if let oldKey, let item = player.currentItem,
+           queuedTracks[ObjectIdentifier(item)] == projected.currentTrackId {
+            if desiredKey == oldKey { desiredKey = newKey }
+            loadedKey = newKey; seekIntent = projected.seekIntent
+            if completedKey == oldKey { completedKey = newKey }
+            if hadProgress { progressVerifiedKey = newKey }
+            if playbackPriority?.target == oldKey { playbackPriority?.target = newKey }
+            if navigationTarget == oldKey { navigationTarget = newKey }
+        }
         // Retagging counters never reinstalls, seeks or restarts the local item.
         publishNowPlaying()
     }

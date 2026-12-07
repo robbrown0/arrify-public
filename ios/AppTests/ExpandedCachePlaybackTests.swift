@@ -204,6 +204,34 @@ extension PlaybackTransitionTests {
         XCTAssertEqual(player.state?.playing, false); XCTAssertEqual(player.player.rate, 0)
     }
 
+    @MainActor func testMediaResetDuringCachedSelectionBindingCannotManufactureCompletedPlayback() async throws {
+        let (player, transport) = try await fixture(cachedNext: false, windowSize: 4, queueSize: 12,
+                                                    extendedCache: true, restrictDownloadsAfterWarmup: true)
+        defer { player.stop(); Task { await transport.releaseNext() } }
+        try await settleSourceFixture(player)
+        let target = try await player.api.track(9)
+        let older = Task { await player.send("next") }
+        for _ in 0..<500 { if await transport.nextWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+        let waiting = await transport.nextWaiting
+        XCTAssertTrue(waiting)
+        await player.play(target, in: [target])
+        for _ in 0..<500 where !player.playbackProgressConfirmed { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(player.playbackProgressConfirmed)
+        NotificationCenter.default.post(name: AVAudioSession.mediaServicesWereResetNotification, object: nil)
+        XCTAssertNil(player.player.currentItem)
+        XCTAssertEqual(player.player.rate, 0)
+        await transport.allowTransitionsImmediately(); await transport.releaseNext(); await older.value
+        for _ in 0..<1000 { if await transport.cachedSelectionCommits == 1 { break }; try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(player.player.rate, 0, "Binding an acknowledgement is not permission to reactivate reset audio")
+        await player.send("resume")
+        for _ in 0..<1000 where player.state?.currentTrackId != 9 || !player.playbackProgressConfirmed { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(player.state?.currentTrackId, 9, "Resume must play the selected file, never skip a fictional completed occurrence")
+        XCTAssertTrue(player.playbackProgressConfirmed)
+        let nexts = await transport.nextCommits
+        XCTAssertEqual(nexts, 1)
+        XCTAssertNil(player.message)
+    }
+
     @MainActor func testCompletedCachedOccurrenceSurvivesEarlierCommandCounterRetagWithoutReplay() async throws {
         let (player, transport) = try await fixture(cachedNext: false, windowSize: 4, queueSize: 12,
                                                     extendedCache: true, restrictDownloadsAfterWarmup: true)
