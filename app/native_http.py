@@ -20,7 +20,7 @@ def dispatch(handler, path, data=None):
         if path == PREFIX + 'capabilities' and data is None:
             result = service.capabilities()
             if getattr(handler.server, 'native_media', None):
-                result['features'] += ['native_media_manifest_v1', 'native_catalog_v1', 'native_playback_v1', 'native_library_v1', 'native_queue_v1', 'native_favorites_v1', 'native_live_activity_v1']
+                result['features'] += ['native_media_manifest_v1', 'native_catalog_v1', 'native_playback_v1', 'native_library_v1', 'native_queue_v1', 'native_favorites_v1', 'native_live_activity_v1', 'cached_playback_v1']
                 result['media_profiles'] = ['original', 'aac', 'mp3']
                 result['media_leveling_modes'] = ['off']
                 result['native_prefetch_tracks'] = 3
@@ -124,15 +124,28 @@ def dispatch(handler, path, data=None):
                 except ValueError:raise NativeError(429, 'rate_limited', 'Retry shortly.') from None
                 result = queue_page(handler.server.listening, user['id'], handler.path)
             elif path == PREFIX + 'playback':
-                expanded = data is not None and data.get('action') == 'play' and 'source' in data
-                if expanded:
-                    data = native_library.expand_playback(handler.server.library, a, user['id'], data)
-                with a.lock:
-                    before = snapshot(handler.server.listening.state(user['id'])) if data is not None else {}
-                    result = snapshot(handler.server.listening.command(user['id'], data)) if expanded else playback(handler.server.listening, user['id'], data)
-                    live = getattr(handler.server, 'live_activities', None)
-                    if live and data is not None:
-                        live.local_presence.acquired(user['id'], token, before, result, data)
+                if data is not None and 'cached_transition_id' in data:
+                    from .native_playback import cached_playback
+                    # Same-owner selection cannot acquire or renew a remote
+                    # control grant. Source preparation runs outside a.lock.
+                    def authorize_cached():
+                        try: current = a.identity(token, kind)
+                        except PermissionError:
+                            raise NativeError(401, 'unauthenticated', 'Sign in again.') from None
+                        if not current or current['id'] != user['id']:
+                            raise NativeError(401, 'unauthenticated', 'Sign in again.')
+                    result = cached_playback(handler.server.listening, handler.server.library, user['id'], data,
+                                             authorize=authorize_cached)
+                else:
+                    expanded = data is not None and data.get('action') == 'play' and 'source' in data
+                    if expanded:
+                        data = native_library.expand_playback(handler.server.library, a, user['id'], data)
+                    with a.lock:
+                        before = snapshot(handler.server.listening.state(user['id'])) if data is not None else {}
+                        result = snapshot(handler.server.listening.command(user['id'], data)) if expanded else playback(handler.server.listening, user['id'], data)
+                        live = getattr(handler.server, 'live_activities', None)
+                        if live and data is not None:
+                            live.local_presence.acquired(user['id'], token, before, result, data)
             elif path.endswith('/manifest') and data is not None:
                 try:a.rate_limit(('native-manifest', user['id']), 120, 60)
                 except ValueError:

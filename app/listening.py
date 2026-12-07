@@ -67,7 +67,7 @@ class Listening:
         with self.a.transaction():result=self._command(uid,data)
         if self.events:self.events.publish(uid)
         return result
-    def _command(self,uid,data):
+    def _command(self,uid,data,*,cached_selection=None):
         device=self.device(data);action=data.get('action')
         with self.a.transaction():
             s=self.load(uid);d=self.session(s)
@@ -149,7 +149,11 @@ class Listening:
                 if not d['owner'] and action in ('next','previous'):raise ValueError('Start playback on a device first.')
                 # Existing channel rotation, history and transition-id rules remain authoritative.
                 s['listening']=d;self.p.save(uid,s)
-                result=self.p.command(uid,{**data,'action':action},record_history=False);s=self.p.load(uid);d=self.session(s)
+                if cached_selection is None:
+                    result=self.p.command(uid,{**data,'action':action},record_history=False)
+                else:
+                    result=self.p.command(uid,{**data,'action':action},record_history=False,cached_selection=cached_selection)
+                s=self.p.load(uid);d=self.session(s)
                 d['revision']+=1
                 if action in ('play','next','previous','queue_jump'):
                     d.update(action='play',playing=bool(s['current']),duration=0,quality='',seek_target=s['position']);d['seek_intent']+=1;d['intent']+=1;d['play_id']+=1

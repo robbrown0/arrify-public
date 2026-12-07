@@ -1210,6 +1210,9 @@
             "type": "boolean",
             "nullable": true,
             "description": "Whether the remaining queue is shuffled; omitted or null on compact updates."
+          },
+          "cached_playback_receipt": {
+            "$ref": "#/components/schemas/CachedPlaybackReceipt"
           }
         },
         "required": [
@@ -1372,6 +1375,39 @@
           "buffer": {
             "type": "object",
             "description": "Bounded device cache observations; same validated buffer-report format as the web client. Never used to authorize playback."
+          },
+          "cached_transition_id": {
+            "type": "string",
+            "description": "Immutable cached Play operation UUID, requiring cached_playback_v1."
+          },
+          "cached_prefix_ids": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "minItems": 1,
+            "maxItems": 64
+          },
+          "expected_intent": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "expected_play_id": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "expected_current_empty": {
+            "type": "boolean"
+          },
+          "cached_history_ids": {
+            "type": "array",
+            "maxItems": 250,
+            "items": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "Intermediate Previous-stack occurrences when coalescing only unsent cached commands; never a playback-statistics claim."
           }
         },
         "required": [
@@ -1897,6 +1933,50 @@
               "previous",
               "next"
             ]
+          }
+        }
+      },
+      "CachedPlaybackReceipt": {
+        "type": "object",
+        "required": [
+          "id",
+          "prefix_ids",
+          "owner_epoch",
+          "queue_revision",
+          "current_track_id",
+          "intent",
+          "play_id"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "prefix_ids": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "owner_epoch": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "queue_revision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "current_track_id": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "intent": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "play_id": {
+            "type": "integer",
+            "minimum": 0
           }
         }
       }

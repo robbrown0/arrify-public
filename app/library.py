@@ -484,7 +484,7 @@ class Player:
         def safe(i):
             try: return self.lib.track(i)
             except ValueError: return None
-        visible={k:v for k,v in state.items() if k!='shuffle_order'}
+        visible={k:v for k,v in state.items() if k not in ('shuffle_order','_cached_playback_receipt')}
         return {**visible, 'track':safe(state['current']) if state['current'] else None,
             'next':safe(state['upcoming'][0]) if state['upcoming'] else None,
             'queue':[t for i in state['upcoming'][:250] if (t:=safe(i))]}
@@ -495,7 +495,7 @@ class Player:
             self.save(uid,state)
             return self.public(state)
 
-    def command(self, uid, data, record_history=True):
+    def command(self, uid, data, record_history=True, *, cached_selection=None):
         with self.a.lock:
             s = self.load(uid)
             action = data.get('action')
@@ -516,7 +516,9 @@ class Player:
             if parties:data=parties.before_command(uid,data,s)
             if action=='play':
                 channel=data.get('channel');station=None
-                if data.get('radio'):
+                if cached_selection is not None:
+                    ids=cached_selection['ids'];channel=cached_selection['channel'];station=cached_selection['station']
+                elif data.get('radio'):
                     if channel or data.get('collection') or data.get('ids') or data.get('browse'):raise ValueError('Choose one playback source.')
                     radio=data['radio']
                     if not isinstance(radio,dict):raise ValueError('Invalid station.')
@@ -554,7 +556,7 @@ class Player:
                 if not isinstance(ids,list) or not ids or len(ids)>50000: raise ValueError('No playable tracks in this selection.')
                 ids=[int(i) for i in ids]
                 for i in ids: self.lib.track(i)
-                shuffled_start=data.get('shuffle') is True and not data.get('track_id') and not channel and not (station and station.get('mode')!='mix')
+                shuffled_start=cached_selection is None and data.get('shuffle') is True and not data.get('track_id') and not channel and not (station and station.get('mode')!='mix')
                 ranked=list(enumerate(ids))
                 if shuffled_start:
                     secrets.SystemRandom().shuffle(ranked)
@@ -567,7 +569,9 @@ class Player:
                 s['shuffle']=False
                 s.pop('shuffle_order',None)
                 if data.get('shuffle') is True and not channel and not (station and station.get('mode')!='mix'):
-                    if shuffled_start:
+                    if cached_selection is not None:
+                        s['shuffle_order']=cached_selection['ranks'][ix+1:]
+                    elif shuffled_start:
                         s['shuffle_order']=[rank for rank,_ in ranked[ix+1:]]
                     else:
                         ranked=list(enumerate(s['upcoming']))
