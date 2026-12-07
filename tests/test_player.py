@@ -7,12 +7,13 @@ import threading
 
 class Library:
     def __init__(self):
-        self.music=SimpleNamespace(lock=threading.RLock(),collection_section=lambda _: 'channels',radio_pick=self.pick)
+        self.music=SimpleNamespace(lock=threading.RLock(),collection_section=lambda _: 'channels',radio_pick=self.pick,
+                                   playback_channel_tracks=lambda slug:self.collection_ids(slug))
         self.turn=0
     def track(self,i):
         if i not in (1,2,3):raise ValueError('Unavailable')
         return {'id':i}
-    def pick(self,slug,history):
+    def pick(self,slug,history,*,candidates=None):
         self.turn+=1
         return next(i for i in (1,2,3) if not history or i!=history[-1])
     def collection_ids(self,slug):return [1,2,3]

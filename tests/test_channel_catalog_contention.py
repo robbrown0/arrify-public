@@ -13,7 +13,14 @@ import test_native_channel_cache as fixtures
 
 
 class ChannelCatalogContentionTests(unittest.TestCase):
-    setUp = fixtures.NativeChannelCacheTests.setUp
+    def setUp(self):
+        fixtures.NativeChannelCacheTests.setUp(self)
+        # Match the app's source-based Play path, whose browse metadata used to
+        # wait on this writer lock before required channel selection even ran.
+        def collections():
+            with self.music.lock:
+                return [dict(self.music.playlist_definitions[0], tracks=80)]
+        self.lib.collections = collections
     tearDown = fixtures.NativeChannelCacheTests.tearDown
     cmd = fixtures.NativeChannelCacheTests.cmd
     call = fixtures.NativeChannelCacheTests.call
@@ -118,34 +125,164 @@ class ChannelCatalogContentionTests(unittest.TestCase):
             self.assertEqual(self.before_release(lambda: self.native('next', transition_id='reserved-once'))[0], 200)
             self.assertEqual(self.saved()['current'], 2)
 
-    def test_empty_tail_busy_response_rolls_back_then_same_transition_advances_once(self):
+    def test_empty_tail_next_uses_committed_membership_and_advances_once(self):
         self.tail([])
         events = ListeningEvents()
         self.s.listening.events = events
-        before = self.persisted()
+        before = self.saved()
         with self.held_catalog():
-            status, body, headers = self.before_release(lambda: self.native('next', transition_id='deferred-once'))
-            self.assertEqual(status, 503)
-            self.assertEqual(body['error']['code'], 'playback_priority')
-            self.assertEqual(headers['X-Arrify-Deferred'], 'playback-priority')
-            self.assertEqual(headers['Retry-After'], '1')
-            self.assertEqual(self.persisted(), before)
-            self.assertEqual(events.version(1), 0)
-        self.assertEqual(self.native('next', transition_id='deferred-once')[0], 200)
-        after = self.saved()
-        self.assertNotEqual(after['current'], 1)
-        self.assertEqual(self.native('next', transition_id='deferred-once')[0], 200)
-        self.assertEqual(self.saved(), after)
+            status, body, _ = self.before_release(lambda: self.native('next', transition_id='demanded-once'))
+            self.assertEqual(status, 200)
+            self.assertNotEqual(body['current_track_id'], 1)
+            self.assertEqual(body['upcoming_track_ids'], [])
+            after = self.saved()
+            self.assertEqual(after['history'], before['history'] + [before['current']])
+            self.assertEqual(events.version(1), 1)
+            self.assertEqual(self.before_release(lambda: self.native(
+                'next', transition_id='demanded-once'))[0], 200)
+            self.assertEqual(self.saved(), after)
 
-    def test_initial_channel_selections_defer_without_changing_player_or_listening(self):
-        for extra in ({'channel': 'fixture-channel'}, {'channel': 'fixture-channel', 'track_id': 2}):
-            with self.subTest(extra=extra):
+    def test_initial_channel_play_reads_committed_membership_during_publication(self):
+        with self.held_catalog():
+            self.music.db.execute('BEGIN IMMEDIATE')
+            try:
+                # Unpublished replacement must neither block Play nor leak into it.
+                self.music.db.execute('DELETE FROM playlist_tracks WHERE track_id<>80')
+                self.music.db.execute('UPDATE tracks SET available=0 WHERE id=2')
+                status, body, _ = self.before_release(lambda: self.native(
+                    'play', channel='fixture-channel', track_id=2))
+                self.assertEqual(status, 200)
+                self.assertEqual(body['current_track_id'], 2)
+                self.assertEqual(self.saved()['channel'], 'fixture-channel')
+                self.assertEqual(body['upcoming_track_ids'], [], 'Optional rotation remains deferred')
+                status, body, _ = self.before_release(lambda: self.native(
+                    'play', channel='fixture-channel'))
+                self.assertEqual(status, 200)
+                self.assertIn(body['current_track_id'], range(1, 81))
+                self.music.db.execute('COMMIT')
+                # Read the new committed view even while the Python writer lock
+                # remains held. A permanent stale candidate cache is insufficient.
+                status, body, _ = self.before_release(lambda: self.native(
+                    'play', channel='fixture-channel'))
+                self.assertEqual(status, 200)
+                self.assertEqual(body['current_track_id'], 80)
+            finally:
+                if self.music.db.in_transaction:
+                    self.music.db.execute('ROLLBACK')
+
+    def test_app_channel_source_plays_without_waiting_for_browse_metadata(self):
+        for extra in ({}, {'track_id': 2}):
+            with self.subTest(extra=extra), self.held_catalog():
+                self.music.db.execute('BEGIN IMMEDIATE')
+                try:
+                    self.music.db.execute('DELETE FROM playlist_tracks WHERE track_id<>80')
+                    status, body, _ = self.before_release(lambda: self.native('play',
+                        source={'kind': 'channels', 'id': 'fixture-channel'}, **extra))
+                    self.assertEqual(status, 200)
+                    if extra:
+                        self.assertEqual(body['current_track_id'], 2)
+                    else:
+                        self.assertIn(body['current_track_id'], range(1, 81))
+                    self.assertEqual(body['context'], {
+                        'kind': 'channels', 'id': 'fixture-channel', 'name': 'Fixture channel'})
+                finally:
+                    if self.music.db.in_transaction:
+                        self.music.db.execute('ROLLBACK')
+
+    def test_app_channel_source_validation_remains_atomic_during_publication(self):
+        self.lib.tracks[81] = {'id': 81, 'title': 'Fixture', 'artist': '', 'album': ''}
+        self.music.playlist_definitions.append({'slug': 'ordinary', 'name': 'Playlist', 'section': 'playlists'})
+        for extra, status_expected in (({'track_id': 81}, 409), ({'track_id': True}, 409),
+                                      ({'shuffle': 1}, 400),
+                                      ({'source': {'kind': 'channels', 'id': 'missing'}}, 404),
+                                      ({'source': {'kind': 'channels', 'id': 'ordinary'}}, 404)):
+            with self.subTest(extra=extra), self.held_catalog():
                 before = self.persisted()
-                with self.held_catalog():
-                    status, _, _ = self.before_release(lambda: self.native('play', **extra))
+                data = {'source': {'kind': 'channels', 'id': 'fixture-channel'}, **extra}
+                status, _, _ = self.before_release(lambda: self.native('play', **data))
+                self.assertEqual(status, status_expected)
+                self.assertEqual(self.persisted(), before)
+        with self.held_catalog():
+            self.music.db.execute('DELETE FROM playlist_tracks')
+            before = self.persisted()
+            status, _, _ = self.before_release(lambda: self.native('play',
+                source={'kind': 'channels', 'id': 'fixture-channel'}))
+            self.assertEqual(status, 409)
+            self.assertEqual(self.persisted(), before)
+
+    def test_invalid_channel_member_during_publication_cannot_change_playback(self):
+        self.lib.tracks[81] = {'id': 81, 'title': 'Fixture', 'artist': '', 'album': ''}
+        with self.held_catalog():
+            self.music.db.execute('BEGIN IMMEDIATE')
+            try:
+                self.music.db.execute("INSERT INTO playlist_tracks VALUES ('fixture-channel',81,81)")
+                self.music.db.execute('INSERT INTO tracks VALUES (81,1)')
+                before = self.persisted()
+                events = ListeningEvents()
+                self.s.listening.events = events
+                status, _, _ = self.before_release(lambda: self.native(
+                    'play', channel='fixture-channel', track_id=81))
+                self.assertEqual(status, 400)
+                self.assertEqual(self.persisted(), before)
+                self.assertEqual(events.version(1), 0)
+            finally:
+                self.music.db.execute('ROLLBACK')
+
+    def test_channel_play_during_publication_preserves_revision_and_owner_fences(self):
+        for extra in ({'expected_revision': -1}, {'device_id': 'b' * 32, 'automatic': True}):
+            with self.subTest(extra=extra), self.held_catalog():
+                before = self.persisted()
+                events = ListeningEvents()
+                self.s.listening.events = events
+                status, _, _ = self.before_release(lambda: self.native(
+                    'play', channel='fixture-channel', **extra))
+                self.assertEqual(status, 409)
+                self.assertEqual(self.persisted(), before)
+                self.assertEqual(events.version(1), 0)
+
+    def test_committed_unavailable_member_cannot_replace_current_playback(self):
+        with self.held_catalog():
+            self.music.db.execute('UPDATE tracks SET available=0 WHERE id=2')
+            before = self.persisted()
+            status, _, _ = self.before_release(lambda: self.native(
+                'play', channel='fixture-channel', track_id=2))
+            self.assertEqual(status, 400)
+            self.assertEqual(self.persisted(), before)
+
+    def test_actual_sqlite_read_lock_defers_without_mutation_then_recovers(self):
+        # WAL normally permits readers during publication. Exercise a real read
+        # lock too, so the bounded fallback is not mistaken for unlimited waits.
+        self.music.db.execute('PRAGMA journal_mode=DELETE')
+        self.tail([])
+        with self.held_catalog():
+            self.music.db.execute('BEGIN EXCLUSIVE')
+            try:
+                before = self.persisted()
+                events = ListeningEvents()
+                self.s.listening.events = events
+                for action, extra in (('play', {'channel': 'fixture-channel'}),
+                                      ('play', {'source': {'kind': 'channels', 'id': 'fixture-channel'}}),
+                                      ('next', {'transition_id': 'busy-next'})):
+                    status, body, headers = self.before_release(lambda: self.native(action, **extra))
                     self.assertEqual(status, 503)
+                    self.assertEqual(body['error']['code'], 'playback_priority')
+                    self.assertEqual(headers['Retry-After'], '1')
                     self.assertEqual(self.persisted(), before)
-                self.assertEqual(self.native('play', **extra)[0], 200)
+                    self.assertEqual(events.version(1), 0)
+            finally:
+                self.music.db.execute('ROLLBACK')
+            self.music.db.execute('PRAGMA journal_mode=WAL')
+            self.assertEqual(self.before_release(lambda: self.native(
+                'play', channel='fixture-channel'))[0], 200)
+
+    def test_demanded_next_preserves_expected_successor_fence(self):
+        self.tail([])
+        with self.held_catalog():
+            before = self.persisted()
+            status, _, _ = self.before_release(lambda: self.native(
+                'next', transition_id='stale-successor', expected_next=None))
+            self.assertEqual(status, 409)
+            self.assertEqual(self.persisted(), before)
 
     def test_optional_lookahead_defers_without_rng_or_prefix_mutation_then_refills(self):
         for tail in ([], [2, 3]):

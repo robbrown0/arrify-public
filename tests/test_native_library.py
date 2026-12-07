@@ -18,6 +18,9 @@ class NativeLibraryTests(unittest.TestCase):
         self.lib=SimpleNamespace(index_lock=contextlib.nullcontext(), tracks={t['id']:t for t in tracks}, albums={album['id']:album}, artists={}, search=Search(tracks,[album],[]))
         self.lib.collections=lambda:[{'slug':'station','name':'Station','section':'channels','tracks':120},{'slug':'mix','name':'Mix','section':'playlists','tracks':120}]
         self.lib.collection_ids=lambda slug:list(range(1,121))
+        self.lib.music=SimpleNamespace(playlist_definitions=self.lib.collections(),
+            collection_section=lambda slug:'channels' if slug=='station' else 'playlists',
+            playback_channel_tracks=lambda slug:self.lib.collection_ids(slug))
     def test_exact_search_ranks_first_and_playback_keeps_ranked_context(self):
         rows = [dict(self.lib.tracks[i], title=title) for i, title in enumerate(
             ['Take A Chance On Me', 'Take On Me', 'Take On Me (Live)'], 1)]
