@@ -2390,6 +2390,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         loadedKey = newKey; seekIntent = projected.seekIntent
         if hadProgress { progressVerifiedKey = newKey }
         if playbackPriority?.target == oldKey { playbackPriority?.target = newKey }
+        if navigationTarget == oldKey { navigationTarget = newKey }
         // Retagging counters never reinstalls, seeks or restarts the local item.
         publishNowPlaying()
     }

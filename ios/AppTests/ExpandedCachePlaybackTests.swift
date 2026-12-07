@@ -132,15 +132,15 @@ extension PlaybackTransitionTests {
         XCTAssertEqual(player.state?.currentTrackId, 7)
         XCTAssertTrue(player.playbackProgressConfirmed)
         await player.send("next")
-        for _ in 0..<500 where player.state?.currentTrackId != 8 || !player.playbackProgressConfirmed { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertEqual(player.state?.currentTrackId, 8, "A represented older mutation must not block a readable successor")
-        XCTAssertTrue(player.playbackProgressConfirmed)
+        XCTAssertTrue(player.navigationPending)
+        XCTAssertFalse(player.playbackProgressConfirmed, "Release the older ACK before this cold cached item progresses")
         let item = player.player.currentItem, clock = player.player.currentTime().seconds
         await transport.allowTransitionsImmediately()
         await transport.releaseNext(); await older.value
         for _ in 0..<1000 {
             XCTAssertTrue(player.player.currentItem === item)
-            if await transport.cachedSelectionCommits == 1 { break }
+            if await transport.nextCommits == 2, player.playbackProgressConfirmed, !player.navigationPending { break }
             try await Task.sleep(for: .milliseconds(10))
         }
         let commits = await transport.cachedSelectionCommits
@@ -148,6 +148,11 @@ extension PlaybackTransitionTests {
         XCTAssertEqual(player.state?.currentTrackId, 8)
         XCTAssertTrue(player.playbackProgressConfirmed)
         XCTAssertGreaterThan(player.player.currentTime().seconds, clock)
+        XCTAssertFalse(player.navigationPending, "Counter retag must also retag the installed skip target")
+        await player.send("next")
+        for _ in 0..<500 where player.state?.currentTrackId != 9 || !player.playbackProgressConfirmed { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(player.state?.currentTrackId, 9, "A completed retagged skip must admit the following cached Next")
+        XCTAssertTrue(player.playbackProgressConfirmed)
         XCTAssertNil(player.message)
     }
 
