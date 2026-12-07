@@ -36,6 +36,55 @@ class NativeMediaHTTPTests(unittest.TestCase):
         self.s.native_media.close()
         fixtures.StreamGrantHTTPTests.tearDown(self)
 
+    def test_cached_play_http_contract_and_duplicate_do_not_renew_remote_presence(self):
+        import uuid
+        before = self.s.listening.load(self.uid); d = self.s.listening.session(before)
+        data = dict(action='play', device_id='a'*32, cached_transition_id=str(uuid.uuid4()),
+                    ids=[3,2,1], cached_prefix_ids=[3,2,1], owner_epoch=d['epoch'],
+                    expected_revision=d['revision'], expected_current=before['current'],
+                    expected_intent=d['intent'], expected_play_id=d['play_id'])
+        acquired = []
+        self.s.live_activities = SimpleNamespace(local_presence=SimpleNamespace(acquired=lambda *args: acquired.append(args)))
+        replies = []
+        for _ in range(2):
+            c = http.client.HTTPConnection('127.0.0.1', self.s.server_port, timeout=5)
+            try:
+                c.request('POST', '/api/v1/native/playback', json.dumps(data),
+                          {'Content-Type':'application/json', 'Authorization':'Bearer '+self.pair['access_token']})
+                r = c.getresponse(); body = json.loads(r.read())
+                self.assertEqual(r.status, 200)
+                with patch.object(contract_test, 'CONTRACT', CONTRACT):
+                    contract_test.validate(self, body, {'$ref':'#/components/schemas/Playback'})
+                self.assertNotIn('fingerprint', json.dumps(body)); replies.append(body)
+            finally: c.close()
+        self.assertEqual(replies[0]['cached_playback_receipt'], replies[1]['cached_playback_receipt'])
+        self.assertEqual(replies[0]['queue_revision'], d['revision']+1)
+        self.assertFalse(acquired, 'Selecting cached music must not acquire or renew extension grants')
+
+    def test_cached_play_expiry_during_source_work_returns_refreshable_401_without_commit(self):
+        import uuid
+        from app.native_playback import _prepare_cached_selection
+        before = self.s.listening.load(self.uid); d = self.s.listening.session(before)
+        data = dict(action='play', device_id='a'*32, cached_transition_id=str(uuid.uuid4()),
+                    ids=[3,2,1], cached_prefix_ids=[3,2,1], owner_epoch=d['epoch'],
+                    expected_revision=d['revision'], expected_current=before['current'],
+                    expected_intent=d['intent'], expected_play_id=d['play_id'])
+        def expire(*args):
+            result = _prepare_cached_selection(*args)
+            self.a.db.execute('UPDATE sessions SET expires=0 WHERE digest=?',
+                              (self.a.digest(self.pair['access_token']),))
+            return result
+        with patch('app.native_playback._prepare_cached_selection', side_effect=expire):
+            c = http.client.HTTPConnection('127.0.0.1', self.s.server_port, timeout=5)
+            try:
+                c.request('POST', '/api/v1/native/playback', json.dumps(data),
+                          {'Content-Type':'application/json', 'Authorization':'Bearer '+self.pair['access_token']})
+                r = c.getresponse(); body = json.loads(r.read())
+                self.assertEqual(r.status, 401); self.assertEqual(body['error']['code'], 'unauthenticated')
+            finally: c.close()
+        self.assertEqual(self.s.listening.load(self.uid), before)
+        self.assertTrue(self.auth.refresh(self.pair['refresh_token'])['access_token'])
+
     def test_manifest_records_lookup_substages_without_changing_lookup_contract(self):
         from app.catalog_lookup import mark_lookup_stage
         self.cmd('play', ids=[1])

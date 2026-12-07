@@ -10,6 +10,28 @@ class ListeningTests(unittest.TestCase):
         self.clock=1000
         return Listening(self.p,now=lambda:self.clock)
     def call(self,l,action,device='a'*32,uid=1,**data):return l.command(uid,{'expected_revision':l.state(uid)['listening']['revision'],'action':action,'device_id':device,'device_name':'iPhone' if device[0]=='a' else 'iPad',**data})
+    def test_cached_pause_resume_after_ninety_minutes_preserves_queue_and_fences_late_reports(self):
+        l=self.session(); first=self.call(l,'play',ids=[1,2,3]); d=first['listening']
+        args=dict(owner_epoch=d['epoch'],intent=d['intent'],expected_current=1,position=77,duration=180)
+        paused=self.call(l,'heartbeat',observed='paused',report_seq=1,**args)
+        self.assertFalse(paused['listening']['playing'])
+        self.clock+=90*60
+        resumed=self.call(l,'heartbeat',observed='playing',report_seq=2,**args)
+        self.assertTrue(resumed['listening']['playing'])
+        for key in ('epoch','revision','intent','play_id','seek_intent'):
+            self.assertEqual(resumed['listening'][key],d[key],key)
+        self.assertEqual(l.state(1)['upcoming'],first['upcoming'])
+        self.call(l,'heartbeat',observed='paused',report_seq=1,**args)
+        self.call(l,'heartbeat',observed='playing',report_seq=2,**args)
+        self.assertTrue(l.state(1)['listening']['playing'])
+        self.assertEqual(self.a.db.execute('SELECT count(*) FROM history').fetchone()[0],1)
+        remote_pause=self.call(l,'pause','b'*32)
+        stale=self.call(l,'heartbeat',observed='playing',report_seq=3,**args)
+        self.assertFalse(stale['listening']['playing'])
+        self.assertEqual(stale['listening']['intent'],remote_pause['listening']['intent'])
+        self.call(l,'takeover','b'*32)
+        with self.assertRaises(PlaybackConflict):
+            self.call(l,'heartbeat',observed='playing',report_seq=4,**args)
     def test_explicit_play_claims_paused_or_expired_owner_but_not_live_owner(self):
         l=self.session(); self.call(l,'play',ids=[1,2])
         with self.assertRaises(PlaybackConflict):
