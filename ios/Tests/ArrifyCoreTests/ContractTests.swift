@@ -164,6 +164,54 @@ final class ContractTests: XCTestCase {
         let saved = try await store.load()
         XCTAssertNotNil(saved, "A route failure must not sign the user out")
     }
+    func testNetworkReplacementDuringRefreshProbeDoesNotCreateAuthenticationCooldown() async throws {
+        let entered = XCTestExpectation(description: "Identity probe held across path replacement")
+        let transport = HeldIdentityFailureTransport(entered: entered)
+        let client = APIClient(transport: transport, store: MemoryStore())
+        try await client.login(endpoint: "https://example.com", username: "test", password: "test", deviceName: "test")
+        await transport.holdProbe()
+        await client.networkChanged()
+        let pending = Task { try await client.catalog(query: "before-path-change") }
+        await fulfillment(of: [entered], timeout: 3)
+        await client.networkChanged()
+        await transport.releaseProbe()
+        do { _ = try await pending.value; XCTFail("The replaced probe must cancel") }
+        catch { XCTAssertTrue(RequestCancellation.matches(error)) }
+        // No additional networkChanged() or sleep may erase a false cooldown.
+        _ = try await client.catalog(query: "immediate-retry")
+        let connected = await client.connection()
+        XCTAssertTrue(connected.connected)
+    }
+    func testCancelledRefreshPreservesAttemptAndAllowsImmediateRetry() async throws {
+        for urlCancellation in [false, true] {
+            let transport = CancelledRefreshTransport(urlCancellation: urlCancellation)
+            let store = MemoryStore(), client = APIClient(transport: transport, store: store)
+            try await client.login(endpoint: "https://example.com", username: "test", password: "test", deviceName: "test")
+            do { _ = try await client.catalog(query: "cancel"); XCTFail("Expected cancelled refresh") }
+            catch { XCTAssertTrue(RequestCancellation.matches(error)) }
+            let saved = try await store.load()
+            XCTAssertNotNil(saved?.refreshAttemptId)
+            _ = try await client.catalog(query: "immediate-retry")
+            let attempts = await transport.attempts
+            XCTAssertEqual(attempts.count, 2)
+            XCTAssertEqual(attempts.first, attempts.last, "Retry the durable refresh attempt, never a new rotating-token mutation")
+        }
+    }
+    func testCancelledRefreshInitiatorCannotSuppressDefinitiveCredentialRevocation() async throws {
+        let entered = expectation(description: "Shared refresh held before rejection")
+        let revoked = expectation(description: "Definitive revocation is delivered despite caller cancellation")
+        let transport = RejectedSharedRefreshTransport(entered: entered)
+        let store = MemoryStore(), client = APIClient(transport: transport, store: store)
+        try await client.login(endpoint: "https://example.com", username: "test", password: "test", deviceName: "test")
+        await client.setAuthEvents { if $0 == "sign-in-required" { revoked.fulfill() } }
+        let pending = Task { try await client.catalog(query: "cancelled-initiator") }
+        await fulfillment(of: [entered], timeout: 3)
+        pending.cancel(); await transport.release()
+        do { _ = try await pending.value; XCTFail("Rejected credentials cannot authorize a request") } catch {}
+        await fulfillment(of: [revoked], timeout: 3)
+        let saved = try await store.load()
+        XCTAssertNil(saved)
+    }
     func testRefreshJoinCannotSendOldCredentialAfterSessionReplacement() async throws {
         for replaceWithLogin in [false, true] {
             let refreshEntered = XCTestExpectation(description: "Old refresh is held")
@@ -253,12 +301,49 @@ private actor HeldIdentityFailureTransport: HTTPTransport {
     init(entered: XCTestExpectation) { self.entered = entered }
     func holdProbe() { held = true }
     func failProbe() { continuation?.resume(throwing: URLError(.timedOut)); continuation = nil }
+    func releaseProbe() {
+        held = false
+        continuation?.resume(returning: HTTPResult(status: 200, data: Data(#"{"server_id":"test"}"#.utf8)))
+        continuation = nil
+    }
     func send(_ request: URLRequest) async throws -> HTTPResult {
         if held, request.url?.path.hasSuffix("capabilities") == true {
             return try await withCheckedThrowingContinuation {
                 continuation = $0
                 entered.fulfill()
             }
+        }
+        return try await fallback.send(request)
+    }
+}
+
+private actor CancelledRefreshTransport: HTTPTransport {
+    let fallback = FakeTransport()
+    let urlCancellation: Bool
+    private(set) var attempts: [String] = []
+    init(urlCancellation: Bool) { self.urlCancellation = urlCancellation }
+    func send(_ request: URLRequest) async throws -> HTTPResult {
+        if request.url?.path.hasSuffix("/refresh") == true {
+            let body = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(request.httpBody)) as? [String: String])
+            attempts.append(try XCTUnwrap(body["attempt_id"]))
+            if attempts.count == 1 {
+                if urlCancellation { throw URLError(.cancelled) }
+                throw CancellationError()
+            }
+        }
+        return try await fallback.send(request)
+    }
+}
+private actor RejectedSharedRefreshTransport: HTTPTransport {
+    let fallback = FakeTransport()
+    let entered: XCTestExpectation
+    private var continuation: CheckedContinuation<Void, Never>?
+    init(entered: XCTestExpectation) { self.entered = entered }
+    func release() { continuation?.resume(); continuation = nil }
+    func send(_ request: URLRequest) async throws -> HTTPResult {
+        if request.url?.path.hasSuffix("/refresh") == true {
+            await withCheckedContinuation { continuation = $0; entered.fulfill() }
+            return HTTPResult(status: 401, data: Data(#"{"error":{"code":"invalid_refresh","message":"Sign in again."}}"#.utf8))
         }
         return try await fallback.send(request)
     }

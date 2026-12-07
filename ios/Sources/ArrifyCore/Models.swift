@@ -63,6 +63,15 @@ public struct CatalogPage: Codable, Sendable {
     public let items: [Track]
     public let nextOffset: Int?
 }
+public struct CachedPlaybackReceipt: Codable, Sendable {
+    public let id: String
+    public let prefixIds: [Int]
+    public let ownerEpoch: Int
+    public let queueRevision: Int
+    public let currentTrackId: Int
+    public let intent: Int
+    public let playId: Int
+}
 public struct PlaybackState: Codable, Sendable {
     public let partial: Bool
     public let currentTrackId: Int?
@@ -86,6 +95,20 @@ public struct PlaybackState: Codable, Sendable {
     public var durationSeconds: Double?
     public var output: String?
     public var lastTransitionId: String?
+    public var cachedPlaybackReceipt: CachedPlaybackReceipt?
+
+    /// Local playback intent does not consume a queue entry or invent a server
+    /// revision. The existing fenced owner heartbeat reconciles it afterwards.
+    public func withLocalPlayback(playing: Bool) -> Self {
+        Self(partial: partial, currentTrackId: currentTrackId, positionSeconds: positionSeconds,
+             serverTime: serverTime, queueRevision: queueRevision, ownerDeviceId: ownerDeviceId,
+             ownerActive: ownerActive, ownerEpoch: ownerEpoch, intent: intent, playing: playing,
+             observed: playing ? "buffering" : "paused", seekTargetSeconds: seekTargetSeconds,
+             seekIntent: seekIntent, playId: playId, upcomingTrackIds: upcomingTrackIds,
+             shuffle: shuffle, repeatMode: repeatMode, queueControlsAvailable: queueControlsAvailable,
+             context: context, durationSeconds: durationSeconds, output: output,
+             lastTransitionId: lastTransitionId)
+    }
 
     /// Predict only a known successor; no new rotation choices are made offline.
     public func advancingCached(to next: Int, automatic: Bool = true) -> Self? {
@@ -100,9 +123,34 @@ public struct PlaybackState: Codable, Sendable {
                     context: context, durationSeconds: nil, output: output)
     }
 
+    /// Selecting readable local bytes changes the same owner queue exactly once.
+    /// This is a prediction until the immutable selection receipt is accepted.
+    public func selectingCached(_ command: PlaybackCommand) -> Self? {
+        guard command.action == "play", let prefix = command.cachedPrefixIds, !prefix.isEmpty,
+              command.cachedTransitionId != nil, command.ownerEpoch == ownerEpoch,
+              command.expectedRevision == queueRevision, command.expectedIntent == intent,
+              command.expectedPlayId == playId, command.expectedCurrent == currentTrackId else { return nil }
+        let source = command.source
+        let continuous = source?.kind == "channels" || source?.kind.hasPrefix("radio-") == true
+        let newContext = source.map { PlaybackContext(kind: $0.kind, name: context?.matches($0) == true ? context!.name : "Music", id: $0.id) }
+        return Self(partial: false, currentTrackId: prefix[0], positionSeconds: 0,
+                    serverTime: serverTime, queueRevision: queueRevision + 1,
+                    ownerDeviceId: ownerDeviceId, ownerActive: ownerActive, ownerEpoch: ownerEpoch,
+                    intent: intent + 1, playing: true, observed: "buffering",
+                    seekTargetSeconds: 0, seekIntent: seekIntent + 1, playId: playId + 1,
+                    upcomingTrackIds: Array(prefix.dropFirst()), shuffle: continuous ? false : command.shuffle ?? false,
+                    repeatMode: continuous ? "off" : repeatMode, queueControlsAvailable: !continuous,
+                    context: newContext, durationSeconds: nil, output: output,
+                    lastTransitionId: command.cachedTransitionId)
+    }
+
     public func applyingPendingTransitions(_ commands: [PlaybackCommand]) -> Self? {
         var projected = self
         for command in commands {
+            if command.action == "play" {
+                guard let selected = projected.selectingCached(command) else { return nil }
+                projected = selected; continue
+            }
             guard command.action == "next", command.ownerEpoch == projected.ownerEpoch,
                   command.expectedRevision == projected.queueRevision,
                   command.expectedCurrent == projected.currentTrackId,
@@ -160,6 +208,12 @@ public struct PlaybackCommand: Encodable, Sendable {
     public var expectedCurrent: Int?
     public var expectedNext: Int?
     public var transitionId: String?
+    public var cachedTransitionId: String?
+    public var cachedPrefixIds: [Int]?
+    public var cachedHistoryIds: [Int]?
+    public var expectedIntent: Int?
+    public var expectedPlayId: Int?
+    public var expectedCurrentEmpty: Bool?
     public var automatic: Bool?
     public var takeoverIfInactive: Bool?
     public var position: Double?

@@ -507,7 +507,7 @@ private struct PhonePlaybackFooter: View {
             if model.playback.offersTakeover {
                 PlaybackTakeoverBanner(playback: model.playback)
             }
-            if model.playback.connectionInterrupted {
+            if model.playback.showsConnectionRecoveryNotice {
                 Label("Reconnecting… Playback continues where possible.", systemImage: "wifi.exclamationmark")
                     .font(.footnote).padding().frame(maxWidth: .infinity).background(.thinMaterial, in: RoundedRectangle(cornerRadius: 12))
             }

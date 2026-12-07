@@ -9,7 +9,8 @@ import Network
 final class PlaybackTransitionTests: XCTestCase {
     @MainActor func testOnlyLatestQueuedTrackSelectionIsSent() async throws {
         let (player, transport) = try await fixture(cachedNext: true, windowSize: 3)
-        defer { player.stop() }
+        defer { player.stop(); Task { await transport.releasePoll(); await transport.releaseStateRequests(); await transport.releaseCommittedSelection() } }
+        requireUncachedSelectionTargets([1, 2, 3], player: player)
         await transport.delayPoll()
         let first = Task { await player.play(source: LibrarySource(kind: "favorites", id: "liked"), trackId: 1) }
         for _ in 0..<200 { if await transport.pollWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
@@ -28,7 +29,8 @@ final class PlaybackTransitionTests: XCTestCase {
 
     @MainActor func testPauseRevokesSelectionWaitingForState() async throws {
         let (player, transport) = try await fixture(cachedNext: true)
-        defer { player.stop() }
+        defer { player.stop(); Task { await transport.releasePoll(); await transport.releaseStateRequests(); await transport.releaseCommittedSelection() } }
+        requireUncachedSelectionTargets([2], player: player)
         await transport.delayPoll()
         let selection = Task { await player.play(source: LibrarySource(kind: "favorites", id: "liked"), trackId: 2) }
         for _ in 0..<200 { if await transport.pollWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
@@ -191,7 +193,28 @@ final class PlaybackTransitionTests: XCTestCase {
         executionTimeAllowance = 60
     }
 
-    @MainActor func fixture(cachedNext: Bool = false, windowSize: Int = 2, queueSize: Int? = nil, extendedCache: Bool = false, preloadCachedAssets: Bool = false, downloadProbe: StartupCacheProbe? = nil, makePlayerItem: ((URL) -> AVPlayerItem)? = nil, onHistoryRecorded: (@MainActor () -> Void)? = nil, audioSession: any PlaybackAudioSession = UITestAudioSession(), backgroundTasks: any PlaybackBackgroundTasks = SystemPlaybackBackgroundTasks(), audioLifecycle: AudioSessionLifecycleObservation.Mode = .automatic, currentOnlyStartup: Bool = false, restrictDownloadsAfterWarmup: Bool = false, holdFutureManifest: Bool = false) async throws -> (PlaybackCoordinator, CallResumeTransitionTransport) {
+    @MainActor func fixtureTrack(_ id: Int, player: PlaybackCoordinator, transport: CallResumeTransitionTransport) async throws -> Track {
+        do {
+            let track = try await player.api.track(id)
+            XCTAssertEqual(track.id, id, "Fixture metadata must describe the requested asset")
+            return track
+        } catch {
+            let requests = await transport.metadataRequestIds, responses = await transport.metadataResponseIds
+            let value = error as NSError
+            XCTFail("FIXTURE_METADATA_BOUNDARY target=\(id) request=\(requests.contains(id)) response=\(responses.contains(id)) cancelled=\(Task.isCancelled) domain=\(value.domain) code=\(value.code)")
+            throw error
+        }
+    }
+
+    @MainActor func requireUncachedSelectionTargets(_ ids: [Int], player: PlaybackCoordinator) {
+        player.cache.configure(PredictiveCachePlan(mode: .restricted, allowDownloads: false), cellular: false)
+        for id in ids {
+            player.cache.invalidate(id)
+            XCTAssertNil(player.cache.completedMedia(id), "This regression must exercise an uncached selection")
+        }
+    }
+
+    @MainActor func fixture(cachedNext: Bool = false, windowSize: Int = 2, queueSize: Int? = nil, extendedCache: Bool = false, preloadCachedAssets: Bool = false, downloadProbe: StartupCacheProbe? = nil, makePlayerItem: ((URL) -> AVPlayerItem)? = nil, onHistoryRecorded: (@MainActor () -> Void)? = nil, audioSession: any PlaybackAudioSession = UITestAudioSession(), backgroundTasks: any PlaybackBackgroundTasks = SystemPlaybackBackgroundTasks(), audioLifecycle: AudioSessionLifecycleObservation.Mode = .automatic, currentOnlyStartup: Bool = false, restrictDownloadsAfterWarmup: Bool = false, holdFutureManifest: Bool = false, source: LibrarySource? = nil) async throws -> (PlaybackCoordinator, CallResumeTransitionTransport) {
         let transport = CallResumeTransitionTransport()
         if currentOnlyStartup { await transport.honorCurrentOnlyStartup() }
         let api = APIClient(transport: transport, store: UITestStore())
@@ -230,6 +253,7 @@ final class PlaybackTransitionTests: XCTestCase {
         defer { if !fixtureReady { coordinator.stop() } }
         coordinator.onHistoryRecorded = onHistoryRecorded
         await transport.setOwner(coordinator.deviceId)
+        if let source { await transport.setContext(source, playing: true) }
         let manifest = try await api.manifest(deviceId: coordinator.deviceId, epoch: 1, profile: "original", windowCount: extendedCache ? 64 : 4)
         await cache.fill(manifest, api: api)
         for id in 1...(queueSize ?? windowSize) { try streamingFixtureFiles.add(id, bytes: bytes) }
@@ -252,9 +276,6 @@ final class PlaybackTransitionTests: XCTestCase {
         if preloadCachedAssets {
             print("FIXTURE_ASSET_PRELOAD count=\(preparedAssets.count) milliseconds=\((ProcessInfo.processInfo.systemUptime - assetPreparationStarted) * 1000)")
         }
-        if restrictDownloadsAfterWarmup {
-            cache.configure(PredictiveCachePlan(mode: .restricted, allowDownloads: false), cellular: false)
-        }
         if holdFutureManifest { await transport.holdFutureManifest() }
         await coordinator.send("resume")
         let startupWindowSize = holdFutureManifest ? 1 : windowSize
@@ -269,6 +290,9 @@ final class PlaybackTransitionTests: XCTestCase {
             XCTFail(detail)
             throw NSError(domain: "PlaybackFixture", code: 1, userInfo: [NSLocalizedDescriptionKey: detail])
         }
+        if restrictDownloadsAfterWarmup {
+            cache.configure(PredictiveCachePlan(mode: .restricted, allowDownloads: false), cellular: false)
+        }
         arranging = false; initialItem = nil
         // Existing network-path regressions exercise an unverified successor.
         // Cached continuity is covered separately with cachedNext: true.
@@ -277,7 +301,9 @@ final class PlaybackTransitionTests: XCTestCase {
             cache.invalidate(2)
             // Exercise server-confirmed navigation without invalidating the audio
             // already queued in AVPlayer. AVPlayer may open that file lazily.
-            if let queuedURL { try bytes.write(to: queuedURL) }
+            if let queuedURL {
+                XCTAssertTrue(FileManager.default.fileExists(atPath: queuedURL.path), "Invalidation must retain an installed protected file")
+            }
             // The item provider supplies the same real WAV for the uncached
             // URL. Cache membership remains absent throughout the command.
         }
@@ -939,7 +965,7 @@ final class PlaybackTransitionTests: XCTestCase {
     @MainActor func testNewSelectionPreemptsPrefetchBeforeStateAndKeepsPriorityUntilTargetProgress() async throws {
         let probe = StartupCacheProbe()
         let (player, transport) = try await fixture(cachedNext: true, windowSize: 3, downloadProbe: probe)
-        defer { player.stop(); Task { await probe.releaseDownloads() } }
+        defer { player.stop(); Task { await transport.releaseStateRequests(); await transport.releaseCommittedSelection(); await probe.releaseDownloads() } }
         let manifest = try await player.api.manifest(deviceId: player.deviceId, epoch: 1, profile: "original")
         player.cache.invalidate(3)
         await probe.holdDownloads()
@@ -947,6 +973,8 @@ final class PlaybackTransitionTests: XCTestCase {
         for _ in 0..<200 { if await probe.waiting { break }; try await Task.sleep(for: .milliseconds(10)) }
         let downloading = await probe.waiting
         XCTAssertTrue(downloading, "Hold an actual speculative transfer before accepting the new Play")
+        player.cache.invalidate(2)
+        XCTAssertNil(player.cache.completedMedia(2), "The new request must be uncached while transfer 3 remains held")
         let original = try XCTUnwrap(player.player.currentItem)
         await transport.holdStateRequests()
         let selection = Task { await player.play(source: LibrarySource(kind: "albums", id: "fixture"), trackId: 2) }
@@ -987,7 +1015,8 @@ final class PlaybackTransitionTests: XCTestCase {
 
     @MainActor func testSupersededSelectionCannotReleaseReplacementPriority() async throws {
         let (player, transport) = try await fixture(cachedNext: true, windowSize: 3)
-        defer { player.stop() }
+        defer { player.stop(); Task { await transport.releasePoll(); await transport.releaseStateRequests(); await transport.releaseCommittedSelection() } }
+        requireUncachedSelectionTargets([2, 3], player: player)
         await transport.holdStateRequests()
         let first = Task { await player.play(source: LibrarySource(kind: "albums", id: "old"), trackId: 2) }
         for _ in 0..<200 { if await transport.stateRequestWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
@@ -1012,7 +1041,8 @@ final class PlaybackTransitionTests: XCTestCase {
 
     @MainActor func testPauseReleasesSelectionPriorityWhileItsStateReadIsStillHeld() async throws {
         let (player, transport) = try await fixture(cachedNext: true)
-        defer { player.stop() }
+        defer { player.stop(); Task { await transport.releasePoll(); await transport.releaseStateRequests(); await transport.releaseCommittedSelection() } }
+        requireUncachedSelectionTargets([2], player: player)
         await transport.holdStateRequests()
         let selection = Task { await player.play(source: LibrarySource(kind: "albums", id: "fixture"), trackId: 2) }
         for _ in 0..<200 { if await transport.stateRequestWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
@@ -1031,7 +1061,8 @@ final class PlaybackTransitionTests: XCTestCase {
 
     @MainActor func testCancelledSelectionReleasesPriorityBeforeCancellationInsensitiveStateDrains() async throws {
         let (player, transport) = try await fixture(cachedNext: true)
-        defer { player.stop() }
+        defer { player.stop(); Task { await transport.releasePoll(); await transport.releaseStateRequests(); await transport.releaseCommittedSelection() } }
+        requireUncachedSelectionTargets([2], player: player)
         await transport.holdStateRequests()
         let selection = Task { await player.play(source: LibrarySource(kind: "albums", id: "fixture"), trackId: 2) }
         for _ in 0..<200 { if await transport.stateRequestWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
@@ -1324,11 +1355,10 @@ final class PlaybackTransitionTests: XCTestCase {
     }
 
     @MainActor func testNextItemWaitsForServerConfirmationAndDelayedPollCannotRestoreOldSong() async throws {
-        let (player, transport) = try await fixture()
+        let (player, transport) = try await fixture(restrictDownloadsAfterWarmup: true)
         defer { player.stop() }
         XCTAssertEqual(player.player.actionAtItemEnd, .pause)
         let first = try XCTUnwrap(player.player.currentItem)
-        let next = player.player.items()[1]
         // Wait for the real-start heartbeat to finish so the deliberately held
         // GET belongs to this task, not a coalesced background reconciliation.
         for _ in 0..<500 where player.reconciling || player.historyRevision == 0 {
@@ -1337,6 +1367,11 @@ final class PlaybackTransitionTests: XCTestCase {
         }
         XCTAssertFalse(player.reconciling)
         XCTAssertGreaterThan(player.historyRevision, 0)
+        let next = player.player.items()[1]
+        let manifest = try await player.api.manifest(deviceId: player.deviceId, epoch: 1, profile: "original")
+        let successor = try XCTUnwrap(manifest.items.first { $0.trackId == 2 })
+        XCTAssertNil(player.cache.file(for: successor), "This regression requires an uncached successor")
+        XCTAssertNotEqual(next.status, .failed)
         await transport.delayPoll()
         let poll = Task { await player.reconcile() }
         for _ in 0..<500 { if await transport.pollWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
@@ -1351,6 +1386,8 @@ final class PlaybackTransitionTests: XCTestCase {
         for _ in 0..<100 { if await transport.nextWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
         let waiting = await transport.nextWaiting
         XCTAssertTrue(waiting)
+        XCTAssertNil(player.cache.file(for: successor))
+        XCTAssertTrue(player.player.items().contains { $0 === next })
         XCTAssertTrue(player.player.currentItem === first, "Never play the next item before its command is acknowledged")
         await transport.releaseNext()
         for _ in 0..<100 where player.player.currentItem !== next { try await Task.sleep(for: .milliseconds(20)) }
@@ -2076,6 +2113,28 @@ private final class SilentMediaConnection: @unchecked Sendable {
 }
 
 actor CallResumeTransitionTransport: HTTPTransport {
+    private var networkUnavailable = false
+    private var preparingRepresentations = false
+    private(set) var preparingManifestResponses = 0
+    func usePreparingRepresentations() { preparingRepresentations = true }
+    private var accountForbidden = false
+    private(set) var offlineRequests = 0
+    private(set) var stateRequests = 0
+    private var lastReportSequence = 0
+    var serverIsPlaying: Bool { playing }
+    var serverRevision: Int { revision }
+    func setNetworkUnavailable(_ value: Bool) { networkUnavailable = value }
+    func setAccountForbidden(_ value: Bool) { accountForbidden = value }
+    private var heldHeartbeatKind: String?
+    private var heartbeatWaiters: [CheckedContinuation<Void, Never>] = []
+    var heartbeatWaiting: Bool { !heartbeatWaiters.isEmpty }
+    func holdHeartbeat(_ observed: String) { heldHeartbeatKind = observed }
+    func releaseHeartbeats() {
+        let pending = heartbeatWaiters; heartbeatWaiters.removeAll()
+        for item in pending { item.resume() }
+    }
+    private var loseHeartbeatResponse = false
+    func loseOneHeartbeatResponse() { loseHeartbeatResponse = true }
     private var requestedManifestFailure: Bool?
     private var requestedFailuresRemaining = 0
     private(set) var requestedManifestFaults = 0
@@ -2090,6 +2149,20 @@ actor CallResumeTransitionTransport: HTTPTransport {
     private(set) var selectedTracks: [Int] = []
     private(set) var selectedSources: [LibrarySource] = []
     private(set) var genericSourceCommands: [(String, LibrarySource?)] = []
+    private var heldSelectionRejection: Int?
+    private var selectionRejectionWaiter: CheckedContinuation<Void, Never>?
+    var selectionRejectionWaiting: Bool { selectionRejectionWaiter != nil }
+    func holdCachedSelectionRejection(_ status: Int) { heldSelectionRejection = status }
+    func releaseCachedSelectionRejection() { selectionRejectionWaiter?.resume(); selectionRejectionWaiter = nil }
+    private var cachedQueue: [Int]?
+    private var finishedCachedQueue = false
+    private var selectionReceipt: [String: Any]?
+    private var selectionPayload: Data?
+    private var loseSelectionResponse = false
+    private(set) var cachedSelectionCommits = 0
+    private(set) var cachedSelectionRequests = 0
+    private(set) var acceptedCachedHistories: [[Int]] = []
+    func dropCachedSelectionAcknowledgement() { loseSelectionResponse = true }
     private var context: LibrarySource?
     private var shuffled = false
     private var holdSelectionResponse = false
@@ -2103,6 +2176,8 @@ actor CallResumeTransitionTransport: HTTPTransport {
     struct Observation: Sendable { let current: Int; let observed: String; let afterNext: Bool }
     private let fallback = UITestTransport()
     private(set) var capabilityRequests = 0
+    private(set) var metadataRequestIds: Set<Int> = []
+    private(set) var metadataResponseIds: Set<Int> = []
     private(set) var nextRequests = 0
     private(set) var resumeRequests = 0
     private var holdMetadata = false
@@ -2188,23 +2263,72 @@ actor CallResumeTransitionTransport: HTTPTransport {
     func releaseNext() { pendingNext?.resume(); pendingNext = nil }
     private func state(upcoming: [Int]? = nil) throws -> HTTPResult {
         HTTPResult(status: 200, data: try JSONSerialization.data(withJSONObject: [
-            "partial": false, "current_track_id": current, "position_seconds": positionSeconds,
+            "partial": false, "current_track_id": finishedCachedQueue ? NSNull() : current as Any, "position_seconds": positionSeconds,
             "server_time": revision, "queue_revision": revision, "owner_device_id": owner,
             "owner_epoch": 1, "intent": revision, "playing": playing, "observed": "playing",
             "seek_target_seconds": seekTargetSeconds, "seek_intent": current + seekCounter, "play_id": playOverride ?? current,
             "last_transition_id": lastTransition as Any? ?? NSNull(),
+            "cached_playback_receipt": selectionReceipt as Any? ?? NSNull(),
             "context": context.map { ["kind": $0.kind, "id": $0.id, "name": "Fixture collection"] } as Any? ?? NSNull(),
             "shuffle": shuffled,
-            "upcoming_track_ids": upcoming ?? (removeAcknowledgedUpcoming && nextCommits > 0 ? [] : current < windowSize ? Array((current + 1)...min(windowSize, rollingWindow ? current + 3 : windowSize)) : [])
+            "upcoming_track_ids": upcoming ?? cachedQueue.map { Array($0.prefix(3)) } ?? (removeAcknowledgedUpcoming && nextCommits > 0 ? [] : current < windowSize ? Array((current + 1)...min(windowSize, rollingWindow ? current + 3 : windowSize)) : [])
         ] as [String: Any]))
     }
     func send(_ request: URLRequest) async throws -> HTTPResult {
+        if networkUnavailable { offlineRequests += 1; throw URLError(.notConnectedToInternet) }
         let path = request.url!.path
-        if path.hasSuffix("/capabilities") { capabilityRequests += 1 }
+        if path.hasPrefix("/api/v1/tracks/"), let id = Int(request.url!.lastPathComponent) { metadataRequestIds.insert(id) }
+        if path.hasSuffix("/native/playback"), request.httpMethod != "POST" { stateRequests += 1 }
+        if accountForbidden, path.hasSuffix("/native/playback") {
+            return HTTPResult(status: 403, data: Data(#"{"error":{"code":"account_disabled","message":"Account unavailable."}}"#.utf8))
+        }
+        if path.hasSuffix("/capabilities") {
+            capabilityRequests += 1
+            let response = try await fallback.send(request)
+            var value = try JSONSerialization.jsonObject(with: response.data) as! [String: Any]
+            value["features"] = (value["features"] as? [String] ?? []) + ["cached_playback_v1"]
+            return HTTPResult(status: response.status, data: try JSONSerialization.data(withJSONObject: value))
+        }
         if path.hasSuffix("/native/playback") {
             if request.httpMethod == "POST", let body = request.httpBody,
                let value = try JSONSerialization.jsonObject(with: body) as? [String: Any] {
                 let action = value["action"] as? String
+                if action == "play", let operation = value["cached_transition_id"] as? String,
+                   let prefix = value["cached_prefix_ids"] as? [Int], let target = prefix.first {
+                    cachedSelectionRequests += 1
+                    if let status = heldSelectionRejection {
+                        heldSelectionRejection = nil
+                        await withCheckedContinuation { selectionRejectionWaiter = $0 }
+                        return HTTPResult(status: status, data: Data(#"{"error":{"code":"not_found","message":"Source no longer available"}}"#.utf8))
+                    }
+                    let payload = try JSONSerialization.data(withJSONObject: value, options: .sortedKeys)
+                    if selectionReceipt?["id"] as? String == operation {
+                        guard payload == selectionPayload else { return HTTPResult(status: 409, data: Data(#"{"error":{"code":"playback_changed","message":"Changed selection"}}"#.utf8)) }
+                        return try state()
+                    }
+                    guard value["device_id"] as? String == owner, value["owner_epoch"] as? Int == 1,
+                          value["expected_revision"] as? Int == revision, value["expected_intent"] as? Int == revision,
+                          value["expected_current"] as? Int == current, value["expected_play_id"] as? Int == (playOverride ?? current) else {
+                        return HTTPResult(status: 409, data: Data(#"{"error":{"code":"playback_changed","message":"Changed selection"}}"#.utf8))
+                    }
+                    playOverride = (playOverride ?? current) + 1
+                    seekCounter = current + seekCounter + 1 - target
+                    current = target; finishedCachedQueue = false; revision += 1; playing = true; positionSeconds = 0; seekTargetSeconds = 0
+                    cachedQueue = Array(prefix.dropFirst()); lastTransition = operation
+                    if let source = value["source"] as? [String: String], let kind = source["kind"], let id = source["id"] {
+                        let selected = LibrarySource(kind: kind, id: id)
+                        context = selected; selectedSources.append(selected)
+                    } else { context = nil }
+                    selectedTracks.append(target)
+                    shuffled = value["shuffle"] as? Bool ?? false
+                    selectionReceipt = ["id": operation, "prefix_ids": prefix, "owner_epoch": 1,
+                        "queue_revision": revision, "current_track_id": current, "intent": revision, "play_id": playOverride!]
+                    selectionPayload = payload; cachedSelectionCommits += 1
+                    acceptedCachedHistories.append(value["cached_history_ids"] as? [Int] ?? [])
+                    if holdSelectionResponse { await withCheckedContinuation { selectionWaiter = $0 } }
+                    if loseSelectionResponse { loseSelectionResponse = false; throw URLError(.networkConnectionLost) }
+                    return try state()
+                }
                 if action == "resume" { resumeRequests += 1 }
                 if action == "seek" {
                     let target = value["position"] as? Double ?? 0
@@ -2241,7 +2365,14 @@ actor CallResumeTransitionTransport: HTTPTransport {
                     nextWaiting = true
                     if !immediateTransitions { await withCheckedContinuation { pendingNext = $0 } }
                     await restoreAudio?()
-                    current = value["expected_next"] as? Int ?? 2; revision += 1; nextCommits += 1
+                    let selectedNext = value["expected_next"] as? Int ?? (cachedQueue == nil ? 2 : cachedQueue?.first)
+                    if playOverride != nil { playOverride! += 1 }
+                    if let selectedNext {
+                        seekCounter = current + seekCounter + 1 - selectedNext
+                        current = selectedNext; playing = true
+                        if cachedQueue?.first == current { cachedQueue?.removeFirst() }
+                    } else { finishedCachedQueue = true; playing = false; seekCounter += 1 }
+                    revision += 1; nextCommits += 1
                     lastTransition = value["transition_id"] as? String
                     if loseNextAck { loseNextAck = false; throw URLError(.networkConnectionLost) }
                 } else if action == "play", value["track_id"] is Int || value["source"] is [String: Any] {
@@ -2256,9 +2387,32 @@ actor CallResumeTransitionTransport: HTTPTransport {
                 else if action == "shuffle" { shuffled.toggle(); revision += 1 }
                 else if action == "pause" { playing = false; revision += 1 }
                 else if action == "heartbeat" {
+                    if value["device_id"] as? String != owner || value["owner_epoch"] as? Int != 1 {
+                        return HTTPResult(status: 409, data: Data(#"{"error":{"code":"playback_changed","message":"Playback moved."}}"#.utf8))
+                    }
                     observations.append(Observation(current: value["expected_current"] as? Int ?? 0,
                         observed: value["observed"] as? String ?? "", afterNext: current == 2))
-                    return try state(upcoming: heartbeatUpcoming)
+                    // Match Listening's real sequence/current/intent semantics;
+                    // status reports do not consume a queue revision.
+                    let sequence = value["report_seq"] as? Int ?? 0
+                    if sequence > lastReportSequence {
+                        lastReportSequence = sequence
+                        if value["expected_current"] as? Int == current,
+                           value["intent"] as? Int == revision {
+                            if value["observed"] as? String == "playing" { playing = true }
+                            if value["observed"] as? String == "paused" { playing = false }
+                        }
+                    }
+                    let response = try state(upcoming: heartbeatUpcoming)
+                    if heldHeartbeatKind == value["observed"] as? String {
+                        heldHeartbeatKind = nil
+                        await withCheckedContinuation { heartbeatWaiters.append($0) }
+                        if accountForbidden {
+                            return HTTPResult(status: 403, data: Data(#"{"error":{"code":"account_disabled","message":"Account unavailable."}}"#.utf8))
+                        }
+                    }
+                    if loseHeartbeatResponse { loseHeartbeatResponse = false; throw URLError(.networkConnectionLost) }
+                    return response
                 }
             } else if holdAllStateRequests {
                 let old = try state()
@@ -2308,10 +2462,14 @@ actor CallResumeTransitionTransport: HTTPTransport {
             }
             let requested = input?["window_count"] as? Int ?? 4
             let count = extendedManifest ? min(64, max(4, requested)) : 4
-            let ids = honorsCurrentOnly && currentOnly ? [current] : Array((rollingWindow ? current : 1)...min(windowSize, rollingWindow ? current + count - 1 : windowSize))
+            let ids: [Int]
+            if honorsCurrentOnly && currentOnly { ids = [current] }
+            else if let cachedQueue { ids = Array(([current] + cachedQueue).prefix(count)) }
+            else { ids = Array((rollingWindow ? current : 1)...min(windowSize, rollingWindow ? current + count - 1 : windowSize)) }
+            if preparingRepresentations { preparingManifestResponses += 1 }
             var result: [String: Any] = [
                 "owner_epoch": 1, "queue_revision": revision, "retry_after_seconds": 1,
-                "items": ids.map { ["track_id": $0, "profile": "original", "state": prepareRequested && $0 == 5 ? "queued" : "ready",
+                "items": ids.map { ["track_id": $0, "profile": "original", "state": preparingRepresentations || (prepareRequested && $0 == 5) ? "queued" : "ready",
                     "url": "/api/v1/stream/\($0)", "mime_type": "audio/wav", "size_bytes": size, "source_revision": "fixture", "duration_seconds": 180] as [String: Any] }
             ]
             if extendedManifest || honorsCurrentOnly { result["window_count"] = count; result["queue_track_ids"] = ids }
@@ -2320,6 +2478,11 @@ actor CallResumeTransitionTransport: HTTPTransport {
         if path == "/api/v1/tracks/2", holdMetadata {
             holdMetadata = false; metadataWaiting = true
             await withCheckedContinuation { pendingMetadata = $0 }
+        }
+        if path.hasPrefix("/api/v1/tracks/"), let id = Int(request.url!.lastPathComponent), id > 2, id <= windowSize {
+            metadataResponseIds.insert(id)
+            return HTTPResult(status: 200, data: try JSONSerialization.data(withJSONObject:
+                ["track": ["id": id, "title": "Fixture song \(id)", "artist": "Fixture artist", "album": "Fixture album"]]))
         }
         return try await fallback.send(request)
     }

@@ -238,6 +238,13 @@ import ArrifyCore
         coverageRevision = UUID()
     }
     private func key(_ item: MediaItem) -> String { "\(item.trackId):\(item.sourceRevision ?? ""):\(item.profile)" }
+    /// Representation metadata for completed bytes, including files retained
+    /// across a short manifest refresh. Callers must separately establish the
+    /// authorized current song/ordered queue; this never grants a new queue.
+    func completedMedia(_ id: Int) -> MediaItem? {
+        guard let item = coverageMetadata[id], file(for: item) != nil else { return nil }
+        return item
+    }
     func file(for item: MediaItem) -> URL? {
         guard let entry = files[item.trackId] else { return nil }
         guard entry.key == key(item) else { invalidate(item.trackId); return nil }

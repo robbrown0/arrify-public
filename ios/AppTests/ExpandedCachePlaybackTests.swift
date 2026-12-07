@@ -5,6 +5,727 @@ import UIKit
 @testable import Arrify
 
 extension PlaybackTransitionTests {
+    @MainActor func testDifferentCachedSongStartsOfflineThenReceiptsReconcileWithoutReinstall() async throws {
+        let (player, transport) = try await fixture(cachedNext: true, windowSize: 4, queueSize: 12, extendedCache: true)
+        defer { player.stop() }
+        try await settleSourceFixture(player)
+        let targetMedia = try XCTUnwrap(player.cache.completedMedia(9))
+        let fallback = try await fixtureTrack(9, player: player, transport: transport)
+        let target = targetMedia.track ?? fallback
+        await transport.setNetworkUnavailable(true)
+        await player.play(target, in: [target])
+        for _ in 0..<500 where !player.playbackProgressConfirmed || player.state?.currentTrackId != 9 {
+            player.checkPlaybackProgress(); try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(player.state?.currentTrackId, 9)
+        XCTAssertTrue(player.playbackProgressConfirmed)
+        XCTAssertNil(player.message)
+        player.connectionInterrupted = true
+        XCTAssertFalse(player.showsConnectionRecoveryNotice)
+        let offlineCommits = await transport.cachedSelectionCommits
+        XCTAssertEqual(offlineCommits, 0, "Audio must start while every server request fails")
+        let item = player.player.currentItem, position = player.player.currentTime().seconds
+        await transport.dropCachedSelectionAcknowledgement()
+        await transport.setNetworkUnavailable(false)
+        for _ in 0..<2000 {
+            player.checkPlaybackProgress()
+            XCTAssertTrue(player.player.currentItem === item, "Lost receipt retry must not replace audible local media")
+            if await transport.cachedSelectionRequests >= 2 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let commits = await transport.cachedSelectionCommits
+        XCTAssertEqual(commits, 1)
+        let attempts = await transport.cachedSelectionRequests
+        XCTAssertGreaterThanOrEqual(attempts, 2, "A lost ACK must cause an actual same-ID retry, not just one commit")
+        XCTAssertEqual(player.state?.currentTrackId, 9)
+        XCTAssertTrue(player.playbackProgressConfirmed)
+        XCTAssertGreaterThan(player.player.currentTime().seconds, position)
+        XCTAssertNil(player.message)
+    }
+
+    @MainActor func testCachedSelectionThenNextAndPauseRemainLocalWhileEarlierAcknowledgementIsHeld() async throws {
+        let (player, transport) = try await fixture(cachedNext: true, windowSize: 4, queueSize: 12, extendedCache: true)
+        defer { player.stop(); Task { await transport.releaseCommittedSelection() } }
+        try await settleSourceFixture(player)
+        let seven = try await fixtureTrack(7, player: player, transport: transport), eight = try await fixtureTrack(8, player: player, transport: transport), nine = try await fixtureTrack(9, player: player, transport: transport)
+        let tracks = [seven, eight, nine]
+        await transport.holdCommittedSelection()
+        await player.play(tracks[0], in: tracks)
+        for _ in 0..<500 { if await transport.selectionResponseWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+        let waiting = await transport.selectionResponseWaiting
+        XCTAssertTrue(waiting)
+        XCTAssertTrue(player.playbackProgressConfirmed)
+        await transport.allowTransitionsImmediately()
+        await player.send("next")
+        for _ in 0..<500 where player.state?.currentTrackId != 8 || !player.playbackProgressConfirmed {
+            player.checkPlaybackProgress(); try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(player.state?.currentTrackId, 8)
+        let item = player.player.currentItem
+        await player.send("pause")
+        XCTAssertEqual(player.player.rate, 0)
+        await transport.releaseCommittedSelection()
+        for _ in 0..<1000 { if await transport.nextCommits == 1 { break }; try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(player.player.currentItem === item)
+        XCTAssertEqual(player.state?.currentTrackId, 8)
+        XCTAssertEqual(player.state?.playing, false)
+        XCTAssertEqual(player.player.rate, 0, "Older selection/Next receipts cannot undo the newer Pause")
+        for _ in 0..<1000 { if !(await transport.serverIsPlaying) { break }; try await Task.sleep(for: .milliseconds(10)) }
+        let serverPlaying = await transport.serverIsPlaying
+        XCTAssertFalse(serverPlaying, "Pause must reach the actual server after the older receipts drain")
+        let reads = await transport.stateRequests
+        await player.foregrounded()
+        for _ in 0..<500 { if await transport.stateRequests > reads { break }; try await Task.sleep(for: .milliseconds(10)) }
+        let afterReads = await transport.stateRequests
+        XCTAssertGreaterThan(afterReads, reads, "The journal and Pause overlay must drain back to ordinary reconciliation")
+    }
+
+    @MainActor func testCachedCollectionRetainsReadableTailAfterCurrentOnlyRecoveryAndEviction() async throws {
+        for shuffle in [false, true] {
+            let source = LibrarySource(kind: "albums", id: "known")
+            let (player, transport) = try await fixture(cachedNext: true, windowSize: 4, queueSize: 12,
+                extendedCache: true, currentOnlyStartup: true, source: source)
+            defer { player.stop(); Task { await transport.releaseFutureManifest() } }
+            try await settleSourceFixture(player)
+            for _ in 0..<500 where (player.state?.upcomingTrackIds?.count ?? 0) < 11 { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertEqual(player.state?.upcomingTrackIds?.count, 11)
+            await transport.holdFutureManifest()
+            player.recoverServerRoute()
+            for _ in 0..<1000 where player.recovering || !player.playbackProgressConfirmed { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertTrue(player.playbackProgressConfirmed)
+            let target = try await fixtureTrack(9, player: player, transport: transport)
+            player.cache.invalidate(1); player.cache.invalidate(2)
+            await transport.setNetworkUnavailable(true)
+            await player.play(target, in: [target])
+            for _ in 0..<500 where !player.playbackProgressConfirmed { try await Task.sleep(for: .milliseconds(10)) }
+            await player.play(source: source, shuffle: shuffle)
+            for _ in 0..<500 where !player.playbackProgressConfirmed { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertTrue(player.playbackProgressConfirmed)
+            XCTAssertFalse([1,2].contains(player.state?.currentTrackId ?? 0))
+            if !shuffle { XCTAssertEqual(player.state?.currentTrackId, 3) }
+            XCTAssertGreaterThanOrEqual(player.state?.upcomingTrackIds?.count ?? 0, 9,
+                "A current-only recovery must not erase the remembered full source")
+            for _ in 0..<5 {
+                let expected = try XCTUnwrap(player.state?.upcomingTrackIds?.first)
+                await player.send("next")
+                for _ in 0..<500 where player.state?.currentTrackId != expected || !player.playbackProgressConfirmed { try await Task.sleep(for: .milliseconds(10)) }
+                XCTAssertEqual(player.state?.currentTrackId, expected)
+                XCTAssertTrue(player.playbackProgressConfirmed)
+            }
+            XCTAssertNil(player.message)
+        }
+    }
+
+    @MainActor func testCachedSelectionOvertakesActualUncachedNextWithoutOldAcknowledgementReplacingIt() async throws {
+        let (player, transport) = try await fixture(cachedNext: false, windowSize: 4, queueSize: 12,
+                                                    extendedCache: true, restrictDownloadsAfterWarmup: true)
+        defer { player.stop(); Task { await transport.releaseNext() } }
+        try await settleSourceFixture(player)
+        let seven = try await fixtureTrack(7, player: player, transport: transport), eight = try await fixtureTrack(8, player: player, transport: transport), nine = try await fixtureTrack(9, player: player, transport: transport)
+        let target = seven
+        let older = Task { await player.send("next") }
+        for _ in 0..<500 { if await transport.nextWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+        let waiting = await transport.nextWaiting
+        XCTAssertTrue(waiting, "Hold an actual mutating POST, not an unsent state read")
+        await player.play(target, in: [seven,eight,nine])
+        for _ in 0..<500 where player.state?.currentTrackId != 7 || !player.playbackProgressConfirmed { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(player.state?.currentTrackId, 7)
+        XCTAssertTrue(player.playbackProgressConfirmed)
+        await player.send("next")
+        XCTAssertEqual(player.state?.currentTrackId, 8, "A represented older mutation must not block a readable successor")
+        XCTAssertTrue(player.navigationPending)
+        XCTAssertFalse(player.playbackProgressConfirmed, "Release the older ACK before this cold cached item progresses")
+        let item = player.player.currentItem, clock = player.player.currentTime().seconds
+        await transport.allowTransitionsImmediately()
+        await transport.releaseNext(); await older.value
+        for _ in 0..<1000 {
+            XCTAssertTrue(player.player.currentItem === item)
+            if await transport.nextCommits == 2, player.playbackProgressConfirmed, !player.navigationPending { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let commits = await transport.cachedSelectionCommits
+        XCTAssertEqual(commits, 1)
+        XCTAssertEqual(player.state?.currentTrackId, 8)
+        XCTAssertTrue(player.playbackProgressConfirmed)
+        XCTAssertGreaterThan(player.player.currentTime().seconds, clock)
+        XCTAssertFalse(player.navigationPending, "Counter retag must also retag the installed skip target")
+        await player.send("next")
+        for _ in 0..<500 where player.state?.currentTrackId != 9 || !player.playbackProgressConfirmed { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(player.state?.currentTrackId, 9, "A completed retagged skip must admit the following cached Next")
+        XCTAssertTrue(player.playbackProgressConfirmed)
+        XCTAssertNil(player.message)
+    }
+
+    @MainActor func testLostOlderNextAcknowledgementBindsOnlyTheNewUnsentCachedSelection() async throws {
+        let (player, transport) = try await fixture(cachedNext: false, windowSize: 4, queueSize: 12,
+                                                    extendedCache: true, restrictDownloadsAfterWarmup: true)
+        defer { player.stop(); Task { await transport.releaseNext() } }
+        try await settleSourceFixture(player)
+        let target = try await fixtureTrack(9, player: player, transport: transport)
+        await transport.dropNextAcknowledgement()
+        let older = Task { await player.send("next") }
+        for _ in 0..<500 { if await transport.nextWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+        let waiting = await transport.nextWaiting
+        XCTAssertTrue(waiting)
+        await player.play(target, in: [target])
+        for _ in 0..<500 where !player.playbackProgressConfirmed { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(player.playbackProgressConfirmed)
+        let item = player.player.currentItem, clock = player.player.currentTime().seconds
+        await transport.releaseNext(); await older.value
+        for _ in 0..<1500 {
+            XCTAssertTrue(player.player.currentItem === item)
+            if await transport.cachedSelectionCommits == 1 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let commits = await transport.cachedSelectionCommits, nexts = await transport.nextCommits
+        XCTAssertEqual(commits, 1); XCTAssertEqual(nexts, 1, "The older ambiguous Next must never replay")
+        XCTAssertEqual(player.state?.currentTrackId, 9)
+        XCTAssertTrue(player.playbackProgressConfirmed)
+        XCTAssertGreaterThan(player.player.currentTime().seconds, clock)
+        XCTAssertNil(player.message)
+    }
+
+    @MainActor func testImmediatePauseAfterCachedSelectionCanDrainBeforeFirstProgress() async throws {
+        let (player, transport) = try await fixture(cachedNext: true, windowSize: 4, queueSize: 12, extendedCache: true)
+        defer { player.stop() }
+        try await settleSourceFixture(player)
+        let target = try await fixtureTrack(9, player: player, transport: transport)
+        await player.play(target, in: [target])
+        await player.send("pause")
+        XCTAssertEqual(player.player.rate, 0)
+        for _ in 0..<1000 {
+            let committed = await transport.cachedSelectionCommits, playing = await transport.serverIsPlaying
+            if committed == 1 && !playing { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let committed = await transport.cachedSelectionCommits, playing = await transport.serverIsPlaying
+        XCTAssertEqual(committed, 1); XCTAssertFalse(playing)
+        XCTAssertEqual(player.state?.currentTrackId, 9)
+        XCTAssertEqual(player.state?.playing, false); XCTAssertEqual(player.player.rate, 0)
+    }
+
+    @MainActor func testMediaResetDuringCachedSelectionBindingCannotManufactureCompletedPlayback() async throws {
+        let (player, transport) = try await fixture(cachedNext: false, windowSize: 4, queueSize: 12,
+                                                    extendedCache: true, restrictDownloadsAfterWarmup: true)
+        defer { player.stop(); Task { await transport.releaseNext() } }
+        try await settleSourceFixture(player)
+        let target = try await fixtureTrack(9, player: player, transport: transport)
+        let older = Task { await player.send("next") }
+        for _ in 0..<500 { if await transport.nextWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+        let waiting = await transport.nextWaiting
+        XCTAssertTrue(waiting)
+        await player.play(target, in: [target])
+        for _ in 0..<500 where !player.playbackProgressConfirmed { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(player.playbackProgressConfirmed)
+        NotificationCenter.default.post(name: AVAudioSession.mediaServicesWereResetNotification, object: nil)
+        XCTAssertNil(player.player.currentItem)
+        XCTAssertEqual(player.player.rate, 0)
+        await transport.allowTransitionsImmediately(); await transport.releaseNext(); await older.value
+        for _ in 0..<1000 { if await transport.cachedSelectionCommits == 1 { break }; try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(player.player.rate, 0, "Binding an acknowledgement is not permission to reactivate reset audio")
+        await player.send("resume")
+        for _ in 0..<1000 where player.state?.currentTrackId != 9 || !player.playbackProgressConfirmed { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(player.state?.currentTrackId, 9, "Resume must play the selected file, never skip a fictional completed occurrence")
+        XCTAssertTrue(player.playbackProgressConfirmed)
+        let nexts = await transport.nextCommits
+        XCTAssertEqual(nexts, 1)
+        XCTAssertNil(player.message)
+    }
+
+    @MainActor func testCompletedCachedOccurrenceSurvivesEarlierCommandCounterRetagWithoutReplay() async throws {
+        let (player, transport) = try await fixture(cachedNext: false, windowSize: 4, queueSize: 12,
+                                                    extendedCache: true, restrictDownloadsAfterWarmup: true)
+        defer { player.stop(); Task { await transport.releaseNext() } }
+        try await settleSourceFixture(player)
+        let target = try await fixtureTrack(9, player: player, transport: transport)
+        let older = Task { await player.send("next") }
+        for _ in 0..<500 { if await transport.nextWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+        let waiting = await transport.nextWaiting
+        XCTAssertTrue(waiting)
+        await player.play(target, in: [target])
+        for _ in 0..<500 where !player.playbackProgressConfirmed { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(player.playbackProgressConfirmed)
+        let ended = try XCTUnwrap(player.player.currentItem)
+        player.player.pause()
+        NotificationCenter.default.post(name: AVPlayerItem.didPlayToEndTimeNotification, object: ended)
+        XCTAssertFalse(player.showsPauseControl)
+        let clock = ended.currentTime().seconds
+        await transport.allowTransitionsImmediately(); await transport.releaseNext(); await older.value
+        for _ in 0..<1500 {
+            if player.state?.currentTrackId == nil { break }
+            XCTAssertTrue(player.player.currentItem === ended, "A completed local occurrence must never be reinstalled or restarted by its receipt")
+            XCTAssertLessThanOrEqual(ended.currentTime().seconds, clock + 0.1)
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let selections = await transport.cachedSelectionCommits, nexts = await transport.nextCommits
+        XCTAssertEqual(selections, 1); XCTAssertEqual(nexts, 2, "The accepted natural end must finish after selection reconciliation")
+        XCTAssertNil(player.state?.currentTrackId)
+        XCTAssertEqual(player.player.rate, 0)
+        XCTAssertNil(player.message)
+    }
+
+    @MainActor func testOlderRejectedCachedSourceCannotStopNewerReadableSelection() async throws {
+        let (player, transport) = try await fixture(cachedNext: true, windowSize: 4, queueSize: 12, extendedCache: true)
+        defer { player.stop(); Task { await transport.releaseCachedSelectionRejection() } }
+        try await settleSourceFixture(player)
+        let target = try await fixtureTrack(9, player: player, transport: transport)
+        await transport.holdCachedSelectionRejection(404)
+        await player.play(source: LibrarySource(kind: "albums", id: "removed"), trackId: 7)
+        for _ in 0..<500 { if await transport.selectionRejectionWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+        let held = await transport.selectionRejectionWaiting
+        XCTAssertTrue(held)
+        await player.play(target, in: [target])
+        for _ in 0..<500 where !player.playbackProgressConfirmed { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(player.playbackProgressConfirmed)
+        let item = player.player.currentItem, clock = player.player.currentTime().seconds
+        await transport.releaseCachedSelectionRejection()
+        for _ in 0..<1500 {
+            XCTAssertTrue(player.player.currentItem === item)
+            if await transport.cachedSelectionCommits == 1 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let commits = await transport.cachedSelectionCommits
+        XCTAssertEqual(commits, 1)
+        XCTAssertEqual(player.state?.currentTrackId, 9)
+        XCTAssertTrue(player.playbackProgressConfirmed)
+        XCTAssertGreaterThan(player.player.currentTime().seconds, clock)
+        XCTAssertNil(player.message)
+    }
+
+    @MainActor func testInvalidatedCacheEntryCannotTrapImmediatePauseBehindStartup() async throws {
+        let (player, transport) = try await fixture(cachedNext: true, windowSize: 4, queueSize: 12, extendedCache: true)
+        defer { player.stop() }
+        try await settleSourceFixture(player)
+        let target = try await fixtureTrack(9, player: player, transport: transport)
+        await player.play(target, in: [target])
+        player.cache.invalidate(9)
+        await player.send("pause")
+        XCTAssertEqual(player.player.rate, 0)
+        for _ in 0..<1500 {
+            let committed = await transport.cachedSelectionCommits, playing = await transport.serverIsPlaying
+            if committed == 1 && !playing { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let committed = await transport.cachedSelectionCommits, playing = await transport.serverIsPlaying
+        XCTAssertEqual(committed, 1); XCTAssertFalse(playing)
+        XCTAssertEqual(player.state?.playing, false)
+        XCTAssertEqual(player.player.rate, 0)
+        XCTAssertNil(player.message)
+    }
+
+    @MainActor func testUnplayableCachedSelectionCanAuthorizeItsHealthyStreamAfterLocalFailure() async throws {
+        let (player, transport) = try await fixture(cachedNext: true, windowSize: 4, queueSize: 12, extendedCache: true)
+        defer { player.stop() }
+        try await settleSourceFixture(player)
+        let media = try XCTUnwrap(player.cache.completedMedia(9))
+        let file = try XCTUnwrap(player.cache.file(for: media))
+        let target = try await fixtureTrack(9, player: player, transport: transport)
+        let length = try Data(contentsOf: file).count
+        try Data(repeating: 0, count: length).write(to: file, options: .atomic)
+        XCTAssertNotNil(player.cache.file(for: media), "Exercise a same-length unplayable asset, not a cache miss")
+        await player.play(target, in: [target])
+        for _ in 0..<3500 where player.state?.currentTrackId != 9 || !player.playbackProgressConfirmed {
+            player.checkPlaybackProgress(); try await Task.sleep(for: .milliseconds(10))
+        }
+        let commits = await transport.cachedSelectionCommits
+        XCTAssertEqual(commits, 1, "Recovery must synchronize the original selection once, then repair its representation")
+        XCTAssertEqual(player.state?.currentTrackId, 9)
+        XCTAssertTrue(player.playbackProgressConfirmed)
+        XCTAssertNotEqual((player.player.currentItem?.asset as? AVURLAsset)?.url, file)
+        XCTAssertNil(player.message)
+    }
+
+    @MainActor func testRepeatedCachedSelectionsStayPlayableAcrossTwoJournalCompactions() async throws {
+        let (player, transport) = try await fixture(cachedNext: true, windowSize: 4, queueSize: 12, extendedCache: true)
+        defer { player.stop() }
+        try await settleSourceFixture(player)
+        let seven = try await fixtureTrack(7, player: player, transport: transport), eight = try await fixtureTrack(8, player: player, transport: transport), nine = try await fixtureTrack(9, player: player, transport: transport)
+        let choices = [seven,eight,nine]
+        await transport.setNetworkUnavailable(true)
+        for index in 0..<140 {
+            let target = choices[index % choices.count]
+            await player.play(target, in: [target])
+            XCTAssertEqual(player.state?.currentTrackId, target.id, "A bounded journal must never reject a readable local Play")
+        }
+        for _ in 0..<1000 where !player.playbackProgressConfirmed { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(player.playbackProgressConfirmed)
+        XCTAssertNil(player.message)
+        let item = player.player.currentItem
+        await transport.setNetworkUnavailable(false)
+        for _ in 0..<2500 {
+            XCTAssertTrue(player.player.currentItem === item)
+            let histories = await transport.acceptedCachedHistories
+            if histories.contains(where: { $0.count >= 100 }) { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let histories = await transport.acceptedCachedHistories
+        XCTAssertTrue(histories.contains { $0.count >= 100 }, "Repeated coalescing must preserve inherited Previous occurrences")
+        XCTAssertEqual(player.state?.currentTrackId, choices[139 % choices.count].id)
+        XCTAssertTrue(player.playbackProgressConfirmed)
+    }
+
+    @MainActor func testPausedNinetyMinuteCacheResumesAndSkipsPastFourthSongWithoutService() async throws {
+        let (player, transport) = try await fixture(cachedNext: true, windowSize: 4, queueSize: 32, extendedCache: true)
+        defer { player.stop() }
+        try await settleSourceFixture(player)
+        for _ in 0..<500 where (player.state?.upcomingTrackIds?.count ?? 0) < 31 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(player.cache.readyPrefixCount(state: player.state), 32)
+        XCTAssertGreaterThanOrEqual(player.cache.coverage(state: player.state, position: 0, currentDuration: 180), 90 * 60)
+        let revision = player.state?.queueRevision
+        await player.send("pause")
+        for _ in 0..<300 { if !(await transport.serverIsPlaying) { break }; try await Task.sleep(for: .milliseconds(10)) }
+        let paused = await transport.serverIsPlaying
+        XCTAssertFalse(paused, "Exercise a genuinely paused server, not just a silent local player")
+        XCTAssertEqual(player.state?.queueRevision, revision)
+        XCTAssertEqual(player.cache.readyPrefixCount(state: player.state), 32, "Connected Pause must preserve the whole verified cache window")
+        await transport.setNetworkUnavailable(true)
+        let old = try XCTUnwrap(player.player.currentItem)
+        let position = old.currentTime().seconds
+        await player.send("resume")
+        for _ in 0..<500 where !player.playbackProgressConfirmed || old.currentTime().seconds <= position + 0.1 {
+            player.checkPlaybackProgress()
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(player.player.currentItem === old)
+        XCTAssertGreaterThan(old.currentTime().seconds, position + 0.1)
+        XCTAssertTrue(player.playbackProgressConfirmed, "Actual cached audio must progress with every network request failing")
+        player.connectionInterrupted = true
+        XCTAssertFalse(player.showsConnectionRecoveryNotice, "Reconnect quietly once cached audio is progressing")
+        XCTAssertNil(player.message)
+        for id in 2...7 {
+            if id.isMultiple(of: 2) { await player.send("next") }
+            else { NotificationCenter.default.post(name: AVPlayerItem.didPlayToEndTimeNotification, object: player.player.currentItem) }
+            for _ in 0..<500 where player.state?.currentTrackId != id || !player.playbackProgressConfirmed {
+                player.checkPlaybackProgress()
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertEqual(player.state?.currentTrackId, id)
+            XCTAssertTrue(player.playbackProgressConfirmed)
+        }
+        let commits = await transport.nextCommits
+        let requests = await transport.offlineRequests
+        XCTAssertEqual(commits, 0, "No server command can have authorized these offline transitions")
+        XCTAssertGreaterThan(requests, 0, "Background reconciliation must actually encounter no service")
+        let audible = player.player.currentItem
+        let clock = player.player.currentTime().seconds
+        await transport.allowTransitionsImmediately()
+        await transport.setNetworkUnavailable(false)
+        for _ in 0..<1500 {
+            player.checkPlaybackProgress()
+            XCTAssertTrue(player.player.currentItem === audible, "Reconnection must not reinstall or rewind already audible cached music")
+            if await transport.nextCommits == 6 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let reconciled = await transport.nextCommits
+        XCTAssertEqual(reconciled, 6)
+        XCTAssertEqual(player.state?.currentTrackId, 7)
+        XCTAssertTrue(player.playbackProgressConfirmed)
+        XCTAssertGreaterThan(player.player.currentTime().seconds, clock)
+    }
+
+    @MainActor func testStalePausedForegroundReadCannotUndoCachedResume() async throws {
+        let (player, transport) = try await fixture(cachedNext: true)
+        defer { player.stop(); Task { await transport.releasePoll() } }
+        try await settleSourceFixture(player)
+        await player.send("pause")
+        for _ in 0..<300 { if !(await transport.serverIsPlaying) { break }; try await Task.sleep(for: .milliseconds(10)) }
+        await transport.delayPoll()
+        let foreground = Task { await player.foregrounded() }
+        for _ in 0..<300 { if await transport.pollWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+        let held = await transport.pollWaiting
+        XCTAssertTrue(held)
+        await player.send("resume")
+        for _ in 0..<500 where !player.playbackProgressConfirmed { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(player.playbackProgressConfirmed, "A held GET must not gate local Resume")
+        await transport.releasePoll(); await foreground.value
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertTrue(player.playbackProgressConfirmed, "The older paused response must not overwrite the newer Play tap")
+        XCTAssertEqual(player.state?.playing, true)
+    }
+
+    @MainActor func testNewPauseRevokesCachedResumeWaitingForAudioActivation() async throws {
+        let audio = ReconciliationActivationSession()
+        let (player, transport) = try await fixture(cachedNext: true, audioSession: audio)
+        defer { audio.releaseAll(); player.stop() }
+        try await settleSourceFixture(player)
+        await player.send("pause")
+        for _ in 0..<300 { if !(await transport.serverIsPlaying) { break }; try await Task.sleep(for: .milliseconds(10)) }
+        audio.hold = true
+        let resume = Task { await player.send("resume") }
+        for _ in 0..<300 where audio.waiting.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertFalse(audio.waiting.isEmpty)
+        await player.send("pause")
+        audio.releaseAll(); await resume.value
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(player.player.rate, 0)
+        XCTAssertEqual(player.state?.playing, false)
+        XCTAssertFalse(player.showsPauseControl)
+    }
+
+    @MainActor func testForegroundAloneDoesNotResumePausedCachedAudioOffline() async throws {
+        let (player, transport) = try await fixture(cachedNext: true)
+        defer { player.stop() }
+        try await settleSourceFixture(player)
+        await player.send("pause")
+        await transport.setNetworkUnavailable(true)
+        await player.foregrounded()
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(player.player.rate, 0)
+        XCTAssertFalse(player.showsPauseControl)
+    }
+    @MainActor func testCachedResumeRebuildsMissingPlayerItemWithoutManifestOrConnection() async throws {
+        let (player, transport) = try await fixture(cachedNext: true)
+        defer { player.stop() }
+        try await settleSourceFixture(player)
+        await player.send("pause")
+        await transport.setNetworkUnavailable(true)
+        player.player.removeAllItems()
+        await player.send("resume")
+        for _ in 0..<500 where !player.playbackProgressConfirmed {
+            player.checkPlaybackProgress()
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue((player.player.currentItem?.asset as? AVURLAsset)?.url.isFileURL == true)
+        XCTAssertTrue(player.playbackProgressConfirmed)
+        XCTAssertEqual(player.state?.currentTrackId, 1)
+    }
+    @MainActor func testWarmHomeScreenResumeStartsCachedAudioWithEveryNetworkRequestFailing() async throws {
+        let (player, transport) = try await fixture(cachedNext: true)
+        defer { player.stop() }
+        try await settleSourceFixture(player)
+        await player.send("pause")
+        await transport.setNetworkUnavailable(true)
+        let resumed = await player.resumeMusicFromQuickAction()
+        XCTAssertTrue(resumed)
+        XCTAssertTrue(player.playbackProgressConfirmed)
+        XCTAssertNil(player.message)
+    }
+    @MainActor func testCachedPauseAndResumeIgnoreOlderHeartbeatResponses() async throws {
+        for oldPlaying in [false, true] {
+            let (player, transport) = try await fixture(cachedNext: true)
+            defer { player.stop(); Task { await transport.releaseHeartbeats() } }
+            try await settleSourceFixture(player)
+            if oldPlaying {
+                await player.send("pause")
+                for _ in 0..<300 { if !(await transport.serverIsPlaying) { break }; try await Task.sleep(for: .milliseconds(10)) }
+            }
+            await transport.holdHeartbeat(oldPlaying ? "playing" : "paused")
+            await player.send(oldPlaying ? "resume" : "pause")
+            for _ in 0..<500 { player.checkPlaybackProgress(); if await transport.heartbeatWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+            let held = await transport.heartbeatWaiting
+            XCTAssertTrue(held, "Hold the actual committed status response across a replacement tap")
+            await player.send(oldPlaying ? "pause" : "resume")
+            for _ in 0..<500 {
+                player.checkPlaybackProgress()
+                if await transport.serverIsPlaying == !oldPlaying { break }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            await transport.releaseHeartbeats()
+            try await Task.sleep(for: .milliseconds(200))
+            XCTAssertEqual(player.state?.playing, !oldPlaying)
+            XCTAssertEqual(player.showsPauseControl, !oldPlaying)
+            if oldPlaying { XCTAssertEqual(player.player.rate, 0) }
+            else { XCTAssertTrue(player.playbackProgressConfirmed) }
+        }
+    }
+    @MainActor func testCachedNextSupersedesHeldResumeHeartbeatWithoutRewinding() async throws {
+        let (player, transport) = try await fixture(cachedNext: true, windowSize: 4)
+        defer { player.stop(); Task { await transport.releaseHeartbeats() } }
+        try await settleSourceFixture(player)
+        await transport.allowTransitionsImmediately()
+        await player.send("pause")
+        for _ in 0..<300 { if !(await transport.serverIsPlaying) { break }; try await Task.sleep(for: .milliseconds(10)) }
+        await transport.holdHeartbeat("playing")
+        await player.send("resume")
+        for _ in 0..<500 { player.checkPlaybackProgress(); if await transport.heartbeatWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+        let held = await transport.heartbeatWaiting
+        XCTAssertTrue(held)
+        await player.send("next")
+        for _ in 0..<500 where player.state?.currentTrackId != 2 || !player.playbackProgressConfirmed { try await Task.sleep(for: .milliseconds(10)) }
+        await transport.releaseHeartbeats()
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(player.state?.currentTrackId, 2)
+        XCTAssertTrue(player.playbackProgressConfirmed)
+        let commits = await transport.nextCommits
+        XCTAssertEqual(commits, 1)
+    }
+    @MainActor func testCachedPauseRevokesOlderSelectionWaitingForSkipAcknowledgement() async throws {
+        let (player, transport) = try await fixture(cachedNext: true, windowSize: 4)
+        defer { player.stop(); Task { await transport.releaseNext() } }
+        try await settleSourceFixture(player)
+        requireUncachedSelectionTargets([3], player: player)
+        await player.send("next")
+        for _ in 0..<300 { if await transport.nextWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+        let selection = Task { await player.play(source: LibrarySource(kind: "albums", id: "other"), trackId: 3) }
+        for _ in 0..<300 where player.selectingTrackID != 3 { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(player.selectingTrackID, 3)
+        await player.send("pause")
+        XCTAssertNil(player.selectingTrackID)
+        await transport.releaseNext(); await selection.value
+        try await Task.sleep(for: .milliseconds(200))
+        let selections = await transport.selectedTracks
+        XCTAssertTrue(selections.isEmpty, "An older queued Play must not be sent after the user's Pause")
+        XCTAssertEqual(player.player.rate, 0)
+        XCTAssertFalse(player.showsPauseControl)
+    }
+    @MainActor func testLostCachedResumeHeartbeatAcknowledgementRetriesWithoutPausingOrReplayingResume() async throws {
+        let (player, transport) = try await fixture(cachedNext: true)
+        defer { player.stop() }
+        try await settleSourceFixture(player)
+        await player.send("pause")
+        for _ in 0..<300 { if !(await transport.serverIsPlaying) { break }; try await Task.sleep(for: .milliseconds(10)) }
+        let mutations = await transport.resumeRequests
+        let reportsBefore = await transport.observations.filter { $0.observed == "playing" }.count
+        await transport.loseOneHeartbeatResponse()
+        await player.send("resume")
+        for _ in 0..<500 where !player.playbackProgressConfirmed { player.checkPlaybackProgress(); try await Task.sleep(for: .milliseconds(10)) }
+        let item = player.player.currentItem, clock = player.player.currentTime().seconds
+        for _ in 0..<450 { player.checkPlaybackProgress(); try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(player.player.currentItem === item)
+        XCTAssertGreaterThan(player.player.currentTime().seconds, clock + 1)
+        XCTAssertTrue(player.playbackProgressConfirmed)
+        let after = await transport.resumeRequests
+        XCTAssertEqual(after, mutations, "Heartbeat recovery must not replay a Resume mutation")
+        let serverPlaying = await transport.serverIsPlaying
+        XCTAssertTrue(serverPlaying)
+        let reportsAfter = await transport.observations.filter { $0.observed == "playing" }.count
+        XCTAssertGreaterThanOrEqual(reportsAfter, reportsBefore + 2, "Observe the committed/lost report AND a real sequence-fenced retry")
+        let reads = await transport.stateRequests
+        await player.foregrounded()
+        let readsAfter = await transport.stateRequests
+        XCTAssertGreaterThan(readsAfter, reads, "A confirmed retry must drain the local overlay so ordinary reconciliation can run again")
+    }
+    @MainActor func testConfirmedAccountRevocationStopsCachedPlaybackAndBlocksAnotherOfflineStart() async throws {
+        let (player, transport) = try await fixture(cachedNext: true)
+        defer { player.stop() }
+        try await settleSourceFixture(player)
+        await player.send("pause")
+        player.connectionInterrupted = true
+        await transport.setAccountForbidden(true)
+        await player.send("resume")
+        for _ in 0..<500 where player.message != "Playback access was denied. Check your account." {
+            player.checkPlaybackProgress()
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(player.player.rate, 0)
+        XCTAssertFalse(player.showsPauseControl)
+        XCTAssertFalse(player.showsConnectionRecoveryNotice, "Confirmed account denial is not a reconnecting server")
+        await transport.setNetworkUnavailable(true)
+        await player.send("resume")
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(player.player.rate, 0, "Known revocation must not be treated like an ordinary unavailable network")
+        XCTAssertFalse(player.showsPauseControl)
+        player.retry()
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(player.player.rate, 0, "Legacy Retry/recovery must honor the same known-revocation barrier")
+    }
+    @MainActor func testOrdinaryPlaybackPollRevocationBlocksLaterOfflineResume() async throws {
+        let (player, transport) = try await fixture(cachedNext: true)
+        defer { player.stop() }
+        try await settleSourceFixture(player)
+        let before = await transport.stateRequests
+        await transport.setAccountForbidden(true)
+        await player.reconcile(report: false)
+        let after = await transport.stateRequests
+        XCTAssertGreaterThan(after, before, "Exercise the ordinary state polling boundary, not only the cached heartbeat")
+        XCTAssertEqual(player.player.rate, 0)
+        await transport.setNetworkUnavailable(true)
+        await player.send("resume")
+        XCTAssertEqual(player.player.rate, 0)
+        XCTAssertFalse(player.showsPauseControl)
+    }
+    @MainActor func testOlderAcceptedPlayCannotClearNewerConfirmedAccountRevocation() async throws {
+        let (player, transport) = try await fixture(cachedNext: true, windowSize: 4)
+        defer { player.stop(); Task { await transport.releaseHeartbeats(); await transport.releaseCommittedSelection() } }
+        try await settleSourceFixture(player)
+        requireUncachedSelectionTargets([2], player: player)
+        await transport.holdHeartbeat("paused")
+        await player.send("pause")
+        for _ in 0..<300 { if await transport.heartbeatWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+        let held = await transport.heartbeatWaiting
+        XCTAssertTrue(held)
+        await transport.holdCommittedSelection()
+        let selection = Task { await player.play(source: LibrarySource(kind: "albums", id: "other"), trackId: 2) }
+        for _ in 0..<300 { if await transport.selectionResponseWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+        let selected = await transport.selectionResponseWaiting
+        XCTAssertTrue(selected)
+        await transport.setAccountForbidden(true)
+        await transport.releaseHeartbeats()
+        for _ in 0..<300 where player.message != "Playback access was denied. Check your account." { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(player.message, "Playback access was denied. Check your account.")
+        await transport.releaseCommittedSelection(); await selection.value
+        await transport.setNetworkUnavailable(true)
+        await player.send("resume")
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(player.player.rate, 0, "A late pre-revocation 200 must not authorize offline audio again")
+        XCTAssertFalse(player.showsPauseControl)
+        XCTAssertFalse(player.cache.startupPending, "Revoked playback cannot keep supporting work behind an impossible startup")
+    }
+    @MainActor func testConfirmedOwnershipConflictRequiresFreshStateBeforeAnotherCachedResume() async throws {
+        let (player, transport) = try await fixture(cachedNext: true)
+        defer { player.stop(); Task { await transport.releaseStateRequests() } }
+        try await settleSourceFixture(player)
+        await player.send("pause")
+        for _ in 0..<300 { if !(await transport.serverIsPlaying) { break }; try await Task.sleep(for: .milliseconds(10)) }
+        await transport.setOwner(String(repeating: "b", count: 32))
+        await transport.holdStateRequests()
+        await player.send("resume")
+        for _ in 0..<500 {
+            player.checkPlaybackProgress()
+            if await transport.stateRequestWaiting { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let held = await transport.stateRequestWaiting
+        XCTAssertTrue(held, "The ownership denial must enter the canonical-state barrier")
+        XCTAssertEqual(player.player.rate, 0)
+        let retry = Task { await player.send("resume") }
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(player.player.rate, 0, "Known stale ownership cannot be reused while its fresh-state read is held")
+        await transport.releaseStateRequests(); await retry.value
+    }
+    @MainActor func testCurrentOnlyRecoveryDoesNotHideCompletedFutureCacheFromOfflineSkips() async throws {
+        let (player, transport) = try await fixture(cachedNext: true, windowSize: 4, queueSize: 8,
+                                                   extendedCache: true, currentOnlyStartup: true)
+        defer { player.stop(); Task { await transport.releaseFutureManifest() } }
+        try await settleSourceFixture(player)
+        for _ in 0..<500 where (player.state?.upcomingTrackIds?.count ?? 0) < 7 { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(player.state?.upcomingTrackIds?.count, 7)
+        await transport.holdFutureManifest()
+        player.recoverServerRoute()
+        for _ in 0..<1000 where player.recovering || !player.playbackProgressConfirmed { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(player.playbackProgressConfirmed)
+        let hints = await transport.currentOnlyHints
+        XCTAssertTrue(hints.contains(true))
+        XCTAssertNotNil(player.cache.completedMedia(2))
+        await transport.setNetworkUnavailable(true)
+        for id in 2...6 {
+            await player.send("next")
+            for _ in 0..<500 where player.state?.currentTrackId != id || !player.playbackProgressConfirmed { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertEqual(player.state?.currentTrackId, id)
+            XCTAssertTrue(player.playbackProgressConfirmed, "Retained complete files remain usable beyond the latest current-only manifest")
+        }
+    }
+    @MainActor func testCompleteLocalAudioResumesOfflineWhileServerRenditionIsPreparing() async throws {
+        let (player, transport) = try await fixture(cachedNext: true, windowSize: 4, extendedCache: true)
+        defer { player.stop() }
+        try await settleSourceFixture(player)
+        await transport.usePreparingRepresentations()
+        await player.send("shuffle")
+        for _ in 0..<500 where player.cache.completedMedia(1)?.state != "queued" { try await Task.sleep(for: .milliseconds(10)) }
+        let responses = await transport.preparingManifestResponses
+        XCTAssertGreaterThan(responses, 0)
+        XCTAssertEqual(player.cache.completedMedia(1)?.state, "queued")
+        let revision = player.state?.queueRevision
+        await player.send("pause")
+        XCTAssertEqual(player.state?.queueRevision, revision, "Readable local bytes must qualify independently of server rendering status")
+        await transport.setNetworkUnavailable(true)
+        await player.send("resume")
+        for _ in 0..<500 where !player.playbackProgressConfirmed { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(player.playbackProgressConfirmed)
+        XCTAssertNil(player.message)
+    }
     @MainActor func testCachedNextAndNaturalEndPreserveUsefulPredictiveTransfer() async throws {
         for automatic in [false, true] {
             let probe = StartupCacheProbe()
@@ -285,9 +1006,20 @@ extension PlaybackTransitionTests {
             for _ in 0..<100 { try await Task.sleep(for: .milliseconds(10)) }
             XCTAssertEqual(player.player.rate, 0)
             XCTAssertFalse(player.showsPauseControl)
+            let readsBeforeResume = await transport.stateRequests
             await player.send("resume")
-            for _ in 0..<500 where !player.isPlaying { try await Task.sleep(for: .milliseconds(10)) }
-            XCTAssertTrue(player.isPlaying)
+            let sample = player.player.currentTime().seconds
+            let baseline = sample.isFinite ? sample : 0
+            for _ in 0..<500 where !player.playbackProgressConfirmed || player.player.currentTime().seconds <= baseline + 0.1 {
+                player.checkPlaybackProgress()
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertTrue(player.playbackProgressConfirmed, audiobook ? "Explicit music Resume must survive a cancelled audiobook-handoff verification" : "Explicit Resume must survive an interruption")
+            XCTAssertGreaterThan(player.player.currentTime().seconds, baseline + 0.1)
+            if audiobook {
+                let readsAfterResume = await transport.stateRequests
+                XCTAssertGreaterThan(readsAfterResume, readsBeforeResume, "The new request must expedite a fresh canonical ownership read")
+            }
         }
     }
 
@@ -317,16 +1049,44 @@ extension PlaybackTransitionTests {
             let latest = Task {
                 if shuffle { await player.shuffleSource(current) } else { await player.toggleSource(current) }
             }
-            for _ in 0..<100 where !player.isSourceActionPending(current) { await Task.yield() }
-            XCTAssertTrue(player.isSourceActionPending(current))
+            if shuffle {
+                for _ in 0..<100 where !player.isSourceActionPending(current) { await Task.yield() }
+                XCTAssertTrue(player.isSourceActionPending(current))
+            } else {
+                for _ in 0..<500 where !player.playbackProgressConfirmed { try await Task.sleep(for: .milliseconds(10)) }
+                XCTAssertTrue(player.playbackProgressConfirmed, "Resuming the cached current source must finish before the older selection GET")
+            }
             await transport.releasePoll(); await first.value; await latest.value
             let selections = await transport.selectedSources
             XCTAssertTrue(selections.isEmpty, "Resume/Shuffle of the still-current source must not rebuild its queue")
             let actions = await transport.genericSourceCommands.filter { $0.1 == current }.map(\.0)
-            XCTAssertEqual(actions, [shuffle ? "shuffle" : "resume"])
+            XCTAssertEqual(actions, shuffle ? ["shuffle"] : [], "Cached Resume must not require a mutating server command")
             XCTAssertTrue(player.isCurrentSource(current)); XCTAssertEqual(player.state?.currentTrackId, 1)
             XCTAssertEqual(player.state?.upcomingTrackIds, [2,3])
         }
+    }
+
+    @MainActor func testCachedResumeSupersedesUnsentShufflePreflight() async throws {
+        let (player, transport) = try await fixture(cachedNext: true, windowSize: 3)
+        defer { player.stop(); Task { await transport.releasePoll() } }
+        try await settleSourceFixture(player)
+        let source = LibrarySource(kind: "albums", id: "current")
+        await transport.setContext(source, playing: false)
+        await player.reconcile(report: false)
+        let before = await transport.genericSourceCommands.count
+        await transport.delayPoll()
+        let obsolete = Task { await player.send("shuffle", expectedSource: source) }
+        for _ in 0..<300 { if await transport.pollWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+        let waiting = await transport.pollWaiting
+        XCTAssertTrue(waiting)
+        await player.send("resume")
+        for _ in 0..<500 where !player.playbackProgressConfirmed { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(player.playbackProgressConfirmed, "Local audio must not await an older unsent control")
+        await transport.releasePoll(); await obsolete.value
+        let after = await transport.genericSourceCommands.count
+        XCTAssertEqual(after, before, "An older unsent command cannot apply its stale paused state after Resume")
+        XCTAssertEqual(player.state?.playing, true)
+        XCTAssertTrue(player.playbackProgressConfirmed)
     }
 
     @MainActor func testCurrentSourceActionCannotMutateASelectionThatAlreadyCommitted() async throws {
@@ -352,20 +1112,20 @@ extension PlaybackTransitionTests {
     }
 
     @MainActor func testLaterCollectionInvalidatesQueuedCurrentSourceResume() async throws {
-        let (player, transport) = try await fixture(cachedNext: true, windowSize: 3)
-        defer { player.stop(); Task { await transport.releasePoll() } }
+        let audio = ReconciliationActivationSession()
+        let (player, transport) = try await fixture(cachedNext: true, windowSize: 3, audioSession: audio)
+        defer { audio.releaseAll(); player.stop() }
         try await settleSourceFixture(player)
         let current = LibrarySource(kind: "albums", id: "current"), latestSource = LibrarySource(kind: "favorites", id: "liked")
         await transport.setContext(current, playing: false)
         await player.reconcile(report: false)
-        await transport.delayPoll()
+        audio.hold = true
         let resume = Task { await player.toggleSource(current) }
-        for _ in 0..<300 { if await transport.pollWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
-        let waiting = await transport.pollWaiting
-        XCTAssertTrue(waiting)
+        for _ in 0..<300 where audio.waiting.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertFalse(audio.waiting.isEmpty, "Hold the actual local activation; cached Resume must never issue a state preflight")
         let latest = Task { await player.toggleSource(latestSource) }
         for _ in 0..<100 where !player.isSourceActionPending(latestSource) { await Task.yield() }
-        await transport.releasePoll(); await resume.value; await latest.value
+        audio.releaseAll(); await resume.value; await latest.value
         let commands = await transport.genericSourceCommands.filter { $0.1 == current }
         XCTAssertTrue(commands.isEmpty)
         let sources = await transport.selectedSources

@@ -168,6 +168,14 @@ public actor APIClient {
         } catch {
             guard generation == epoch else { throw CancellationError() }
             refreshTask = nil
+            let cause = (error as? RouteUnavailable)?.cause ?? error
+            // Replacing a network path cancels the shared identity probe. That
+            // is not a failed authentication attempt and must not delay Play.
+            // Keep any durable refresh attempt and server Retry-After intact.
+            if RequestCancellation.matches(cause) {
+                await authEvent?("refresh-cancelled")
+                throw CancellationError()
+            }
             if case APIError.rejected(let status, let code, _) = error,
                status == 401 && code == "invalid_refresh" {
                 await invalidateSession()
@@ -176,7 +184,6 @@ public actor APIClient {
             refreshFailures = min(refreshFailures + 1, 8)
             let delay = min(60.0, pow(2.0, Double(refreshFailures))) * Double.random(in: 0.75...1.25)
             retryAfter = max(retryAfter, Date().addingTimeInterval(delay))
-            let cause = (error as? RouteUnavailable)?.cause ?? error
             let category = cause is URLError ? "network" : "server-or-storage"
             await authEvent?("refresh-deferred-" + category)
             throw (error as? RouteUnavailable)?.cause ?? error
@@ -223,6 +230,17 @@ public actor APIClient {
     private func sendAuthorized(_ path: String, method: String, body: Data?, saved: Credential, workLease: SupportingWorkGate.Lease? = nil) async throws -> HTTPResult {
         let epoch = generation
         let endpoint = try await router.selected()
+        // Negotiate only after local audio has begun. Legacy servers must never
+        // receive a cached Play they could apply without its idempotent receipt.
+        if method == "POST", path == "/api/v1/native/playback", let body,
+           let value = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+           value["cached_transition_id"] != nil {
+            let response = try await measuredSend("/api/v1/native/capabilities", method: "GET", body: nil,
+                                                  saved: saved, endpoint: endpoint)
+            let caps = try Self.decode(response, as: Capabilities.self)
+            guard caps.serverId == saved.serverId else { throw APIError.serverChanged }
+            guard caps.features.contains("cached_playback_v1") else { throw APIError.unsupportedServer }
+        }
         let observation = await router.beginObservation()
         guard epoch == generation, !Task.isCancelled else { throw CancellationError() }
         let result: HTTPResult
