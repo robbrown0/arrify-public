@@ -98,7 +98,7 @@ class CatalogLookupTimingTests(unittest.TestCase):
         self.assertEqual(result['lookup_stages_ms'], {'lookup-lock': 1000, 'lookup-stat': 1500})
 
     def test_stage_vocabulary_cannot_include_paths_or_identifiers(self):
-        self.assertEqual(len(LOOKUP_STAGES), 6)
+        self.assertEqual(len(LOOKUP_STAGES), 7)
         with observe_lookup(lambda _: self.fail('Unknown field reached the observer')):
             for invalid in ('/private/file', 'track-123', 'lookup-url'):
                 with self.subTest(stage=invalid), self.assertRaises(ValueError):

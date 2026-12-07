@@ -8,10 +8,24 @@ import secrets
 import threading
 import time
 import fcntl
+from contextlib import contextmanager
 from pathlib import Path
 from app.catalog_engine import Catalog, CATALOG_COLUMNS, CATALOG_JOIN, _public_row
 from tinytag import TinyTag
 from app.errors import CatalogError
+from app.playback_work import PlaybackWorkBusy
+
+
+@contextmanager
+def _catalog_selection(music):
+    # A required selection may be retried before mutation. It must not hold
+    # the account lock while waiting for unrelated catalog publication.
+    if not music.lock.acquire(blocking=False):
+        raise PlaybackWorkBusy()
+    try:
+        yield
+    finally:
+        music.lock.release()
 
 def verified_import_identity(row,proof):
     """Restore missing display tags only for an unchanged, verified imported file."""
@@ -344,7 +358,7 @@ class Library:
         m = self.music
         if slug not in {p['slug'] for p in m.playlist_definitions}:
             raise ValueError('Collection not found.')
-        with m.lock:
+        with _catalog_selection(m):
             if m.dynamic_playlists.get(slug):
                 return list(self.tracks)
             return [r[0] for r in m.db.execute('SELECT pt.track_id FROM playlist_tracks pt JOIN tracks t ON t.id=pt.track_id WHERE playlist_slug=? AND t.available=1 ORDER BY position', (slug,))]
@@ -426,7 +440,7 @@ class Player:
         if state.get('station') and state['station'].get('mode')!='mix' and not state['upcoming']:
             chosen=self.lib.radio.pick(state['station'],state['history']+([state['current']] if state['current'] else []))
             if chosen is not None:state['upcoming']=[chosen]
-        self.extend_channel(state)
+        return self.extend_channel(state)
 
     def extend_channel(self, state, count=3):
         """Reserve a bounded channel tail without changing its existing order.
@@ -441,7 +455,11 @@ class Player:
         if state.get('channel') and len(state['upcoming']) < count:
             upcoming = list(state['upcoming'])
             history = state['history'] + ([state['current']] if state['current'] else [])
-            with self.lib.music.lock:
+            # Queue lookahead is supporting work, including the save() after
+            # consuming the last reserved song. Retain its prefix on deferral.
+            if not self.lib.music.lock.acquire(blocking=False):
+                return False
+            try:
                 # Extended native lookahead must not query the whole channel
                 # for each reservation. This snapshot is local to the locked
                 # batch; normal rolling previews keep their existing path.
@@ -453,7 +471,10 @@ class Player:
                         chosen = self.lib.music.radio_pick(state['channel'], history + upcoming, candidates=candidates)
                     if chosen is None: break
                     upcoming.append(chosen)
+            finally:
+                self.lib.music.lock.release()
             state['upcoming'] = upcoming
+        return True
 
     def save(self, uid, state):
         self.preview(state)
@@ -514,12 +535,12 @@ class Player:
                         # sessions compatible; the current UI sends the displayed IDs.
                         ids=[self.lib.radio.start(station,data.get('track_id'))]
                 elif channel:
-                    if self.lib.music.collection_section(channel)!='channels': raise ValueError('Not a channel.')
-                    if data.get('track_id') is not None:
-                        chosen=int(data['track_id'])
-                        if chosen not in self.lib.collection_ids(channel):raise ValueError('Track is outside this channel.')
-                    else:
-                        with self.lib.music.lock:
+                    with _catalog_selection(self.lib.music):
+                        if self.lib.music.collection_section(channel)!='channels': raise ValueError('Not a channel.')
+                        if data.get('track_id') is not None:
+                            chosen=int(data['track_id'])
+                            if chosen not in self.lib.collection_ids(channel):raise ValueError('Track is outside this channel.')
+                        else:
                             chosen=self.lib.music.radio_pick(channel, s['history']+([previous] if previous else []))
                     ids=[chosen]
                 elif data.get('browse'):
@@ -573,7 +594,11 @@ class Player:
                 if s.get('shuffle'):s['shuffle_order']=[s['shuffle_order'][i] for i in order]
                 s['upcoming']=[s['upcoming'][i] for i in order]
             elif action=='next':
-                self.preview(s)
+                refilled = self.preview(s)
+                if s.get('channel') and not s['upcoming'] and refilled is False:
+                    # No reserved occurrence can satisfy this command. Preserve
+                    # current/history/transition and let the caller retry safely.
+                    raise PlaybackWorkBusy()
                 actual=s['upcoming'][0] if s['upcoming'] else None
                 if 'expected_next' in data and data['expected_next']!=actual:
                     raise PlaybackConflict('The next song changed. Refresh the queue before advancing.')

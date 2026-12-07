@@ -15,6 +15,7 @@ import threading
 import time
 import unicodedata
 from collections import OrderedDict
+from contextlib import closing
 from pathlib import Path
 from tinytag import TinyTag, TinyTagException
 from .artwork_local import local_artwork
@@ -916,18 +917,38 @@ class Catalog:
 
 
     def _track_file(self, track_id: int) -> tuple[sqlite3.Row, str]:
-        mark_lookup_stage('lookup-lock')
-        with self.lock:
+        # Playback needs the last committed catalog, not a pending scan batch.
+        # The writer connection and its Python lock may be busy for a whole
+        # source publication. A short, separate WAL read transaction sees one
+        # coherent track/source snapshot without joining that writer queue.
+        # Never retain it while resolving paths or touching network media.
+        mark_lookup_stage('lookup-open')
+        with closing(sqlite3.connect(Path(self.database_path).as_uri() + '?mode=ro',
+                                     uri=True, timeout=.25, isolation_level=None)) as reader:
+            reader.row_factory = sqlite3.Row
+            reader.execute('PRAGMA trusted_schema=OFF')
+            reader.execute('BEGIN')
             mark_lookup_stage('lookup-query')
-            row = self.db.execute(
+            row = reader.execute(
                 "SELECT " + CATALOG_COLUMNS + CATALOG_JOIN +
                 "WHERE t.id=? AND t.available=1", (track_id,)).fetchone()
-        mark_lookup_stage('lookup-sources')
-        sources = self._all_sources()
-        if row is None or str(row["source"]) not in sources:
+            mark_lookup_stage('lookup-sources')
+            extra = (reader.execute('SELECT relative_path FROM extra_sources WHERE name=?',
+                                    (str(row['source']),)).fetchone() if row is not None else None)
+        if row is None:
+            raise CatalogError("track unavailable")
+        source_root = self.base_sources.get(str(row['source']))
+        if extra is not None:
+            try:
+                source_root = self._extra_path(str(extra['relative_path']), require_directory=False)
+            except CatalogError:
+                # Preserve legacy invalid-extra behavior: it cannot override
+                # an operator-configured base source or escape the mount root.
+                pass
+        if source_root is None:
             raise CatalogError("track unavailable")
         mark_lookup_stage('lookup-path')
-        root = os.path.realpath(sources[str(row["source"])])
+        root = os.path.realpath(source_root)
         candidate = os.path.realpath(os.path.join(root, str(row["relative_path"])))
         if os.path.commonpath((root, candidate)) != root or os.path.islink(candidate):
             raise CatalogError("track unavailable")
