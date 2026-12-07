@@ -1365,7 +1365,7 @@ struct PlaybackNetworkSnapshot: Sendable {
                 fresh = try await withPlaybackPriority(priorityToken) { try await self.api.state() }
                 trace("command-state-ready")
             }
-            guard generation == sessionGeneration, requestIsCurrent(), seekStillMatches(fresh), routePauseIsCurrent(fresh), !Task.isCancelled else { return }
+            guard generation == sessionGeneration, commandRevision == controlRevision, requestIsCurrent(), seekStillMatches(fresh), routePauseIsCurrent(fresh), !Task.isCancelled else { return }
             mergeState(fresh)
             if let expectedSource, state?.context?.matches(expectedSource) != true {
                 // A previously sent selection may already have committed. Do
@@ -1417,7 +1417,7 @@ struct PlaybackNetworkSnapshot: Sendable {
                 if automatic && !ownsOutput { return }
             }
             trace("command-send")
-            guard routePauseIsCurrent(), !Task.isCancelled else { return }
+            guard commandRevision == controlRevision, routePauseIsCurrent(), !Task.isCancelled else { return }
             commandMutationInFlight = true
             let update = try await withPlaybackPriority(priorityToken) { try await self.api.command(command) }
             trace("command-ack")

@@ -694,6 +694,29 @@ extension PlaybackTransitionTests {
         }
     }
 
+    @MainActor func testCachedResumeSupersedesUnsentShufflePreflight() async throws {
+        let (player, transport) = try await fixture(cachedNext: true, windowSize: 3)
+        defer { player.stop(); Task { await transport.releasePoll() } }
+        try await settleSourceFixture(player)
+        let source = LibrarySource(kind: "albums", id: "current")
+        await transport.setContext(source, playing: false)
+        await player.reconcile(report: false)
+        let before = await transport.genericSourceCommands.count
+        await transport.delayPoll()
+        let obsolete = Task { await player.send("shuffle", expectedSource: source) }
+        for _ in 0..<300 { if await transport.pollWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+        let waiting = await transport.pollWaiting
+        XCTAssertTrue(waiting)
+        await player.send("resume")
+        for _ in 0..<500 where !player.playbackProgressConfirmed { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(player.playbackProgressConfirmed, "Local audio must not await an older unsent control")
+        await transport.releasePoll(); await obsolete.value
+        let after = await transport.genericSourceCommands.count
+        XCTAssertEqual(after, before, "An older unsent command cannot apply its stale paused state after Resume")
+        XCTAssertEqual(player.state?.playing, true)
+        XCTAssertTrue(player.playbackProgressConfirmed)
+    }
+
     @MainActor func testCurrentSourceActionCannotMutateASelectionThatAlreadyCommitted() async throws {
         let (player, transport) = try await fixture(cachedNext: true, windowSize: 3)
         defer { player.stop(); Task { await transport.releaseCommittedSelection() } }
