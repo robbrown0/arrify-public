@@ -1709,7 +1709,7 @@ struct PlaybackNetworkSnapshot: Sendable {
             prepareTask = Task { [weak self] in
                 guard let self else { return }
                 defer { if self.preparationGeneration == token { self.finishPreparationBackgroundTask() } }
-                do { try await self.waitForPreparedPlayback(key: key, token: token, started: ProcessInfo.processInfo.systemUptime, localItem: item) }
+                do { try await self.waitForPreparedPlayback(key: key, token: token, started: ProcessInfo.processInfo.systemUptime, localItem: next) }
                 catch {
                     guard !Task.isCancelled, self.preparationGeneration == token else { return }
                     self.failPreparation()
