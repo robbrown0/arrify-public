@@ -2077,11 +2077,23 @@ private final class SilentMediaConnection: @unchecked Sendable {
 
 actor CallResumeTransitionTransport: HTTPTransport {
     private var networkUnavailable = false
+    private var accountForbidden = false
     private(set) var offlineRequests = 0
     private var lastReportSequence = 0
     var serverIsPlaying: Bool { playing }
     var serverRevision: Int { revision }
     func setNetworkUnavailable(_ value: Bool) { networkUnavailable = value }
+    func setAccountForbidden(_ value: Bool) { accountForbidden = value }
+    private var heldHeartbeatKind: String?
+    private var heartbeatWaiters: [CheckedContinuation<Void, Never>] = []
+    var heartbeatWaiting: Bool { !heartbeatWaiters.isEmpty }
+    func holdHeartbeat(_ observed: String) { heldHeartbeatKind = observed }
+    func releaseHeartbeats() {
+        let pending = heartbeatWaiters; heartbeatWaiters.removeAll()
+        for item in pending { item.resume() }
+    }
+    private var loseHeartbeatResponse = false
+    func loseOneHeartbeatResponse() { loseHeartbeatResponse = true }
     private var requestedManifestFailure: Bool?
     private var requestedFailuresRemaining = 0
     private(set) var requestedManifestFaults = 0
@@ -2207,6 +2219,9 @@ actor CallResumeTransitionTransport: HTTPTransport {
     func send(_ request: URLRequest) async throws -> HTTPResult {
         if networkUnavailable { offlineRequests += 1; throw URLError(.notConnectedToInternet) }
         let path = request.url!.path
+        if accountForbidden, path.hasSuffix("/native/playback") {
+            return HTTPResult(status: 403, data: Data(#"{"error":{"code":"account_disabled","message":"Account unavailable."}}"#.utf8))
+        }
         if path.hasSuffix("/capabilities") { capabilityRequests += 1 }
         if path.hasSuffix("/native/playback") {
             if request.httpMethod == "POST", let body = request.httpBody,
@@ -2248,7 +2263,7 @@ actor CallResumeTransitionTransport: HTTPTransport {
                     nextWaiting = true
                     if !immediateTransitions { await withCheckedContinuation { pendingNext = $0 } }
                     await restoreAudio?()
-                    current = value["expected_next"] as? Int ?? 2; revision += 1; nextCommits += 1
+                    current = value["expected_next"] as? Int ?? 2; revision += 1; nextCommits += 1; playing = true
                     lastTransition = value["transition_id"] as? String
                     if loseNextAck { loseNextAck = false; throw URLError(.networkConnectionLost) }
                 } else if action == "play", value["track_id"] is Int || value["source"] is [String: Any] {
@@ -2276,7 +2291,13 @@ actor CallResumeTransitionTransport: HTTPTransport {
                             if value["observed"] as? String == "paused" { playing = false }
                         }
                     }
-                    return try state(upcoming: heartbeatUpcoming)
+                    let response = try state(upcoming: heartbeatUpcoming)
+                    if heldHeartbeatKind == value["observed"] as? String {
+                        heldHeartbeatKind = nil
+                        await withCheckedContinuation { heartbeatWaiters.append($0) }
+                    }
+                    if loseHeartbeatResponse { loseHeartbeatResponse = false; throw URLError(.networkConnectionLost) }
+                    return response
                 }
             } else if holdAllStateRequests {
                 let old = try state()

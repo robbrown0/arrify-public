@@ -197,6 +197,21 @@ final class ContractTests: XCTestCase {
             XCTAssertEqual(attempts.first, attempts.last, "Retry the durable refresh attempt, never a new rotating-token mutation")
         }
     }
+    func testCancelledRefreshInitiatorCannotSuppressDefinitiveCredentialRevocation() async throws {
+        let entered = expectation(description: "Shared refresh held before rejection")
+        let revoked = expectation(description: "Definitive revocation is delivered despite caller cancellation")
+        let transport = RejectedSharedRefreshTransport(entered: entered)
+        let store = MemoryStore(), client = APIClient(transport: transport, store: store)
+        try await client.login(endpoint: "https://example.com", username: "test", password: "test", deviceName: "test")
+        await client.setAuthEvents { if $0 == "sign-in-required" { revoked.fulfill() } }
+        let pending = Task { try await client.catalog(query: "cancelled-initiator") }
+        await fulfillment(of: [entered], timeout: 3)
+        pending.cancel(); await transport.release()
+        do { _ = try await pending.value; XCTFail("Rejected credentials cannot authorize a request") } catch {}
+        await fulfillment(of: [revoked], timeout: 3)
+        let saved = try await store.load()
+        XCTAssertNil(saved)
+    }
     func testRefreshJoinCannotSendOldCredentialAfterSessionReplacement() async throws {
         for replaceWithLogin in [false, true] {
             let refreshEntered = XCTestExpectation(description: "Old refresh is held")
@@ -315,6 +330,20 @@ private actor CancelledRefreshTransport: HTTPTransport {
                 if urlCancellation { throw URLError(.cancelled) }
                 throw CancellationError()
             }
+        }
+        return try await fallback.send(request)
+    }
+}
+private actor RejectedSharedRefreshTransport: HTTPTransport {
+    let fallback = FakeTransport()
+    let entered: XCTestExpectation
+    private var continuation: CheckedContinuation<Void, Never>?
+    init(entered: XCTestExpectation) { self.entered = entered }
+    func release() { continuation?.resume(); continuation = nil }
+    func send(_ request: URLRequest) async throws -> HTTPResult {
+        if request.url?.path.hasSuffix("/refresh") == true {
+            await withCheckedContinuation { continuation = $0; entered.fulfill() }
+            return HTTPResult(status: 401, data: Data(#"{"error":{"code":"invalid_refresh","message":"Sign in again."}}"#.utf8))
         }
         return try await fallback.send(request)
     }

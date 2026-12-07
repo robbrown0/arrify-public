@@ -77,6 +77,7 @@ struct PlaybackNetworkSnapshot: Sendable {
     private var cachedControl: CachedControl?
     private var cachedControlTask: Task<Void, Never>?
     private var cachedControlRetryAfter = 0.0
+    private var cachedAccessRevoked = false
     private var cachedSyncAfter = 0.0
     private var cachedSyncFailures = 0
     private var commandSequence = 0
@@ -214,6 +215,11 @@ struct PlaybackNetworkSnapshot: Sendable {
     var profile = "original"
     var isPlaying: Bool { player.timeControlStatus == .playing }
     var playbackProgressConfirmed: Bool { isPlaying && loadedKey != nil && progressVerifiedKey == loadedKey && !recovering && !playbackFailed }
+    var showsConnectionRecoveryNotice: Bool {
+        let cachedAudioIsProgressing = playbackProgressConfirmed &&
+            (player.currentItem?.asset as? AVURLAsset)?.url.isFileURL == true
+        return connectionInterrupted && !cachedAudioIsProgressing
+    }
     private(set) var rowOutputIsPlaying = false
     var ownsOutput: Bool { state?.ownerDeviceId == deviceId }
     var hasOtherOutput: Bool { state?.ownerDeviceId != nil && !ownsOutput }
@@ -865,6 +871,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         cachedSyncGeneration = UUID(); cachedSyncTask?.cancel(); cachedSyncTask = nil; cachedSyncAfter = 0; cachedSyncFailures = 0
         cachedTransitions = []; cachedReconcileRequired = false; cachedResumeCandidate = nil; cachedConfirmedRevision = nil; cachedMetadata = [:]; offlinePausePending = false
         retireCachedControl()
+        cachedAccessRevoked = false
         endPlaybackPriority()
         sessionGeneration = UUID(); permission = PlaybackPermission(); connectionInterrupted = false; connectionFailures = 0; message = nil
         aheadTask?.cancel(); aheadTask = nil; aheadCompletedRevision = nil; finishBackgroundTransition()
@@ -1023,16 +1030,21 @@ struct PlaybackNetworkSnapshot: Sendable {
     /// audiobook. Fresh ownership is checked before stopping a local book.
     func resumeMusicFromQuickAction() async -> Bool {
         let session = sessionGeneration
-        let priority = beginPlaybackPriority(retainingActiveDownload: false)
+        let cached = cachedCurrentFile() != nil
+        let priority = beginPlaybackPriority(retainingActiveDownload: cached)
         defer { endUncommittedPlaybackPriority(priority) }
         do {
-            let fresh = try await withPlaybackPriority(priority) { try await self.api.state() }
-            guard session == sessionGeneration, !Task.isCancelled else { return false }
-            guard fresh.currentTrackId != nil else {
-                message = "Choose some music to start your listening queue."
-                return false
+            if cached {
+                await send("resume")
+            } else {
+                let fresh = try await withPlaybackPriority(priority) { try await self.api.state() }
+                guard session == sessionGeneration, !Task.isCancelled else { return false }
+                guard fresh.currentTrackId != nil else {
+                    message = "Choose some music to start your listening queue."
+                    return false
+                }
+                await send(fresh.ownerDeviceId != nil && fresh.ownerDeviceId != deviceId ? "takeover" : "resume")
             }
-            await send(fresh.ownerDeviceId != nil && fresh.ownerDeviceId != deviceId ? "takeover" : "resume")
             guard session == sessionGeneration, !Task.isCancelled, ownsOutput, let target = desiredKey else { return false }
             while session == sessionGeneration, desiredKey == target, ownsOutput, !Task.isCancelled {
                 if playbackProgressConfirmed { return true }
@@ -1126,11 +1138,6 @@ struct PlaybackNetworkSnapshot: Sendable {
         }
         let commandStarted = ProcessInfo.processInfo.systemUptime
         defer { trace("command-finish ms=\(Int((ProcessInfo.processInfo.systemUptime - commandStarted) * 1000))") }
-        if action == "resume", !commandInFlight, ownsOutput, state?.playing == true,
-           cachedTransitions.isEmpty, cachedSyncTask == nil, !cachedReconcileRequired,
-           loadedKey != nil, loadedKey != completedKey, playbackFailed || player.currentItem?.status == .failed {
-            retry(); return
-        }
         let requestGeneration = sessionGeneration
         // Already downloaded audio belongs to this signed-in local session.
         // Explicit Pause/Resume must not need a route probe, token refresh or GET.
@@ -1140,6 +1147,8 @@ struct PlaybackNetworkSnapshot: Sendable {
            !commandInFlight, !pendingPause, !permission.reconciling, !cachedReconcileRequired,
            expectedSource.map({ state?.context?.matches($0) == true }) ?? true,
            let file = cachedCurrentFile(), let before = state, let cachedID = before.currentTrackId {
+            selectionToken = selection ?? UUID(); selectingTrackID = nil
+            pendingLocalStarts = localStart.map { Set([$0]) } ?? []
             let intent = explicitPlaybackIntent
             let original = player.currentItem
             controlRevision += 1
@@ -1169,12 +1178,14 @@ struct PlaybackNetworkSnapshot: Sendable {
             message = nil
             if control.playing {
                 let key = "\(cachedID):\(before.ownerEpoch):\(before.playId)"
+                updatePlaybackTimeline()
+                let target = max(0, resumeCheckpoint ?? seekCheckpoint?.target ?? position)
+                // A new explicit tap owns recovery too. An old seek or route
+                // deadline must never replace/fail its ready cached item later.
+                cancelRecovery(); cancelPreparation(); prepareTask = nil
                 let installed = loadedKey == key && original?.status == .readyToPlay && player.status == .readyToPlay &&
                     (original?.asset as? AVURLAsset)?.url == file && !preparationSeeking && !playbackFailed
                 if !installed {
-                    updatePlaybackTimeline()
-                    let target = max(0, resumeCheckpoint ?? seekCheckpoint?.target ?? position)
-                    cancelRecovery(); cancelPreparation()
                     let preparation = preparationGeneration
                     preparationBackgroundTask = backgroundTasks.begin("Resume cached song") { [weak self] in
                         guard let self, self.preparationGeneration == preparation else { return }
@@ -1210,6 +1221,11 @@ struct PlaybackNetworkSnapshot: Sendable {
             trace("cached-resume local playing=\(control.playing) cached=true")
             synchronizeCachedControl()
             return
+        }
+        if action == "resume", !commandInFlight, ownsOutput, state?.playing == true,
+           cachedTransitions.isEmpty, cachedSyncTask == nil, !cachedReconcileRequired,
+           loadedKey != nil, loadedKey != completedKey, playbackFailed || player.currentItem?.status == .failed {
+            retry(); return
         }
         if action == "pause" {
             endPlaybackPriority()
@@ -1388,6 +1404,7 @@ struct PlaybackNetworkSnapshot: Sendable {
             guard routePauseIsCurrent(), !Task.isCancelled else { return }
             let update = try await withPlaybackPriority(priorityToken) { try await self.api.command(command) }
             trace("command-ack")
+            if generation == sessionGeneration { cachedAccessRevoked = false }
             if action == "takeover", generation == sessionGeneration, update.ownerDeviceId == deviceId,
                update.currentTrackId == fresh.currentTrackId, update.playId == fresh.playId, update.ownerEpoch > fresh.ownerEpoch {
                 completedOwnershipTransfer = OwnershipTransfer(operation: operation, session: generation,
@@ -2102,7 +2119,7 @@ struct PlaybackNetworkSnapshot: Sendable {
     /// Called at end-of-item, before any network await. Only completed local
     /// files from the last authorized window qualify; unknown songs never do.
     private func cachedCurrentFile() -> URL? {
-        guard ownsOutput, permission.enabled, !externalOutput,
+        guard ownsOutput, permission.enabled, !externalOutput, !cachedAccessRevoked,
               !permission.reconciling, !cachedReconcileRequired,
               let state, let id = state.currentTrackId,
               completedKey != "\(id):\(state.ownerEpoch):\(state.playId)",
@@ -2145,11 +2162,15 @@ struct PlaybackNetworkSnapshot: Sendable {
                       !Task.isCancelled else { return }
                 if !control.matches(received) || received.playing == control.playing {
                     self.cachedControl = nil; self.cachedControlTask = nil; self.cachedControlRetryAfter = 0
+                    let revision = self.controlRevision, intent = self.explicitPlaybackIntent
                     // A newer authoritative owner, song or intent wins. A stale
                     // response to an older local tap never reaches this branch.
                     await self.apply(received)
+                    let connection = await self.api.connection()
+                    guard self.sessionGeneration == session, self.controlRevision == revision,
+                          self.explicitPlaybackIntent == intent, !Task.isCancelled else { return }
                     self.connectionFailures = 0; self.connectionInterrupted = false
-                    self.serverConnection = await self.api.connection()
+                    self.serverConnection = connection
                 } else {
                     // A newer report sequence may have won. Keep the local
                     // intent and retry with a new sequence, never a blind Resume.
@@ -2157,9 +2178,13 @@ struct PlaybackNetworkSnapshot: Sendable {
                 }
             } catch where RequestCancellation.matches(error) || Task.isCancelled {} catch {
                 guard self.sessionGeneration == session, self.cachedControl?.token == control.token else { return }
+                let connection = await self.api.connection()
+                guard self.sessionGeneration == session, self.cachedControl?.token == control.token,
+                      !Task.isCancelled else { return }
                 self.cachedControlRetryAfter = ProcessInfo.processInfo.systemUptime + 3
-                self.serverConnection = await self.api.connection()
+                self.serverConnection = connection
                 if case APIError.rejected(let status, _, _) = error, [401, 403, 409].contains(status) {
+                    if [401, 403].contains(status) { self.cachedAccessRevoked = true }
                     self.cachedControl = nil; self.cachedControlTask = nil
                     self.player.pause(); self.permission.userPause()
                     self.message = Self.changedQueueMessage
@@ -2180,7 +2205,7 @@ struct PlaybackNetworkSnapshot: Sendable {
     /// Permission may need explicit session activation. All file/queue/owner
     /// eligibility is still knowable synchronously before that activation waits.
     private func cachedSuccessor(automatic: Bool) -> CachedSuccessor? {
-        guard player.status == .readyToPlay, player.currentItem?.status == .readyToPlay,
+        guard !cachedAccessRevoked, player.status == .readyToPlay, player.currentItem?.status == .readyToPlay,
               cachedTransitions.count < 63, !cachedReconcileRequired, !busy, !recovering, let before = state,
               ownsOutput, profile == loadedProfile, let id = before.upcomingTrackIds?.first,
               let media = mediaWindow[id], let file = cache.file(for: media),
@@ -2322,6 +2347,7 @@ struct PlaybackNetworkSnapshot: Sendable {
                 self.cachedSyncFailures = min(self.cachedSyncFailures + 1, 5)
                 self.cachedSyncAfter = ProcessInfo.processInfo.systemUptime + min(60, 3 * pow(2, Double(self.cachedSyncFailures - 1))) * Double.random(in: 0.8...1.2)
                 if case APIError.rejected(let status, let code, _) = error, [401, 403, 409].contains(status) {
+                    if [401, 403].contains(status) { self.cachedAccessRevoked = true }
                     self.retireCachedControl()
                     // Capture the entire local projection before clearing its journal.
                     // Authentication failures and an unknown conflict never grant resume.

@@ -172,7 +172,7 @@ public actor APIClient {
             // Replacing a network path cancels the shared identity probe. That
             // is not a failed authentication attempt and must not delay Play.
             // Keep any durable refresh attempt and server Retry-After intact.
-            if RequestCancellation.matches(cause) || Task.isCancelled {
+            if RequestCancellation.matches(cause) {
                 await authEvent?("refresh-cancelled")
                 throw CancellationError()
             }
