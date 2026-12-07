@@ -204,6 +204,38 @@ extension PlaybackTransitionTests {
         XCTAssertEqual(player.state?.playing, false); XCTAssertEqual(player.player.rate, 0)
     }
 
+    @MainActor func testCompletedCachedOccurrenceSurvivesEarlierCommandCounterRetagWithoutReplay() async throws {
+        let (player, transport) = try await fixture(cachedNext: false, windowSize: 4, queueSize: 12,
+                                                    extendedCache: true, restrictDownloadsAfterWarmup: true)
+        defer { player.stop(); Task { await transport.releaseNext() } }
+        try await settleSourceFixture(player)
+        let target = try await player.api.track(9)
+        let older = Task { await player.send("next") }
+        for _ in 0..<500 { if await transport.nextWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+        let waiting = await transport.nextWaiting
+        XCTAssertTrue(waiting)
+        await player.play(target, in: [target])
+        for _ in 0..<500 where !player.playbackProgressConfirmed { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(player.playbackProgressConfirmed)
+        let ended = try XCTUnwrap(player.player.currentItem)
+        player.player.pause()
+        NotificationCenter.default.post(name: AVPlayerItem.didPlayToEndTimeNotification, object: ended)
+        XCTAssertFalse(player.showsPauseControl)
+        let clock = ended.currentTime().seconds
+        await transport.allowTransitionsImmediately(); await transport.releaseNext(); await older.value
+        for _ in 0..<1500 {
+            if player.state?.currentTrackId == nil { break }
+            XCTAssertTrue(player.player.currentItem === ended, "A completed local occurrence must never be reinstalled or restarted by its receipt")
+            XCTAssertLessThanOrEqual(ended.currentTime().seconds, clock + 0.1)
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let selections = await transport.cachedSelectionCommits, nexts = await transport.nextCommits
+        XCTAssertEqual(selections, 1); XCTAssertEqual(nexts, 2, "The accepted natural end must finish after selection reconciliation")
+        XCTAssertNil(player.state?.currentTrackId)
+        XCTAssertEqual(player.player.rate, 0)
+        XCTAssertNil(player.message)
+    }
+
     @MainActor func testOlderRejectedCachedSourceCannotStopNewerReadableSelection() async throws {
         let (player, transport) = try await fixture(cachedNext: true, windowSize: 4, queueSize: 12, extendedCache: true)
         defer { player.stop(); Task { await transport.releaseCachedSelectionRejection() } }

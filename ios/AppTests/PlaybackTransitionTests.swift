@@ -2127,6 +2127,7 @@ actor CallResumeTransitionTransport: HTTPTransport {
     func holdCachedSelectionRejection(_ status: Int) { heldSelectionRejection = status }
     func releaseCachedSelectionRejection() { selectionRejectionWaiter?.resume(); selectionRejectionWaiter = nil }
     private var cachedQueue: [Int]?
+    private var finishedCachedQueue = false
     private var selectionReceipt: [String: Any]?
     private var selectionPayload: Data?
     private var loseSelectionResponse = false
@@ -2232,7 +2233,7 @@ actor CallResumeTransitionTransport: HTTPTransport {
     func releaseNext() { pendingNext?.resume(); pendingNext = nil }
     private func state(upcoming: [Int]? = nil) throws -> HTTPResult {
         HTTPResult(status: 200, data: try JSONSerialization.data(withJSONObject: [
-            "partial": false, "current_track_id": current, "position_seconds": positionSeconds,
+            "partial": false, "current_track_id": finishedCachedQueue ? NSNull() : current as Any, "position_seconds": positionSeconds,
             "server_time": revision, "queue_revision": revision, "owner_device_id": owner,
             "owner_epoch": 1, "intent": revision, "playing": playing, "observed": "playing",
             "seek_target_seconds": seekTargetSeconds, "seek_intent": current + seekCounter, "play_id": playOverride ?? current,
@@ -2281,7 +2282,7 @@ actor CallResumeTransitionTransport: HTTPTransport {
                     }
                     playOverride = (playOverride ?? current) + 1
                     seekCounter = current + seekCounter + 1 - target
-                    current = target; revision += 1; playing = true; positionSeconds = 0; seekTargetSeconds = 0
+                    current = target; finishedCachedQueue = false; revision += 1; playing = true; positionSeconds = 0; seekTargetSeconds = 0
                     cachedQueue = Array(prefix.dropFirst()); lastTransition = operation
                     if let source = value["source"] as? [String: String], let kind = source["kind"], let id = source["id"] {
                         let selected = LibrarySource(kind: kind, id: id)
@@ -2333,11 +2334,14 @@ actor CallResumeTransitionTransport: HTTPTransport {
                     nextWaiting = true
                     if !immediateTransitions { await withCheckedContinuation { pendingNext = $0 } }
                     await restoreAudio?()
-                    let selectedNext = value["expected_next"] as? Int ?? 2
+                    let selectedNext = value["expected_next"] as? Int ?? (cachedQueue == nil ? 2 : cachedQueue?.first)
                     if playOverride != nil { playOverride! += 1 }
-                    seekCounter = current + seekCounter + 1 - selectedNext
-                    current = selectedNext; revision += 1; nextCommits += 1; playing = true
-                    if cachedQueue?.first == current { cachedQueue?.removeFirst() }
+                    if let selectedNext {
+                        seekCounter = current + seekCounter + 1 - selectedNext
+                        current = selectedNext; playing = true
+                        if cachedQueue?.first == current { cachedQueue?.removeFirst() }
+                    } else { finishedCachedQueue = true; playing = false; seekCounter += 1 }
+                    revision += 1; nextCommits += 1
                     lastTransition = value["transition_id"] as? String
                     if loseNextAck { loseNextAck = false; throw URLError(.networkConnectionLost) }
                 } else if action == "play", value["track_id"] is Int || value["source"] is [String: Any] {

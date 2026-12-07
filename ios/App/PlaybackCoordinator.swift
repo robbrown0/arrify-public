@@ -444,7 +444,6 @@ struct PlaybackNetworkSnapshot: Sendable {
             owner.transitionTask = owner.backgroundTasks.begin("Finish song transition") { [weak owner] in
                 owner?.finishBackgroundTransition()
             }
-            let playID = owner.state?.playId
             let session = owner.sessionGeneration
             let completion = UUID(); owner.endedGeneration = completion
             owner.endedTask = Task {
@@ -461,13 +460,16 @@ struct PlaybackNetworkSnapshot: Sendable {
                         guard owner.sessionGeneration == session, owner.endedGeneration == completion else { return }
                     }
                     guard !Task.isCancelled, owner.sessionGeneration == session, owner.endedGeneration == completion else { return }
-                    guard owner.permission.allowsPlayback(ownsOutput: owner.ownsOutput, serverPlaying: owner.state?.playing == true, mediaReady: true), owner.state?.currentTrackId == ended, owner.state?.playId == playID else { break }
+                    guard owner.permission.allowsPlayback(ownsOutput: owner.ownsOutput, serverPlaying: owner.state?.playing == true, mediaReady: true),
+                          owner.state?.currentTrackId == ended, owner.player.currentItem.map(ObjectIdentifier.init) == identity,
+                          owner.loadedKey != nil, owner.loadedKey == owner.completedKey else { break }
                     await owner.send("next", automatic: true)
                     guard !Task.isCancelled, owner.sessionGeneration == session, owner.endedGeneration == completion else { return }
-                    if owner.state?.playId != playID { break }
+                    if owner.player.currentItem.map(ObjectIdentifier.init) != identity || owner.loadedKey != owner.completedKey { break }
                     do { try await Task.sleep(for: .seconds(attempt + 1)) } catch { return }
                 }
-                if owner.state?.playId == playID, owner.state?.playing == true {
+                if owner.player.currentItem.map(ObjectIdentifier.init) == identity,
+                   owner.loadedKey != nil, owner.loadedKey == owner.completedKey, owner.state?.playing == true {
                     // Keep the ended item fenced: reloading the unchanged server
                     // track would replay it from an old heartbeat cursor.
                     owner.player.pause()
@@ -2379,7 +2381,7 @@ struct PlaybackNetworkSnapshot: Sendable {
             projected = next
         }
         guard projected.currentTrackId == audible.currentTrackId else { return }
-        let oldKey = loadedKey, hadProgress = playbackProgressConfirmed
+        let oldKey = loadedKey, hadProgress = loadedKey != nil && progressVerifiedKey == loadedKey
         let newKey = projected.currentTrackId.map { "\($0):\(projected.ownerEpoch):\(projected.playId)" }
         cachedTransitions = rebound; cachedExpected = expected; cachedBefore = bases; cachedMutationDependency = nil
         state = projected.withLocalPlayback(playing: audible.playing)
@@ -2388,6 +2390,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         }
         if desiredKey == oldKey { desiredKey = newKey }
         loadedKey = newKey; seekIntent = projected.seekIntent
+        if completedKey == oldKey { completedKey = newKey }
         if hadProgress { progressVerifiedKey = newKey }
         if playbackPriority?.target == oldKey { playbackPriority?.target = newKey }
         if navigationTarget == oldKey { navigationTarget = newKey }
@@ -2592,6 +2595,7 @@ struct PlaybackNetworkSnapshot: Sendable {
     private func synchronizeCachedTransitions() {
         guard !externalOutput, !commandMutationInFlight,
               cachedTransitions.first?.action != "play" || playbackProgressConfirmed || playbackFailed || recovering ||
+                  (loadedKey != nil && completedKey == loadedKey) ||
                   (state?.playing == false && cachedControl?.playing == false) || offlinePausePending,
               cachedSyncTask == nil, ProcessInfo.processInfo.systemUptime >= cachedSyncAfter,
               !cachedTransitions.isEmpty || cachedReconcileRequired else { return }
@@ -2628,6 +2632,7 @@ struct PlaybackNetworkSnapshot: Sendable {
                     // A different Play can be appended while an earlier Next is
                     // awaiting its ACK. Recheck its own audio start at every head.
                     if command.action == "play", !self.playbackProgressConfirmed, !self.playbackFailed, !self.recovering,
+                       !(self.loadedKey != nil && self.completedKey == self.loadedKey),
                        !(self.state?.playing == false && self.cachedControl?.playing == false), !self.offlinePausePending { return }
                     self.cachedSubmitted.insert(command.cachedTransitionId ?? command.transitionId ?? "")
                     let received = try await self.api.command(command)
