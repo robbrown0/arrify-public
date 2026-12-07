@@ -1008,8 +1008,14 @@ extension PlaybackTransitionTests {
             XCTAssertFalse(player.showsPauseControl)
             let readsBeforeResume = await transport.stateRequests
             await player.send("resume")
-            for _ in 0..<500 where !player.isPlaying { try await Task.sleep(for: .milliseconds(10)) }
-            XCTAssertTrue(player.isPlaying, audiobook ? "Explicit music Resume must survive a cancelled audiobook-handoff verification" : "Explicit Resume must survive an interruption")
+            let sample = player.player.currentTime().seconds
+            let baseline = sample.isFinite ? sample : 0
+            for _ in 0..<500 where !player.playbackProgressConfirmed || player.player.currentTime().seconds <= baseline + 0.1 {
+                player.checkPlaybackProgress()
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertTrue(player.playbackProgressConfirmed, audiobook ? "Explicit music Resume must survive a cancelled audiobook-handoff verification" : "Explicit Resume must survive an interruption")
+            XCTAssertGreaterThan(player.player.currentTime().seconds, baseline + 0.1)
             if audiobook {
                 let readsAfterResume = await transport.stateRequests
                 XCTAssertGreaterThan(readsAfterResume, readsBeforeResume, "The new request must expedite a fresh canonical ownership read")
