@@ -1399,6 +1399,15 @@
           },
           "expected_current_empty": {
             "type": "boolean"
+          },
+          "cached_history_ids": {
+            "type": "array",
+            "maxItems": 250,
+            "items": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "Intermediate Previous-stack occurrences when coalescing only unsent cached commands; never a playback-statistics claim."
           }
         },
         "required": [

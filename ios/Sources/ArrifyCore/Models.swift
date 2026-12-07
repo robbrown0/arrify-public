@@ -210,6 +210,7 @@ public struct PlaybackCommand: Encodable, Sendable {
     public var transitionId: String?
     public var cachedTransitionId: String?
     public var cachedPrefixIds: [Int]?
+    public var cachedHistoryIds: [Int]?
     public var expectedIntent: Int?
     public var expectedPlayId: Int?
     public var expectedCurrentEmpty: Bool?

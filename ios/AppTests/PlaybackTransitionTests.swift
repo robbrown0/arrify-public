@@ -191,7 +191,7 @@ final class PlaybackTransitionTests: XCTestCase {
         executionTimeAllowance = 60
     }
 
-    @MainActor func fixture(cachedNext: Bool = false, windowSize: Int = 2, queueSize: Int? = nil, extendedCache: Bool = false, preloadCachedAssets: Bool = false, downloadProbe: StartupCacheProbe? = nil, makePlayerItem: ((URL) -> AVPlayerItem)? = nil, onHistoryRecorded: (@MainActor () -> Void)? = nil, audioSession: any PlaybackAudioSession = UITestAudioSession(), backgroundTasks: any PlaybackBackgroundTasks = SystemPlaybackBackgroundTasks(), audioLifecycle: AudioSessionLifecycleObservation.Mode = .automatic, currentOnlyStartup: Bool = false, restrictDownloadsAfterWarmup: Bool = false, holdFutureManifest: Bool = false) async throws -> (PlaybackCoordinator, CallResumeTransitionTransport) {
+    @MainActor func fixture(cachedNext: Bool = false, windowSize: Int = 2, queueSize: Int? = nil, extendedCache: Bool = false, preloadCachedAssets: Bool = false, downloadProbe: StartupCacheProbe? = nil, makePlayerItem: ((URL) -> AVPlayerItem)? = nil, onHistoryRecorded: (@MainActor () -> Void)? = nil, audioSession: any PlaybackAudioSession = UITestAudioSession(), backgroundTasks: any PlaybackBackgroundTasks = SystemPlaybackBackgroundTasks(), audioLifecycle: AudioSessionLifecycleObservation.Mode = .automatic, currentOnlyStartup: Bool = false, restrictDownloadsAfterWarmup: Bool = false, holdFutureManifest: Bool = false, source: LibrarySource? = nil) async throws -> (PlaybackCoordinator, CallResumeTransitionTransport) {
         let transport = CallResumeTransitionTransport()
         if currentOnlyStartup { await transport.honorCurrentOnlyStartup() }
         let api = APIClient(transport: transport, store: UITestStore())
@@ -230,6 +230,7 @@ final class PlaybackTransitionTests: XCTestCase {
         defer { if !fixtureReady { coordinator.stop() } }
         coordinator.onHistoryRecorded = onHistoryRecorded
         await transport.setOwner(coordinator.deviceId)
+        if let source { await transport.setContext(source, playing: true) }
         let manifest = try await api.manifest(deviceId: coordinator.deviceId, epoch: 1, profile: "original", windowCount: extendedCache ? 64 : 4)
         await cache.fill(manifest, api: api)
         for id in 1...(queueSize ?? windowSize) { try streamingFixtureFiles.add(id, bytes: bytes) }
@@ -2125,6 +2126,8 @@ actor CallResumeTransitionTransport: HTTPTransport {
     private var selectionPayload: Data?
     private var loseSelectionResponse = false
     private(set) var cachedSelectionCommits = 0
+    private(set) var cachedSelectionRequests = 0
+    private(set) var acceptedCachedHistories: [[Int]] = []
     func dropCachedSelectionAcknowledgement() { loseSelectionResponse = true }
     private var context: LibrarySource?
     private var shuffled = false
@@ -2255,6 +2258,7 @@ actor CallResumeTransitionTransport: HTTPTransport {
                 let action = value["action"] as? String
                 if action == "play", let operation = value["cached_transition_id"] as? String,
                    let prefix = value["cached_prefix_ids"] as? [Int], let target = prefix.first {
+                    cachedSelectionRequests += 1
                     let payload = try JSONSerialization.data(withJSONObject: value, options: .sortedKeys)
                     if selectionReceipt?["id"] as? String == operation {
                         guard payload == selectionPayload else { return HTTPResult(status: 409, data: Data(#"{"error":{"code":"playback_changed","message":"Changed selection"}}"#.utf8)) }
@@ -2278,6 +2282,7 @@ actor CallResumeTransitionTransport: HTTPTransport {
                     selectionReceipt = ["id": operation, "prefix_ids": prefix, "owner_epoch": 1,
                         "queue_revision": revision, "current_track_id": current, "intent": revision, "play_id": playOverride!]
                     selectionPayload = payload; cachedSelectionCommits += 1
+                    acceptedCachedHistories.append(value["cached_history_ids"] as? [Int] ?? [])
                     if holdSelectionResponse { await withCheckedContinuation { selectionWaiter = $0 } }
                     if loseSelectionResponse { loseSelectionResponse = false; throw URLError(.networkConnectionLost) }
                     return try state()
@@ -2412,7 +2417,10 @@ actor CallResumeTransitionTransport: HTTPTransport {
             }
             let requested = input?["window_count"] as? Int ?? 4
             let count = extendedManifest ? min(64, max(4, requested)) : 4
-            let ids = honorsCurrentOnly && currentOnly ? [current] : Array((rollingWindow ? current : 1)...min(windowSize, rollingWindow ? current + count - 1 : windowSize))
+            let ids: [Int]
+            if honorsCurrentOnly && currentOnly { ids = [current] }
+            else if let cachedQueue { ids = Array(([current] + cachedQueue).prefix(count)) }
+            else { ids = Array((rollingWindow ? current : 1)...min(windowSize, rollingWindow ? current + count - 1 : windowSize)) }
             if preparingRepresentations { preparingManifestResponses += 1 }
             var result: [String: Any] = [
                 "owner_epoch": 1, "queue_revision": revision, "retry_after_seconds": 1,

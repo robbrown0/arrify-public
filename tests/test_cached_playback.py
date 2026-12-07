@@ -188,6 +188,30 @@ class CachedPlaybackTests(unittest.TestCase):
         with patch('app.native_library.selection', side_effect=ValueError('Source removed')):
             self.assertEqual(self.call(data)['cached_playback_receipt'], result['cached_playback_receipt'])
 
+    def test_unavailable_intermediate_history_does_not_reject_the_requested_song(self):
+        self.start(); data = self.request(); data['cached_history_ids'] = [2,999,3]
+        accepted = self.call(data)
+        self.assertEqual(accepted['current_track_id'], 3)
+        self.assertEqual(self.l.load(1)['history'], [1,2,3])
+        self.call(data)
+        self.assertEqual(self.l.load(1)['history'], [1,2,3])
+
+    def test_coalesced_unsent_history_is_atomic_bounded_and_never_replayed(self):
+        self.start(); data = self.request(); data['cached_history_ids'] = [2,3,2,1]
+        accepted = self.call(data); first = self.l.load(1)
+        self.assertEqual(first['history'], [1,2,3,2,1])
+        self.assertEqual(self.a.db.execute('SELECT count(*) FROM history').fetchone()[0], 0,
+                         'Queue history must never fabricate timed listening statistics')
+        self.call(data)
+        self.assertEqual(self.l.load(1)['history'], first['history'])
+        changed = dict(data, cached_history_ids=[2,3,1])
+        with self.assertRaises(PlaybackConflict): self.call(changed)
+        self.assertEqual(self.l.load(1)['history'], first['history'])
+        newer = self.request(); newer['cached_history_ids'] = [1]*250
+        self.call(newer)
+        self.assertEqual(len(self.l.load(1)['history']), 250)
+        self.assertEqual(self.l.load(1)['history'], [1]*250)
+
     def test_malformed_request_is_rejected_without_state_or_rng_changes(self):
         self.start(); data = self.request(); before = self.l.load(1)
         for field, value in [('expected_revision', True), ('expected_play_id', -1),

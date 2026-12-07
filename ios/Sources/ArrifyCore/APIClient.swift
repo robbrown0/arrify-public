@@ -235,7 +235,9 @@ public actor APIClient {
         if method == "POST", path == "/api/v1/native/playback", let body,
            let value = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
            value["cached_transition_id"] != nil {
-            let caps = try await capabilities(endpoint)
+            let response = try await measuredSend("/api/v1/native/capabilities", method: "GET", body: nil,
+                                                  saved: saved, endpoint: endpoint)
+            let caps = try Self.decode(response, as: Capabilities.self)
             guard caps.serverId == saved.serverId else { throw APIError.serverChanged }
             guard caps.features.contains("cached_playback_v1") else { throw APIError.unsupportedServer }
         }

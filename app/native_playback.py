@@ -53,7 +53,7 @@ def cached_playback(listening, library, uid, data, *, authorize=None):
     import json
     import re
     allowed = {'action', 'device_id', 'device_name', 'cached_transition_id', 'cached_prefix_ids',
-               'source', 'ids', 'track_id', 'shuffle', 'owner_epoch', 'expected_revision',
+               'source', 'ids', 'track_id', 'shuffle', 'owner_epoch', 'expected_revision', 'cached_history_ids',
                'expected_current', 'expected_current_empty', 'expected_intent', 'expected_play_id',
                'takeover_if_inactive'}
     if not isinstance(data, dict) or set(data) - allowed or data.get('action') != 'play':
@@ -67,6 +67,10 @@ def cached_playback(listening, library, uid, data, *, authorize=None):
             or type(data.get('shuffle', False)) is not bool
             or not isinstance(data.get('device_name', ''), str) or len(data.get('device_name', '')) > 60):
         raise NativeError(400, 'invalid_request', 'Invalid cached selection.')
+    history = data.get('cached_history_ids', [])
+    if (not isinstance(history, list) or len(history) > 250
+            or any(type(tid) is not int or not 0 < tid < 2**53 for tid in history)):
+        raise NativeError(400, 'invalid_request', 'Invalid cached playback history.')
     for field in ('owner_epoch', 'expected_revision', 'expected_intent', 'expected_play_id'):
         if type(data.get(field)) is not int or not 0 <= data[field] < 2**53:
             raise NativeError(400, 'invalid_request', 'Invalid cached selection fence.')
@@ -117,6 +121,11 @@ def cached_playback(listening, library, uid, data, *, authorize=None):
         if receipt is not None:
             return result(state, receipt)
     prepared, command = _prepare_cached_selection(library, listening.a, uid, data, prefix)
+    available_history = []
+    for tid in history:
+        try: library.track(tid)
+        except (ValueError, LookupError): continue
+        available_history.append(tid)
     with listening.a.lock:
         with listening.a.transaction():
             state, receipt = inspect()
@@ -132,6 +141,9 @@ def cached_playback(listening, library, uid, data, *, authorize=None):
             receipt = {'id': operation, 'fingerprint': fingerprint, 'prefix_ids': list(prefix),
                        'owner_epoch': owner['epoch'], 'queue_revision': owner['revision'],
                        'current_track_id': state['current'], 'intent': owner['intent'], 'play_id': owner['play_id']}
+            # Coalesced unsent transitions retain the bounded Previous stack.
+            # This is not a claim of timed playback and writes no listening stats.
+            state['history'] = (state['history'] + available_history)[-250:]
             state['_cached_playback_receipt'] = receipt
             state['last_transition'] = operation
             listening.a.db.execute('UPDATE player SET state=? WHERE user_id=?', (json.dumps(state), uid))
