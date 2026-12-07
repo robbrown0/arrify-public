@@ -77,7 +77,7 @@ struct PlaybackNetworkSnapshot: Sendable {
     private var cachedControl: CachedControl?
     private var cachedControlTask: Task<Void, Never>?
     private var cachedControlRetryAfter = 0.0
-    private var cachedAccessRevoked = false
+    private var authorizationRevision = 0
     private var cachedSyncAfter = 0.0
     private var cachedSyncFailures = 0
     private var commandSequence = 0
@@ -120,7 +120,7 @@ struct PlaybackNetworkSnapshot: Sendable {
     }
     private func handPlaybackPriorityToMedia(_ token: UUID?) {
         guard let token, playbackPriority?.token == token else { return }
-        if ownsOutput, state?.playing == true, !playbackFailed, let desiredKey {
+        if ownsOutput, state?.playing == true, !playbackFailed, !permission.authorizationRevoked, let desiredKey {
             playbackPriority?.target = desiredKey
         } else { endPlaybackPriority(token) }
     }
@@ -195,6 +195,7 @@ struct PlaybackNetworkSnapshot: Sendable {
     var busy = false
     var message: String?
     private static let changedQueueMessage = "The queue changed. Tap Play to continue."
+    private static let accountAccessMessage = "Playback access was denied. Check your account."
     private func clearPreparationMessage() {
         // Reconciliation can prepare the server's new current item while
         // waiting for explicit consent. Keep the reason for that pause visible.
@@ -721,6 +722,7 @@ struct PlaybackNetworkSnapshot: Sendable {
     var externalControl: ((String, Double?) -> Bool)?
     private var externalOutput = false
     func suspendForAudiobook() {
+        retireCachedControl()
         systemSession.clear()
         pendingLocalStarts.removeAll()
         routeCancelledStartIntent = nil
@@ -871,7 +873,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         cachedSyncGeneration = UUID(); cachedSyncTask?.cancel(); cachedSyncTask = nil; cachedSyncAfter = 0; cachedSyncFailures = 0
         cachedTransitions = []; cachedReconcileRequired = false; cachedResumeCandidate = nil; cachedConfirmedRevision = nil; cachedMetadata = [:]; offlinePausePending = false
         retireCachedControl()
-        cachedAccessRevoked = false
+        authorizationRevision = 0
         endPlaybackPriority()
         sessionGeneration = UUID(); permission = PlaybackPermission(); connectionInterrupted = false; connectionFailures = 0; message = nil
         aheadTask?.cancel(); aheadTask = nil; aheadCompletedRevision = nil; finishBackgroundTransition()
@@ -959,10 +961,14 @@ struct PlaybackNetworkSnapshot: Sendable {
             resumeRecoveryAfterConnection()
             resumeEndedAfterConnection()
         } catch where RequestCancellation.matches(error) || Task.isCancelled {} catch {
-            guard generation == sessionGeneration, !Task.isCancelled else { return }
-            connectionFailures += 1
-            connectionInterrupted = connectionFailures >= 2
-            serverConnection = await api.connection()
+            let connection = await api.connection()
+            guard generation == sessionGeneration, revision == controlRevision, !Task.isCancelled else { return }
+            if handlePlaybackAccessFailure(error) {
+                connectionFailures = 0; connectionInterrupted = false
+            } else {
+                connectionFailures += 1; connectionInterrupted = connectionFailures >= 2
+            }
+            serverConnection = connection
         }
     }
     private(set) var selectingTrackID: Int?
@@ -1060,6 +1066,7 @@ struct PlaybackNetworkSnapshot: Sendable {
     }
     func send(_ action: String, ids: [Int]? = nil, seek: Double? = nil, automatic: Bool = false,
               source: LibrarySource? = nil, trackId: Int? = nil, shuffle: Bool? = nil, mode: String? = nil, index: Int? = nil, from: Int? = nil, to: Int? = nil, revision: Int? = nil, selection: UUID? = nil, expectedSource: LibrarySource? = nil, routeLoss: RouteLossPause? = nil) async {
+        let requestAuthorization = authorizationRevision
         let seekIdentity = action == "seek" ? state.map(PlaybackIdentity.init) : nil
         let seekSession = sessionGeneration
         let awaitedOwnershipTransfer = action == "seek" ? inFlightOwnershipTransfer : nil
@@ -1196,7 +1203,8 @@ struct PlaybackNetworkSnapshot: Sendable {
                     let item = makePlayerItem(file)
                     player.pause(); player.removeAllItems(); queuedTracks = [ObjectIdentifier(item): cachedID]
                     player.insert(item, after: nil); queuedEpoch = before.ownerEpoch
-                    desiredKey = key; loadedKey = key; loadedProfile = mediaWindow[cachedID]?.profile ?? loadedProfile
+                    desiredKey = key; loadedKey = key
+                    loadedProfile = (mediaWindow[cachedID] ?? cache.completedMedia(cachedID))?.profile ?? loadedProfile
                     seekIntent = before.seekIntent; busy = true; preparationSeeking = true
                     protectInstalledCache(); updateReceiverMetadata()
                     do { try await readyAndSeek(item, position: target) }
@@ -1222,7 +1230,7 @@ struct PlaybackNetworkSnapshot: Sendable {
             synchronizeCachedControl()
             return
         }
-        if action == "resume", !commandInFlight, ownsOutput, state?.playing == true,
+        if action == "resume", !permission.authorizationRevoked, !commandInFlight, ownsOutput, state?.playing == true,
            cachedTransitions.isEmpty, cachedSyncTask == nil, !cachedReconcileRequired,
            loadedKey != nil, loadedKey != completedKey, playbackFailed || player.currentItem?.status == .failed {
             retry(); return
@@ -1404,7 +1412,9 @@ struct PlaybackNetworkSnapshot: Sendable {
             guard routePauseIsCurrent(), !Task.isCancelled else { return }
             let update = try await withPlaybackPriority(priorityToken) { try await self.api.command(command) }
             trace("command-ack")
-            if generation == sessionGeneration { cachedAccessRevoked = false }
+            if generation == sessionGeneration, requestAuthorization == authorizationRevision {
+                permission.confirmAuthorization()
+            }
             if action == "takeover", generation == sessionGeneration, update.ownerDeviceId == deviceId,
                update.currentTrackId == fresh.currentTrackId, update.playId == fresh.playId, update.ownerEpoch > fresh.ownerEpoch {
                 completedOwnershipTransfer = OwnershipTransfer(operation: operation, session: generation,
@@ -1425,7 +1435,8 @@ struct PlaybackNetworkSnapshot: Sendable {
                 routeCancelledStartIntent = nil
             }
             guard generation == sessionGeneration, requestIsCurrent(), routePauseIsCurrent(), !Task.isCancelled else { return }
-            message = nil; connectionFailures = 0; connectionInterrupted = false
+            message = permission.authorizationRevoked ? Self.accountAccessMessage : nil
+            connectionFailures = 0; connectionInterrupted = false
             await apply(update)
             handPlaybackPriorityToMedia(priorityToken)
             if navigation {
@@ -1441,6 +1452,7 @@ struct PlaybackNetworkSnapshot: Sendable {
             finishNavigation()
             guard !Task.isCancelled, !RequestCancellation.matches(error) else { return }
             message = error.localizedDescription
+            handlePlaybackAccessFailure(error)
             trace("command-failed \(DiagnosticError.fields(error))")
             liveUpdatePending = true
         }
@@ -1482,6 +1494,7 @@ struct PlaybackNetworkSnapshot: Sendable {
             // The tap precedes task scheduling. An intervening route loss must
             // cancel even a fallback Resume that has not entered send yet.
             guard isCurrent() else { return }
+            if self.permission.authorizationRevoked { await self.send("resume"); return }
             if !self.cachedTransitions.isEmpty || self.cachedSyncTask != nil || self.cachedReconcileRequired {
                 await self.send("resume"); return
             }
@@ -2119,11 +2132,11 @@ struct PlaybackNetworkSnapshot: Sendable {
     /// Called at end-of-item, before any network await. Only completed local
     /// files from the last authorized window qualify; unknown songs never do.
     private func cachedCurrentFile() -> URL? {
-        guard ownsOutput, permission.enabled, !externalOutput, !cachedAccessRevoked,
+        guard ownsOutput, permission.enabled, !externalOutput, !permission.authorizationRevoked,
               !permission.reconciling, !cachedReconcileRequired,
               let state, let id = state.currentTrackId,
               completedKey != "\(id):\(state.ownerEpoch):\(state.playId)",
-              let media = mediaWindow[id], let file = cache.file(for: media),
+              let media = mediaWindow[id] ?? cache.completedMedia(id), let file = cache.file(for: media),
               media.state == "ready" else { return nil }
         return file
     }
@@ -2131,6 +2144,16 @@ struct PlaybackNetworkSnapshot: Sendable {
     private func retireCachedControl() {
         cachedControl = nil; cachedControlTask?.cancel(); cachedControlTask = nil
         cachedControlRetryAfter = 0
+    }
+    private func revokePlaybackAuthorization() {
+        authorizationRevision += 1
+        permission.revokeAuthorization(); player.pause(); cancelRecovery(); endPlaybackPriority()
+    }
+    @discardableResult private func handlePlaybackAccessFailure(_ error: Error) -> Bool {
+        guard case APIError.rejected(let status, _, _) = error, [401, 403].contains(status) else { return false }
+        revokePlaybackAuthorization()
+        message = Self.accountAccessMessage
+        return true
     }
 
     /// A same-owner heartbeat already has durable sequence/current/intent
@@ -2184,12 +2207,16 @@ struct PlaybackNetworkSnapshot: Sendable {
                 self.cachedControlRetryAfter = ProcessInfo.processInfo.systemUptime + 3
                 self.serverConnection = connection
                 if case APIError.rejected(let status, _, _) = error, [401, 403, 409].contains(status) {
-                    if [401, 403].contains(status) { self.cachedAccessRevoked = true }
+                    self.handlePlaybackAccessFailure(error)
                     self.cachedControl = nil; self.cachedControlTask = nil
                     self.player.pause(); self.permission.userPause()
-                    self.message = Self.changedQueueMessage
+                    if status == 409 { self.message = Self.changedQueueMessage }
                     self.publishNowPlaying()
-                    Task { [weak self] in await self?.reconcile(report: false) }
+                    if status == 409 {
+                        self.cachedReconcileRequired = true
+                        self.permission.beginReconciliation()
+                        self.synchronizeCachedTransitions()
+                    }
                 }
                 PlaybackDiagnostics.event("cached-resume sync-deferred \(DiagnosticError.fields(error))")
             }
@@ -2201,16 +2228,17 @@ struct PlaybackNetworkSnapshot: Sendable {
         let after: PlaybackState
         let id: Int
         let file: URL
+        let media: MediaItem
     }
     /// Permission may need explicit session activation. All file/queue/owner
     /// eligibility is still knowable synchronously before that activation waits.
     private func cachedSuccessor(automatic: Bool) -> CachedSuccessor? {
-        guard !cachedAccessRevoked, player.status == .readyToPlay, player.currentItem?.status == .readyToPlay,
+        guard !permission.authorizationRevoked, player.status == .readyToPlay, player.currentItem?.status == .readyToPlay,
               cachedTransitions.count < 63, !cachedReconcileRequired, !busy, !recovering, let before = state,
               ownsOutput, profile == loadedProfile, let id = before.upcomingTrackIds?.first,
-              let media = mediaWindow[id], let file = cache.file(for: media),
+              let media = mediaWindow[id] ?? cache.completedMedia(id), let file = cache.file(for: media),
               let after = before.advancingCached(to: id, automatic: automatic) else { return nil }
-        return CachedSuccessor(before: before, after: after, id: id, file: file)
+        return CachedSuccessor(before: before, after: after, id: id, file: file, media: media)
     }
     private func advanceCachedSuccessor(automatic: Bool = true) -> Bool {
         let started = ProcessInfo.processInfo.systemUptime
@@ -2250,7 +2278,8 @@ struct PlaybackNetworkSnapshot: Sendable {
         authorizedQueue?.witnessedNext(from: before, to: after)
         cache.witnessedCoverageNext(from: before, to: after)
         state = after
-        track = cachedMetadata[id]
+        mediaWindow[id] = successor.media
+        track = cachedMetadata[id] ?? successor.media.track
         artwork = nil; receiverArtwork = nil; systemArtwork = nil
         refreshArtwork()
         let key = "\(id):\(after.ownerEpoch):\(after.playId)"
@@ -2347,7 +2376,7 @@ struct PlaybackNetworkSnapshot: Sendable {
                 self.cachedSyncFailures = min(self.cachedSyncFailures + 1, 5)
                 self.cachedSyncAfter = ProcessInfo.processInfo.systemUptime + min(60, 3 * pow(2, Double(self.cachedSyncFailures - 1))) * Double.random(in: 0.8...1.2)
                 if case APIError.rejected(let status, let code, _) = error, [401, 403, 409].contains(status) {
-                    if [401, 403].contains(status) { self.cachedAccessRevoked = true }
+                    self.handlePlaybackAccessFailure(error)
                     self.retireCachedControl()
                     // Capture the entire local projection before clearing its journal.
                     // Authentication failures and an unknown conflict never grant resume.
@@ -2369,7 +2398,7 @@ struct PlaybackNetworkSnapshot: Sendable {
                         self.desiredKey = nil; self.loadedKey = nil; self.busy = false; self.preparationSeeking = false
                     }
                     self.finishNavigation()
-                    self.message = "Playback paused while checking the queue."
+                    self.message = [401, 403].contains(status) ? Self.accountAccessMessage : "Playback paused while checking the queue."
                     self.publishNowPlaying()
                     PlaybackDiagnostics.event("cached-transition rejected status=\(status)")
                     // One immediate read, never a replayed mutating Next. A failed

@@ -1,6 +1,21 @@
 import XCTest
 @testable import ArrifyCore
 final class PlaybackPermissionTests: XCTestCase {
+    func testKnownRevocationCannotBeClearedByPlayActivationOrInterruptionAdvice() {
+        var permission = PlaybackPermission()
+        permission.userPlayAfterSessionActivation()
+        permission.revokeAuthorization()
+        permission.interruptionBegan(wasPlaying: true, ownsOutput: true)
+        permission.interruptionEnded(shouldResume: true)
+        permission.userPlayAfterSessionActivation()
+        XCTAssertTrue(permission.authorizationRevoked)
+        XCTAssertFalse(permission.allowsPlayback(ownsOutput: true, serverPlaying: true, mediaReady: true))
+        permission.confirmAuthorization()
+        XCTAssertTrue(permission.allowsPlayback(ownsOutput: true, serverPlaying: true, mediaReady: true))
+        permission.userPause()
+        permission.confirmAuthorization()
+        XCTAssertFalse(permission.allowsPlayback(ownsOutput: true, serverPlaying: true, mediaReady: true), "Authentication is not a new Play tap")
+    }
     func testRestoredSessionRequiresUserIntent() {
         let permission = PlaybackPermission()
         XCTAssertFalse(permission.allowsPlayback(ownsOutput: true, serverPlaying: true, mediaReady: true))

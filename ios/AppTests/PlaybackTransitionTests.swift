@@ -2079,6 +2079,7 @@ actor CallResumeTransitionTransport: HTTPTransport {
     private var networkUnavailable = false
     private var accountForbidden = false
     private(set) var offlineRequests = 0
+    private(set) var stateRequests = 0
     private var lastReportSequence = 0
     var serverIsPlaying: Bool { playing }
     var serverRevision: Int { revision }
@@ -2219,6 +2220,7 @@ actor CallResumeTransitionTransport: HTTPTransport {
     func send(_ request: URLRequest) async throws -> HTTPResult {
         if networkUnavailable { offlineRequests += 1; throw URLError(.notConnectedToInternet) }
         let path = request.url!.path
+        if path.hasSuffix("/native/playback"), request.httpMethod != "POST" { stateRequests += 1 }
         if accountForbidden, path.hasSuffix("/native/playback") {
             return HTTPResult(status: 403, data: Data(#"{"error":{"code":"account_disabled","message":"Account unavailable."}}"#.utf8))
         }
@@ -2278,6 +2280,9 @@ actor CallResumeTransitionTransport: HTTPTransport {
                 else if action == "shuffle" { shuffled.toggle(); revision += 1 }
                 else if action == "pause" { playing = false; revision += 1 }
                 else if action == "heartbeat" {
+                    if value["device_id"] as? String != owner || value["owner_epoch"] as? Int != 1 {
+                        return HTTPResult(status: 409, data: Data(#"{"error":{"code":"playback_changed","message":"Playback moved."}}"#.utf8))
+                    }
                     observations.append(Observation(current: value["expected_current"] as? Int ?? 0,
                         observed: value["observed"] as? String ?? "", afterNext: current == 2))
                     // Match Listening's real sequence/current/intent semantics;
@@ -2295,6 +2300,9 @@ actor CallResumeTransitionTransport: HTTPTransport {
                     if heldHeartbeatKind == value["observed"] as? String {
                         heldHeartbeatKind = nil
                         await withCheckedContinuation { heartbeatWaiters.append($0) }
+                        if accountForbidden {
+                            return HTTPResult(status: 403, data: Data(#"{"error":{"code":"account_disabled","message":"Account unavailable."}}"#.utf8))
+                        }
                     }
                     if loseHeartbeatResponse { loseHeartbeatResponse = false; throw URLError(.networkConnectionLost) }
                     return response

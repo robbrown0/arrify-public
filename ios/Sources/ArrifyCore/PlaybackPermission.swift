@@ -5,6 +5,7 @@ public struct PlaybackPermission: Sendable {
     public private(set) var interrupted = false
     public private(set) var needsUserResume = false
     public private(set) var reconciling = false
+    public private(set) var authorizationRevoked = false
     private var resumeAfterInterruption = false
     public init() {}
     public mutating func userPlay() { enabled = true; needsUserResume = false }
@@ -16,6 +17,10 @@ public struct PlaybackPermission: Sendable {
         userPlay()
     }
     public mutating func userPause() { needsUserResume = true; resumeAfterInterruption = false }
+    /// Only a newer authenticated request may clear a confirmed account denial.
+    /// User taps, session activation and late interruption advice cannot do so.
+    public mutating func revokeAuthorization() { authorizationRevoked = true; userPause() }
+    public mutating func confirmAuthorization() { authorizationRevoked = false }
     /// A rejected optimistic transition blocks audio without inventing a user Pause.
     /// Explicit Play and interruption recommendations cannot bypass verification.
     public mutating func beginReconciliation() { reconciling = true }
@@ -37,6 +42,6 @@ public struct PlaybackPermission: Sendable {
         resumeAfterInterruption = false
     }
     public func allowsPlayback(ownsOutput: Bool, serverPlaying: Bool, mediaReady: Bool) -> Bool {
-        enabled && !interrupted && !needsUserResume && !reconciling && ownsOutput && serverPlaying && mediaReady
+        enabled && !authorizationRevoked && !interrupted && !needsUserResume && !reconciling && ownsOutput && serverPlaying && mediaReady
     }
 }

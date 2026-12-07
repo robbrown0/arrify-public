@@ -217,6 +217,7 @@ extension PlaybackTransitionTests {
         await player.send("pause")
         for _ in 0..<300 { if !(await transport.serverIsPlaying) { break }; try await Task.sleep(for: .milliseconds(10)) }
         let mutations = await transport.resumeRequests
+        let reportsBefore = await transport.observations.filter { $0.observed == "playing" }.count
         await transport.loseOneHeartbeatResponse()
         await player.send("resume")
         for _ in 0..<500 where !player.playbackProgressConfirmed { player.checkPlaybackProgress(); try await Task.sleep(for: .milliseconds(10)) }
@@ -229,6 +230,12 @@ extension PlaybackTransitionTests {
         XCTAssertEqual(after, mutations, "Heartbeat recovery must not replay a Resume mutation")
         let serverPlaying = await transport.serverIsPlaying
         XCTAssertTrue(serverPlaying)
+        let reportsAfter = await transport.observations.filter { $0.observed == "playing" }.count
+        XCTAssertGreaterThanOrEqual(reportsAfter, reportsBefore + 2, "Observe the committed/lost report AND a real sequence-fenced retry")
+        let reads = await transport.stateRequests
+        await player.foregrounded()
+        let readsAfter = await transport.stateRequests
+        XCTAssertGreaterThan(readsAfter, reads, "A confirmed retry must drain the local overlay so ordinary reconciliation can run again")
     }
     @MainActor func testConfirmedAccountRevocationStopsCachedPlaybackAndBlocksAnotherOfflineStart() async throws {
         let (player, transport) = try await fixture(cachedNext: true)
@@ -237,7 +244,7 @@ extension PlaybackTransitionTests {
         await player.send("pause")
         await transport.setAccountForbidden(true)
         await player.send("resume")
-        for _ in 0..<500 where player.message != "The queue changed. Tap Play to continue." {
+        for _ in 0..<500 where player.message != "Playback access was denied. Check your account." {
             player.checkPlaybackProgress()
             try await Task.sleep(for: .milliseconds(10))
         }
@@ -248,6 +255,94 @@ extension PlaybackTransitionTests {
         try await Task.sleep(for: .milliseconds(200))
         XCTAssertEqual(player.player.rate, 0, "Known revocation must not be treated like an ordinary unavailable network")
         XCTAssertFalse(player.showsPauseControl)
+        player.retry()
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(player.player.rate, 0, "Legacy Retry/recovery must honor the same known-revocation barrier")
+    }
+    @MainActor func testOrdinaryPlaybackPollRevocationBlocksLaterOfflineResume() async throws {
+        let (player, transport) = try await fixture(cachedNext: true)
+        defer { player.stop() }
+        try await settleSourceFixture(player)
+        let before = await transport.stateRequests
+        await transport.setAccountForbidden(true)
+        await player.reconcile(report: false)
+        let after = await transport.stateRequests
+        XCTAssertGreaterThan(after, before, "Exercise the ordinary state polling boundary, not only the cached heartbeat")
+        XCTAssertEqual(player.player.rate, 0)
+        await transport.setNetworkUnavailable(true)
+        await player.send("resume")
+        XCTAssertEqual(player.player.rate, 0)
+        XCTAssertFalse(player.showsPauseControl)
+    }
+    @MainActor func testOlderAcceptedPlayCannotClearNewerConfirmedAccountRevocation() async throws {
+        let (player, transport) = try await fixture(cachedNext: true, windowSize: 4)
+        defer { player.stop(); Task { await transport.releaseHeartbeats(); await transport.releaseCommittedSelection() } }
+        try await settleSourceFixture(player)
+        await transport.holdHeartbeat("paused")
+        await player.send("pause")
+        for _ in 0..<300 { if await transport.heartbeatWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+        let held = await transport.heartbeatWaiting
+        XCTAssertTrue(held)
+        await transport.holdCommittedSelection()
+        let selection = Task { await player.play(source: LibrarySource(kind: "albums", id: "other"), trackId: 2) }
+        for _ in 0..<300 { if await transport.selectionResponseWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+        let selected = await transport.selectionResponseWaiting
+        XCTAssertTrue(selected)
+        await transport.setAccountForbidden(true)
+        await transport.releaseHeartbeats()
+        for _ in 0..<300 where player.message != "Playback access was denied. Check your account." { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(player.message, "Playback access was denied. Check your account.")
+        await transport.releaseCommittedSelection(); await selection.value
+        await transport.setNetworkUnavailable(true)
+        await player.send("resume")
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(player.player.rate, 0, "A late pre-revocation 200 must not authorize offline audio again")
+        XCTAssertFalse(player.showsPauseControl)
+        XCTAssertFalse(player.cache.startupPending, "Revoked playback cannot keep supporting work behind an impossible startup")
+    }
+    @MainActor func testConfirmedOwnershipConflictRequiresFreshStateBeforeAnotherCachedResume() async throws {
+        let (player, transport) = try await fixture(cachedNext: true)
+        defer { player.stop(); Task { await transport.releaseStateRequests() } }
+        try await settleSourceFixture(player)
+        await player.send("pause")
+        for _ in 0..<300 { if !(await transport.serverIsPlaying) { break }; try await Task.sleep(for: .milliseconds(10)) }
+        await transport.setOwner(String(repeating: "b", count: 32))
+        await transport.holdStateRequests()
+        await player.send("resume")
+        for _ in 0..<500 {
+            player.checkPlaybackProgress()
+            if await transport.stateRequestWaiting { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let held = await transport.stateRequestWaiting
+        XCTAssertTrue(held, "The ownership denial must enter the canonical-state barrier")
+        XCTAssertEqual(player.player.rate, 0)
+        let retry = Task { await player.send("resume") }
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(player.player.rate, 0, "Known stale ownership cannot be reused while its fresh-state read is held")
+        await transport.releaseStateRequests(); await retry.value
+    }
+    @MainActor func testCurrentOnlyRecoveryDoesNotHideCompletedFutureCacheFromOfflineSkips() async throws {
+        let (player, transport) = try await fixture(cachedNext: true, windowSize: 4, queueSize: 8,
+                                                   extendedCache: true, currentOnlyStartup: true)
+        defer { player.stop(); Task { await transport.releaseFutureManifest() } }
+        try await settleSourceFixture(player)
+        for _ in 0..<500 where (player.state?.upcomingTrackIds?.count ?? 0) < 7 { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(player.state?.upcomingTrackIds?.count, 7)
+        await transport.holdFutureManifest()
+        player.recoverServerRoute()
+        for _ in 0..<1000 where player.recovering || !player.playbackProgressConfirmed { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(player.playbackProgressConfirmed)
+        let hints = await transport.currentOnlyHints
+        XCTAssertTrue(hints.contains(true))
+        XCTAssertNotNil(player.cache.completedMedia(2))
+        await transport.setNetworkUnavailable(true)
+        for id in 2...6 {
+            await player.send("next")
+            for _ in 0..<500 where player.state?.currentTrackId != id || !player.playbackProgressConfirmed { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertEqual(player.state?.currentTrackId, id)
+            XCTAssertTrue(player.playbackProgressConfirmed, "Retained complete files remain usable beyond the latest current-only manifest")
+        }
     }
     @MainActor func testCachedNextAndNaturalEndPreserveUsefulPredictiveTransfer() async throws {
         for automatic in [false, true] {
