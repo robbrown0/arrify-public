@@ -230,6 +230,15 @@ public actor APIClient {
     private func sendAuthorized(_ path: String, method: String, body: Data?, saved: Credential, workLease: SupportingWorkGate.Lease? = nil) async throws -> HTTPResult {
         let epoch = generation
         let endpoint = try await router.selected()
+        // Negotiate only after local audio has begun. Legacy servers must never
+        // receive a cached Play they could apply without its idempotent receipt.
+        if method == "POST", path == "/api/v1/native/playback", let body,
+           let value = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+           value["cached_transition_id"] != nil {
+            let caps = try await capabilities(endpoint)
+            guard caps.serverId == saved.serverId else { throw APIError.serverChanged }
+            guard caps.features.contains("cached_playback_v1") else { throw APIError.unsupportedServer }
+        }
         let observation = await router.beginObservation()
         guard epoch == generation, !Task.isCancelled else { throw CancellationError() }
         let result: HTTPResult

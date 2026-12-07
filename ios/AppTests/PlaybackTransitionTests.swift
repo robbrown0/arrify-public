@@ -2120,6 +2120,12 @@ actor CallResumeTransitionTransport: HTTPTransport {
     private(set) var selectedTracks: [Int] = []
     private(set) var selectedSources: [LibrarySource] = []
     private(set) var genericSourceCommands: [(String, LibrarySource?)] = []
+    private var cachedQueue: [Int]?
+    private var selectionReceipt: [String: Any]?
+    private var selectionPayload: Data?
+    private var loseSelectionResponse = false
+    private(set) var cachedSelectionCommits = 0
+    func dropCachedSelectionAcknowledgement() { loseSelectionResponse = true }
     private var context: LibrarySource?
     private var shuffled = false
     private var holdSelectionResponse = false
@@ -2223,9 +2229,10 @@ actor CallResumeTransitionTransport: HTTPTransport {
             "owner_epoch": 1, "intent": revision, "playing": playing, "observed": "playing",
             "seek_target_seconds": seekTargetSeconds, "seek_intent": current + seekCounter, "play_id": playOverride ?? current,
             "last_transition_id": lastTransition as Any? ?? NSNull(),
+            "cached_playback_receipt": selectionReceipt as Any? ?? NSNull(),
             "context": context.map { ["kind": $0.kind, "id": $0.id, "name": "Fixture collection"] } as Any? ?? NSNull(),
             "shuffle": shuffled,
-            "upcoming_track_ids": upcoming ?? (removeAcknowledgedUpcoming && nextCommits > 0 ? [] : current < windowSize ? Array((current + 1)...min(windowSize, rollingWindow ? current + 3 : windowSize)) : [])
+            "upcoming_track_ids": upcoming ?? cachedQueue.map { Array($0.prefix(3)) } ?? (removeAcknowledgedUpcoming && nextCommits > 0 ? [] : current < windowSize ? Array((current + 1)...min(windowSize, rollingWindow ? current + 3 : windowSize)) : [])
         ] as [String: Any]))
     }
     func send(_ request: URLRequest) async throws -> HTTPResult {
@@ -2235,11 +2242,46 @@ actor CallResumeTransitionTransport: HTTPTransport {
         if accountForbidden, path.hasSuffix("/native/playback") {
             return HTTPResult(status: 403, data: Data(#"{"error":{"code":"account_disabled","message":"Account unavailable."}}"#.utf8))
         }
-        if path.hasSuffix("/capabilities") { capabilityRequests += 1 }
+        if path.hasSuffix("/capabilities") {
+            capabilityRequests += 1
+            let response = try await fallback.send(request)
+            var value = try JSONSerialization.jsonObject(with: response.data) as! [String: Any]
+            value["features"] = (value["features"] as? [String] ?? []) + ["cached_playback_v1"]
+            return HTTPResult(status: response.status, data: try JSONSerialization.data(withJSONObject: value))
+        }
         if path.hasSuffix("/native/playback") {
             if request.httpMethod == "POST", let body = request.httpBody,
                let value = try JSONSerialization.jsonObject(with: body) as? [String: Any] {
                 let action = value["action"] as? String
+                if action == "play", let operation = value["cached_transition_id"] as? String,
+                   let prefix = value["cached_prefix_ids"] as? [Int], let target = prefix.first {
+                    let payload = try JSONSerialization.data(withJSONObject: value, options: .sortedKeys)
+                    if selectionReceipt?["id"] as? String == operation {
+                        guard payload == selectionPayload else { return HTTPResult(status: 409, data: Data(#"{"error":{"code":"playback_changed","message":"Changed selection"}}"#.utf8)) }
+                        return try state()
+                    }
+                    guard value["device_id"] as? String == owner, value["owner_epoch"] as? Int == 1,
+                          value["expected_revision"] as? Int == revision, value["expected_intent"] as? Int == revision,
+                          value["expected_current"] as? Int == current, value["expected_play_id"] as? Int == (playOverride ?? current) else {
+                        return HTTPResult(status: 409, data: Data(#"{"error":{"code":"playback_changed","message":"Changed selection"}}"#.utf8))
+                    }
+                    playOverride = (playOverride ?? current) + 1
+                    seekCounter = current + seekCounter + 1 - target
+                    current = target; revision += 1; playing = true; positionSeconds = 0; seekTargetSeconds = 0
+                    cachedQueue = Array(prefix.dropFirst()); lastTransition = operation
+                    if let source = value["source"] as? [String: String], let kind = source["kind"], let id = source["id"] {
+                        let selected = LibrarySource(kind: kind, id: id)
+                        context = selected; selectedSources.append(selected)
+                    } else { context = nil }
+                    selectedTracks.append(target)
+                    shuffled = value["shuffle"] as? Bool ?? false
+                    selectionReceipt = ["id": operation, "prefix_ids": prefix, "owner_epoch": 1,
+                        "queue_revision": revision, "current_track_id": current, "intent": revision, "play_id": playOverride!]
+                    selectionPayload = payload; cachedSelectionCommits += 1
+                    if holdSelectionResponse { await withCheckedContinuation { selectionWaiter = $0 } }
+                    if loseSelectionResponse { loseSelectionResponse = false; throw URLError(.networkConnectionLost) }
+                    return try state()
+                }
                 if action == "resume" { resumeRequests += 1 }
                 if action == "seek" {
                     let target = value["position"] as? Double ?? 0
@@ -2276,7 +2318,11 @@ actor CallResumeTransitionTransport: HTTPTransport {
                     nextWaiting = true
                     if !immediateTransitions { await withCheckedContinuation { pendingNext = $0 } }
                     await restoreAudio?()
-                    current = value["expected_next"] as? Int ?? 2; revision += 1; nextCommits += 1; playing = true
+                    let selectedNext = value["expected_next"] as? Int ?? 2
+                    if playOverride != nil { playOverride! += 1 }
+                    seekCounter = current + seekCounter + 1 - selectedNext
+                    current = selectedNext; revision += 1; nextCommits += 1; playing = true
+                    if cachedQueue?.first == current { cachedQueue?.removeFirst() }
                     lastTransition = value["transition_id"] as? String
                     if loseNextAck { loseNextAck = false; throw URLError(.networkConnectionLost) }
                 } else if action == "play", value["track_id"] is Int || value["source"] is [String: Any] {

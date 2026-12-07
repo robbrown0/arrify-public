@@ -22,6 +22,20 @@ final class PendingPlaybackTransitionsTests: XCTestCase {
         XCTAssertEqual(result.queueRevision,4)
         XCTAssertEqual(result.upcomingTrackIds,[5])
     }
+    func testSelectionAndNextProjectionPreserveRepeatedCachedOccurrences() throws {
+        let before = try acknowledged()
+        var selection = PlaybackCommand(action: "play", deviceId: "device")
+        selection.cachedTransitionId = "immutable-selection"; selection.cachedPrefixIds = [9, 7, 9, 6]
+        selection.ownerEpoch = 1; selection.expectedCurrent = 2; selection.expectedRevision = 2
+        selection.expectedIntent = 2; selection.expectedPlayId = 2
+        let result = try XCTUnwrap(before.applyingPendingTransitions([selection, next(9,7,revision:3)]))
+        XCTAssertEqual(result.currentTrackId, 7); XCTAssertEqual(result.upcomingTrackIds, [9,6])
+        XCTAssertEqual(result.playId, 4); XCTAssertEqual(result.intent, 4); XCTAssertEqual(result.queueRevision, 4)
+        XCTAssertTrue(result.playing)
+        selection.expectedIntent = 1
+        XCTAssertNil(before.applyingPendingTransitions([selection]), "Newer remote intent must invalidate an unsent cached selection")
+    }
+
     func testProjectionRejectsChangedQueueRevisionOwnerAndUnexpectedSuccessor() throws {
         let state = try acknowledged()
         XCTAssertNil(state.applyingPendingTransitions([next(2,3,revision:3)]))
