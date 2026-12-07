@@ -253,9 +253,6 @@ final class PlaybackTransitionTests: XCTestCase {
         if preloadCachedAssets {
             print("FIXTURE_ASSET_PRELOAD count=\(preparedAssets.count) milliseconds=\((ProcessInfo.processInfo.systemUptime - assetPreparationStarted) * 1000)")
         }
-        if restrictDownloadsAfterWarmup {
-            cache.configure(PredictiveCachePlan(mode: .restricted, allowDownloads: false), cellular: false)
-        }
         if holdFutureManifest { await transport.holdFutureManifest() }
         await coordinator.send("resume")
         let startupWindowSize = holdFutureManifest ? 1 : windowSize
@@ -269,6 +266,9 @@ final class PlaybackTransitionTests: XCTestCase {
             let detail = "Fixture failed to play: \(error?.domain ?? "none") / \(error?.code ?? 0), status=\(item?.status.rawValue ?? -1), duration=\(item?.duration.seconds ?? -1), queue=\(coordinator.player.items().count), control=\(coordinator.player.timeControlStatus.rawValue), nonlocal=\(requestedNonlocalAsset), \(coordinator.message ?? "no message")"
             XCTFail(detail)
             throw NSError(domain: "PlaybackFixture", code: 1, userInfo: [NSLocalizedDescriptionKey: detail])
+        }
+        if restrictDownloadsAfterWarmup {
+            cache.configure(PredictiveCachePlan(mode: .restricted, allowDownloads: false), cellular: false)
         }
         arranging = false; initialItem = nil
         // Existing network-path regressions exercise an unverified successor.
