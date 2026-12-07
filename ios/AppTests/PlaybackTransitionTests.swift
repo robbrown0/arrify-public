@@ -2077,6 +2077,9 @@ private final class SilentMediaConnection: @unchecked Sendable {
 
 actor CallResumeTransitionTransport: HTTPTransport {
     private var networkUnavailable = false
+    private var preparingRepresentations = false
+    private(set) var preparingManifestResponses = 0
+    func usePreparingRepresentations() { preparingRepresentations = true }
     private var accountForbidden = false
     private(set) var offlineRequests = 0
     private(set) var stateRequests = 0
@@ -2356,9 +2359,10 @@ actor CallResumeTransitionTransport: HTTPTransport {
             let requested = input?["window_count"] as? Int ?? 4
             let count = extendedManifest ? min(64, max(4, requested)) : 4
             let ids = honorsCurrentOnly && currentOnly ? [current] : Array((rollingWindow ? current : 1)...min(windowSize, rollingWindow ? current + count - 1 : windowSize))
+            if preparingRepresentations { preparingManifestResponses += 1 }
             var result: [String: Any] = [
                 "owner_epoch": 1, "queue_revision": revision, "retry_after_seconds": 1,
-                "items": ids.map { ["track_id": $0, "profile": "original", "state": prepareRequested && $0 == 5 ? "queued" : "ready",
+                "items": ids.map { ["track_id": $0, "profile": "original", "state": preparingRepresentations || (prepareRequested && $0 == 5) ? "queued" : "ready",
                     "url": "/api/v1/stream/\($0)", "mime_type": "audio/wav", "size_bytes": size, "source_revision": "fixture", "duration_seconds": 180] as [String: Any] }
             ]
             if extendedManifest || honorsCurrentOnly { result["window_count"] = count; result["queue_track_ids"] = ids }

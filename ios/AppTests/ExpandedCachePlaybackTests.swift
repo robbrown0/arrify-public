@@ -242,6 +242,7 @@ extension PlaybackTransitionTests {
         defer { player.stop() }
         try await settleSourceFixture(player)
         await player.send("pause")
+        player.connectionInterrupted = true
         await transport.setAccountForbidden(true)
         await player.send("resume")
         for _ in 0..<500 where player.message != "Playback access was denied. Check your account." {
@@ -250,6 +251,7 @@ extension PlaybackTransitionTests {
         }
         XCTAssertEqual(player.player.rate, 0)
         XCTAssertFalse(player.showsPauseControl)
+        XCTAssertFalse(player.showsConnectionRecoveryNotice, "Confirmed account denial is not a reconnecting server")
         await transport.setNetworkUnavailable(true)
         await player.send("resume")
         try await Task.sleep(for: .milliseconds(200))
@@ -343,6 +345,25 @@ extension PlaybackTransitionTests {
             XCTAssertEqual(player.state?.currentTrackId, id)
             XCTAssertTrue(player.playbackProgressConfirmed, "Retained complete files remain usable beyond the latest current-only manifest")
         }
+    }
+    @MainActor func testCompleteLocalAudioResumesOfflineWhileServerRenditionIsPreparing() async throws {
+        let (player, transport) = try await fixture(cachedNext: true, windowSize: 4, extendedCache: true)
+        defer { player.stop() }
+        try await settleSourceFixture(player)
+        await transport.usePreparingRepresentations()
+        await player.send("shuffle")
+        for _ in 0..<500 where player.cache.completedMedia(1)?.state != "queued" { try await Task.sleep(for: .milliseconds(10)) }
+        let responses = await transport.preparingManifestResponses
+        XCTAssertGreaterThan(responses, 0)
+        XCTAssertEqual(player.cache.completedMedia(1)?.state, "queued")
+        let revision = player.state?.queueRevision
+        await player.send("pause")
+        XCTAssertEqual(player.state?.queueRevision, revision, "Readable local bytes must qualify independently of server rendering status")
+        await transport.setNetworkUnavailable(true)
+        await player.send("resume")
+        for _ in 0..<500 where !player.playbackProgressConfirmed { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(player.playbackProgressConfirmed)
+        XCTAssertNil(player.message)
     }
     @MainActor func testCachedNextAndNaturalEndPreserveUsefulPredictiveTransfer() async throws {
         for automatic in [false, true] {

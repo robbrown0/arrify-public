@@ -1145,6 +1145,11 @@ struct PlaybackNetworkSnapshot: Sendable {
         }
         let commandStarted = ProcessInfo.processInfo.systemUptime
         defer { trace("command-finish ms=\(Int((ProcessInfo.processInfo.systemUptime - commandStarted) * 1000))") }
+        if action == "resume", !automatic {
+            let reason = permission.authorizationRevoked ? "authentication" :
+                (!ownsOutput ? "authorization" : (permission.reconciling || cachedReconcileRequired ? "conflict" : "none"))
+            trace("cached-resume stage=local-check cached=\(cachedCurrentFile() != nil) granted=\(ownsOutput) pending=\(cachedTransitions.count) reason=\(reason)")
+        }
         let requestGeneration = sessionGeneration
         // Already downloaded audio belongs to this signed-in local session.
         // Explicit Pause/Resume must not need a route probe, token refresh or GET.
@@ -2061,7 +2066,7 @@ struct PlaybackNetworkSnapshot: Sendable {
                 PlaybackDiagnostics.event("preparation-manifest-ready")
                 remember(manifest)
                 guard let item = manifest.items.first(where: { $0.trackId == id }) else { throw APIError.invalidResponse }
-                if item.state == "ready" {
+                if item.state == "ready" || cache.file(for: item) != nil {
                     let url: URL
                     if let local = cache.file(for: item) { url = local } else { url = try await api.mediaURL(item) }
                     guard !Task.isCancelled, desiredKey == key else { return }
@@ -2136,8 +2141,7 @@ struct PlaybackNetworkSnapshot: Sendable {
               !permission.reconciling, !cachedReconcileRequired,
               let state, let id = state.currentTrackId,
               completedKey != "\(id):\(state.ownerEpoch):\(state.playId)",
-              let media = mediaWindow[id] ?? cache.completedMedia(id), let file = cache.file(for: media),
-              media.state == "ready" else { return nil }
+              let media = mediaWindow[id] ?? cache.completedMedia(id), let file = cache.file(for: media) else { return nil }
         return file
     }
 
@@ -2152,6 +2156,7 @@ struct PlaybackNetworkSnapshot: Sendable {
     @discardableResult private func handlePlaybackAccessFailure(_ error: Error) -> Bool {
         guard case APIError.rejected(let status, _, _) = error, [401, 403].contains(status) else { return false }
         revokePlaybackAuthorization()
+        connectionFailures = 0; connectionInterrupted = false
         message = Self.accountAccessMessage
         return true
     }
@@ -2478,7 +2483,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         let next = state?.repeatMode == "one" ? [] : Array((state?.upcomingTrackIds ?? []).prefix(3))
         let count = max(0, player.items().count - 1)
         for id in next.dropFirst(count) {
-            guard let media = manifest.items.first(where: { $0.trackId == id && $0.state == "ready" }) else { break }
+            guard let media = manifest.items.first(where: { $0.trackId == id }) else { break }
             let url: URL
             if let file = cache.file(for: media) { url = file } else { break }
             guard !Task.isCancelled, ownsOutput, state?.ownerEpoch == manifest.ownerEpoch, state?.queueRevision == revision else { return }
