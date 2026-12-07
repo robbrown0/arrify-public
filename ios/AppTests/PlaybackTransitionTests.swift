@@ -2121,6 +2121,11 @@ actor CallResumeTransitionTransport: HTTPTransport {
     private(set) var selectedTracks: [Int] = []
     private(set) var selectedSources: [LibrarySource] = []
     private(set) var genericSourceCommands: [(String, LibrarySource?)] = []
+    private var heldSelectionRejection: Int?
+    private var selectionRejectionWaiter: CheckedContinuation<Void, Never>?
+    var selectionRejectionWaiting: Bool { selectionRejectionWaiter != nil }
+    func holdCachedSelectionRejection(_ status: Int) { heldSelectionRejection = status }
+    func releaseCachedSelectionRejection() { selectionRejectionWaiter?.resume(); selectionRejectionWaiter = nil }
     private var cachedQueue: [Int]?
     private var selectionReceipt: [String: Any]?
     private var selectionPayload: Data?
@@ -2259,6 +2264,11 @@ actor CallResumeTransitionTransport: HTTPTransport {
                 if action == "play", let operation = value["cached_transition_id"] as? String,
                    let prefix = value["cached_prefix_ids"] as? [Int], let target = prefix.first {
                     cachedSelectionRequests += 1
+                    if let status = heldSelectionRejection {
+                        heldSelectionRejection = nil
+                        await withCheckedContinuation { selectionRejectionWaiter = $0 }
+                        return HTTPResult(status: status, data: Data(#"{"error":{"code":"not_found","message":"Source no longer available"}}"#.utf8))
+                    }
                     let payload = try JSONSerialization.data(withJSONObject: value, options: .sortedKeys)
                     if selectionReceipt?["id"] as? String == operation {
                         guard payload == selectionPayload else { return HTTPResult(status: 409, data: Data(#"{"error":{"code":"playback_changed","message":"Changed selection"}}"#.utf8)) }
