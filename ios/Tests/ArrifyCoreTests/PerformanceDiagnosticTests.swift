@@ -2,6 +2,19 @@ import XCTest
 @testable import ArrifyCore
 
 final class PerformanceDiagnosticTests: XCTestCase, @unchecked Sendable {
+    func testCachedControlAndAuthenticationCooldownEvidenceRemainSanitized() {
+        for event in ["cached-resume local playing=true cached=true op=4",
+                      "auth-refresh-cancelled", "auth-refresh-deferred-network",
+                      "auth-refresh-deferred-server-or-storage", "auth-refresh-joined"] {
+            XCTAssertEqual(PlaybackDiagnosticSanitizer.event(event + " account=private token=secret url=https://private.invalid"), event)
+        }
+        let fields = DiagnosticError.fields(APIError.retryDeferred(until: Date()))
+        XCTAssertTrue(fields.hasSuffix(" reason=cooldown"))
+        XCTAssertEqual(PlaybackDiagnosticSanitizer.event("command-failed " + fields), "command-failed " + fields)
+        let rejected = DiagnosticError.fields(APIError.rejected(status: 403, code: "private", message: "private"))
+        XCTAssertTrue(rejected.hasSuffix(" reason=http-403"))
+        XCTAssertFalse(rejected.contains("private"))
+    }
     func testSeekAndRequestedSuccessorEventsKeepOnlyBoundedPublicMeasurements() {
         let events = ["seek-start target=123.5 playing=true", "seek-completed completed=false landed=false playing=true",
                       "seek-progress-confirmed", "cache-requested-successor-finished",

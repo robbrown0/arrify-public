@@ -87,6 +87,19 @@ public struct PlaybackState: Codable, Sendable {
     public var output: String?
     public var lastTransitionId: String?
 
+    /// Local playback intent does not consume a queue entry or invent a server
+    /// revision. The existing fenced owner heartbeat reconciles it afterwards.
+    public func withLocalPlayback(playing: Bool) -> Self {
+        Self(partial: partial, currentTrackId: currentTrackId, positionSeconds: positionSeconds,
+             serverTime: serverTime, queueRevision: queueRevision, ownerDeviceId: ownerDeviceId,
+             ownerActive: ownerActive, ownerEpoch: ownerEpoch, intent: intent, playing: playing,
+             observed: playing ? "buffering" : "paused", seekTargetSeconds: seekTargetSeconds,
+             seekIntent: seekIntent, playId: playId, upcomingTrackIds: upcomingTrackIds,
+             shuffle: shuffle, repeatMode: repeatMode, queueControlsAvailable: queueControlsAvailable,
+             context: context, durationSeconds: durationSeconds, output: output,
+             lastTransitionId: lastTransitionId)
+    }
+
     /// Predict only a known successor; no new rotation choices are made offline.
     public func advancingCached(to next: Int, automatic: Bool = true) -> Self? {
         guard playing, (!automatic || repeatMode != "one"), upcomingTrackIds?.first == next else { return nil }

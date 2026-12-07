@@ -2076,6 +2076,12 @@ private final class SilentMediaConnection: @unchecked Sendable {
 }
 
 actor CallResumeTransitionTransport: HTTPTransport {
+    private var networkUnavailable = false
+    private(set) var offlineRequests = 0
+    private var lastReportSequence = 0
+    var serverIsPlaying: Bool { playing }
+    var serverRevision: Int { revision }
+    func setNetworkUnavailable(_ value: Bool) { networkUnavailable = value }
     private var requestedManifestFailure: Bool?
     private var requestedFailuresRemaining = 0
     private(set) var requestedManifestFaults = 0
@@ -2199,6 +2205,7 @@ actor CallResumeTransitionTransport: HTTPTransport {
         ] as [String: Any]))
     }
     func send(_ request: URLRequest) async throws -> HTTPResult {
+        if networkUnavailable { offlineRequests += 1; throw URLError(.notConnectedToInternet) }
         let path = request.url!.path
         if path.hasSuffix("/capabilities") { capabilityRequests += 1 }
         if path.hasSuffix("/native/playback") {
@@ -2258,6 +2265,17 @@ actor CallResumeTransitionTransport: HTTPTransport {
                 else if action == "heartbeat" {
                     observations.append(Observation(current: value["expected_current"] as? Int ?? 0,
                         observed: value["observed"] as? String ?? "", afterNext: current == 2))
+                    // Match Listening's real sequence/current/intent semantics;
+                    // status reports do not consume a queue revision.
+                    let sequence = value["report_seq"] as? Int ?? 0
+                    if sequence > lastReportSequence {
+                        lastReportSequence = sequence
+                        if value["expected_current"] as? Int == current,
+                           value["intent"] as? Int == revision {
+                            if value["observed"] as? String == "playing" { playing = true }
+                            if value["observed"] as? String == "paused" { playing = false }
+                        }
+                    }
                     return try state(upcoming: heartbeatUpcoming)
                 }
             } else if holdAllStateRequests {

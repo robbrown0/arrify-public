@@ -168,6 +168,14 @@ public actor APIClient {
         } catch {
             guard generation == epoch else { throw CancellationError() }
             refreshTask = nil
+            let cause = (error as? RouteUnavailable)?.cause ?? error
+            // Replacing a network path cancels the shared identity probe. That
+            // is not a failed authentication attempt and must not delay Play.
+            // Keep any durable refresh attempt and server Retry-After intact.
+            if RequestCancellation.matches(cause) || Task.isCancelled {
+                await authEvent?("refresh-cancelled")
+                throw CancellationError()
+            }
             if case APIError.rejected(let status, let code, _) = error,
                status == 401 && code == "invalid_refresh" {
                 await invalidateSession()
@@ -176,7 +184,6 @@ public actor APIClient {
             refreshFailures = min(refreshFailures + 1, 8)
             let delay = min(60.0, pow(2.0, Double(refreshFailures))) * Double.random(in: 0.75...1.25)
             retryAfter = max(retryAfter, Date().addingTimeInterval(delay))
-            let cause = (error as? RouteUnavailable)?.cause ?? error
             let category = cause is URLError ? "network" : "server-or-storage"
             await authEvent?("refresh-deferred-" + category)
             throw (error as? RouteUnavailable)?.cause ?? error
