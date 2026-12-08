@@ -28,7 +28,9 @@ enum RemoteControlDiagnostics {
     static func failed(_ error: any Error, stage: RemoteDiagnosticRing.Stage,
                        process: RemoteDiagnosticRing.Process, failure: RemoteDiagnosticRing.Failure? = nil,
                        event: RemoteDiagnosticRing.Event = .requestFailed) {
-        record(event, process: process, stage: stage, failure: failure ?? .classify(error))
+        writer.record(.init(event: event, timestamp: Date().timeIntervalSince1970,
+                            process: process, stage: stage, failure: failure ?? .classify(error),
+                            detail: .init(error)))
     }
     static func record(_ entry: RemoteDiagnosticRing.Entry) { writer.record(entry) }
     static func export() async -> DiagnosticCollection { await writer.export() }

@@ -4,6 +4,54 @@ import XCTest
 
 final class RemoteDiagnosticRingTests: XCTestCase {
     private let now = 2_000_000.0
+    func testFailureDetailsRetainSystemCodesWithoutDescriptionsAddressesOrIdentifiers() throws {
+        let underlying = NSError(domain: NSPOSIXErrorDomain, code: 1,
+                                 userInfo: [NSLocalizedDescriptionKey: "PRIVATE_UNDERLYING"])
+        let error = NSError(domain: NSURLErrorDomain, code: -1009,
+                            userInfo: [NSUnderlyingErrorKey: underlying, NSURLErrorFailingURLErrorKey: URL(string: "https://PRIVATE.example/token")!,
+                                       NSLocalizedDescriptionKey: "PRIVATE_TOKEN"])
+        let detail = RemoteDiagnosticRing.ErrorDetail(error, endpoint: "https://user:PRIVATE@192.168.2.6:9999/token")
+        let entry = RemoteDiagnosticRing.Entry(event: .requestFailed, timestamp: now, process: .remoteExtension,
+                                               stage: .challenge, failure: .network, action: .challenge, detail: detail)
+        let encoded = RemoteDiagnosticRing.encode([entry], now: now)
+        let decoded = try XCTUnwrap(RemoteDiagnosticRing.decode(encoded, now: now).first?.detail)
+        XCTAssertEqual(decoded.domain, .url); XCTAssertEqual(decoded.code, -1009)
+        XCTAssertEqual(decoded.underlyingDomain, .posix); XCTAssertEqual(decoded.underlyingCode, 1)
+        XCTAssertEqual(decoded.endpointKind, .privateAddress); XCTAssertEqual(decoded.scheme, .https)
+        let text = String(decoding: encoded, as: UTF8.self)
+        for privateValue in ["PRIVATE", "192.168", "9999", "user:", "token", "example"] { XCTAssertFalse(text.contains(privateValue)) }
+        let unknown = RemoteDiagnosticRing.ErrorDetail(NSError(domain: "PRIVATE_DOMAIN", code: 87654321))
+        XCTAssertNil(unknown.domain); XCTAssertNil(unknown.code)
+    }
+    func testHttpRejectionDetailsAreClosedAndDnsNamesDoNotClaimPublicReachability() throws {
+        let detail = RemoteDiagnosticRing.ErrorDetail(APIError.rejected(status: 403, code: "local_network_required", message: "PRIVATE_MESSAGE"),
+                                                      endpoint: "https://PRIVATE.example")
+        XCTAssertEqual(detail.httpStatus, 403); XCTAssertEqual(detail.rejection, .localNetworkRequired)
+        XCTAssertEqual(detail.endpointKind, .dnsName)
+        let unknown = RemoteDiagnosticRing.ErrorDetail(APIError.rejected(status: 403, code: "PRIVATE_CODE", message: "PRIVATE_MESSAGE"))
+        XCTAssertNil(unknown.rejection); XCTAssertEqual(unknown.httpStatus, 403)
+        for (endpoint, expected) in [("http://box.local", RemoteDiagnosticRing.ErrorDetail.EndpointKind.localName),
+                                     ("http://[fd00::1]", .privateAddress), ("https://[::1]", .loopback),
+                                     ("https://127.0.0.1", .loopback), ("https://203.0.113.8", .address)] {
+            XCTAssertEqual(RemoteDiagnosticRing.ErrorDetail(URLError(.cannotConnectToHost), endpoint: endpoint).endpointKind, expected)
+        }
+    }
+    func testMalformedFailureDetailsAreRejectedAndOldEntriesStillDecode() throws {
+        for detail in [#"{"domain":"private","code":1}"#, #"{"domain":"url","code":99999999999}"#,
+                       #"{"domain":"url"}"#, #"{"httpStatus":999}"#, #"{"rejection":"PRIVATE_CODE"}"#] {
+            let raw = Data("[{\"event\":\"requestFailed\",\"timestamp\":2000000,\"detail\":\(detail)}]".utf8)
+            XCTAssertTrue(RemoteDiagnosticRing.decode(raw, now: now).isEmpty)
+        }
+        let legacy = Data(#"[{"event":"requestFailed","timestamp":2000000}]"#.utf8)
+        XCTAssertEqual(RemoteDiagnosticRing.decode(legacy, now: now).count, 1)
+        XCTAssertNil(RemoteDiagnosticRing.decode(legacy, now: now).first?.detail)
+        let entries = (0..<100).map { _ in RemoteDiagnosticRing.Entry(event: .requestFailed, timestamp: now,
+            detail: .init(URLError(.notConnectedToInternet), endpoint: "https://PRIVATE.local")) }
+        let encoded = RemoteDiagnosticRing.encode(entries, now: now)
+        XCTAssertLessThanOrEqual(encoded.count, RemoteDiagnosticRing.maximumBytes)
+        XCTAssertLessThanOrEqual(RemoteDiagnosticRing.decode(encoded, now: now).count, RemoteDiagnosticRing.maximumEvents)
+        XCTAssertTrue(RemoteDiagnosticRing.decode(encoded, now: now + 8 * 86400).isEmpty)
+    }
     func testStageMetadataPreservesLegacyReaderCompatibilityAndBounds() throws {
         struct LegacyEntry: Decodable { let event: RemoteDiagnosticRing.Event; let timestamp: Double; let latencyBucket: Int? }
         let entries = (0..<100).map { i in

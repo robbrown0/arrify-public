@@ -2,6 +2,7 @@ import XCTest
 @preconcurrency import ActivityKit
 import ArrifyCore
 import NowPlaying
+@preconcurrency import Network
 @testable import Arrify
 
 private actor StageEvidenceTransport: HTTPTransport {
@@ -19,6 +20,77 @@ private actor StageEvidenceTransport: HTTPTransport {
 /// These exercise selection/cleanup in the real coordinator, not OS rendering.
 /// Physical music/book cards on iPadOS 27.0.2 remain an acceptance requirement.
 final class RemotePresentationCompatibilityTests: XCTestCase {
+    @MainActor func testOwnerPublicationDiagnosticsCoalesceWithoutThrottlingNetworkRecovery() async throws {
+        let transport = RefusedPresencePublicationTransport()
+        let api = APIClient(transport: transport, store: UITestStore())
+        try await api.login(endpoint: "https://fixture.invalid", username: "fixture", password: "fixture", deviceName: "Test")
+        var now = 100.0
+        var records: [RemoteDiagnosticRing.Entry] = []
+        let verifier = LocalPeerVerification(monitoring: false, diagnosticNow: { now }, diagnosticRecord: { records.append($0) })
+        for _ in 0..<20 { await verifier.publishCurrentPresence(api: api, owner: "PRIVATE_OWNER", epoch: 1) }
+        XCTAssertEqual(records.count, 1)
+        XCTAssertEqual(records.first?.detail?.rejection, .ownerSessionRequired)
+        await transport.rejectWith("local_network_required")
+        await verifier.publishCurrentPresence(api: api, owner: "PRIVATE_OWNER", epoch: 1)
+        XCTAssertEqual(records.count, 2, "A changed refusal must remain visible inside the diagnostic cooldown")
+        now += 10
+        await verifier.publishCurrentPresence(api: api, owner: "PRIVATE_OWNER", epoch: 1)
+        XCTAssertEqual(records.count, 3)
+        verifier.stop()
+        await verifier.publishCurrentPresence(api: api, owner: "PRIVATE_OWNER", epoch: 2)
+        XCTAssertEqual(records.count, 4, "A replacement listener generation has independent diagnostic state")
+        let calls = await transport.calls
+        XCTAssertEqual(calls, 23, "Diagnostic coalescing must not change existing publication retry admission")
+        XCTAssertTrue(records.allSatisfy { $0.stage == .ownerPublication && $0.failure == .authorization })
+        let exported = String(decoding: RemoteDiagnosticRing.encode(records, now: Date().timeIntervalSince1970), as: UTF8.self)
+        XCTAssertFalse(exported.contains("PRIVATE_OWNER")); XCTAssertFalse(exported.contains("fixture.invalid"))
+    }
+    func testListenerNetworkErrorBridgingNeverExportsArbitraryDomainOrDescription() {
+        for error in [NWError.posix(.EPERM), NWError.tls(-9807)] {
+            let bridged = error as NSError
+            let detail = RemoteDiagnosticRing.ErrorDetail(error)
+            switch bridged.domain {
+            case NSPOSIXErrorDomain: XCTAssertEqual(detail.domain, .posix); XCTAssertEqual(detail.code, bridged.code)
+            case "NSOSStatusErrorDomain": XCTAssertEqual(detail.domain, .osStatus); XCTAssertEqual(detail.code, bridged.code)
+            default: XCTAssertNil(detail.domain); XCTAssertNil(detail.code)
+            }
+        }
+    }
+    @MainActor func testExtensionChallengeFailureCapturesExactCodeAndNeverAttemptsProofOrRetry() async throws {
+        let underlying = NSError(domain: NSPOSIXErrorDomain, code: 1, userInfo: [NSLocalizedDescriptionKey: "PRIVATE_POLICY"])
+        let error = NSError(domain: NSURLErrorDomain, code: -1009, userInfo: [NSUnderlyingErrorKey: underlying])
+        let transport = StageEvidenceTransport([.failure(error)])
+        let access = RemoteMediaAccess(id: "PRIVATE_ID", endpoint: "https://192.168.1.6", grant: "PRIVATE_GRANT",
+                                      expires: Date().addingTimeInterval(3600).timeIntervalSince1970, scope: "PRIVATE_SCOPE")
+        var records: [RemoteDiagnosticRing.Entry] = [], proofs = 0
+        let client = RemoteMediaClient(id: access.id, transport: transport, loadAccess: { _ in access },
+            process: .remoteExtension, exchangeProof: { _, _ in proofs += 1; return "PRIVATE_PROOF" }, record: { records.append($0) })
+        do { _ = try await client.read(); XCTFail("Challenge must fail before proof") }
+        catch { XCTAssertTrue((error as NSError).domain == NSURLErrorDomain) }
+        XCTAssertEqual(proofs, 0)
+        let actions = await transport.actions; XCTAssertEqual(actions, ["challenge"])
+        XCTAssertEqual(records.count, 1)
+        XCTAssertEqual(records.first?.stage, .challenge)
+        XCTAssertEqual(records.first?.detail?.domain, .url); XCTAssertEqual(records.first?.detail?.code, -1009)
+        XCTAssertEqual(records.first?.detail?.underlyingDomain, .posix); XCTAssertEqual(records.first?.detail?.underlyingCode, 1)
+        XCTAssertEqual(records.first?.detail?.endpointKind, .privateAddress)
+        let exported = String(decoding: RemoteDiagnosticRing.encode(records, now: Date().timeIntervalSince1970), as: UTF8.self)
+        for secret in ["PRIVATE", "192.168", access.id, access.grant, access.scope] { XCTAssertFalse(exported.contains(secret)) }
+    }
+    @MainActor func testExtensionHttpRejectionRetainsOnlyAllowlistedCodeAndStatus() async throws {
+        let access = stageEvidenceAccess()
+        let transport = StageEvidenceTransport([.success(.init(status: 403,
+            data: Data(#"{"error":{"code":"local_network_required","message":"PRIVATE_MESSAGE","request_id":"PRIVATE_ID"}}"#.utf8)))])
+        var records: [RemoteDiagnosticRing.Entry] = []
+        let client = RemoteMediaClient(id: access.id, transport: transport, loadAccess: { _ in access },
+            exchangeProof: { _, _ in XCTFail("HTTP rejection cannot grant proof"); return "PRIVATE_PROOF" }, record: { records.append($0) })
+        do { _ = try await client.read(); XCTFail("HTTP rejection must propagate") }
+        catch { XCTAssertEqual((error as? RemoteMediaHTTPError)?.status, 403) }
+        XCTAssertEqual(records.first?.detail?.httpStatus, 403)
+        XCTAssertEqual(records.first?.detail?.rejection, .localNetworkRequired)
+        let exported = String(decoding: RemoteDiagnosticRing.encode(records, now: Date().timeIntervalSince1970), as: UTF8.self)
+        XCTAssertFalse(exported.contains("PRIVATE")); XCTAssertFalse(exported.contains("private.example"))
+    }
     @MainActor func testTypedAppleFailuresDoNotInferTheirMeaningFromNumericCode() throws {
         guard #available(iOS 27.0, *) else { throw XCTSkip("Requires the native NowPlaying SDK") }
         XCTAssertEqual(NativeRemoteControls.diagnosticFailure(RemoteMediaSessionError.internalFailure), .systemInternal)
@@ -990,6 +1062,21 @@ private actor HeldPresencePublicationTransport: HTTPTransport {
             calls += 1
             if calls == 1 { await withCheckedContinuation { continuation = $0 } }
             return HTTPResult(status: 200, data: Data(#"{"ok":true}"#.utf8))
+        }
+        return try await fallback.send(request)
+    }
+}
+
+private actor RefusedPresencePublicationTransport: HTTPTransport {
+    let fallback = UITestTransport()
+    private var code = "owner_session_required"
+    private(set) var calls = 0
+    func rejectWith(_ value: String) { code = value }
+    func send(_ request: URLRequest) async throws -> HTTPResult {
+        if request.url?.path.hasSuffix("/local-presence") == true {
+            calls += 1
+            return HTTPResult(status: 403, data: try JSONSerialization.data(withJSONObject:
+                ["error": ["code": code, "message": "PRIVATE_MESSAGE"]]))
         }
         return try await fallback.send(request)
     }
