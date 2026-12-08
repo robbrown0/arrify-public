@@ -278,6 +278,7 @@ struct UpNextView: View {
                     ForEach(entries) { entry in
                         Button { Task { await change("queue_jump", index: entry.index) } } label: {
                             HStack { trackRow(entry.track); Spacer(); Image(systemName: "play.fill").font(.caption) }
+                                .contentShape(Rectangle())
                         }.buttonStyle(.plain).accessibilityLabel("Play queued \(entry.track.title)")
                             .accessibilityIdentifier("queueEntry-\(entry.index)")
                             .contextMenu {
