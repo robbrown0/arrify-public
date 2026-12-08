@@ -1,6 +1,7 @@
 import XCTest
 @preconcurrency import ActivityKit
 import ArrifyCore
+import NowPlaying
 @testable import Arrify
 
 private actor StageEvidenceTransport: HTTPTransport {
@@ -18,6 +19,13 @@ private actor StageEvidenceTransport: HTTPTransport {
 /// These exercise selection/cleanup in the real coordinator, not OS rendering.
 /// Physical music/book cards on iPadOS 27.0.2 remain an acceptance requirement.
 final class RemotePresentationCompatibilityTests: XCTestCase {
+    @MainActor func testTypedAppleFailuresDoNotInferTheirMeaningFromNumericCode() throws {
+        guard #available(iOS 27.0, *) else { throw XCTSkip("Requires the native NowPlaying SDK") }
+        XCTAssertEqual(NativeRemoteControls.diagnosticFailure(RemoteMediaSessionError.internalFailure), .systemInternal)
+        XCTAssertEqual(NativeRemoteControls.diagnosticFailure(RemoteMediaSessionError.invalidAttributes), .invalidData)
+        XCTAssertEqual(NativeRemoteControls.diagnosticFailure(NSError(domain: "PRIVATE", code: 0)), .other)
+        XCTAssertEqual(NativeRemoteControls.diagnosticFailure(CancellationError()), .cancelled)
+    }
     @MainActor func testSetupFailureAndCleanupFailureKeepSeparateStagesAndOriginalError() async throws {
         let root = NSError(domain: "PRIVATE_ROOT", code: 87654321, userInfo: [NSLocalizedDescriptionKey: "PRIVATE_TITLE"])
         let cleanup = URLError(.timedOut)

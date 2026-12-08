@@ -92,11 +92,17 @@ import AVFoundation
                 guard generation==token, !Task.isCancelled,
                       UIApplication.shared.applicationState == .active else { throw CancellationError() }
                 let created = try await systemPresentation(.systemStart) { try await RemoteMediaSession<RemoteMediaState>.start(attributes: attributes) }
-                guard generation==token, !Task.isCancelled else { try? await created.end(); throw CancellationError() }
+                guard generation==token, !Task.isCancelled else {
+                    try? await systemPresentation(.systemEnd) { try await created.end() }
+                    throw CancellationError()
+                }
                 session=created; self.client=client; self.id=id; self.owner=owner; epoch=state.ownerEpoch; contentKey=key
                 RemoteControlDiagnostics.record(.sessionRegistered, process: .application, stage: .systemStart)
             } catch {
-                if self.id==id { let old=session; session=nil; self.client=nil; self.id=nil; try? await old?.end() }
+                if self.id==id {
+                    let old=session; session=nil; self.client=nil; self.id=nil
+                    if let old { try? await systemPresentation(.systemEnd) { try await old.end() } }
+                }
                 await client.end(); throw error
             }
         }
@@ -115,7 +121,7 @@ import AVFoundation
                 do { try await session.requestToBecomeSystemPrimary() }
                 catch {
                     self.failed(error, stage: .systemPrimary,
-                        failure: error as? RemoteMediaSessionError == .internalFailure ? .systemInternal : nil)
+                        failure: Self.diagnosticFailure(error))
                     throw error
                 }
             })
@@ -133,6 +139,14 @@ import AVFoundation
         // erase the only app-side evidence about where setup stopped.
         PlaybackDiagnostics.event("remote-controls-setup-failed remote-stage=\(stage.rawValue) failure-kind=\(reason.rawValue)")
     }
+    static func diagnosticFailure(_ error: any Error) -> RemoteDiagnosticRing.Failure {
+        guard let error = error as? RemoteMediaSessionError else { return .classify(error) }
+        switch error {
+        case .internalFailure: return .systemInternal
+        case .invalidAttributes: return .invalidData
+        @unknown default: return .other
+        }
+    }
     /// Keep framework failures separate from grant, LAN verification and media
     /// reads. Invalid attributes are a data defect, not a compatibility fallback.
     private func systemPresentation<T: Sendable>(_ stage: RemoteDiagnosticRing.Stage,
@@ -140,7 +154,7 @@ import AVFoundation
         do { return try await operation() }
         catch {
             failed(error, stage: stage,
-                failure: error as? RemoteMediaSessionError == .internalFailure ? .systemInternal : nil)
+                failure: Self.diagnosticFailure(error))
             if error as? RemoteMediaSessionError == .internalFailure {
                 throw RemotePlaybackPresentationError.unavailable
             }
@@ -182,7 +196,7 @@ import AVFoundation
         let old=session; let previous=client
         session=nil; client=nil; id=nil; owner=nil; epoch=nil; contentKey=""; lastSignature=""; lastUpdate = .distantPast
         presentation.reset()
-        if let old { try? await old.end() }
+        if let old { try? await systemPresentation(.systemEnd) { try await old.end() } }
         if let previous { await previous.end() }
     }
     func discardRestoredSessions(accesses: [RemoteMediaAccess]) async {
@@ -190,8 +204,8 @@ import AVFoundation
         try? await operations.run { [self] in await discardRestoredSessionsSerialized(accesses: accesses) }
     }
     private func discardRestoredSessionsSerialized(accesses: [RemoteMediaAccess]) async {
-        for old in (try? await RemoteMediaSession<RemoteMediaState>.sessions()) ?? [] {
-            try? await old.end()
+        for old in (try? await systemPresentation(.systemList, { try await RemoteMediaSession<RemoteMediaState>.sessions() })) ?? [] {
+            try? await systemPresentation(.systemEnd) { try await old.end() }
         }
         for access in accesses { await RemoteMediaClient(id:access.id).end(matching: access) }
     }
