@@ -23,9 +23,12 @@ jobs:
           mkdir evidence
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
           cp "$SDK/System/Library/Frameworks/NowPlaying.framework/Modules/NowPlaying.swiftmodule/arm64e-apple-ios.swiftinterface" evidence/NowPlaying.swiftinterface
-          for FRAMEWORK in MetricKit StateReporting; do
+          for FRAMEWORK in MetricKit StateReporting AVSystemRouting MediaDevice AppIntents; do
             cp "$SDK/System/Library/Frameworks/$FRAMEWORK.framework/Modules/$FRAMEWORK.swiftmodule/arm64e-apple-ios.swiftinterface" "evidence/$FRAMEWORK.swiftinterface"
           done
+          xcodebuild -version > evidence/xcode-version.txt
+          xcrun --sdk iphoneos --show-sdk-version > evidence/sdk-version.txt
+          shasum -a 256 evidence/*.swiftinterface > evidence/interfaces.sha256
           for FRAMEWORK in CarPlay AVFAudio; do
             mkdir -p "evidence/$FRAMEWORK"
             cp "$SDK/System/Library/Frameworks/$FRAMEWORK.framework/Headers/"*.h "evidence/$FRAMEWORK/"
