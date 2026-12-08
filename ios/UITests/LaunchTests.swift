@@ -25,14 +25,18 @@ final class LaunchTests: XCTestCase {
         let row: CGRect
         let list: CGRect
         let window: CGRect
-        var fullyVisible: Bool { !row.isEmpty && list.contains(row) && window.contains(row) }
+        let footer: CGRect?
+        var fullyVisible: Bool {
+            !row.isEmpty && list.contains(row) && window.contains(row) &&
+                (footer.map { row.maxY <= $0.minY - 8 } ?? true)
+        }
     }
     private struct VisibleRowObservation {
         let matches: Int
         let frames: VisibleRowFrames?
         let status: String
     }
-    @MainActor private func visibleRowObservation(_ identifier: String, in snapshot: any XCUIElementSnapshot) -> VisibleRowObservation {
+    @MainActor private func visibleRowObservation(_ identifier: String, in snapshot: any XCUIElementSnapshot, clearingFooter: Bool = false) -> VisibleRowObservation {
         let matches = UITestHierarchy.entries(in: snapshot).filter {
             $0.snapshot.elementType == .button && $0.snapshot.identifier == identifier
         }
@@ -44,10 +48,21 @@ final class LaunchTests: XCTestCase {
         }), let window = entry.ancestors.reversed().first(where: { $0.elementType == .window }) else {
             return VisibleRowObservation(matches: 1, frames: nil, status: "missing-container")
         }
-        let frames = VisibleRowFrames(row: entry.snapshot.frame, list: list.frame, window: window.frame)
+        var footer: CGRect?
+        if clearingFooter {
+            let footers = UITestHierarchy.entries(in:snapshot).filter {
+                $0.snapshot.elementType == .button && $0.snapshot.label == "Show playing song" &&
+                    $0.snapshot.isEnabled && !$0.snapshot.frame.isEmpty && window.frame.contains($0.snapshot.frame)
+            }
+            guard footers.count == 1 else {
+                return VisibleRowObservation(matches: 1, frames: nil, status: "footer-count-\(footers.count)")
+            }
+            footer = footers[0].snapshot.frame
+        }
+        let frames = VisibleRowFrames(row: entry.snapshot.frame, list: list.frame, window: window.frame, footer: footer)
         return VisibleRowObservation(matches: 1, frames: frames, status: frames.fullyVisible ? "visible" : "outside-or-empty")
     }
-    @MainActor private func waitForVisibleRowToSettle(_ identifier: String, in app: XCUIApplication) -> Bool {
+    @MainActor private func waitForVisibleRowToSettle(_ identifier: String, in app: XCUIApplication, clearingFooter: Bool = false) -> Bool {
         var previous: VisibleRowFrames?
         var samples = 0
         var stableSince = ProcessInfo.processInfo.systemUptime
@@ -59,7 +74,7 @@ final class LaunchTests: XCTestCase {
             do {
                 // One public capture supplies all geometry. Attribute reads on
                 // its descendant snapshots do not make separate AX round trips.
-                observation = self.visibleRowObservation(identifier, in: try app.snapshot())
+                observation = self.visibleRowObservation(identifier, in: try app.snapshot(), clearingFooter: clearingFooter)
             } catch {
                 observation = VisibleRowObservation(matches: 0, frames: nil, status: "capture-error")
             }
@@ -70,7 +85,7 @@ final class LaunchTests: XCTestCase {
             } else {
                 previous = nil; samples = 0; stableSince = now
             }
-            let geometry = observation.frames.map { "row=\($0.row) list=\($0.list) window=\($0.window)" } ?? "frames=unavailable"
+            let geometry = observation.frames.map { "row=\($0.row) list=\($0.list) window=\($0.window) footer=\(String(describing:$0.footer))" } ?? "frames=unavailable"
             observations.append(String(format: "observation=%d elapsed=%.3f capture=%.3f samples=%d stable=%.3f matches=%d status=%@ ",
                 observations.count + 1, now - started, now - captureStarted, samples, now - stableSince, observation.matches, observation.status) + geometry)
             return samples >= 3 && now - stableSince >= 1
@@ -338,6 +353,32 @@ final class LaunchTests: XCTestCase {
         stale.isInverted = true
         XCTAssertEqual(XCTWaiter.wait(for:[stale],timeout:2),.completed)
     }
+    @MainActor func testHomeAudiobookPlayAndMenuContinueStartWithoutSecondPlay() {
+        for fromMenu in [false,true] {
+            let app = openBookFixture(["ARRIFY_UI_STALE_BOOK_PROGRESS":"1"])
+            app.buttons["Home"].firstMatch.tap()
+            let resume = app.buttons["homeResumeBook-book-one"]
+            XCTAssertTrue(resume.waitForExistence(timeout:15))
+            if fromMenu {
+                app.buttons["homeContinueBookActions-book-one"].tap()
+                let action = app.buttons["Continue listening"]
+                XCTAssertTrue(action.waitForExistence(timeout:5)); action.tap()
+            } else { resume.tap() }
+            let control = app.buttons["audiobookPlayPause"]
+            XCTAssertTrue(control.waitForExistence(timeout:15))
+            let playing = XCTNSPredicateExpectation(predicate:NSPredicate(format:"label == %@","Pause audiobook"),object:control)
+            XCTAssertEqual(XCTWaiter.wait(for:[playing],timeout:15),.completed)
+            let position = app.sliders["audiobookPosition"]
+            XCTAssertTrue(position.exists)
+            let first = position.value as? String ?? ""
+            let advancing = XCTNSPredicateExpectation(predicate:NSPredicate { _,_ in
+                (position.value as? String ?? "") != first
+            },object:nil)
+            XCTAssertEqual(XCTWaiter.wait(for:[advancing],timeout:10),.completed,"One Home action must start real player progress")
+            app.terminate()
+        }
+    }
+
     @MainActor func testAudiobookActionsUnreadAndFinishedStayConsistentAcrossShelves() {
         let app = openBookFixture(["ARRIFY_UI_STALE_BOOK_PROGRESS":"1"],arguments:["-audiobookListLayout","YES"])
         app.buttons["Home"].firstMatch.tap()
@@ -1447,22 +1488,57 @@ extension LaunchTests {
     }
     @MainActor func testLargeQueueLoadsEveryOccurrenceAtVisiblePageBoundaries() {
         executionTimeAllowance = 600
-        let app = openLargeMusicFixture()
-        let expand = app.buttons["expandPlayer"]
-        XCTAssertTrue(expand.waitForExistence(timeout: 15)); expand.coordinate(withNormalizedOffset:CGVector(dx:0.95,dy:0.85)).tap()
-        XCTAssertTrue(app.buttons["upNext"].waitForExistence(timeout: 10)); app.buttons["upNext"].tap()
-        let first = app.buttons["queueEntry-0"], last = app.buttons["queueEntry-249"]
-        XCTAssertTrue(first.waitForExistence(timeout: 15))
-        XCTAssertFalse(last.exists, "Opening the queue must not drain its remaining pages")
-        let list = app.collectionViews.firstMatch
-        for _ in 0..<60 {
-            if let snapshot = try? app.snapshot(), visibleRowObservation("queueEntry-249", in: snapshot).frames?.fullyVisible == true { break }
-            list.swipeUp(velocity: .fast)
+        // The blank center and the accessibility-selected point must each
+        // select the intended occurrence, independently in a fresh session.
+        for kind in ["center", "accessibility"] {
+            let app = openLargeMusicFixture()
+            let expand = app.buttons["expandPlayer"]
+            XCTAssertTrue(expand.waitForExistence(timeout: 15)); expand.coordinate(withNormalizedOffset:CGVector(dx:0.95,dy:0.85)).tap()
+            XCTAssertTrue(app.buttons["upNext"].waitForExistence(timeout: 10)); app.buttons["upNext"].tap()
+            let first = app.buttons["queueEntry-0"], last = app.buttons["queueEntry-249"]
+            XCTAssertTrue(first.waitForExistence(timeout: 15))
+            XCTAssertFalse(last.exists, "Opening the queue must not drain its remaining pages")
+            let list = app.collectionViews.firstMatch
+            for _ in 0..<60 {
+                if let snapshot = try? app.snapshot(), visibleRowObservation("queueEntry-249", in: snapshot, clearingFooter: true).frames?.fullyVisible == true { break }
+                list.swipeUp(velocity: .fast)
+            }
+            XCTAssertTrue(waitForVisibleRowToSettle("queueEntry-249", in: app, clearingFooter: true), "The final queue occurrence must settle fully inside the list and window")
+            guard let snapshot = try? app.snapshot(),
+                  let frames = visibleRowObservation("queueEntry-249", in:snapshot, clearingFooter: true).frames else { XCTFail("Missing footer-clear queue geometry"); return }
+            let row = frames.row
+            let center = CGPoint(x:row.midX,y:row.midY)
+            let before = XCTAttachment(screenshot:app.screenshot()); before.name = "Queue interaction before — " + kind; before.lifetime = .keepAlways; add(before)
+            XCTAssertTrue(last.isHittable, "Repeated songs must retain distinct queue occurrences across pages")
+            func selected(_ timeout: TimeInterval) -> Bool {
+                let result = XCTNSPredicateExpectation(predicate:NSPredicate { _,_ in
+                    let current = app.descendants(matching:.any).matching(identifier:"queueCurrentTrack").firstMatch
+                    return current.exists && current.label.contains("Queue occurrence 250") &&
+                        app.buttons.matching(NSPredicate(format:"identifier BEGINSWITH %@","queueEntry-")).count == 0
+                },object:nil)
+                return XCTWaiter.wait(for:[result],timeout:timeout) == .completed
+            }
+            guard let live = try? app.snapshot(),
+                  let liveFrames = visibleRowObservation("queueEntry-249", in:live, clearingFooter:true).frames,
+                  liveFrames.fullyVisible, liveFrames == frames else {
+                XCTFail("Queue row/footer pose changed before touch"); app.terminate(); return
+            }
+            if kind == "center" {
+                app.coordinate(withNormalizedOffset:.zero).withOffset(CGVector(dx:center.x,dy:center.y)).tap()
+            } else {
+                last.tap()
+            }
+            let didSelect = selected(15)
+            let result = "QUEUE_INTERACTION kind=\(kind) center=(\(center.x),\(center.y)) selected=\(didSelect)"
+            print(result)
+            let receipt = XCTAttachment(string:result); receipt.name = "Queue interaction receipt — " + kind; receipt.lifetime = .keepAlways; add(receipt)
+            let after = XCTAttachment(screenshot:app.screenshot()); after.name = "Queue interaction after — " + kind; after.lifetime = .keepAlways; add(after)
+            XCTAssertTrue(didSelect,"A real \(kind) touch must select occurrence250 and consume the queue through index249")
+            XCTAssertFalse(app.buttons["Retry"].exists)
+            app.terminate()
         }
-        XCTAssertTrue(waitForVisibleRowToSettle("queueEntry-249", in: app), "The final queue occurrence must settle fully inside the list and window")
-        XCTAssertTrue(last.isHittable, "Repeated songs must retain distinct queue occurrences across pages")
-        XCTAssertFalse(app.buttons["Retry"].exists)
     }
+
     @MainActor func testTakeoverFooterClearsAllDestinations() {
         let app = XCUIApplication()
         app.launchEnvironment["ARRIFY_UI_TESTING"] = "1"

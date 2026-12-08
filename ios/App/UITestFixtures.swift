@@ -33,6 +33,8 @@ actor UITestTransport: HTTPTransport {
     private var playing = ProcessInfo.processInfo.environment["ARRIFY_UI_ROW_PLAYBACK"] == "1" ||
         (ProcessInfo.processInfo.environment["ARRIFY_UI_REMOTE_OWNER"] == "1" && ProcessInfo.processInfo.environment["ARRIFY_UI_REMOTE_OWNER_STATE"] != "paused")
     private var currentTrack = ProcessInfo.processInfo.environment["ARRIFY_UI_LONG_LIST"] == "1" ? 75 : 1
+    private var largeQueueStart = 0
+    private var largeQueueRevision = 1
     private var playbackContext = "null"
     private var repeatMode = "off"
     private var shuffle = false
@@ -162,6 +164,20 @@ actor UITestTransport: HTTPTransport {
         let query = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
         func parameter(_ name: String) -> String { query.first { $0.name == name }?.value ?? "" }
         if ProcessInfo.processInfo.environment["ARRIFY_UI_LARGE_LISTS"] == "1" {
+            if path.hasSuffix("/native/playback"), request.httpMethod == "POST", let data = request.httpBody,
+               let body = try JSONSerialization.jsonObject(with:data) as? [String:Any], body["action"] as? String == "queue_jump" {
+                guard let index = body["index"] as? Int, index >= 0, index < 250-largeQueueStart,
+                      body["expected_revision"] as? Int == largeQueueRevision else {
+                    return HTTPResult(status:409,data:Data(#"{"error":{"code":"playback_changed","message":"Queue occurrence or revision changed."}}"#.utf8))
+                }
+                let acceptedRevision = largeQueueRevision
+                largeQueueStart += index+1; largeQueueRevision += 1
+                currentTrack = (largeQueueStart-1)%12+1
+                print("UI_QUEUE_JUMP_ACCEPTED at=\(Date().timeIntervalSince1970) index=\(index) revision=\(acceptedRevision) selected=\(largeQueueStart) remaining=\(250-largeQueueStart)")
+            }
+            if largeQueueStart > 0, path.hasSuffix("/tracks/\(currentTrack)") {
+                return HTTPResult(status:200,data:try JSONSerialization.data(withJSONObject:["track":["id":currentTrack,"title":"Queue occurrence \(largeQueueStart)","artist":"Fixture artist","album":"Album"]]))
+            }
             if path.hasSuffix("/library/detail"), parameter("kind") == "playlists" {
                 let offset = Int(parameter("offset")) ?? 0
                 if offset == 100, !catalogFailures.contains("large-playlist-revision") {
@@ -177,8 +193,9 @@ actor UITestTransport: HTTPTransport {
             }
             if path.hasSuffix("/playback/queue") {
                 let offset = Int(parameter("offset")) ?? 0
-                let rows = (offset..<min(250, offset+100)).map { position in ["index":position,"track":["id":position % 12 + 1,"title":"Queue occurrence \(position+1)","artist":"Fixture artist","album":"Album"]] as [String:Any] }
-                return HTTPResult(status:200, data:try JSONSerialization.data(withJSONObject:["items":rows,"revision":1,"total":250,"next_offset":offset+rows.count < 250 ? offset+rows.count as Any : NSNull()]))
+                let total = 250-largeQueueStart
+                let rows = (min(offset,total)..<min(total, offset+100)).map { position in ["index":position,"track":["id":(largeQueueStart+position) % 12 + 1,"title":"Queue occurrence \(largeQueueStart+position+1)","artist":"Fixture artist","album":"Album"]] as [String:Any] }
+                return HTTPResult(status:200, data:try JSONSerialization.data(withJSONObject:["items":rows,"revision":largeQueueRevision,"total":total,"next_offset":offset+rows.count < total ? offset+rows.count as Any : NSNull()]))
             }
             if path == "/api/v1/browse", parameter("page") == "1" {
                 let offset = Int(parameter("offset")) ?? 0
@@ -338,6 +355,12 @@ actor UITestTransport: HTTPTransport {
             let absentTrack = owner == nil || (owner == "other-device" && remoteState == "no-current")
             let ownerStatus = owner == "other-device" && remoteState == "stale" ? ",\"owner_active\":false" : ""
             value = "{\"context\":\(playbackContext),\"shuffle\":\(shuffle),\"repeat_mode\":\"\(repeatMode)\",\"queue_controls_available\":true,\"partial\":false,\"current_track_id\":\(absentTrack ? "null" : String(currentTrack)),\"position_seconds\":0,\"server_time\":1,\"queue_revision\":1,\"owner_device_id\":\(owner.map { "\"\($0)\"" } ?? "null"),\"owner_epoch\":\(bookEpoch),\"intent\":1,\"playing\":\(playing),\"observed\":\"\(playing && ProcessInfo.processInfo.environment["ARRIFY_UI_ROW_PLAYBACK"] == "1" ? "playing" : "paused")\",\"seek_target_seconds\":0,\"seek_intent\":0,\"play_id\":1,\"upcoming_track_ids\":[2]\(ownerStatus)}"
+            if ProcessInfo.processInfo.environment["ARRIFY_UI_LARGE_LISTS"] == "1", largeQueueStart > 0 {
+                value = value.replacingOccurrences(of:"\"queue_revision\":1",with:"\"queue_revision\":\(largeQueueRevision)")
+                    .replacingOccurrences(of:"\"intent\":1",with:"\"intent\":\(largeQueueRevision)")
+                    .replacingOccurrences(of:"\"play_id\":1",with:"\"play_id\":\(largeQueueRevision)")
+                    .replacingOccurrences(of:"\"upcoming_track_ids\":[2]",with:"\"upcoming_track_ids\":\(largeQueueStart == 250 ? "[]" : "[\(largeQueueStart%12+1)]")")
+            }
         }
         let response = ProcessInfo.processInfo.environment["ARRIFY_UI_LONG_TITLE"] == "1"
             ? value.replacingOccurrences(of: "Just Like a Pill", with: "A Very Long Song Title That Wraps Onto Two Lines in the Expanded Player During Keyboard Restoration")

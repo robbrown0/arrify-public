@@ -294,16 +294,27 @@ extension PlaybackTransitionTests {
 
     @MainActor func testInvalidatedCacheEntryCannotTrapImmediatePauseBehindStartup() async throws {
         let (player, transport) = try await fixture(cachedNext: true, windowSize: 4, queueSize: 12, extendedCache: true)
-        defer { player.stop() }
+        defer { player.stop(); Task { await transport.releasePauseAcknowledgement() } }
         try await settleSourceFixture(player)
         let target = try await fixtureTrack(9, player: player, transport: transport)
         await player.play(target, in: [target])
         player.cache.invalidate(9)
-        await player.send("pause")
+        await transport.holdPauseAcknowledgement()
+        let pausing = Task { await player.send("pause") }
+        defer { pausing.cancel() }
+        for _ in 0..<500 {
+            if await transport.pauseAcknowledgementWaiting { break }
+            try await Task.sleep(for:.milliseconds(10))
+        }
+        let waiting = await transport.pauseAcknowledgementWaiting
+        XCTAssertTrue(waiting,"Hold the server's Pause response after committing it")
         XCTAssertEqual(player.player.rate, 0)
+        let pausedAtServer = await transport.serverIsPlaying
+        XCTAssertFalse(pausedAtServer,"Server commit and client acknowledgement are separate boundaries")
+        await transport.releasePauseAcknowledgement(); await pausing.value
         for _ in 0..<1500 {
             let committed = await transport.cachedSelectionCommits, playing = await transport.serverIsPlaying
-            if committed == 1 && !playing { break }
+            if committed == 1 && !playing && player.state?.playing == false { break }
             try await Task.sleep(for: .milliseconds(10))
         }
         let committed = await transport.cachedSelectionCommits, playing = await transport.serverIsPlaying

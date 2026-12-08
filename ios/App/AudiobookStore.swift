@@ -286,7 +286,7 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
     var presented = false
     var sleepChoice = "off"
     var showsPauseControl: Bool { wantsPlayback || preparing }
-    var playbackControlLabel: String { preparing ? "Cancel opening audiobook" : showsPauseControl ? "Pause audiobook" : "Play audiobook" }
+    var playbackControlLabel: String { conflict ? "Review saved place" : preparing ? "Cancel opening audiobook" : showsPauseControl ? "Pause audiobook" : "Play audiobook" }
     var chapter: AudiobookChapter? { AudiobookTimeline.chapter(book?.chapters ?? [], at:position) }
     func isCurrentBook(_ id: String) -> Bool { book?.id == id && (active || preparing) && !conflict }
     func isCurrentChapter(_ chapter: AudiobookChapter, in value: Audiobook) -> Bool {
@@ -298,8 +298,24 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
               value.sourceRevision != nil || value.audioRevision != nil else { return true }
         return AudiobookEdition.matches(book,value)
     }
+    func needsPlaceReview(_ id: String) -> Bool { book?.id == id && conflict }
+    private var quickActionCancellationTicket = UUID()
+    func continueListening(to value: Audiobook) {
+        // A same-book Continue adopts preparation without reopening it. Cancel
+        // older shortcut delivery, but do not let its delayed cancellation pause
+        // the player this newer explicit intent has just adopted.
+        quickActionCancellationTicket = UUID()
+        onUserPlaybackIntent?()
+        presented = true
+        guard !needsPlaceReview(value.id) else { return }
+        if isCurrentBook(value.id), matchesCurrentEdition(value) {
+            if !showsPauseControl { resume() }
+        } else { play(value) }
+    }
     func togglePlayback(for value: Audiobook) {
-        if isCurrentBook(value.id) { toggle() }
+        onUserPlaybackIntent?()
+        if needsPlaceReview(value.id) { presented = true }
+        else if isCurrentBook(value.id), matchesCurrentEdition(value) { toggle() }
         else { play(value) }
     }
     func selectChapter(_ chapter: AudiobookChapter, in value: Audiobook) {
@@ -501,6 +517,9 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
     }
     func refresh() async {
         let ticket = accountGeneration
+        // Foreground/Home refresh can run before the scheduled full restore.
+        // Published resume rows must already have durable account-scoped places.
+        guard await restoreLocalState(), ticket == accountGeneration, !Task.isCancelled else { return }
         do {
             let status = try await api.audiobookStatus()
             guard ticket == accountGeneration else { return }
@@ -670,6 +689,7 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
         // captures a live paused cursor before choosing journal/server progress.
         play(selected)
         let ticket = generation
+        let cancellationTicket = quickActionCancellationTicket
         return await withTaskCancellationHandler {
             do {
                 while account == accountGeneration, ticket == generation, preparing, !Task.isCancelled {
@@ -680,7 +700,8 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
             return active && book?.id == selected.id && playing && !conflict
         } onCancel: { [weak self] in
             Task { @MainActor in
-                guard let self, self.accountGeneration == account, self.generation == ticket else { return }
+                guard let self, self.accountGeneration == account, self.generation == ticket,
+                      self.quickActionCancellationTicket == cancellationTicket else { return }
                 self.pause(capturingPosition: true)
             }
         }
@@ -688,6 +709,11 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
     func play(_ value: Audiobook, restart: Bool = false, useRemote: Bool = false, previousLease: String? = nil, startingAt: Double? = nil) {
         onUserPlaybackIntent?()
         guard !unreadBooks.contains(value.id) else { return }
+        // Hydrating current metadata does not resolve a saved-place conflict.
+        // Only an explicit recovery, restart or chapter/place choice may replace it.
+        if needsPlaceReview(value.id), !restart, !useRemote, startingAt == nil {
+            presented = true; return
+        }
         // An earlier successful activation is not proof that the car still gives
         // this app audio focus after disconnect/suspension. Activation itself
         // remains after the existing ownership checks and media preparation.
@@ -824,7 +850,7 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
             if offline, let stamp = downloads.records[value.id]?.remoteStamp { checkpoint.baseRemoteStamp = max(checkpoint.baseRemoteStamp, stamp) }
             pending[value.id] = Pending(checkpoint:checkpoint, lease:manifest?.lease, playing:true, dirty:false)
         }
-        persist(); systemControls()
+        persist(); systemControls(); startHeartbeat()
         onInstalledBook?(value.id)
         PlaybackDiagnostics.event(offline ? "audiobook-open-offline" : "audiobook-open-stream")
     }
