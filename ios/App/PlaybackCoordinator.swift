@@ -1455,11 +1455,12 @@ struct PlaybackNetworkSnapshot: Sendable {
         let generation = sessionGeneration
         do {
             let fresh: PlaybackState
-            if navigation, let known = state {
-                // Owner and remote Next/Previous carry revision and song fences.
+            if navigation || action == "takeover", let known = state {
+                // Next/Previous and explicit takeover carry revision fences.
                 // The server validates these atomically; a preliminary GET can
                 // block a safe command behind a stalled foreground state read.
                 // A stale command is rejected, reconciled, and never replayed.
+                // Play here must not wait for a redundant preliminary state GET.
                 fresh = known
                 trace("command-state-local")
             } else {

@@ -25,7 +25,7 @@ import ArrifyCore
             try await Task.sleep(for: .milliseconds(10))
         }
     }
-    private func fixture() async throws -> Fixture {
+    private func fixture(reconcile: Bool = true) async throws -> Fixture {
         let audio = try UITestAudiobookAudio.make(seconds: 60)
         let bytes = try Data(contentsOf: audio)
         let transport = PlayHereAdmissionTransport(mediaBytes: bytes.count)
@@ -39,9 +39,11 @@ import ArrifyCore
         })
         let player = PlaybackCoordinator(api: api, audioSession: UITestAudioSession(), cache: cache,
             monitorNetwork: false, makePlayerItem: { _ in AVPlayerItem(url: audio) })
-        await player.reconcile(report: false)
-        XCTAssertNotEqual(player.state?.ownerDeviceId, player.deviceId)
-        XCTAssertEqual(player.state?.currentTrackId, 1)
+        if reconcile {
+            await player.reconcile(report: false)
+            XCTAssertNotEqual(player.state?.ownerDeviceId, player.deviceId)
+            XCTAssertEqual(player.state?.currentTrackId, 1)
+        } else { XCTAssertNil(player.state) }
         return Fixture(player: player, transport: transport, audio: audio)
     }
     private func cleanup(_ value: Fixture) {
@@ -51,7 +53,7 @@ import ArrifyCore
     }
 
     func testRepeatedPlayHereWaitingForStateSendsOnlyLatestAcceptedStart() async throws {
-        let value = try await fixture(); defer { cleanup(value) }
+        let value = try await fixture(reconcile: false); defer { cleanup(value) }
         let player = value.player, transport = value.transport
         var admitted = 0
         player.onUserPlaybackIntent = { admitted += 1 }
@@ -74,6 +76,68 @@ import ArrifyCore
         try await wait("Latest Play here must produce real local media progress", seconds: 10) {
             player.playbackProgressConfirmed
         }
+    }
+
+    func testKnownStatePlayHereSendsPostBeforeAnyNewStateRead() async throws {
+        let value = try await fixture(); defer { cleanup(value) }
+        let player = value.player, transport = value.transport
+        let readsBeforeTap = await transport.stateRequests
+        // A preliminary GET would stall here. Hold the committed POST too so
+        // later playback/status reads cannot obscure the admission ordering.
+        await transport.holdNextState()
+        await transport.holdNextCommittedPost()
+        let request = Task { await player.send("takeover") }
+        defer { request.cancel() }
+        try await wait("Known-state Play here must reach POST without its held preliminary GET") {
+            await transport.postWaiting
+        }
+        let readsAtPost = await transport.stateReadsAtFirstPost
+        let attempts = await transport.postAttempts
+        XCTAssertEqual(readsAtPost, readsBeforeTap)
+        XCTAssertEqual(attempts, 1)
+        let committed = await transport.snapshot()
+        XCTAssertEqual(committed.owner, player.deviceId)
+        XCTAssertEqual(committed.epoch, 2)
+        await transport.releaseState(); await transport.releasePost()
+        await request.value
+        try await wait("Known-state takeover must still produce real local media progress", seconds: 10) {
+            player.playbackProgressConfirmed
+        }
+    }
+
+    func testStaleKnownStateTakeoverIsRejectedOnceWithoutMutationOrAutomaticResend() async throws {
+        let value = try await fixture(); defer { cleanup(value) }
+        let player = value.player, transport = value.transport
+        await transport.bumpRevision()
+        let before = await transport.snapshot()
+        let readsBeforeTap = await transport.stateRequests
+        // The failed POST may reconcile with a GET. Keep that GET held until
+        // the rejected mutation and unchanged server state have been observed.
+        await transport.holdNextState()
+        let request = Task { await player.send("takeover") }
+        defer { request.cancel() }
+        try await wait("A stale known snapshot must be submitted once and rejected by the server fence") {
+            await transport.postAttempts == 1
+        }
+        await request.value
+        let afterRejection = await transport.snapshot()
+        let readsAtPost = await transport.stateReadsAtFirstPost
+        XCTAssertEqual(afterRejection, before, "A rejected takeover must retain owner, epoch, queue, intent and cursor")
+        XCTAssertEqual(readsAtPost, readsBeforeTap, "Staleness must be resolved by the atomic POST fence")
+        let mutations = await transport.commands
+        XCTAssertTrue(mutations.isEmpty)
+        XCTAssertEqual(player.player.rate, 0)
+        try await wait("A rejected takeover may perform a read-only reconciliation") { await transport.stateWaiting }
+        await transport.releaseState()
+        try await wait("The safe reconciliation must expose the newer server revision") {
+            player.state?.queueRevision == before.revision
+        }
+        let attempts = await transport.postAttempts
+        let reconciled = await transport.snapshot()
+        XCTAssertEqual(attempts, 1, "A conflict must never replay the takeover automatically")
+        XCTAssertEqual(reconciled, before)
+        XCTAssertFalse(player.isPlaying)
+        XCTAssertNotEqual(player.state?.ownerDeviceId, player.deviceId)
     }
 
     func testNewSelectionRetiresQueuedPlayHereButDoesNotReplayAmbiguousCommittedPost() async throws {
@@ -104,8 +168,10 @@ import ArrifyCore
         XCTAssertEqual(player.state?.ownerDeviceId, player.deviceId)
         try await wait("The latest selected song must actually play", seconds: 10) { player.playbackProgressConfirmed }
         let completedCommands = await transport.commands
+        let postAttempts = await transport.postAttempts
         XCTAssertEqual(completedCommands.filter { $0.action == "takeover" }.count, 1,
                        "An unknown mutation outcome must not cause an automatic resend")
+        XCTAssertEqual(postAttempts, 2, "The ambiguous takeover and latest Play are the only mutation attempts")
     }
 
     func testPauseRetiresQueuedStartsWhileCommittedTakeoverDrains() async throws {
@@ -165,6 +231,17 @@ import ArrifyCore
 }
 
 private actor PlayHereAdmissionTransport: HTTPTransport {
+    struct Snapshot: Sendable, Equatable {
+        let owner: String
+        let epoch: Int
+        let revision: Int
+        let intent: Int
+        let current: Int
+        let play: Int
+        let seekIntent: Int
+        let position: Double
+        let playing: Bool
+    }
     struct Command: Sendable {
         let action: String
         let track: Int?
@@ -182,11 +259,19 @@ private actor PlayHereAdmissionTransport: HTTPTransport {
     private var stateWaiter: CheckedContinuation<Void, Never>?
     private var postWaiter: CheckedContinuation<Void, Never>?
     private(set) var commands: [Command] = []
+    private(set) var stateRequests = 0
+    private(set) var postAttempts = 0
+    private(set) var stateReadsAtFirstPost: Int?
     var stateWaiting: Bool { stateWaiter != nil }
     var postWaiting: Bool { postWaiter != nil }
     init(mediaBytes: Int) { self.mediaBytes = mediaBytes }
     func serverOwner() -> String { owner }
     func serverIsPlaying() -> Bool { playing }
+    func snapshot() -> Snapshot {
+        Snapshot(owner: owner, epoch: epoch, revision: revision, intent: intent, current: current,
+                 play: play, seekIntent: seekIntent, position: position, playing: playing)
+    }
+    func bumpRevision() { revision += 1; intent += 1 }
     func holdNextState() { holdState = true }
     func holdNextCommittedPost(losingAcknowledgement: Bool = false) {
         holdPost = true; losePostAcknowledgement = losingAcknowledgement
@@ -209,6 +294,7 @@ private actor PlayHereAdmissionTransport: HTTPTransport {
         let path = request.url!.path
         if path == "/api/v1/native/playback" {
             if request.httpMethod != "POST" {
+                stateRequests += 1
                 let response = try state()
                 if holdState {
                     holdState = false
@@ -221,6 +307,8 @@ private actor PlayHereAdmissionTransport: HTTPTransport {
             let body = try JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as! [String: Any]
             let action = body["action"] as? String ?? ""
             if action == "heartbeat" { return try state() }
+            if stateReadsAtFirstPost == nil { stateReadsAtFirstPost = stateRequests }
+            postAttempts += 1
             guard body["expected_revision"] as? Int == revision else {
                 return try json(["error": ["code": "playback_changed", "message": "The queue changed."]], status: 409)
             }
