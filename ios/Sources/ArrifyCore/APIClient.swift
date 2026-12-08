@@ -348,6 +348,26 @@ public actor APIClient {
         guard let credential, let account = credential.artworkAccount else { return nil }
         return credential.serverId + "\n" + (credential.serverPublicKey ?? credential.endpoint) + "\n" + account
     }
+    public func musicCacheScope() -> String? {
+        guard let saved = credential else { return nil }
+        let identity: String
+        if let account = saved.artworkAccount?.trimmingCharacters(in: .whitespacesAndNewlines), !account.isEmpty { identity = "account:" + account }
+        else {
+            // Older credentials predate the saved account name. Native session
+            // IDs identify the same family through token rotation; a narrower
+            // family scope keeps those users offline-ready without a new login.
+            guard !saved.tokens.sessionId.isEmpty, saved.tokens.sessionId.utf8.count <= 256,
+                  saved.tokens.sessionId.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else { return nil }
+            identity = "family:" + saved.tokens.sessionId
+        }
+        var endpoint = URLComponents(string: saved.endpoint)
+        endpoint?.scheme = endpoint?.scheme?.lowercased()
+        endpoint?.host = endpoint?.host?.lowercased()
+        if endpoint?.port == 443 { endpoint?.port = nil }
+        if endpoint?.path == "/" { endpoint?.path = "" }
+        guard let server = saved.serverPublicKey ?? endpoint?.string else { return nil }
+        return saved.serverId + "\n" + server + "\n" + identity
+    }
     public func setConnectionEvents(_ handler: @escaping @Sendable (String) -> Void) async { await router.setEvents(handler) }
     public func connection() async -> ServerConnection { await router.snapshot() }
     public func connectionAddresses() -> (publicAddress: String, homeAddress: String?)? {

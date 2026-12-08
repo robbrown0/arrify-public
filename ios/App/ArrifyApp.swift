@@ -98,13 +98,14 @@ import AVKit
     }
     private func configureResumeScope(authentication ticket: UUID) async {
         let stable = await api.artworkCacheScope()
+        let musicScope = await api.musicCacheScope()
         let session = try? await api.sessionScope()
         guard ticket == authenticationGeneration, signedIn else { return }
         resumeHistoryScope = stable ?? session
-        // Stable server/account scope is available from locally restored
-        // credentials. An expiring session ID is not a durable cache identity.
-        if let stable {
-            await playback.restoreMusicCache(scope: stable) { [weak self] in
+        // Locally restored credentials supply the account scope, or a narrower
+        // legacy session-family scope that remains stable across token rotation.
+        if let musicScope {
+            await playback.restoreMusicCache(scope: musicScope) { [weak self] in
                 self?.authenticationGeneration == ticket && self?.signedIn == true
             }
         }

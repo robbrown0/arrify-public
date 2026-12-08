@@ -56,7 +56,10 @@ background execution or OS availability requirement is introduced by this fix.
 ### Candidate: completed music survives restart
 
 Completed, revision-identified representations use server/account-scoped Application
-Support storage excluded from backup. A bounded atomic index stores relative blob
+Support storage excluded from backup. Older saved logins without an account name
+use a narrower native session-family scope, stable across token rotation and restart;
+reauthentication can replace that legacy scope. Only the scope hash is stored.
+A bounded atomic index stores relative blob
 names and minimal media metadata, excluding stream URLs, credentials and control
 grants. Restoration runs off the main actor after credentials are restored locally,
 before initial playback controls become ready. Protected/transient index failures
