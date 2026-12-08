@@ -178,19 +178,27 @@ import ArrifyCore
     }
     func testKnownOwnershipHandoffCannotReviveOldLocalResumeAfterRestart() async throws {
         let directory = try root(); defer { try? FileManager.default.removeItem(at: directory) }
-        let disk = MusicCachePersistence(root: directory), transport = CallResumeTransitionTransport()
+        let disk = MusicCachePersistence(root: directory), transport = MusicCacheOwnershipTransport()
         let api = APIClient(transport: transport, store: UITestStore())
         try await api.login(endpoint: "https://fixture.invalid", username: "fixture", password: "fixture", deviceName: "Test")
         let player = PlaybackCoordinator(api: api, audioSession: UITestAudioSession(),
             cache: AudioCache(persistence: disk), monitorNetwork: false)
         defer { player.stop() }
+        await transport.setInitialOwner(player.deviceId)
+        let original = try await api.state()
+        XCTAssertEqual(original.ownerDeviceId, player.deviceId)
         let file = try await install(disk, scope: "fixture", media: media())
-        let checkpoint = MusicCacheSnapshot.Playback(state: try state(owner: player.deviceId).withLocalPlayback(playing: false),
+        let checkpoint = MusicCacheSnapshot.Playback(state: original.withLocalPlayback(playing: false),
             position: 3, duration: 30, transitions: [], expected: [:], before: [:], submitted: [], reconcileRequired: false)
         disk.save(.init(files: [file], playback: checkpoint), scope: "fixture")
         await disk.waitForIdle(); await player.restoreMusicCache(scope: "fixture")
-        await transport.setOwner("another-device")
+        XCTAssertEqual(player.state?.ownerDeviceId, player.deviceId, "Prove the local checkpoint was admitted before handoff")
+        await transport.transferOwnership(to: "another-device")
         await player.reconcile(report: false)
+        XCTAssertEqual(player.state?.ownerDeviceId, "another-device", "The handoff must be observed before testing its durable fence")
+        XCTAssertGreaterThan(player.state?.ownerEpoch ?? 0, original.ownerEpoch)
+        XCTAssertGreaterThan(player.state?.queueRevision ?? 0, original.queueRevision)
+        XCTAssertGreaterThan(player.state?.serverTime ?? 0, original.serverTime)
         await disk.waitForIdle()
         let restarted = AudioCache(persistence: MusicCachePersistence(root: directory))
         let restored = await restarted.restorePersistence(scope: "fixture")
@@ -242,6 +250,29 @@ import ArrifyCore
         let remaining = await api.cachedPlaybackAuthority()
         XCTAssertEqual(remaining, second)
         _ = try await api.sessionScope()
+    }
+}
+
+/// A real ownership transfer advances the server's epoch/revision/time fences.
+/// Keep this local to the persistence test instead of changing shared transport
+/// helpers whose setOwner intentionally models only an identity replacement.
+private actor MusicCacheOwnershipTransport: HTTPTransport {
+    private let base = CallResumeTransitionTransport()
+    private var handoffs = 0
+    func setInitialOwner(_ owner: String) async { await base.setOwner(owner) }
+    func transferOwnership(to owner: String) async {
+        await base.setOwner(owner)
+        handoffs += 1
+    }
+    func send(_ request: URLRequest) async throws -> HTTPResult {
+        let response = try await base.send(request)
+        guard handoffs > 0, request.url?.path == "/api/v1/native/playback",
+              request.httpMethod != "POST", response.status == 200 else { return response }
+        var state = try JSONSerialization.jsonObject(with: response.data) as! [String: Any]
+        for key in ["owner_epoch", "queue_revision", "intent", "server_time"] {
+            state[key] = (state[key] as! Int) + handoffs
+        }
+        return HTTPResult(status: response.status, data: try JSONSerialization.data(withJSONObject: state))
     }
 }
 

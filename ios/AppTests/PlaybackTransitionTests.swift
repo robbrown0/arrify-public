@@ -214,7 +214,7 @@ final class PlaybackTransitionTests: XCTestCase {
         }
     }
 
-    @MainActor func fixture(cachedNext: Bool = false, windowSize: Int = 2, queueSize: Int? = nil, extendedCache: Bool = false, preloadCachedAssets: Bool = false, downloadProbe: StartupCacheProbe? = nil, makePlayerItem: ((URL) -> AVPlayerItem)? = nil, onHistoryRecorded: (@MainActor () -> Void)? = nil, audioSession: any PlaybackAudioSession = UITestAudioSession(), backgroundTasks: any PlaybackBackgroundTasks = SystemPlaybackBackgroundTasks(), audioLifecycle: AudioSessionLifecycleObservation.Mode = .automatic, currentOnlyStartup: Bool = false, restrictDownloadsAfterWarmup: Bool = false, holdFutureManifest: Bool = false, source: LibrarySource? = nil) async throws -> (PlaybackCoordinator, CallResumeTransitionTransport) {
+    @MainActor func fixture(cachedNext: Bool = false, windowSize: Int = 2, queueSize: Int? = nil, extendedCache: Bool = false, preloadCachedAssets: Bool = false, downloadProbe: StartupCacheProbe? = nil, makePlayerItem: ((URL) -> AVPlayerItem)? = nil, onHistoryRecorded: (@MainActor () -> Void)? = nil, audioSession: any PlaybackAudioSession = UITestAudioSession(), backgroundTasks: any PlaybackBackgroundTasks = SystemPlaybackBackgroundTasks(), audioLifecycle: AudioSessionLifecycleObservation.Mode = .automatic, currentOnlyStartup: Bool = false, restrictDownloadsAfterWarmup: Bool = false, holdFutureManifest: Bool = false, source: LibrarySource? = nil, musicCacheDirectory: URL? = nil) async throws -> (PlaybackCoordinator, CallResumeTransitionTransport) {
         let transport = CallResumeTransitionTransport()
         if currentOnlyStartup { await transport.honorCurrentOnlyStartup() }
         let api = APIClient(transport: transport, store: UITestStore())
@@ -225,12 +225,17 @@ final class PlaybackTransitionTests: XCTestCase {
         await transport.setWindowSize(queueSize ?? windowSize)
         if queueSize != nil { await transport.useRollingWindow() }
         if extendedCache { await transport.useExtendedManifest() }
+        let persistence = musicCacheDirectory.map { MusicCachePersistence(root: $0) } ?? MusicCachePersistence()
         let cache = AudioCache(download: { url in
             if let downloadProbe { return try await downloadProbe.download(url, bytes: bytes) }
             let target = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
             try bytes.write(to: target)
             return (target, HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
-        })
+        }, persistence: persistence)
+        if musicCacheDirectory != nil {
+            let scope = await api.musicCacheScope()
+            _ = await cache.restorePersistence(scope: try XCTUnwrap(scope))
+        }
         if extendedCache { cache.configure(PredictiveCachePlan(mode: .fill, windowCount: 64), cellular: false) }
         var initialItem: AVPlayerItem?, arranging = true
         var preparedAssets: [URL: AVURLAsset] = [:]

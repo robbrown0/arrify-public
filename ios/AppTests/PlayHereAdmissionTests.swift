@@ -177,6 +177,8 @@ import ArrifyCore
     func testPauseRetiresQueuedStartsWhileCommittedTakeoverDrains() async throws {
         let value = try await fixture(); defer { cleanup(value) }
         let player = value.player, transport = value.transport
+        let acknowledgedOwner = try XCTUnwrap(player.state?.ownerDeviceId)
+        XCTAssertNotEqual(acknowledgedOwner, player.deviceId)
         var admitted = 0
         player.onUserPlaybackIntent = { admitted += 1 }
         await transport.holdNextCommittedPost()
@@ -189,7 +191,14 @@ import ArrifyCore
         }
         await player.send("pause")
         XCTAssertEqual(player.player.rate, 0)
-        XCTAssertFalse(player.showsPauseControl)
+        XCTAssertFalse(player.isPlaying)
+        XCTAssertFalse(player.playbackProgressConfirmed)
+        // The committed takeover has not been acknowledged. Pause must stop local
+        // playback immediately without inventing a new canonical remote state.
+        XCTAssertEqual(player.state?.ownerDeviceId, acknowledgedOwner)
+        XCTAssertEqual(player.state?.playing, true)
+        let heldCommands = await transport.commands
+        XCTAssertEqual(heldCommands.map(\.action), ["takeover"])
         await transport.releasePost()
         for request in requests { await request.value }
         try await wait("Deferred Pause must be applied by both server and coordinator") {
