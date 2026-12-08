@@ -1473,22 +1473,57 @@ extension LaunchTests {
     }
     @MainActor func testLargeQueueLoadsEveryOccurrenceAtVisiblePageBoundaries() {
         executionTimeAllowance = 600
-        let app = openLargeMusicFixture()
-        let expand = app.buttons["expandPlayer"]
-        XCTAssertTrue(expand.waitForExistence(timeout: 15)); expand.coordinate(withNormalizedOffset:CGVector(dx:0.95,dy:0.85)).tap()
-        XCTAssertTrue(app.buttons["upNext"].waitForExistence(timeout: 10)); app.buttons["upNext"].tap()
-        let first = app.buttons["queueEntry-0"], last = app.buttons["queueEntry-249"]
-        XCTAssertTrue(first.waitForExistence(timeout: 15))
-        XCTAssertFalse(last.exists, "Opening the queue must not drain its remaining pages")
-        let list = app.collectionViews.firstMatch
-        for _ in 0..<60 {
-            if let snapshot = try? app.snapshot(), visibleRowObservation("queueEntry-249", in: snapshot).frames?.fullyVisible == true { break }
-            list.swipeUp(velocity: .fast)
+        // Diagnostic branch only: retain every failure while measuring the real
+        // touch after an AX-query error. This does not make a failed test pass.
+        continueAfterFailure = true
+        for kind in ["center", "text"] {
+            let app = openLargeMusicFixture()
+            let expand = app.buttons["expandPlayer"]
+            XCTAssertTrue(expand.waitForExistence(timeout: 15)); expand.coordinate(withNormalizedOffset:CGVector(dx:0.95,dy:0.85)).tap()
+            XCTAssertTrue(app.buttons["upNext"].waitForExistence(timeout: 10)); app.buttons["upNext"].tap()
+            let first = app.buttons["queueEntry-0"], last = app.buttons["queueEntry-249"]
+            XCTAssertTrue(first.waitForExistence(timeout: 15))
+            XCTAssertFalse(last.exists, "Opening the queue must not drain its remaining pages")
+            let list = app.collectionViews.firstMatch
+            for _ in 0..<60 {
+                if let snapshot = try? app.snapshot(), visibleRowObservation("queueEntry-249", in: snapshot).frames?.fullyVisible == true { break }
+                list.swipeUp(velocity: .fast)
+            }
+            XCTAssertTrue(waitForVisibleRowToSettle("queueEntry-249", in: app), "The final queue occurrence must settle fully inside the list and window")
+            guard let snapshot = try? app.snapshot(),
+                  let frames = visibleRowObservation("queueEntry-249", in:snapshot).frames else { XCTFail("Missing probe geometry"); return }
+            let row = frames.row
+            let text = UITestHierarchy.entries(in:snapshot).first {
+                $0.snapshot.elementType == .staticText && !$0.snapshot.frame.isEmpty &&
+                    $0.ancestors.contains { $0.identifier == "queueEntry-249" }
+            }?.snapshot.frame
+            let center = CGPoint(x:row.midX,y:row.midY)
+            let textPoint = text.map { CGPoint(x:$0.minX+min(4,$0.width/2),y:$0.minY+min(4,$0.height/2)) }
+                ?? CGPoint(x:row.minX+32,y:row.minY+row.height/3)
+            let before = XCTAttachment(screenshot:app.screenshot()); before.name = "Queue touch probe before"; before.lifetime = .keepAlways; add(before)
+            XCTAssertTrue(last.isHittable, "Repeated songs must retain distinct queue occurrences across pages")
+            func selected(_ timeout: TimeInterval) -> Bool {
+                let result = XCTNSPredicateExpectation(predicate:NSPredicate { _,_ in
+                    let current = app.descendants(matching:.any).matching(identifier:"queueCurrentTrack").firstMatch
+                    return current.exists && current.label.contains("Queue occurrence 250") &&
+                        app.buttons.matching(NSPredicate(format:"identifier BEGINSWITH %@","queueEntry-")).count == 0
+                },object:nil)
+                return XCTWaiter.wait(for:[result],timeout:timeout) == .completed
+            }
+            let point = kind == "center" ? center : textPoint
+            print("QUEUE_TOUCH_SENT kind=\(kind) at=\(Date().timeIntervalSince1970)")
+            app.coordinate(withNormalizedOffset:.zero).withOffset(CGVector(dx:point.x,dy:point.y)).tap()
+            let didSelect = selected(15)
+            let result = "QUEUE_TOUCH_PROBE kind=\(kind) center=(\(center.x),\(center.y)) text=(\(textPoint.x),\(textPoint.y)) selected=\(didSelect) at=\(Date().timeIntervalSince1970)"
+            print(result)
+            let receipt = XCTAttachment(string:result); receipt.name = "Queue touch probe receipt — " + kind; receipt.lifetime = .keepAlways; add(receipt)
+            let after = XCTAttachment(screenshot:app.screenshot()); after.name = "Queue touch probe after — " + kind; after.lifetime = .keepAlways; add(after)
+            XCTAssertTrue(didSelect,"A real \(kind) touch must select occurrence250 and consume the queue through index249")
+            XCTAssertFalse(app.buttons["Retry"].exists)
+            app.terminate()
         }
-        XCTAssertTrue(waitForVisibleRowToSettle("queueEntry-249", in: app), "The final queue occurrence must settle fully inside the list and window")
-        XCTAssertTrue(last.isHittable, "Repeated songs must retain distinct queue occurrences across pages")
-        XCTAssertFalse(app.buttons["Retry"].exists)
     }
+
     @MainActor func testTakeoverFooterClearsAllDestinations() {
         let app = XCUIApplication()
         app.launchEnvironment["ARRIFY_UI_TESTING"] = "1"
