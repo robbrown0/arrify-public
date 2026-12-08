@@ -59,13 +59,13 @@ import AVFoundation
         }
         if let client, let session {
             do {
-                let sessions = try await systemPresentation { try await RemoteMediaSession<RemoteMediaState>.sessions() }
+                let sessions = try await systemPresentation(.systemList) { try await RemoteMediaSession<RemoteMediaState>.sessions() }
                 guard sessions.contains(where: { $0.id == session.id }) else {
                     await stopCurrent(); return
                 }
-                let next=try await client.read()
+                let next=try await observed(.initialRead) { try await client.read() }
                 guard generation==token, !Task.isCancelled else { return }
-                try await systemPresentation { try await session.update(next) }
+                try await systemPresentation(.systemUpdate) { try await session.update(next) }
             } catch {
                 guard token == generation, !Task.isCancelled else { throw CancellationError() }
                 if RemoteMediaFailure.isTransient(error) { RemoteControlDiagnostics.record(.sessionRetained) }
@@ -74,24 +74,35 @@ import AVFoundation
             }
         } else {
             let id=UUID().uuidString
-            let (nonce,proof)=try await LocalPeerVerification.proof(api:api,owner:owner,epoch:state.ownerEpoch,purpose:"status")
+            let (nonce,proof)=try await observed(.discoveryProof) {
+                try await LocalPeerVerification.proof(api:api,owner:owner,epoch:state.ownerEpoch,purpose:"status")
+            }
             guard token == generation, !Task.isCancelled else { throw CancellationError() }
-            let (grant,endpoint)=try await api.createRemoteMedia(id:id,owner:owner,epoch:state.ownerEpoch,nonce:nonce,proof:proof,kind:discovery.kind,sessionID:discovery.sessionId)
-            let scope=try await api.sessionScope()
+            let (grant,endpoint)=try await observed(.grantCreation) {
+                try await api.createRemoteMedia(id:id,owner:owner,epoch:state.ownerEpoch,nonce:nonce,proof:proof,kind:discovery.kind,sessionID:discovery.sessionId)
+            }
+            let scope=try await observed(.grantStorage) { try await api.sessionScope() }
             let access=RemoteMediaAccess(id:id,endpoint:endpoint,grant:grant.grant,expires:grant.expires,scope:scope)
-            try RemoteMediaVault.save(access)
+            do { try RemoteMediaVault.save(access) }
+            catch { failed(error, stage: .grantStorage); throw error }
             let client=RemoteMediaClient(id:id)
             do {
                 guard generation==token, !Task.isCancelled else { throw CancellationError() }
-                let attributes=try await client.read()
+                let attributes=try await observed(.initialRead) { try await client.read() }
                 guard generation==token, !Task.isCancelled,
                       UIApplication.shared.applicationState == .active else { throw CancellationError() }
-                let created = try await systemPresentation { try await RemoteMediaSession<RemoteMediaState>.start(attributes: attributes) }
-                guard generation==token, !Task.isCancelled else { try? await created.end(); throw CancellationError() }
+                let created = try await systemPresentation(.systemStart) { try await RemoteMediaSession<RemoteMediaState>.start(attributes: attributes) }
+                guard generation==token, !Task.isCancelled else {
+                    try? await systemPresentation(.systemEnd) { try await created.end() }
+                    throw CancellationError()
+                }
                 session=created; self.client=client; self.id=id; self.owner=owner; epoch=state.ownerEpoch; contentKey=key
-                RemoteControlDiagnostics.record(.sessionRegistered)
+                RemoteControlDiagnostics.record(.sessionRegistered, process: .application, stage: .systemStart)
             } catch {
-                if self.id==id { let old=session; session=nil; self.client=nil; self.id=nil; try? await old?.end() }
+                if self.id==id {
+                    let old=session; session=nil; self.client=nil; self.id=nil
+                    if let old { try? await systemPresentation(.systemEnd) { try await old.end() } }
+                }
                 await client.end(); throw error
             }
         }
@@ -106,13 +117,44 @@ import AVFoundation
             otherAudio: AVAudioSession.sharedInstance().isOtherAudioPlaying,
             isPrimary: { session.isSystemPrimary },
             isCurrent: { [weak self] in self?.generation == token && !Task.isCancelled },
-            request: { try await session.requestToBecomeSystemPrimary() })
+            request: {
+                do { try await session.requestToBecomeSystemPrimary() }
+                catch {
+                    self.failed(error, stage: .systemPrimary,
+                        failure: Self.diagnosticFailure(error))
+                    throw error
+                }
+            })
+    }
+    private func observed<T: Sendable>(_ stage: RemoteDiagnosticRing.Stage,
+                                      _ operation: @MainActor () async throws -> T) async throws -> T {
+        do { return try await operation() }
+        catch { failed(error, stage: stage); throw error }
+    }
+    private func failed(_ error: any Error, stage: RemoteDiagnosticRing.Stage,
+                        failure: RemoteDiagnosticRing.Failure? = nil) {
+        let reason = failure ?? .classify(error)
+        RemoteControlDiagnostics.failed(error, stage: stage, process: .application, failure: reason)
+        // Independent of the shared Keychain: a grant-storage failure must not
+        // erase the only app-side evidence about where setup stopped.
+        PlaybackDiagnostics.event("remote-controls-setup-failed remote-stage=\(stage.rawValue) failure-kind=\(reason.rawValue)")
+    }
+    static func diagnosticFailure(_ error: any Error) -> RemoteDiagnosticRing.Failure {
+        guard let error = error as? RemoteMediaSessionError else { return .classify(error) }
+        switch error {
+        case .internalFailure: return .systemInternal
+        case .invalidAttributes: return .invalidData
+        @unknown default: return .other
+        }
     }
     /// Keep framework failures separate from grant, LAN verification and media
     /// reads. Invalid attributes are a data defect, not a compatibility fallback.
-    private func systemPresentation<T: Sendable>(_ operation: @MainActor () async throws -> T) async throws -> T {
+    private func systemPresentation<T: Sendable>(_ stage: RemoteDiagnosticRing.Stage,
+                                                 _ operation: @MainActor () async throws -> T) async throws -> T {
         do { return try await operation() }
         catch {
+            failed(error, stage: stage,
+                failure: Self.diagnosticFailure(error))
             if error as? RemoteMediaSessionError == .internalFailure {
                 throw RemotePlaybackPresentationError.unavailable
             }
@@ -129,15 +171,17 @@ import AVFoundation
             do {
                 try await operations.run { [self] in
                     await stopCurrent()
-                    for old in try await RemoteMediaSession<RemoteMediaState>.sessions() {
-                        try await old.end()
+                    for old in try await systemPresentation(.systemList, { try await RemoteMediaSession<RemoteMediaState>.sessions() }) {
+                        try await systemPresentation(.systemEnd) { try await old.end() }
                     }
-                    removed = try await RemoteMediaSession<RemoteMediaState>.sessions().isEmpty
+                    removed = try await systemPresentation(.systemList) { try await RemoteMediaSession<RemoteMediaState>.sessions().isEmpty }
                 }
             } catch { return false }
             return removed
         }
-        return await cleanup.value
+        let removed = await cleanup.value
+        if removed { RemoteControlDiagnostics.record(.sessionEnded, process: .application, stage: .fallbackCleanup) }
+        return removed
     }
     func invalidate() { generation = UUID(); updateTask?.cancel() }
     func stop() async {
@@ -152,7 +196,7 @@ import AVFoundation
         let old=session; let previous=client
         session=nil; client=nil; id=nil; owner=nil; epoch=nil; contentKey=""; lastSignature=""; lastUpdate = .distantPast
         presentation.reset()
-        if let old { try? await old.end() }
+        if let old { try? await systemPresentation(.systemEnd) { try await old.end() } }
         if let previous { await previous.end() }
     }
     func discardRestoredSessions(accesses: [RemoteMediaAccess]) async {
@@ -160,8 +204,8 @@ import AVFoundation
         try? await operations.run { [self] in await discardRestoredSessionsSerialized(accesses: accesses) }
     }
     private func discardRestoredSessionsSerialized(accesses: [RemoteMediaAccess]) async {
-        for old in (try? await RemoteMediaSession<RemoteMediaState>.sessions()) ?? [] {
-            try? await old.end()
+        for old in (try? await systemPresentation(.systemList, { try await RemoteMediaSession<RemoteMediaState>.sessions() })) ?? [] {
+            try? await systemPresentation(.systemEnd) { try await old.end() }
         }
         for access in accesses { await RemoteMediaClient(id:access.id).end(matching: access) }
     }

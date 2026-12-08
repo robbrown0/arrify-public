@@ -10,9 +10,13 @@ struct ArrifyRemoteMedia: RemoteMediaSessionExtension {
         RemoteMediaSessionExtensionConfiguration(extension:self)
     }
     func session(_ attributes: RemoteMediaState) async throws -> ArrifyRemoteSession {
+        RemoteControlDiagnostics.record(.verificationStarted, process: .remoteExtension, stage: .extensionStartup)
         let model=ArrifyRemoteSession(attributes)
         do { try await model.refresh() }
-        catch { throw RemoteControlBoundaryError.sanitized(error) }
+        catch {
+            RemoteControlDiagnostics.failed(error, stage: .extensionStartup, process: .remoteExtension)
+            throw RemoteControlBoundaryError.sanitized(error)
+        }
         model.observeToken()
         return model
     }
@@ -31,7 +35,7 @@ struct ArrifyRemoteMedia: RemoteMediaSessionExtension {
     @ObservationIgnored private var refreshing=false
     @ObservationIgnored private var refreshPending=false
     @ObservationIgnored private var latestHint=0.0
-    init(_ state: RemoteMediaState) { self.id=state.id; self.state=state; self.client=RemoteMediaClient(id:state.id) }
+    init(_ state: RemoteMediaState) { self.id=state.id; self.state=state; self.client=RemoteMediaClient(id:state.id, process: .remoteExtension) }
     deinit { tokenTask?.cancel(); refreshTask?.cancel(); expiryTask?.cancel() }
     var content: (any MediaContentRepresentable)? {
         guard verified else { return nil }
@@ -121,7 +125,12 @@ struct ArrifyRemoteMedia: RemoteMediaSessionExtension {
         do {
             let registration=command == nil ? pushToken?.map { String(format:"%02x",$0) }.joined() : nil
             let next=try await client.read(command:command,token:registration,expected:expected,value:value)
-            guard !Task.isCancelled, next.owner==state.owner, next.epoch==state.epoch else { throw CancellationError() }
+            guard !Task.isCancelled else { throw CancellationError() }
+            guard next.owner==state.owner, next.epoch==state.epoch else {
+                RemoteControlDiagnostics.record(.requestRejected, process: .remoteExtension,
+                    stage: .stateValidation, failure: .invalidData)
+                throw CancellationError()
+            }
             // Network latency never extends the server's verification window. Getters
             // also check the deadline after suspension, before the expiry task resumes.
             let remaining = lease.confirm(timestamp: next.timestamp, verifiedUntil: next.verifiedUntil,

@@ -41,11 +41,22 @@ extension RemoteMediaState: RemoteMediaSessionAttributes {}
     private let transport: (any HTTPTransport)?
     private let loadAccess: (String) throws -> RemoteMediaAccess
     private let removeAccess: (RemoteMediaAccess) -> Void
+    private let process: RemoteDiagnosticRing.Process
+    private let exchangeProof: (String, String) async throws -> String
+    private let record: (RemoteDiagnosticRing.Entry) -> Void
     init(id: String, transport: (any HTTPTransport)? = nil,
-         loadAccess: @escaping (String) throws -> RemoteMediaAccess = { try RemoteMediaVault.load($0) },
-         removeAccess: @escaping (RemoteMediaAccess) -> Void = { RemoteMediaVault.remove($0) }) {
+         loadAccess: ((String) throws -> RemoteMediaAccess)? = nil,
+         removeAccess: @escaping (RemoteMediaAccess) -> Void = { RemoteMediaVault.remove($0) },
+         process: RemoteDiagnosticRing.Process = .application,
+         exchangeProof: @escaping (String, String) async throws -> String = {
+             try await LocalPeerVerification.exchange(service: $0, nonce: $1)
+         },
+         record: @escaping (RemoteDiagnosticRing.Entry) -> Void = { RemoteControlDiagnostics.record($0) }) {
         self.id=id
-        self.transport = transport; self.loadAccess = loadAccess; self.removeAccess = removeAccess
+        self.transport = transport
+        self.loadAccess = loadAccess ?? { try RemoteMediaVault.load($0, process: process) }
+        self.removeAccess = removeAccess
+        self.process = process; self.exchangeProof = exchangeProof; self.record = record
         let configuration=URLSessionConfiguration.ephemeral
         configuration.httpShouldSetCookies=false
         configuration.urlCredentialStorage=nil
@@ -53,38 +64,65 @@ extension RemoteMediaState: RemoteMediaSessionAttributes {}
         session=URLSession(configuration:configuration,delegate:NoRemoteRedirects(),delegateQueue:nil)
     }
     deinit { session.invalidateAndCancel() }
+    private func failed(_ error: any Error, stage: RemoteDiagnosticRing.Stage,
+                        event: RemoteDiagnosticRing.Event = .requestFailed,
+                        action: RemoteDiagnosticRing.Action? = nil) {
+        let failure: RemoteDiagnosticRing.Failure
+        if let error = error as? RemoteMediaHTTPError {
+            failure = error.status == 401 || error.status == 403 ? .authorization : .httpRejected
+        } else { failure = .classify(error) }
+        record(.init(event: event, timestamp: Date().timeIntervalSince1970,
+                     process: process, stage: stage, failure: failure, action: action))
+    }
     private func request<T: Decodable>(_ body: [String:String], expected: RemoteMediaAccess? = nil) async throws -> T {
-        let access=try loadAccess(id)
-        guard expected == nil || access == expected else { throw CancellationError() }
-        guard let base=URL(string:access.endpoint), ["https","http"].contains(base.scheme),
-              let url=URL(string:"/api/v1/native/remote-media/extension",relativeTo:base)?.absoluteURL,
-              url.host==base.host, url.scheme==base.scheme, url.port==base.port else { throw URLError(.badURL) }
-        var request=URLRequest(url:url); request.httpMethod="POST"; request.timeoutInterval=8
-        request.setValue(access.grant,forHTTPHeaderField:"X-Arrify-Control-Grant")
-        request.setValue("application/json",forHTTPHeaderField:"Content-Type")
-        request.httpBody=try JSONSerialization.data(withJSONObject:body)
-        let result: HTTPResult
+        var stage = RemoteDiagnosticRing.Stage.grantLoad
         do {
+            let access=try loadAccess(id)
+            guard expected == nil || access == expected else { throw CancellationError() }
+            stage = .requestBuild
+            guard let base=URL(string:access.endpoint), ["https","http"].contains(base.scheme),
+                  let url=URL(string:"/api/v1/native/remote-media/extension",relativeTo:base)?.absoluteURL,
+                  url.host==base.host, url.scheme==base.scheme, url.port==base.port else { throw URLError(.badURL) }
+            var request=URLRequest(url:url); request.httpMethod="POST"; request.timeoutInterval=8
+            request.setValue(access.grant,forHTTPHeaderField:"X-Arrify-Control-Grant")
+            request.setValue("application/json",forHTTPHeaderField:"Content-Type")
+            request.httpBody=try JSONSerialization.data(withJSONObject:body)
+            switch body["action"] {
+            case "challenge": stage = .challenge
+            case "register": stage = .registration
+            case "control": stage = .control
+            case "receipt": stage = .receipt
+            case "end": stage = .end
+            default: stage = .read
+            }
+            let result: HTTPResult
             if let transport { result = try await transport.send(request) }
             else {
                 let (data, response) = try await session.data(for:request)
                 guard let response = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
                 result = HTTPResult(status: response.statusCode, data: data)
             }
+            guard result.status==200 else {
+                let status = result.status
+                throw RemoteMediaHTTPError(status: status)
+            }
+            // Read from the vault again: sign-out/replacement while a request was in flight invalidates its result.
+            stage = .grantLoad
+            guard try loadAccess(id)==access else { throw CancellationError() }
+            stage = .responseDecode
+            return try JSONDecoder().decode(T.self,from:result.data)
+        } catch {
+            let event: RemoteDiagnosticRing.Event
+            if let error = error as? RemoteMediaHTTPError {
+                event = error.status == 401 || error.status == 403 ? .authorizationFailed : .requestRejected
+            } else { event = .requestFailed }
+            failed(error, stage: stage, event: event, action: RemoteDiagnosticRing.Action(rawValue: body["action"] ?? ""))
+            throw error
         }
-        catch { RemoteControlDiagnostics.record(.requestFailed); throw error }
-        guard result.status==200 else {
-            let status = result.status
-            RemoteControlDiagnostics.record(status == 401 || status == 403 ? .authorizationFailed : .requestRejected)
-            throw RemoteMediaHTTPError(status: status)
-        }
-        // Read from the vault again: sign-out/replacement while a request was in flight invalidates its result.
-        guard try loadAccess(id)==access else { throw CancellationError() }
-        return try JSONDecoder().decode(T.self,from:result.data)
     }
     private func localProof(service: String, nonce: String) async throws -> String {
-        do { return try await LocalPeerVerification.exchange(service: service, nonce: nonce) }
-        catch { RemoteControlDiagnostics.record(.verificationFailed); throw error }
+        do { return try await exchangeProof(service, nonce) }
+        catch { failed(error, stage: .localProof, event: .verificationFailed); throw error }
     }
     func read(command: String? = nil, token: String? = nil, expected: RemoteMediaState? = nil, value: Double? = nil) async throws -> RemoteMediaState {
         let started = ProcessInfo.processInfo.systemUptime
@@ -127,7 +165,11 @@ extension RemoteMediaState: RemoteMediaSessionAttributes {}
                           state.kind == expected.kind, state.sessionID == expected.sessionID,
                           state.trackID == expected.trackID, state.position.isFinite,
                           state.duration.isFinite, state.timestamp.isFinite,
-                          state.position >= 0, state.duration >= 0 else { throw URLError(.badServerResponse) }
+                          state.position >= 0, state.duration >= 0 else {
+                        let error = URLError(.badServerResponse)
+                        failed(error, stage: .stateValidation, action: .receipt)
+                        throw error
+                    }
                     confirmed = true; return state
                 }
                 if receipt.status != "pending" { throw URLError(.cannotParseResponse) }
@@ -135,7 +177,11 @@ extension RemoteMediaState: RemoteMediaSessionAttributes {}
             throw URLError(.timedOut)
         }
         let state: RemoteMediaState=try await request(body)
-        guard state.id==id, state.position.isFinite, state.duration.isFinite, state.timestamp.isFinite, state.position >= 0, state.duration >= 0 else { throw URLError(.badServerResponse) }
+        guard state.id==id, state.position.isFinite, state.duration.isFinite, state.timestamp.isFinite, state.position >= 0, state.duration >= 0 else {
+            let error = URLError(.badServerResponse)
+            failed(error, stage: .stateValidation, action: token != nil ? .register : command != nil ? .control : .read)
+            throw error
+        }
         confirmed = true
         return state
     }
@@ -144,7 +190,8 @@ extension RemoteMediaState: RemoteMediaSessionAttributes {}
         struct Result: Decodable { let ok: Bool }
         let _: Result?=try? await request(["action":"end"], expected: access)
         removeAccess(access)
-        RemoteControlDiagnostics.record(.sessionEnded)
+        record(.init(event: .sessionEnded, timestamp: Date().timeIntervalSince1970,
+                     process: process, stage: .end))
     }
 }
 private final class NoRemoteRedirects: NSObject, URLSessionTaskDelegate, Sendable {
