@@ -347,24 +347,70 @@ final class RemotePresentationCompatibilityTests: XCTestCase {
         }
     }
 
-    @MainActor func testSystemFailureFallsBackOncePerOwnerContentSessionAfterConfirmedCleanup() async throws {
+    @MainActor func testSystemFailureKeepsFallbackStableUntilOneExplicitNativeRetry() async throws {
         for kind in ["music", "audiobook"] {
             try await withFixture(kind: kind) { remote, native, api, transport in
                 let state = try await api.state()
                 await remote.update(state: state, track: nil, destination: "", ownsOutput: false)
                 XCTAssertEqual(native.fallbackStops, 1)
                 XCTAssertFalse(native.active)
+                XCTAssertTrue(remote.needsPresentationRetry, "Settings must expose Retry even after fallback clears the error")
+                remote.foregroundEntered()
+                for _ in 0..<3 {
+                    await remote.update(state: state, track: nil, destination: "", ownsOutput: false)
+                }
+                XCTAssertEqual(native.updates, 1, "Foreground and polling must not repeatedly replace fallback")
                 await remote.retry(state: state, track: nil, destination: "", ownsOutput: false)
-                XCTAssertEqual(native.updates, 1, "A legacy retry must not recreate the failed native card")
+                XCTAssertEqual(native.updates, 2, "One explicit Retry must retry the same native owner/session")
+                XCTAssertEqual(native.fallbackStops, 2)
+                XCTAssertTrue(remote.needsPresentationRetry)
+                await remote.update(state: state, track: nil, destination: "", ownsOutput: false)
+                XCTAssertEqual(native.updates, 2, "A failed explicit Retry must latch fallback again")
                 // Music lacks metadata; book fallback can attempt only the
                 // existing fresh LAN challenge, which this transport rejects.
                 let grants = await transport.grants
                 XCTAssertEqual(grants, 0, "Fallback must not reuse a failed native authorization")
                 await transport.replaceSession()
-                await remote.retry(state: try await api.state(), track: nil, destination: "", ownsOutput: false)
-                XCTAssertEqual(native.updates, 2, "A new content session can try native presentation again")
-                XCTAssertEqual(native.fallbackStops, 2)
+                await remote.update(state: try await api.state(), track: nil, destination: "", ownsOutput: false)
+                XCTAssertEqual(native.updates, 3, "A new content session can try native presentation again")
+                XCTAssertEqual(native.fallbackStops, 3)
             }
+        }
+    }
+
+    @MainActor func testExplicitRetryRecoversNativeControlsWithoutToggleOrOwnerChange() async throws {
+        for kind in ["music", "audiobook"] {
+            try await withFixture(kind: kind) { remote, native, api, transport in
+                let state = try await api.state()
+                await remote.update(state: state, track: nil, destination: "", ownsOutput: false)
+                XCTAssertEqual(native.updates, 1)
+                XCTAssertTrue(remote.needsPresentationRetry)
+                native.failure = nil
+                await remote.retry(state: state, track: nil, destination: "", ownsOutput: false)
+                XCTAssertEqual(native.updates, 2)
+                XCTAssertTrue(remote.active)
+                XCTAssertNil(remote.error)
+                XCTAssertFalse(remote.needsPresentationRetry)
+                XCTAssertTrue(remote.automatic)
+                XCTAssertEqual(native.fallbackStops, 1)
+                let grants = await transport.grants
+                XCTAssertEqual(grants, 0, "Retry must not manufacture or reuse fallback authorization")
+            }
+        }
+    }
+
+    @MainActor func testAlreadyCancelledRetryLeavesFallbackLatched() async throws {
+        try await withFixture { remote, native, api, _ in
+            let state = try await api.state()
+            await remote.update(state: state, track: nil, destination: "", ownsOutput: false)
+            let retry = Task { @MainActor in
+                await remote.retry(state: state, track: nil, destination: "", ownsOutput: false)
+            }
+            retry.cancel()
+            await retry.value
+            await remote.update(state: state, track: nil, destination: "", ownsOutput: false)
+            XCTAssertEqual(native.updates, 1)
+            XCTAssertTrue(remote.needsPresentationRetry)
         }
     }
 

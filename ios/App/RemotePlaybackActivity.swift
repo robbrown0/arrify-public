@@ -61,7 +61,12 @@ extension RemotePlaybackNativeSession {
         if restoring { return "Preparing Lock Screen controls…" }
         if starting { return "Connecting Lock Screen controls…" }
         if error != nil { return "Arrify’s remote connection needs attention. System controls may still be available." }
-        if active { return nativePresentationStatus ?? "Lock Screen controls are active." }
+        if active {
+            if legacyFallback != nil {
+                return "Arrify’s custom controls are active. Retry connection to try Apple’s controls again."
+            }
+            return nativePresentationStatus ?? "Lock Screen controls are active."
+        }
         if dismissedOwner != nil { return "Dismissed for this playback session. Switch this option off and on to show controls again." }
         return waitingReason
     }
@@ -103,17 +108,26 @@ extension RemotePlaybackNativeSession {
     private var restorationTask: Task<Void, Never>?
     var connecting: Bool { starting || reconciling || restoring }
     private var nativePresentationStatus: String?
-    private(set) var needsPresentationRetry = false
+    private var nativeNeedsPresentationRetry = false
+    var needsPresentationRetry: Bool { legacyFallback != nil || nativeNeedsPresentationRetry }
     private func refreshNativePresentation(_ native: any RemotePlaybackNativeSession) {
         nativePresentationStatus = native.presentationStatus
-        needsPresentationRetry = native.needsPresentationRetry
+        nativeNeedsPresentationRetry = native.needsPresentationRetry
     }
     func foregroundEntered() {
         nativeControls?.requestPresentationRetry()
         lastAttempt = .distantPast
     }
     func retry(state: PlaybackState?, track: Track?, destination: String, ownsOutput: Bool) async {
-        guard !reconciling, !restoring else { return }
+        guard !reconciling, !restoring, !Task.isCancelled else { return }
+        // Keep ordinary polls/foreground transitions on a stable fallback. A
+        // deliberate Retry may make one new native attempt for the same owner;
+        // update still obtains current discovery, authorization and LAN proof.
+        // Another system failure latches fallback again before later polls run.
+        if wifiAvailable, automatic, !ownsOutput, state?.ownerDeviceId != nil,
+           UIApplication.shared.applicationState == .active {
+            legacyFallback = nil
+        }
         nativeControls?.requestPresentationRetry()
         lastAttempt = .distantPast; lastDiscovery = .distantPast; error = nil
         await update(state:state,track:track,destination:destination,ownsOutput:ownsOutput)
@@ -361,7 +375,7 @@ extension RemotePlaybackNativeSession {
         thumbnailTask?.cancel(); thumbnailTask = nil; thumbnailID = nil; thumbnail = nil
         discovery=nil; lastDiscovery = .distantPast; lastLegacyVerification = .distantPast
         let previous = activity; activity = nil; active = false
-        nativePresentationStatus = nil; needsPresentationRetry = false
+        nativePresentationStatus = nil; nativeNeedsPresentationRetry = false
         let previousBook = bookActivity; bookActivity = nil
         let previousNative = nativeControls; nativeControls = nil
         previousNative?.invalidate()
