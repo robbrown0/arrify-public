@@ -2160,6 +2160,11 @@ actor CallResumeTransitionTransport: HTTPTransport {
     private var selectionPayload: Data?
     private var loseSelectionResponse = false
     private(set) var cachedSelectionCommits = 0
+    private var holdPauseAck = false
+    private var pauseAckWaiter: CheckedContinuation<Void,Never>?
+    var pauseAcknowledgementWaiting: Bool { pauseAckWaiter != nil }
+    func holdPauseAcknowledgement() { holdPauseAck = true }
+    func releasePauseAcknowledgement() { holdPauseAck = false; pauseAckWaiter?.resume(); pauseAckWaiter = nil }
     private(set) var cachedSelectionRequests = 0
     private(set) var acceptedCachedHistories: [[Int]] = []
     func dropCachedSelectionAcknowledgement() { loseSelectionResponse = true }
@@ -2385,7 +2390,10 @@ actor CallResumeTransitionTransport: HTTPTransport {
                     if holdSelectionResponse { await withCheckedContinuation { selectionWaiter = $0 } }
                 } else if action == "resume" { playing = true }
                 else if action == "shuffle" { shuffled.toggle(); revision += 1 }
-                else if action == "pause" { playing = false; revision += 1 }
+                else if action == "pause" {
+                    playing = false; revision += 1
+                    if holdPauseAck { await withCheckedContinuation { pauseAckWaiter = $0 } }
+                }
                 else if action == "heartbeat" {
                     if value["device_id"] as? String != owner || value["owner_epoch"] as? Int != 1 {
                         return HTTPResult(status: 409, data: Data(#"{"error":{"code":"playback_changed","message":"Playback moved."}}"#.utf8))
