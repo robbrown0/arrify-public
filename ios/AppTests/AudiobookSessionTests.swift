@@ -1,10 +1,154 @@
 import XCTest
 import ArrifyCore
+import UIKit
 @preconcurrency import AVFoundation
 @preconcurrency import MediaPlayer
 @testable import Arrify
 
 final class AudiobookSessionTests: XCTestCase {
+    @MainActor func testHomeContinueResumesCurrentBookWithoutReopeningOrPausingIt() async throws {
+        let audio = BookSessionAudio()
+        let (books, music, transport, file) = try await lifecycleBook(audio:audio)
+        defer { books.clear(); music.stop(); try? FileManager.default.removeItem(at:file) }
+        let current = try XCTUnwrap(books.book)
+        var summary = try XCTUnwrap(JSONSerialization.jsonObject(with:JSONEncoder().encode(current)) as? [String:Any])
+        summary["sourceRevision"] = "metadata-only-update"
+        summary.removeValue(forKey:"parts"); summary.removeValue(forKey:"chapters")
+        var homeBook = try JSONDecoder().decode(Audiobook.self,from:JSONSerialization.data(withJSONObject:summary))
+        XCTAssertNotEqual(homeBook.sourceRevision,current.sourceRevision)
+        XCTAssertEqual(homeBook.audioRevision,current.audioRevision)
+        homeBook.progress = AudiobookProgress(currentTime:0,lastUpdate:0,isFinished:false)
+        books.pause()
+        let saved = books.position
+        books.presented = false
+        books.continueListening(to:homeBook)
+        XCTAssertTrue(books.presented)
+        for _ in 0..<500 where !books.playing { try await Task.sleep(for:.milliseconds(10)) }
+        XCTAssertTrue(books.playing,books.message ?? "Home Continue did not resume")
+        XCTAssertGreaterThanOrEqual(books.position,saved-0.05,"Use the live cursor, not the stale Home cursor")
+        let player = try XCTUnwrap(books.systemSession.session.players.first)
+        let activations = audio.activationAttempts
+        let inbox = HomeScreenQuickActionInbox(), authentication = UUID()
+        var olderExecutions = 0, olderResult: Bool?
+        inbox.bind(authentication:authentication,executor:{ _,_ in olderExecutions += 1; return true },report:{ _ in })
+        books.onUserPlaybackIntent = { inbox.userPlaybackIntent() }
+        inbox.receive(UIApplicationShortcutItem(type:HomeScreenQuickAction.music.rawValue,localizedTitle:"Resume Music")) { olderResult = $0 }
+        XCTAssertTrue(inbox.hasPendingAction)
+        books.continueListening(to:homeBook)
+        inbox.restored(authentication:authentication,signedIn:true)
+        await Task.yield()
+        XCTAssertEqual(olderResult,false); XCTAssertEqual(olderExecutions,0)
+        XCTAssertFalse(inbox.hasPendingAction,"An idempotent Home tap still supersedes an older delayed shortcut")
+        XCTAssertTrue(books.playing,"Continue must not toggle an already playing book to Pause")
+        XCTAssertTrue(books.systemSession.session.players.first === player)
+        XCTAssertEqual(audio.activationAttempts,activations)
+        let begins = await transport.beginRequests
+        XCTAssertEqual(begins,1,"Home Continue retains the current playback lease")
+    }
+
+    @MainActor func testHomeContinueAdoptsPreparingBookWhenOlderShortcutIsCancelled() async throws {
+        let transport = BookSessionTransport(), audio = LifecycleAudioSession()
+        let api = APIClient(transport:transport,store:UITestStore())
+        try await api.login(endpoint:"https://fixture.invalid",username:"fixture",password:"fixture",deviceName:"Test")
+        let music = PlaybackCoordinator(api:api,audioSession:UITestAudioSession())
+        await transport.owner(music.deviceId); await transport.setResumePosition(20)
+        let file = try UITestAudiobookAudio.make()
+        let books = AudiobookStore(api:api,music:music,audioSession:audio,localMedia:{ _,_ in file })
+        let automatic = books.automaticDownloads; books.automaticDownloads = false
+        let inbox = HomeScreenQuickActionInbox(), authentication = UUID()
+        defer { audio.release(); inbox.cancel(); books.automaticDownloads = automatic; books.clear(); music.stop(); try? FileManager.default.removeItem(at:file) }
+        books.onUserPlaybackIntent = { inbox.userPlaybackIntent() }
+        inbox.bind(authentication:authentication,executor:{ _,_ in
+            await books.resumeLastFromQuickAction(lastBookID:"book-one")
+        },report:{ _ in })
+        inbox.restored(authentication:authentication,signedIn:true)
+        audio.hold = true
+        var shortcutResult: Bool?
+        inbox.receive(UIApplicationShortcutItem(type:HomeScreenQuickAction.audiobook.rawValue,localizedTitle:"Resume Audiobook")) { shortcutResult = $0 }
+        for _ in 0..<500 where !audio.waiting { try await Task.sleep(for:.milliseconds(10)) }
+        XCTAssertTrue(audio.waiting); XCTAssertTrue(books.preparing)
+        let selected = try XCTUnwrap(books.book)
+        let player = try XCTUnwrap(books.systemSession.session.players.first)
+        books.continueListening(to:selected)
+        for _ in 0..<10 { await Task.yield() }
+        XCTAssertEqual(shortcutResult,false); XCTAssertFalse(inbox.hasPendingAction)
+        XCTAssertTrue(books.preparing,"Cancelling old shortcut delivery must not cancel adopted preparation")
+        XCTAssertTrue(books.systemSession.session.players.first === player)
+        audio.release()
+        for _ in 0..<500 where books.position < 20.25 { try await Task.sleep(for:.milliseconds(10)) }
+        XCTAssertTrue(books.playing,books.message ?? "The adopted first Play stopped")
+        XCTAssertGreaterThanOrEqual(books.position,20.25)
+        let begins = await transport.beginRequests
+        XCTAssertEqual(begins,1)
+    }
+
+    @MainActor func testColdHomeAndMenuContinueStartOnFirstAction() async throws {
+        for fromHome in [true,false] {
+            let transport = BookSessionTransport(), audio = BookSessionAudio()
+            let api = APIClient(transport:transport,store:UITestStore())
+            try await api.login(endpoint:"https://fixture.invalid",username:"fixture",password:"fixture",deviceName:"Test")
+            let music = PlaybackCoordinator(api:api,audioSession:UITestAudioSession())
+            await transport.owner(music.deviceId); await transport.setResumePosition(42)
+            let file = try UITestAudiobookAudio.make()
+            let books = AudiobookStore(api:api,music:music,audioSession:audio,localMedia:{ _,_ in file })
+            let automatic = books.automaticDownloads; books.automaticDownloads = false
+            defer { books.automaticDownloads = automatic; books.clear(); music.stop(); try? FileManager.default.removeItem(at:file) }
+            let expanded = try await api.audiobook("book-one")
+            var summary = try XCTUnwrap(JSONSerialization.jsonObject(with:JSONEncoder().encode(expanded)) as? [String:Any])
+            summary.removeValue(forKey:"parts"); summary.removeValue(forKey:"chapters")
+            let book = try JSONDecoder().decode(Audiobook.self,from:JSONSerialization.data(withJSONObject:summary))
+            if fromHome { books.continueListening(to:book) } else { books.togglePlayback(for:book) }
+            for _ in 0..<500 where books.position < 42.25 { try await Task.sleep(for:.milliseconds(10)) }
+            XCTAssertTrue(books.playing,books.message ?? "The first Continue action did not play")
+            XCTAssertTrue(books.presented)
+            XCTAssertGreaterThanOrEqual(books.position,42.25,"Verify actual player progress after the saved cursor")
+            let begins = await transport.beginRequests
+            XCTAssertEqual(begins,1); XCTAssertEqual(audio.activationAttempts,1)
+        }
+    }
+
+    @MainActor func testRepeatedContinueCannotDismissEditionReviewAfterMetadataRefresh() async throws {
+        let transport = BookSessionTransport(), audio = BookSessionAudio()
+        let api = APIClient(transport:transport,store:UITestStore())
+        try await api.login(endpoint:"https://fixture.invalid",username:"fixture",password:"fixture",deviceName:"Test")
+        let music = PlaybackCoordinator(api:api,audioSession:UITestAudioSession())
+        await transport.owner(music.deviceId)
+        let file = try UITestAudiobookAudio.make()
+        let books = AudiobookStore(api:api,music:music,audioSession:audio,localMedia:{ _,_ in file })
+        let automatic = books.automaticDownloads; books.automaticDownloads = false
+        defer { books.automaticDownloads = automatic; books.clear(); music.stop(); try? FileManager.default.removeItem(at:file) }
+        let original = try await api.audiobook("book-one")
+        await transport.rejectEditionOnBegin(); books.play(original,startingAt:20)
+        for _ in 0..<500 where books.recoveryBook == nil { try await Task.sleep(for:.milliseconds(10)) }
+        XCTAssertEqual(books.recovery,.edition)
+        let fresh = try XCTUnwrap(books.recoveryBook)
+        XCTAssertFalse(AudiobookEdition.matches(original,fresh))
+        let saved = try XCTUnwrap(books.recoveryCheckpoint)
+        XCTAssertEqual(saved.position,20,accuracy:0.01)
+        for action in 0..<4 {
+            books.presented = false
+            switch action {
+            case 0: books.continueListening(to:original)
+            case 1: books.togglePlayback(for:fresh)
+            case 2: books.toggle()
+            default: books.play(fresh)
+            }
+            XCTAssertTrue(books.presented)
+            XCTAssertTrue(books.conflict,"An ordinary Play cannot choose an edition or cursor")
+            XCTAssertEqual(books.recovery,.edition)
+            XCTAssertFalse(books.preparing); XCTAssertFalse(books.playing)
+            XCTAssertEqual(books.recoveryCheckpoint?.position,saved.position)
+            XCTAssertEqual(audio.activationAttempts,0)
+        }
+        let beforeChoice = await transport.beginRequests
+        XCTAssertEqual(beforeChoice,1,"Repeated Play cannot acquire a new edition's lease before Review")
+        books.useDevicePlaceInUpdatedBook()
+        for _ in 0..<500 where !books.playing { try await Task.sleep(for:.milliseconds(10)) }
+        XCTAssertTrue(books.playing,books.message ?? "An explicit saved-place choice should play")
+        XCTAssertFalse(books.conflict)
+        XCTAssertGreaterThanOrEqual(books.position,19.95)
+    }
+
     @MainActor func testBookPriorityKeepsSupportingReadsBehindActualProgressAcrossMusicHandoff() async throws {
         let transport = BookSessionTransport(), audio = LifecycleAudioSession()
         let api = APIClient(transport: transport, store: UITestStore())

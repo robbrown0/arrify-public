@@ -338,6 +338,32 @@ final class LaunchTests: XCTestCase {
         stale.isInverted = true
         XCTAssertEqual(XCTWaiter.wait(for:[stale],timeout:2),.completed)
     }
+    @MainActor func testHomeAudiobookPlayAndMenuContinueStartWithoutSecondPlay() {
+        for fromMenu in [false,true] {
+            let app = openBookFixture(["ARRIFY_UI_STALE_BOOK_PROGRESS":"1"])
+            app.buttons["Home"].firstMatch.tap()
+            let resume = app.buttons["homeResumeBook-book-one"]
+            XCTAssertTrue(resume.waitForExistence(timeout:15))
+            if fromMenu {
+                app.buttons["homeContinueBookActions-book-one"].tap()
+                let action = app.buttons["Continue listening"]
+                XCTAssertTrue(action.waitForExistence(timeout:5)); action.tap()
+            } else { resume.tap() }
+            let control = app.buttons["audiobookPlayPause"]
+            XCTAssertTrue(control.waitForExistence(timeout:15))
+            let playing = XCTNSPredicateExpectation(predicate:NSPredicate(format:"label == %@","Pause audiobook"),object:control)
+            XCTAssertEqual(XCTWaiter.wait(for:[playing],timeout:15),.completed)
+            let position = app.sliders["audiobookPosition"]
+            XCTAssertTrue(position.exists)
+            let first = position.value as? String ?? ""
+            let advancing = XCTNSPredicateExpectation(predicate:NSPredicate { _,_ in
+                (position.value as? String ?? "") != first
+            },object:nil)
+            XCTAssertEqual(XCTWaiter.wait(for:[advancing],timeout:10),.completed,"One Home action must start real player progress")
+            app.terminate()
+        }
+    }
+
     @MainActor func testAudiobookActionsUnreadAndFinishedStayConsistentAcrossShelves() {
         let app = openBookFixture(["ARRIFY_UI_STALE_BOOK_PROGRESS":"1"],arguments:["-audiobookListLayout","YES"])
         app.buttons["Home"].firstMatch.tap()

@@ -392,7 +392,7 @@ struct AudiobookPlayer: View {
                         HStack { Text(AudiobookTimeline.time(model.books.position)); Spacer(); Text("−" + AudiobookTimeline.time(book.duration-model.books.position)) }.font(.caption).foregroundStyle(.secondary).monospacedDigit()
                         HStack(spacing:36) {
                             Button { model.books.seek(model.books.position-Double(model.books.preferences.backSeconds)) } label: { VStack { Image(systemName:"gobackward").font(.title); Text("\(model.books.preferences.backSeconds)").font(.caption) }.frame(width:60, height:60) }.accessibilityLabel("Skip backward \(model.books.preferences.backSeconds) seconds")
-                            Button { model.books.toggle() } label: { ZStack { Circle().fill(.white).frame(width:84,height:84); if model.books.preparing { ProgressView().tint(.black).scaleEffect(1.4) } else { Image(systemName:model.books.showsPauseControl ? "pause.fill" : "play.fill").font(.largeTitle).foregroundStyle(.black) } } }.accessibilityLabel(model.books.playbackControlLabel).accessibilityIdentifier("audiobookPlayPause")
+                            Button { if model.books.conflict { reviewingPlace = true } else { model.books.toggle() } } label: { ZStack { Circle().fill(.white).frame(width:84,height:84); if model.books.preparing { ProgressView().tint(.black).scaleEffect(1.4) } else { Image(systemName:model.books.conflict ? "bookmark.circle" : model.books.showsPauseControl ? "pause.fill" : "play.fill").font(.largeTitle).foregroundStyle(.black) } } }.accessibilityLabel(model.books.playbackControlLabel).accessibilityIdentifier("audiobookPlayPause")
                             Button { model.books.seek(model.books.position+Double(model.books.preferences.forwardSeconds)) } label: { VStack { Image(systemName:"goforward").font(.title); Text("\(model.books.preferences.forwardSeconds)").font(.caption) }.frame(width:60, height:60) }.accessibilityLabel("Skip forward \(model.books.preferences.forwardSeconds) seconds")
                         }
                         HStack {
@@ -636,8 +636,8 @@ struct AudiobookContinueRow: View {
                     }.frame(maxWidth:.infinity,alignment:.leading)
                 }.contentShape(Rectangle())
             }.buttonStyle(.plain).accessibilityLabel("Book details for " + book.title).accessibilityIdentifier("homeContinueBook-" + book.id)
-            Button { model.books.play(book) } label: { Image(systemName:"play.circle.fill").font(.largeTitle).frame(width:44,height:44) }
-                .buttonStyle(.plain).tint(.green).accessibilityLabel("Resume " + book.title).accessibilityIdentifier("homeResumeBook-" + book.id)
+            Button { model.books.continueListening(to:book) } label: { Image(systemName:model.books.needsPlaceReview(book.id) ? "bookmark.circle" : "play.circle.fill").font(.largeTitle).frame(width:44,height:44) }
+                .buttonStyle(.plain).tint(.green).accessibilityLabel((model.books.needsPlaceReview(book.id) ? "Review saved place for " : "Resume ") + book.title).accessibilityIdentifier("homeResumeBook-" + book.id)
             AudiobookActionsMenu(model:model,initial:book,identifier:"homeContinueBookActions-" + book.id)
         }.frame(maxWidth:.infinity,minHeight:80)
     }
@@ -659,10 +659,11 @@ private struct AudiobookActionsMenu: View {
     var body: some View {
         let current = model.books.isCurrentBook(book.id)
         let pauses = current && model.books.showsPauseControl
+        let review = model.books.needsPlaceReview(book.id)
         let downloadBook = model.books.downloads.latestBook(for:book)
         Menu {
             if showsDetails { Button("Book details",systemImage:"info.circle") { if let onDetails { onDetails() } else { showingDetails = true } } }
-            Button(current ? (pauses ? "Pause" : "Continue listening") : book.listenTitle,systemImage:pauses ? "pause.fill" : "play.fill") {
+            Button(review ? "Review saved place" : current ? (pauses ? "Pause" : "Continue listening") : book.listenTitle,systemImage:review ? "bookmark.circle" : pauses ? "pause.fill" : "play.fill") {
                 model.books.togglePlayback(for:book)
                 if !current { onListen?() }
             }
