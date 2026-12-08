@@ -27,12 +27,18 @@ import ArrifyCore
     private var service = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
     private var lastPublish = Date.distantPast
     private var publishing = false
+    private let diagnosticNow: () -> TimeInterval
+    private let diagnosticRecord: (RemoteDiagnosticRing.Entry) -> Void
+    private var lastPublishFailure: (detail: RemoteDiagnosticRing.ErrorDetail, failure: RemoteDiagnosticRing.Failure, at: TimeInterval)?
     private var responders: [UUID: NWConnection] = [:]
     private let monitor = NWPathMonitor()
     private var localPath = false
     private var pathIdentity: LocalVerificationPath?
     private(set) var listenerGeneration = UUID()
-    init(monitoring: Bool = true) {
+    init(monitoring: Bool = true,
+         diagnosticNow: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+         diagnosticRecord: @escaping (RemoteDiagnosticRing.Entry) -> Void = { RemoteControlDiagnostics.record($0) }) {
+        self.diagnosticNow = diagnosticNow; self.diagnosticRecord = diagnosticRecord
         guard monitoring, ProcessInfo.processInfo.environment["ARRIFY_UI_TESTING"] != "1" else { return }
         monitor.pathUpdateHandler = { [weak self] path in
             Task { @MainActor [weak self] in
@@ -77,18 +83,18 @@ import ArrifyCore
                     Task { @MainActor [weak self] in
                         guard let self, self.listenerGeneration == generation else { return }
                         switch state {
-                        case .ready: RemoteControlDiagnostics.record(.listenerReady, process: .application, stage: .ownerListener)
+                        case .ready: self.noteOwner(.listenerReady, stage: .ownerListener)
                         case .waiting(let error):
-                            RemoteControlDiagnostics.failed(error, stage: .ownerListener, process: .application, event: .listenerWaiting)
+                            self.noteOwner(.listenerWaiting, stage: .ownerListener, error: error)
                         case .failed(let error):
-                            RemoteControlDiagnostics.failed(error, stage: .ownerListener, process: .application, event: .listenerFailed)
+                            self.noteOwner(.listenerFailed, stage: .ownerListener, error: error)
                             self.listenerFailed(generation: generation)
                         default: break
                         }
                     }
                 }
                 listener = server; server.start(queue: .main)
-            } catch { stop(); return }
+            } catch { noteOwner(.listenerFailed, stage: .ownerListener, error: error); stop(); return }
         }
         await publishCurrentPresence(api: api, owner: owner, epoch: state.ownerEpoch)
     }
@@ -106,18 +112,28 @@ import ArrifyCore
             try await api.publishLocalPresence(owner: owner, epoch: epoch, service: advertised, secret: hex)
             if service == advertised, generation == listenerGeneration {
                 if lastPublish == .distantPast {
-                    RemoteControlDiagnostics.record(.presencePublished, process: .application, stage: .ownerPublication)
+                    noteOwner(.presencePublished, stage: .ownerPublication)
                 }
+                lastPublishFailure = nil
                 lastPublish = Date()
             }
         } catch {
             guard generation == listenerGeneration, !Task.isCancelled, !RequestCancellation.matches(error) else { return }
-            RemoteControlDiagnostics.failed(error, stage: .ownerPublication, process: .application)
+            let detail = RemoteDiagnosticRing.ErrorDetail(error), failure = RemoteDiagnosticRing.Failure.classify(error)
+            let now = diagnosticNow()
+            if let previous = lastPublishFailure, previous.detail == detail, previous.failure == failure, now - previous.at < 10 { return }
+            lastPublishFailure = (detail, failure, now)
+            noteOwner(.requestFailed, stage: .ownerPublication, error: error)
         }
+    }
+    private func noteOwner(_ event: RemoteDiagnosticRing.Event, stage: RemoteDiagnosticRing.Stage, error: (any Error)? = nil) {
+        diagnosticRecord(.init(event: event, timestamp: Date().timeIntervalSince1970, process: .application,
+                               stage: stage, failure: error.map { .classify($0) }, detail: error.map { .init($0) }))
     }
     func stop() {
         listenerGeneration = UUID()
         listener?.cancel(); listener = nil; ownerKey = nil; lastPublish = .distantPast
+        lastPublishFailure = nil
         for connection in responders.values { connection.cancel() }; responders.removeAll()
     }
     private func answer(_ connection: NWConnection) {

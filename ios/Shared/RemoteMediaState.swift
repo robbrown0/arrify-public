@@ -36,6 +36,10 @@ extension RemoteMediaState: RemoteMediaSessionAttributes {}
 
 /// The extension has no playback engine and never activates an audio session.
 @MainActor final class RemoteMediaClient {
+    private struct Rejected: Decodable {
+        struct Body: Decodable { let code: String }
+        let error: Body
+    }
     let id: String
     private let session: URLSession
     private let transport: (any HTTPTransport)?
@@ -109,7 +113,6 @@ extension RemoteMediaState: RemoteMediaSessionAttributes {}
             guard result.status==200 else {
                 let status = result.status
                 // Decode only a closed error code. Never retain response text.
-                struct Rejected: Decodable { struct Body: Decodable { let code: String }; let error: Body }
                 let code = result.data.count <= 4096 ? (try? JSONDecoder().decode(Rejected.self, from: result.data).error.code) : nil
                 throw RemoteMediaHTTPError(status: status, rejection: code.flatMap { RemoteDiagnosticRing.ErrorDetail.Rejection(rawValue: $0) })
             }
