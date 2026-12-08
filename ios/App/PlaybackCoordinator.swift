@@ -45,14 +45,14 @@ struct PlaybackNetworkSnapshot: Sendable {
 
     func restoreMusicCache(scope: String, isCurrent: @MainActor () -> Bool = { true }) async {
         guard isCurrent() else { return }
+        let session = sessionGeneration
         let authority = await api.cachedPlaybackAuthority()
-        guard isCurrent(), let authority else { return }
+        guard isCurrent(), session == sessionGeneration, let authority else { return }
         cacheAuthority = authority
         // The default plan is512MB. Install the saved preference before any
         // protect/trim callback can mistakenly shrink a restored1GB cache.
         cache.configure(PredictiveCachePlan(byteLimit: resilience.options.cacheSize.bytes, allowDownloads: false),
                         cellular: resilience.options.cellularPrefetch)
-        let session = sessionGeneration
         guard let saved = await cache.restorePersistence(scope: scope, isCurrent: isCurrent),
               isCurrent(), session == sessionGeneration, !Task.isCancelled, state == nil,
               saved.state.ownerDeviceId == deviceId, MusicCachePersistence.valid(saved),
