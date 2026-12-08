@@ -468,6 +468,34 @@ final class RemotePresentationCompatibilityTests: XCTestCase {
         }
     }
 
+    @MainActor func testCancelledDiscoveryPreservesAnExistingNativeSession() async throws {
+        try await withFixture { remote, native, api, transport in
+            native.failure = nil
+            let state = try await api.state()
+            await remote.update(state: state, track: nil, destination: "", ownsOutput: false)
+            XCTAssertTrue(remote.active)
+            XCTAssertTrue(native.active)
+            await transport.setHoldDiscovery(true)
+            let retry = Task { @MainActor in
+                await remote.retry(state: state, track: nil, destination: "", ownsOutput: false)
+            }
+            for _ in 0..<200 {
+                if await transport.discoveryWaiting { break }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            let waiting = await transport.discoveryWaiting
+            XCTAssertTrue(waiting)
+            retry.cancel()
+            await retry.value
+            await transport.setHoldDiscovery(false)
+            XCTAssertTrue(remote.active, "Cancelling a read must not remove existing controls")
+            XCTAssertTrue(native.active, "Existing native authorization must not be torn down by read cancellation")
+            XCTAssertNil(remote.error)
+            XCTAssertEqual(native.updates, 1)
+            XCTAssertEqual(native.fallbackStops, 0)
+        }
+    }
+
     @MainActor func testFallbackCannotPublishWithoutFreshLocalAuthorization() async throws {
         for kind in ["music", "audiobook"] {
             try await withFixture(kind: kind) { remote, native, api, transport in
