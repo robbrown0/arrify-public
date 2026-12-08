@@ -360,12 +360,12 @@ public actor APIClient {
                   saved.tokens.sessionId.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else { return nil }
             identity = "family:" + saved.tokens.sessionId
         }
-        var endpoint = URLComponents(string: saved.endpoint)
-        endpoint?.scheme = endpoint?.scheme?.lowercased()
-        endpoint?.host = endpoint?.host?.lowercased()
-        if endpoint?.port == 443 { endpoint?.port = nil }
-        if endpoint?.path == "/" { endpoint?.path = "" }
-        guard let server = saved.serverPublicKey ?? endpoint?.string else { return nil }
+        guard var endpoint = URLComponents(string: saved.endpoint) else { return nil }
+        endpoint.scheme = endpoint.scheme?.lowercased()
+        endpoint.host = endpoint.host?.lowercased()
+        if endpoint.port == 443 { endpoint.port = nil }
+        if endpoint.path == "/" { endpoint.path = "" }
+        guard let server = saved.serverPublicKey ?? endpoint.string else { return nil }
         return saved.serverId + "\n" + server + "\n" + identity
     }
     public func setConnectionEvents(_ handler: @escaping @Sendable (String) -> Void) async { await router.setEvents(handler) }
