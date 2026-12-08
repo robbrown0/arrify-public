@@ -173,7 +173,17 @@ def expand_playback(library, accounts, uid, data):
         command['radio'] = {'kind': station['kind'], 'seed': station['seed']}
         command['playback_context']={'kind':source['kind'],'id':source['id'],'name':str(station.get('name') or 'Radio')[:200]}
         return command
-    item, ids = selection(library, accounts, uid, source['kind'], source['id'])
+    if source['kind'] == 'channels':
+        # Play needs a channel name and committed membership, not the browse
+        # collection/artwork inventory. That supporting query holds the catalog
+        # writer lock and must not sit ahead of an explicit playback request.
+        row = next((x for x in library.music.playlist_definitions if x['slug'] == source['id']), None)
+        if row is None or library.music.collection_section(source['id']) != 'channels':
+            raise NativeError(404, 'not_found', 'This collection is no longer available.')
+        item = row
+        ids = library.music.playback_channel_tracks(source['id'])
+    else:
+        item, ids = selection(library, accounts, uid, source['kind'], source['id'])
     if not ids: raise NativeError(409, 'empty_collection', 'No local songs are available yet.')
     if len(ids) > 50000: raise NativeError(400, 'invalid_request', 'This selection is too large.')
     if 'track_id' in data and (type(data['track_id']) is not int or data['track_id'] not in ids):

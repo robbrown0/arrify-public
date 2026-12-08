@@ -537,13 +537,13 @@ class Player:
                         # sessions compatible; the current UI sends the displayed IDs.
                         ids=[self.lib.radio.start(station,data.get('track_id'))]
                 elif channel:
-                    with _catalog_selection(self.lib.music):
-                        if self.lib.music.collection_section(channel)!='channels': raise ValueError('Not a channel.')
-                        if data.get('track_id') is not None:
-                            chosen=int(data['track_id'])
-                            if chosen not in self.lib.collection_ids(channel):raise ValueError('Track is outside this channel.')
-                        else:
-                            chosen=self.lib.music.radio_pick(channel, s['history']+([previous] if previous else []))
+                    candidates=self.lib.music.playback_channel_tracks(channel)
+                    if data.get('track_id') is not None:
+                        chosen=int(data['track_id'])
+                        if chosen not in candidates:raise ValueError('Track is outside this channel.')
+                    else:
+                        chosen=self.lib.music.radio_pick(channel, s['history']+([previous] if previous else []),
+                                                         candidates=candidates)
                     ids=[chosen]
                 elif data.get('browse'):
                     if data.get('ids') or data.get('collection') or channel:raise ValueError('Choose one playback source.')
@@ -600,9 +600,13 @@ class Player:
             elif action=='next':
                 refilled = self.preview(s)
                 if s.get('channel') and not s['upcoming'] and refilled is False:
-                    # No reserved occurrence can satisfy this command. Preserve
-                    # current/history/transition and let the caller retry safely.
-                    raise PlaybackWorkBusy()
+                    # Optional lookahead may defer behind publication; a demanded
+                    # successor still takes priority. Reserve only that one song
+                    # from committed membership, retaining the normal picker and
+                    # transition fencing. save() can refill the tail later.
+                    candidates=self.lib.music.playback_channel_tracks(s['channel'])
+                    s['upcoming']=[self.lib.music.radio_pick(s['channel'],
+                        s['history']+([s['current']] if s['current'] else []), candidates=candidates)]
                 actual=s['upcoming'][0] if s['upcoming'] else None
                 if 'expected_next' in data and data['expected_next']!=actual:
                     raise PlaybackConflict('The next song changed. Refresh the queue before advancing.')

@@ -1,6 +1,7 @@
 """Exercise channel rotation through the real owner-scoped manifest endpoint."""
 from concurrent.futures import ThreadPoolExecutor
 import copy
+from pathlib import Path
 import random
 import sqlite3
 import threading
@@ -24,7 +25,10 @@ class NativeChannelCacheTests(unittest.TestCase):
         # only media-file access and randomness are controlled by this fixture.
         self.music = Catalog.__new__(Catalog)
         self.music.lock = threading.RLock()
-        self.music.db = sqlite3.connect(':memory:', check_same_thread=False)
+        self.music.database_path = str(Path(self.tmp.name) / 'channel-catalog.db')
+        self.music.db = sqlite3.connect(self.music.database_path, check_same_thread=False,
+                                       isolation_level=None)
+        self.music.db.execute('PRAGMA journal_mode=WAL')
         self.music.db.executescript('''
             CREATE TABLE tracks (id INTEGER PRIMARY KEY, available INTEGER);
             CREATE TABLE playlist_tracks (playlist_slug TEXT, track_id INTEGER, position INTEGER);
@@ -32,7 +36,7 @@ class NativeChannelCacheTests(unittest.TestCase):
         self.music.db.executemany('INSERT INTO tracks VALUES (?,1)', [(i,) for i in range(1, 81)])
         self.music.db.executemany('INSERT INTO playlist_tracks VALUES (?,?,?)',
                                  [('fixture-channel', i, i) for i in range(1, 81)])
-        self.music.playlist_definitions = [{'slug': 'fixture-channel', 'section': 'channels'}]
+        self.music.playlist_definitions = [{'slug': 'fixture-channel', 'name': 'Fixture channel', 'section': 'channels'}]
         self.music.radio_artists = {i: 'artist-' + str(i % 20) for i in range(1, 81)}
         self.music.channel_weights = {'fixture-channel': {i: 2 if i < 40 else 1 for i in range(1, 81)}}
         self.music._track_file = lambda tid: ({'mime_type': 'audio/mpeg'}, str(self.audio))

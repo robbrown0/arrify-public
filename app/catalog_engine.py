@@ -22,6 +22,7 @@ from .artwork_local import local_artwork
 from .catalog_artwork import FALLBACK
 from .errors import CatalogError
 from .catalog_lookup import mark_lookup_stage
+from .playback_work import PlaybackWorkBusy
 
 def connect(path: str, *, check_same_thread: bool = True) -> sqlite3.Connection:
     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
@@ -828,6 +829,27 @@ class Catalog:
             "WHERE pt.playlist_slug=? AND t.available=1 ORDER BY pt.position", (slug,))]
 
 
+    def playback_channel_tracks(self, slug: str) -> list[int]:
+        """Read committed membership without joining the catalog writer queue.
+
+        Required Play must not borrow the writer connection (or its pending
+        transaction). A single read-only WAL query closes before selection or
+        file access. The timeout bounds unusual SQLite lock contention; it does
+        not make storage I/O instantaneous.
+        """
+        if self.collection_section(slug) != 'channels': raise CatalogError("channel not found")
+        try:
+            with closing(sqlite3.connect(Path(self.database_path).as_uri() + '?mode=ro',
+                                         uri=True, timeout=.25, isolation_level=None)) as reader:
+                reader.execute('PRAGMA trusted_schema=OFF')
+                return [int(r[0]) for r in reader.execute(
+                    "SELECT pt.track_id FROM playlist_tracks pt JOIN tracks t ON t.id=pt.track_id "
+                    "WHERE pt.playlist_slug=? AND t.available=1 ORDER BY pt.position", (slug,))]
+        except sqlite3.OperationalError as error:
+            if self._playlist_busy(error): raise PlaybackWorkBusy() from None
+            raise
+
+
     def radio_pick(self, slug: str, history: list[int], *, candidates: list[int] | None = None) -> int:
         """Radio rotation: core songs recur, with song and artist spacing.
 
@@ -838,6 +860,9 @@ class Catalog:
         if not tracks:raise CatalogError("channel has no available songs")
         song_gap=min(12,max(0,len(tracks)-1))
         recent=set(history[-song_gap:]) if song_gap else set()
+        # These rotation hints are immutable reference replacements. Capture each
+        # once; a concurrent publication can change hints between requests, but
+        # never supplies uncommitted membership to a required Play selection.
         artists=getattr(self,'radio_artists',{})
         recent_artists={artists.get(t) for t in history[-3:]}
         choices=[t for t in tracks if t not in recent and artists.get(t) not in recent_artists]
