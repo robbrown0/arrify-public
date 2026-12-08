@@ -34,7 +34,13 @@ class TestFlightQualificationTests(unittest.TestCase):
             elif ', ui,' in name:
                 shard = 0 if ', 0)' in name else 1
                 count = 23 if shard == 0 else 22
-                skips = (1 if shard == 0 else 2) if 'iPhone' in name else 0
+                methods = (['testTabletNewSearchLeavesPreviousDetail',
+                            'testTabletVolumeVisibleSliderStaysCenteredAfterLateLayoutAndRotation'] if shard == 0
+                           else ['testTabletSearchKeepsHeaderAndPlayerVisible']) if 'iPhone' in name else []
+                for method in methods:
+                    log += f"2026-12-08T02:14:25.9700000Z Test Case '-[ArrifyUITests.LaunchTests {method}]' started.\n"
+                    log += f"2026-12-08T02:14:25.9712330Z Test Case '-[ArrifyUITests.LaunchTests {method}]' skipped (0.001 seconds).\n"
+                skips = len(methods)
                 skipped = f'{skips} tests skipped and ' if skips else ''
                 log += f'Executed {count} tests, with {skipped}0 failures (0 unexpected)\n** TEST SUCCEEDED **\nUI coverage verified: {count}/45 methods in shard {shard+1}/2\n'
             elif name == 'server':
@@ -153,7 +159,49 @@ class TestFlightQualificationTests(unittest.TestCase):
         with self.assertRaises(QualificationError): self.check()
 
     def test_rejects_unexpected_ui_skips(self):
-        self.logs[2] = self.logs[2].replace('1 tests skipped', '2 tests skipped')
+        self.logs[2] = self.logs[2].replace('2 tests skipped', '3 tests skipped')
+        with self.assertRaises(QualificationError): self.check()
+
+    def test_allowed_ui_skips_can_move_between_shards(self):
+        moved = ''.join(line for line in self.logs[2].splitlines(keepends=True)
+                        if 'testTabletNewSearchLeavesPreviousDetail' in line)
+        self.logs[2] = self.logs[2].replace(moved, '').replace('2 tests skipped', '1 tests skipped')
+        self.logs[3] = moved + self.logs[3].replace('1 tests skipped', '2 tests skipped')
+        jobs = [job for job in self.check()['jobs'] if 'iPhone, ui,' in job['name']]
+        self.assertEqual([job['skips'] for job in jobs], [1, 2])
+        self.assertEqual(sum(len(job['skippedMethods']) for job in jobs), 3)
+
+    def test_rejects_unknown_skipped_method_even_when_total_is_unchanged(self):
+        self.logs[2] = self.logs[2].replace('testTabletNewSearchLeavesPreviousDetail',
+                                          'testHomeAudiobookPlayAndMenuContinueStartWithoutSecondPlay')
+        with self.assertRaises(QualificationError): self.check()
+
+    def test_rejects_duplicate_skip_within_or_across_shards(self):
+        original = copy.deepcopy(self.logs)
+        for job, before in [(2, 'testTabletVolumeVisibleSliderStaysCenteredAfterLateLayoutAndRotation'),
+                            (3, 'testTabletSearchKeepsHeaderAndPlayerVisible')]:
+            with self.subTest(job=job):
+                self.logs = copy.deepcopy(original)
+                self.logs[job] = self.logs[job].replace(before, 'testTabletNewSearchLeavesPreviousDetail')
+                with self.assertRaises(QualificationError): self.check()
+
+    def test_rejects_missing_expected_skip_even_with_consistent_count(self):
+        missing = next(line for line in self.logs[3].splitlines(keepends=True) if "' skipped" in line)
+        self.logs[3] = self.logs[3].replace(missing, '').replace('1 tests skipped and ', '')
+        with self.assertRaises(QualificationError): self.check()
+
+    def test_rejects_skips_without_named_completion_evidence(self):
+        self.logs[2] = ''.join(line for line in self.logs[2].splitlines(keepends=True) if "' skipped" not in line)
+        with self.assertRaises(QualificationError): self.check()
+
+    def test_rejects_skip_without_a_start_in_the_same_job(self):
+        self.logs[2] = ''.join(line for line in self.logs[2].splitlines(keepends=True)
+                              if not ('testTabletNewSearchLeavesPreviousDetail' in line and "' started." in line))
+        with self.assertRaises(QualificationError): self.check()
+
+    def test_rejects_tablet_skip_even_for_a_permitted_phone_method(self):
+        skipped = ''.join(line for line in self.logs[3].splitlines(keepends=True) if 'testTabletSearchKeepsHeaderAndPlayerVisible' in line)
+        self.logs[5] = skipped + self.logs[5].replace('0 failures', '1 tests skipped and 0 failures')
         with self.assertRaises(QualificationError): self.check()
 
     def test_rejects_incomplete_runtime_baseline(self):

@@ -11,6 +11,13 @@ class QualificationError(RuntimeError):
     pass
 
 
+EXPECTED_IPHONE_UI_SKIPS = frozenset({
+    'LaunchTests/testTabletNewSearchLeavesPreviousDetail',
+    'LaunchTests/testTabletSearchKeepsHeaderAndPlayerVisible',
+    'LaunchTests/testTabletVolumeVisibleSliderStaysCenteredAfterLateLayoutAndRotation',
+})
+
+
 def require(condition, message):
     if not condition:
         raise QualificationError(message)
@@ -52,6 +59,7 @@ def verify(repo, source, native_run, baseline_run, get, logs):
     tree = get(f'git/commits/{source}')['tree']['sha']
     evidence = []
     ui = {}
+    ui_skips = {'iPhone': set(), 'iPad': set()}
     for run_id, workflow in [(native_run, 'ios-prototype.yml'), (baseline_run, 'release-baseline.yml')]:
         run = get(f'actions/runs/{int(run_id)}')
         require(run['status'] == 'completed' and run['conclusion'] == 'success', 'Qualification run has not passed')
@@ -85,7 +93,19 @@ def verify(repo, source, native_run, baseline_run, get, logs):
                     device, shard = re.fullmatch(r'qualify \((iPhone|iPad), ui, ([01])\)', job['name']).groups()
                     audit = re.search(r'UI coverage verified: (\d+)/(\d+) methods in shard (\d+)/2', log)
                     require(audit and int(audit[1]) == total and int(audit[3]) == int(shard) + 1, 'Missing UI runtime coverage audit')
-                    require(skipped == ((1 if shard == '0' else 2) if device == 'iPhone' else 0), 'Unexpected UI skips')
+                    # Adding a test changes round-robin shard membership. Verify
+                    # the permitted methods, not a count tied to an old layout.
+                    skipped_cases = re.findall(
+                        r"(?m)^(?:\S+Z[ \t]+)?[ \t]*Test Case '-\[(?:ArrifyUITests\.)?(\w+) (test\w+)\]' skipped \([0-9.]+ seconds\)\.\r?$", log)
+                    methods = {suite + '/' + method for suite, method in skipped_cases}
+                    started = {suite + '/' + method for suite, method in re.findall(
+                        r"(?m)^(?:\S+Z[ \t]+)?[ \t]*Test Case '-\[(?:ArrifyUITests\.)?(\w+) (test\w+)\]' started\.\r?$", log)}
+                    allowed = EXPECTED_IPHONE_UI_SKIPS if device == 'iPhone' else frozenset()
+                    require(len(skipped_cases) == len(methods) == skipped and methods <= allowed and methods <= started,
+                            'Unexpected or incomplete UI skip evidence')
+                    require(not ui_skips[device] & methods, 'Duplicate UI skip across shards')
+                    ui_skips[device].update(methods)
+                    item['skippedMethods'] = sorted(methods)
                     ui[(device, shard)] = (total, int(audit[2]))
             elif job['name'] == 'server':
                 server_count = re.search(r'Ran (\d+) tests', log)
@@ -100,6 +120,8 @@ def verify(repo, source, native_run, baseline_run, get, logs):
     for device in ('iPhone', 'iPad'):
         first, second = ui[(device, '0')], ui[(device, '1')]
         require(first[1] == second[1] and first[1] >= 45 and first[0] + second[0] == first[1], 'UI partitions omit or duplicate coverage')
+    require(ui_skips['iPhone'] == EXPECTED_IPHONE_UI_SKIPS and not ui_skips['iPad'],
+            'Unexpected aggregate UI skips')
     return {'source': source, 'tree': tree, 'native_run': int(native_run), 'baseline_run': int(baseline_run), 'jobs': evidence}
 
 
