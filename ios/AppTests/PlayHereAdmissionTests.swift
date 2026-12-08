@@ -38,7 +38,7 @@ import ArrifyCore
             return (temporary, HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
         })
         let player = PlaybackCoordinator(api: api, audioSession: UITestAudioSession(), cache: cache,
-            monitorNetwork: false, makePlayerItem: { _ in AVPlayerItem(url: audio) })
+            makePlayerItem: { _ in AVPlayerItem(url: audio) }, monitorNetwork: false)
         if reconcile {
             await player.reconcile(report: false)
             XCTAssertNotEqual(player.state?.ownerDeviceId, player.deviceId)
