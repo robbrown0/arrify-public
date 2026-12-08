@@ -371,7 +371,7 @@ final class RemotePresentationCompatibilityTests: XCTestCase {
                 let grants = await transport.grants
                 XCTAssertEqual(grants, 0, "Fallback must not reuse a failed native authorization")
                 await transport.replaceSession()
-                await remote.update(state: try await api.state(), track: nil, destination: "", ownsOutput: false)
+                await remote.retry(state: try await api.state(), track: nil, destination: "", ownsOutput: false)
                 XCTAssertEqual(native.updates, 3, "A new content session can try native presentation again")
                 XCTAssertEqual(native.fallbackStops, 3)
             }
@@ -395,6 +395,22 @@ final class RemotePresentationCompatibilityTests: XCTestCase {
                 XCTAssertEqual(native.fallbackStops, 1)
                 let grants = await transport.grants
                 XCTAssertEqual(grants, 0, "Retry must not manufacture or reuse fallback authorization")
+            }
+        }
+    }
+
+    @MainActor func testNewOwnerNativeSuccessDoesNotKeepOldFallbackStatusOrRetry() async throws {
+        for kind in ["music", "audiobook"] {
+            try await withFixture(kind: kind) { remote, native, api, transport in
+                await remote.update(state: try await api.state(), track: nil, destination: "", ownsOutput: false)
+                XCTAssertTrue(remote.needsPresentationRetry)
+                await transport.replaceOwner()
+                native.failure = nil
+                await remote.update(state: try await api.state(), track: nil, destination: "", ownsOutput: false)
+                XCTAssertEqual(native.updates, 2)
+                XCTAssertTrue(remote.active)
+                XCTAssertFalse(remote.needsPresentationRetry)
+                XCTAssertEqual(remote.status, native.presentationStatus)
             }
         }
     }
@@ -877,6 +893,7 @@ private actor PresentationTransport: HTTPTransport {
     private let fallback = UITestTransport()
     private let kind: String
     private var session = 1
+    private var ownerEpoch = 1
     private var holdDiscovery = false
     private var discoveryFailures = 0
     private(set) var discoveryWaiting = false
@@ -895,6 +912,7 @@ private actor PresentationTransport: HTTPTransport {
     private(set) var revocations = 0
     init(kind: String) { self.kind = kind }
     func replaceSession() { session += 1 }
+    func replaceOwner() { ownerEpoch += 1; session += 1 }
     func send(_ request: URLRequest) async throws -> HTTPResult {
         let path = request.url!.path
         if path.hasSuffix("/native/sessions/revoke") {
@@ -905,7 +923,7 @@ private actor PresentationTransport: HTTPTransport {
             if holdPlayback, request.httpMethod != "POST" {
                 await withCheckedContinuation { playbackContinuation = $0 }
             }
-            return HTTPResult(status: 200, data: Data(#"{"partial":false,"position_seconds":0,"server_time":1,"queue_revision":1,"owner_epoch":1,"owner_device_id":"other-owner","intent":1,"playing":false,"observed":"paused","seek_target_seconds":0,"seek_intent":0,"play_id":1,"current_track_id":1,"upcoming_track_ids":[]}"#.utf8))
+            return HTTPResult(status: 200, data: Data(#"{"partial":false,"position_seconds":0,"server_time":1,"queue_revision":1,"owner_epoch":\#(ownerEpoch),"owner_device_id":"other-owner","intent":1,"playing":false,"observed":"paused","seek_target_seconds":0,"seek_intent":0,"play_id":1,"current_track_id":1,"upcoming_track_ids":[]}"#.utf8))
         }
         if path.hasSuffix("/remote-media/discovery") {
             if discoveryFailures > 0 {
@@ -918,7 +936,7 @@ private actor PresentationTransport: HTTPTransport {
                 try await Task.sleep(for: .seconds(60))
             }
             return HTTPResult(status: 200, data: try JSONSerialization.data(withJSONObject: [
-                "owner": "other-owner", "epoch": 1, "kind": kind, "session_id": "session-\(session)", "track_id": "1"
+                "owner": "other-owner", "epoch": ownerEpoch, "kind": kind, "session_id": "session-\(session)", "track_id": "1"
             ]))
         }
         if path.hasSuffix("/local-presence") {

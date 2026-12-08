@@ -241,6 +241,7 @@ extension RemotePlaybackNativeSession {
         // latches legacy presentation for this owner/content session, preventing
         // every foreground poll from replacing a working fallback card.
         let identity = PresentationIdentity(discovery)
+        if let legacyFallback, legacyFallback != identity { self.legacyFallback = nil }
         // Consume the deliberate retry only after discovery and current-state
         // guards succeed. Cancellation or a failed read must not arm a later
         // ordinary poll to replace the fallback. Native setup still gets fresh
