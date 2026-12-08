@@ -1,5 +1,6 @@
 import Foundation
 import Security
+import ArrifyCore
 
 /// Only a revocable, owner-scoped grant crosses the process boundary. Never an
 /// account access/refresh token. The grant is not placed in session attributes/APNs.
@@ -24,17 +25,34 @@ enum RemoteMediaVault {
             guard SecItemAdd(query(value.id).merging(values) { _, new in new } as CFDictionary,nil) == errSecSuccess else { throw URLError(.userAuthenticationRequired) }
         } else if status != errSecSuccess { throw URLError(.userAuthenticationRequired) }
     }
-    private static func stored(_ id: String) throws -> RemoteMediaAccess {
+    private static func stored(_ id: String, process: RemoteDiagnosticRing.Process? = nil) throws -> RemoteMediaAccess {
         var q=query(id); q[kSecReturnData as String]=true; q[kSecMatchLimit as String]=kSecMatchLimitOne
         var result: CFTypeRef?
-        guard SecItemCopyMatching(q as CFDictionary,&result)==errSecSuccess, let data=result as? Data else { throw URLError(.userAuthenticationRequired) }
-        let value=try JSONDecoder().decode(RemoteMediaAccess.self,from:data)
+        let status = SecItemCopyMatching(q as CFDictionary,&result)
+        guard status == errSecSuccess, let data=result as? Data else {
+            if let process {
+                let failure: RemoteDiagnosticRing.Failure = status == errSecItemNotFound ? .storageMissing
+                    : status == errSecInteractionNotAllowed ? .storageLocked
+                    : status == errSecMissingEntitlement || status == errSecAuthFailed ? .storageDenied : .other
+                RemoteControlDiagnostics.record(.authorizationFailed, process: process, stage: .grantLoad, failure: failure)
+            }
+            throw URLError(.userAuthenticationRequired)
+        }
+        let value: RemoteMediaAccess
+        do { value = try JSONDecoder().decode(RemoteMediaAccess.self,from:data) }
+        catch {
+            if let process { RemoteControlDiagnostics.failed(error, stage: .grantLoad, process: process) }
+            throw error
+        }
         guard value.id==id else { throw URLError(.userAuthenticationRequired) }
         return value
     }
-    static func load(_ id: String) throws -> RemoteMediaAccess {
-        let value = try stored(id)
-        guard value.expires>Date().timeIntervalSince1970 else { throw URLError(.userAuthenticationRequired) }
+    static func load(_ id: String, process: RemoteDiagnosticRing.Process? = nil) throws -> RemoteMediaAccess {
+        let value = try stored(id, process: process)
+        guard value.expires>Date().timeIntervalSince1970 else {
+            if let process { RemoteControlDiagnostics.record(.authorizationFailed, process: process, stage: .grantLoad, failure: .expired) }
+            throw URLError(.userAuthenticationRequired)
+        }
         return value
     }
     static func snapshot() -> [RemoteMediaAccess] { identifiers().compactMap { try? stored($0) } }

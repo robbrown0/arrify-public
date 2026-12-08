@@ -19,9 +19,18 @@ enum RemoteControlDiagnostics {
         #endif
         return RemoteControlDiagnosticWriter()
     }()
-    static func record(_ event: RemoteDiagnosticRing.Event, latencySeconds: Double? = nil) {
-        writer.record(.init(event: event, timestamp: Date().timeIntervalSince1970, latencySeconds: latencySeconds))
+    static func record(_ event: RemoteDiagnosticRing.Event, latencySeconds: Double? = nil,
+                       process: RemoteDiagnosticRing.Process? = nil, stage: RemoteDiagnosticRing.Stage? = nil,
+                       failure: RemoteDiagnosticRing.Failure? = nil) {
+        writer.record(.init(event: event, timestamp: Date().timeIntervalSince1970, latencySeconds: latencySeconds,
+                            process: process, stage: stage, failure: failure))
     }
+    static func failed(_ error: any Error, stage: RemoteDiagnosticRing.Stage,
+                       process: RemoteDiagnosticRing.Process, failure: RemoteDiagnosticRing.Failure? = nil,
+                       event: RemoteDiagnosticRing.Event = .requestFailed) {
+        record(event, process: process, stage: stage, failure: failure ?? .classify(error))
+    }
+    static func record(_ entry: RemoteDiagnosticRing.Entry) { writer.record(entry) }
     static func export() async -> DiagnosticCollection { await writer.export() }
     static func clear() async { await writer.clear() }
 }

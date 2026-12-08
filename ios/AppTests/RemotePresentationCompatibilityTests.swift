@@ -3,9 +3,125 @@ import XCTest
 import ArrifyCore
 @testable import Arrify
 
+private actor StageEvidenceTransport: HTTPTransport {
+    private var responses: [Result<HTTPResult, Error>]
+    private(set) var actions: [String] = []
+    init(_ responses: [Result<HTTPResult, Error>]) { self.responses = responses }
+    func send(_ request: URLRequest) async throws -> HTTPResult {
+        let body = try JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: String]
+        actions.append(body?["action"] ?? "missing")
+        guard !responses.isEmpty else { throw URLError(.badServerResponse) }
+        return try responses.removeFirst().get()
+    }
+}
+
 /// These exercise selection/cleanup in the real coordinator, not OS rendering.
 /// Physical music/book cards on iPadOS 27.0.2 remain an acceptance requirement.
 final class RemotePresentationCompatibilityTests: XCTestCase {
+    @MainActor func testSetupFailureAndCleanupFailureKeepSeparateStagesAndOriginalError() async throws {
+        let root = NSError(domain: "PRIVATE_ROOT", code: 87654321, userInfo: [NSLocalizedDescriptionKey: "PRIVATE_TITLE"])
+        let cleanup = URLError(.timedOut)
+        let transport = StageEvidenceTransport([
+            .success(.init(status: 200, data: Data(#"{"nonce":"PRIVATE_NONCE","service":"PRIVATE_SERVICE"}"#.utf8))),
+            .failure(root), .failure(cleanup)
+        ])
+        let access = stageEvidenceAccess()
+        var records: [RemoteDiagnosticRing.Entry] = []
+        var removed = false
+        let client = RemoteMediaClient(id: access.id, transport: transport,
+            loadAccess: { _ in access }, removeAccess: { _ in removed = true }, process: .remoteExtension,
+            exchangeProof: { _, _ in "PRIVATE_PROOF" }, record: { records.append($0) })
+        do { _ = try await client.read(); XCTFail("The original read must fail") }
+        catch { XCTAssertTrue((error as NSError) === root) }
+        await client.end()
+        XCTAssertTrue(removed)
+        XCTAssertEqual(records.map(\.stage), [.read, .end, .end])
+        XCTAssertEqual(records.map(\.failure), [.other, .timeout, nil])
+        XCTAssertTrue(records.allSatisfy { $0.process == .remoteExtension })
+        XCTAssertEqual(records.map(\.action), [.read, .end, nil])
+        let actions = await transport.actions
+        XCTAssertEqual(actions, ["challenge", "read", "end"])
+        let encoded = String(decoding: RemoteDiagnosticRing.encode(records, now: Date().timeIntervalSince1970), as: UTF8.self)
+        for secret in ["PRIVATE_", access.grant, access.endpoint, access.id, "87654321"] {
+            XCTAssertFalse(encoded.contains(secret), "Only closed diagnostic metadata may persist")
+        }
+    }
+    @MainActor func testMalformedRegistrationAndRejectedChallengeHaveDistinctEvidence() async throws {
+        for (status, token, expectedStage, expectedAction, expectedFailure) in [
+            (401, false, RemoteDiagnosticRing.Stage.challenge, RemoteDiagnosticRing.Action.challenge, RemoteDiagnosticRing.Failure.authorization),
+            (200, true, .responseDecode, .register, .decoding)
+        ] {
+            var responses: [Result<HTTPResult, Error>] = []
+            if token { responses.append(.success(.init(status: 200, data: Data(#"{"nonce":"PRIVATE_NONCE","service":"PRIVATE_SERVICE"}"#.utf8)))) }
+            responses.append(.success(.init(status: status, data: Data("malformed PRIVATE_RESPONSE".utf8))))
+            let transport = StageEvidenceTransport(responses)
+            let access = stageEvidenceAccess()
+            var records: [RemoteDiagnosticRing.Entry] = []
+            let client = RemoteMediaClient(id: access.id, transport: transport,
+                loadAccess: { _ in access }, removeAccess: { _ in },
+                exchangeProof: { _, _ in "PRIVATE_PROOF" }, record: { records.append($0) })
+            do { _ = try await client.read(token: token ? "PRIVATE_TOKEN" : nil); XCTFail("Must fail") }
+            catch { }
+            XCTAssertEqual(records.count, 1)
+            XCTAssertEqual(records.first?.stage, expectedStage)
+            XCTAssertEqual(records.first?.action, expectedAction)
+            XCTAssertEqual(records.first?.failure, expectedFailure)
+        }
+    }
+    @MainActor func testGrantReplacementAfterResponseRemainsCancellationWithoutProofOrRetry() async throws {
+        let access = stageEvidenceAccess()
+        let replacement = RemoteMediaAccess(id: access.id, endpoint: access.endpoint, grant: "REPLACEMENT",
+            expires: access.expires, scope: access.scope)
+        let transport = StageEvidenceTransport([.success(.init(status: 200,
+            data: Data(#"{"nonce":"PRIVATE_NONCE","service":"PRIVATE_SERVICE"}"#.utf8)))])
+        var loads = 0, proofs = 0
+        var records: [RemoteDiagnosticRing.Entry] = []
+        let client = RemoteMediaClient(id: access.id, transport: transport,
+            loadAccess: { _ in loads += 1; return loads == 1 ? access : replacement }, removeAccess: { _ in },
+            exchangeProof: { _, _ in proofs += 1; return "PRIVATE_PROOF" }, record: { records.append($0) })
+        do { _ = try await client.read(); XCTFail("Replacement must invalidate response") }
+        catch { XCTAssertTrue(error is CancellationError) }
+        XCTAssertEqual(proofs, 0)
+        XCTAssertEqual(records.count, 1)
+        XCTAssertEqual(records.first?.stage, .grantLoad)
+        XCTAssertEqual(records.first?.action, .challenge)
+        XCTAssertEqual(records.first?.failure, .cancelled)
+        let actions = await transport.actions
+        XCTAssertEqual(actions, ["challenge"])
+    }
+    @MainActor private func stageEvidenceAccess() -> RemoteMediaAccess {
+        .init(id: "PRIVATE_SESSION", endpoint: "https://private.example.invalid", grant: "PRIVATE_GRANT",
+              expires: Date().addingTimeInterval(3600).timeIntervalSince1970, scope: "PRIVATE_SCOPE")
+    }
+    @MainActor func testVaultNetworkProofAndStateFailuresAreNotCollapsedIntoCleanup() async throws {
+        let access = stageEvidenceAccess()
+        let challenge = HTTPResult(status: 200, data: Data(#"{"nonce":"PRIVATE_NONCE","service":"PRIVATE_SERVICE"}"#.utf8))
+        let invalidState = HTTPResult(status: 200, data: Data(#"{"id":"WRONG_PRIVATE_ID","owner":"owner","epoch":1,"trackID":"1","title":"PRIVATE_TITLE","artist":"PRIVATE_ARTIST","album":"","destination":"PRIVATE_DEVICE","playing":true,"position":0,"duration":200,"timestamp":2000000}"#.utf8))
+        for (scenario, stage, failure) in [
+            (0, RemoteDiagnosticRing.Stage.grantLoad, RemoteDiagnosticRing.Failure.authorization),
+            (1, .challenge, .timeout), (2, .localProof, .other), (3, .stateValidation, .invalidData)
+        ] {
+            let responses: [Result<HTTPResult, Error>] = scenario == 1 ? [.failure(URLError(.timedOut))]
+                : scenario == 3 ? [.success(challenge), .success(invalidState)] : [.success(challenge)]
+            let transport = StageEvidenceTransport(responses)
+            var records: [RemoteDiagnosticRing.Entry] = []
+            let client = RemoteMediaClient(id: access.id, transport: transport,
+                loadAccess: { _ in
+                    if scenario == 0 { throw URLError(.userAuthenticationRequired) }
+                    return access
+                }, removeAccess: { _ in }, exchangeProof: { _, _ in
+                    if scenario == 2 { throw NSError(domain: "PRIVATE_PROOF", code: 0) }
+                    return "PRIVATE_PROOF"
+                }, record: { records.append($0) })
+            do { _ = try await client.read(); XCTFail("Injected boundary must fail") }
+            catch { }
+            XCTAssertEqual(records.count, 1)
+            XCTAssertEqual(records.first?.stage, stage)
+            XCTAssertEqual(records.first?.failure, failure)
+            let actions = await transport.actions
+            XCTAssertEqual(actions.count, scenario == 0 ? 0 : scenario == 3 ? 2 : 1)
+        }
+    }
     @MainActor func testLocalRestoreOverlapsRemoteCleanupButSignOutDrainsBeforeNewLogin() async throws {
         try await withFixture { remote, native, api, transport in
             native.failure = nil; native.holdRestoration = true

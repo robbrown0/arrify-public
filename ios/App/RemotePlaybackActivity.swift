@@ -267,6 +267,7 @@ extension RemotePlaybackNativeSession {
                 // Existing legacy creation paths obtain fresh LAN proof; the
                 // failed native grant is never reused by the fallback.
                 nativeControls = nil; active = false; legacyFallback = identity
+                PlaybackDiagnostics.event("remote-controls-fallback-selected")
                 lastAttempt = .distantPast; self.error = nil
             }
         }

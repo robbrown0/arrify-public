@@ -4,6 +4,41 @@ import XCTest
 
 final class RemoteDiagnosticRingTests: XCTestCase {
     private let now = 2_000_000.0
+    func testStageMetadataPreservesLegacyReaderCompatibilityAndBounds() throws {
+        struct LegacyEntry: Decodable { let event: RemoteDiagnosticRing.Event; let timestamp: Double; let latencyBucket: Int? }
+        let entries = (0..<100).map { i in
+            RemoteDiagnosticRing.Entry(event: .requestFailed, timestamp: now - Double(i),
+                process: .remoteExtension, stage: .responseDecode, failure: .decoding, action: .register)
+        }
+        let data = RemoteDiagnosticRing.encode(entries, now: now)
+        let current = RemoteDiagnosticRing.decode(data, now: now)
+        XCTAssertEqual(current.count, 64)
+        XCTAssertEqual(current.first?.stage, .responseDecode)
+        XCTAssertEqual(current.first?.action, .register)
+        XCTAssertEqual(try JSONDecoder().decode([LegacyEntry].self, from: data).count, 64)
+        XCTAssertLessThanOrEqual(data.count, RemoteDiagnosticRing.maximumBytes)
+        let legacy = Data(#"[{"event":"requestFailed","timestamp":2000000}]"#.utf8)
+        XCTAssertEqual(RemoteDiagnosticRing.decode(legacy, now: now).count, 1)
+        XCTAssertNil(RemoteDiagnosticRing.decode(legacy, now: now).first?.stage)
+    }
+    func testFailureClassificationDoesNotGuessSystemFailureFromErrorCodeZero() {
+        XCTAssertEqual(RemoteDiagnosticRing.Failure.classify(NSError(domain: "private", code: 0)), .other)
+        XCTAssertEqual(RemoteDiagnosticRing.Failure.classify(CancellationError()), .cancelled)
+        XCTAssertEqual(RemoteDiagnosticRing.Failure.classify(URLError(.cancelled)), .cancelled)
+        XCTAssertEqual(RemoteDiagnosticRing.Failure.classify(URLError(.timedOut)), .timeout)
+        XCTAssertEqual(RemoteDiagnosticRing.Failure.classify(APIError.invalidResponse), .invalidData)
+        XCTAssertEqual(RemoteDiagnosticRing.Failure.classify(APIError.rejected(status: 403, code: "private", message: "secret")), .authorization)
+    }
+    func testStageFieldsRejectArbitraryTextAndAppBreadcrumbsStayPrivate() {
+        for key in ["stage", "process", "failure", "action"] {
+            let raw = Data("[{\"event\":\"requestFailed\",\"timestamp\":2000000,\"\(key)\":\"https://private.invalid/token\"}]".utf8)
+            XCTAssertTrue(RemoteDiagnosticRing.decode(raw, now: now).isEmpty)
+        }
+        XCTAssertEqual(PlaybackDiagnosticSanitizer.event("remote-controls-setup-failed remote-stage=systemStart failure-kind=systemInternal url=https://private.invalid token=secret"),
+                       "remote-controls-setup-failed remote-stage=systemStart failure-kind=systemInternal")
+        XCTAssertEqual(PlaybackDiagnosticSanitizer.event("remote-controls-setup-failed remote-stage=private-title failure-kind=private-secret"),
+                       "remote-controls-setup-failed")
+    }
     func testLatencyBucketsAndInvalidDurations() {
         let values: [Double] = [0, 0.249, 0.25, 0.999, 1, 2.999, 3, 9.999, 10, 1000]
         XCTAssertEqual(values.map { RemoteDiagnosticRing.Entry(event: .commandConfirmed, timestamp: now, latencySeconds: $0).latencyBucket }, [0,0,1,1,2,2,3,3,4,4])
