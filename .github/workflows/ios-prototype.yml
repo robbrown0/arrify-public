@@ -71,6 +71,10 @@ on:
         description: Audiobook local playback recovery, live controls, downloads and nested details
         type: boolean
         default: false
+      queue_interaction_only:
+        description: Focused queue occurrence pagination and row interaction
+        type: boolean
+        default: false
       album_grid_only:
         description: Album cover-grid position across page appends in title and recent order
         type: boolean
@@ -86,8 +90,8 @@ jobs:
       fail-fast: false
       matrix:
         device: ${{ fromJSON((inputs.ipad_only || inputs.volume_alignment_only) && '["iPad"]' || '["iPhone","iPad"]') }}
-        suite: ${{ fromJSON((inputs.diagnostic_share_only || inputs.album_grid_only || inputs.book_ui_only || inputs.book_shelf_recovery_only) && '["ui"]' || (inputs.playback_priority_only || inputs.search_keyboard_only || inputs.remote_reliability_only || inputs.carplay_only || inputs.book_artwork_only || inputs.music_startup_only || inputs.book_controls_only || inputs.book_paging_only || inputs.volume_alignment_only || inputs.navigation_refresh_only || inputs.read_recovery_only || inputs.audiobooks_only) && '["targeted"]' || '["app","ui"]') }}
-        shard: ${{ fromJSON((inputs.playback_priority_only || inputs.search_keyboard_only || inputs.diagnostic_share_only || inputs.remote_reliability_only || inputs.carplay_only || inputs.book_artwork_only || inputs.album_grid_only || inputs.book_ui_only || inputs.book_shelf_recovery_only || inputs.music_startup_only || inputs.book_controls_only || inputs.book_paging_only || inputs.volume_alignment_only || inputs.navigation_refresh_only || inputs.read_recovery_only || inputs.audiobooks_only) && '["all"]' || '["0","1"]') }}
+        suite: ${{ fromJSON((inputs.queue_interaction_only || inputs.diagnostic_share_only || inputs.album_grid_only || inputs.book_ui_only || inputs.book_shelf_recovery_only) && '["ui"]' || (inputs.playback_priority_only || inputs.search_keyboard_only || inputs.remote_reliability_only || inputs.carplay_only || inputs.book_artwork_only || inputs.music_startup_only || inputs.book_controls_only || inputs.book_paging_only || inputs.volume_alignment_only || inputs.navigation_refresh_only || inputs.read_recovery_only || inputs.audiobooks_only) && '["targeted"]' || '["app","ui"]') }}
+        shard: ${{ fromJSON((inputs.queue_interaction_only || inputs.playback_priority_only || inputs.search_keyboard_only || inputs.diagnostic_share_only || inputs.remote_reliability_only || inputs.carplay_only || inputs.book_artwork_only || inputs.album_grid_only || inputs.book_ui_only || inputs.book_shelf_recovery_only || inputs.music_startup_only || inputs.book_controls_only || inputs.book_paging_only || inputs.volume_alignment_only || inputs.navigation_refresh_only || inputs.read_recovery_only || inputs.audiobooks_only) && '["all"]' || '["0","1"]') }}
         exclude:
           - { suite: app, shard: '1' }
     runs-on: xcode-27
@@ -136,6 +140,7 @@ jobs:
         if: matrix.suite != 'app'
         env:
           DEVICE_FAMILY: ${{ matrix.device }}
+          QUEUE_INTERACTION_ONLY: ${{ inputs.queue_interaction_only }}
           VOLUME_ONLY: ${{ inputs.volume_alignment_only }}
           UI_SHARD: ${{ matrix.shard }}
           NAVIGATION_ONLY: ${{ inputs.navigation_refresh_only }}
@@ -157,6 +162,9 @@ jobs:
           DEVICE=$(xcrun simctl list devices available -j | python3 -c 'import json,os,sys; d=json.load(sys.stdin); print(next(x["udid"] for group in d["devices"].values() for x in group if x["name"].startswith(os.environ["DEVICE_FAMILY"])))')
           ONLY_TESTS=(-only-testing:ArrifyUITests)
           mkdir -p build
+          if [ "$QUEUE_INTERACTION_ONLY" = "true" ]; then
+            ONLY_TESTS=(-only-testing:ArrifyUITests/LaunchTests/testLargeQueueLoadsEveryOccurrenceAtVisiblePageBoundaries)
+          fi
           if [ "$UI_SHARD" != "all" ]; then
             python3 ios/tools/ui_test_shards.py --shard "$UI_SHARD" > build/ui-test-selection.txt
             ONLY_TESTS=()
