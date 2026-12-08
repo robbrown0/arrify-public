@@ -318,6 +318,16 @@ class Library:
                 raise ValueError('Track unavailable.')
             return self.tracks[int(track_id)]
 
+    def available_track_ids(self, ids, limit):
+        """Bounded identity projection; no track DTO materialization per entry."""
+        with self.index_lock:
+            result = []
+            for tid in ids:
+                if int(tid) in self.tracks:
+                    result.append(self.tracks[int(tid)]['id'])
+                    if len(result) == limit: break
+            return result
+
     def request_track_ready(self,track_id):
         try:
             row,filename=self.music._track_file(track_id)
@@ -480,11 +490,28 @@ class Player:
         self.preview(state)
         self.a.db.execute('INSERT INTO player VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET state=excluded.state', (uid,json.dumps(state)))
 
-    def public(self, state):
+    def public(self, state, *, metadata=True):
         def safe(i):
             try: return self.lib.track(i)
             except ValueError: return None
         visible={k:v for k,v in state.items() if k not in ('shuffle_order','_cached_playback_receipt')}
+        if not metadata:
+            # Native playback only serializes three upcoming IDs. Preserve the
+            # web projection's missing-entry filtering and 250-position bound,
+            # without repeatedly acquiring the catalog lock for unused DTOs.
+            ids = state['upcoming'][:250]
+            project = getattr(self.lib, 'available_track_ids', None)
+            if project is not None:
+                upcoming = project(ids, 3)
+            else:
+                # Small embedded/test libraries may implement only track().
+                upcoming = []
+                for tid in ids:
+                    item = safe(tid)
+                    if item is not None:
+                        upcoming.append(item['id'])
+                        if len(upcoming) == 3: break
+            return {**visible, 'queue': [{'id': tid} for tid in upcoming]}
         return {**visible, 'track':safe(state['current']) if state['current'] else None,
             'next':safe(state['upcoming'][0]) if state['upcoming'] else None,
             'queue':[t for i in state['upcoming'][:250] if (t:=safe(i))]}
@@ -495,7 +522,7 @@ class Player:
             self.save(uid,state)
             return self.public(state)
 
-    def command(self, uid, data, record_history=True, *, cached_selection=None):
+    def command(self, uid, data, record_history=True, *, cached_selection=None, metadata=True):
         with self.a.lock:
             s = self.load(uid)
             action = data.get('action')
@@ -506,9 +533,9 @@ class Player:
                 s['shuffle_order']=list(range(len(s['upcoming'])))
             transition=str(data.get('transition_id',''))
             if action=='next' and transition and s.get('last_transition')==transition:
-                return self.public(s)
+                return self.public(s, metadata=metadata)
             if 'expected_current' in data and data['expected_current']!=s['current']:
-                if action=='position':return self.public(s)
+                if action=='position':return self.public(s, metadata=metadata)
                 raise PlaybackConflict('Playback changed. Refresh the queue before advancing.')
             if action in ('repeat','queue_edit','queue_jump') and s.get('party_id'):
                 raise ValueError('Use PartyQueue controls while hosting.')
@@ -674,4 +701,4 @@ class Player:
             if record_history and action in ('play','next','previous','queue_jump') and s['current']:
                 self.a.db.execute('INSERT INTO history(user_id,track_id,played_at) VALUES(?,?,?)',(uid,s['current'],int(time.time())))
             self.save(uid,s)
-            return self.public(s)
+            return self.public(s, metadata=metadata)
