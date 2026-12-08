@@ -12,8 +12,9 @@ REFRESH_SECONDS = 30 * 86400
 
 
 class NativeError(Exception):
-    def __init__(self, status, code, message):
+    def __init__(self, status, code, message, *, diagnostic_reason=None):
         self.status, self.code, self.message = status, code, message
+        self.diagnostic_reason = diagnostic_reason
 
 
 def migrate(db):
