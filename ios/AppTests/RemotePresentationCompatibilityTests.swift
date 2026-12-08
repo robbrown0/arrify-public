@@ -414,6 +414,44 @@ final class RemotePresentationCompatibilityTests: XCTestCase {
         }
     }
 
+    @MainActor func testRetryCancelledDuringDiscoveryDoesNotArmLaterNativeAttempt() async throws {
+        try await withFixture { remote, native, api, transport in
+            let state = try await api.state()
+            await remote.update(state: state, track: nil, destination: "", ownsOutput: false)
+            await transport.setHoldDiscovery(true)
+            let retry = Task { @MainActor in
+                await remote.retry(state: state, track: nil, destination: "", ownsOutput: false)
+            }
+            for _ in 0..<200 {
+                if await transport.discoveryWaiting { break }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            let waiting = await transport.discoveryWaiting
+            XCTAssertTrue(waiting)
+            retry.cancel()
+            await retry.value
+            await transport.setHoldDiscovery(false)
+            XCTAssertNil(remote.error, "Cancellation must not become a connection error")
+            XCTAssertTrue(remote.needsPresentationRetry)
+            await remote.update(state: state, track: nil, destination: "", ownsOutput: false)
+            XCTAssertEqual(native.updates, 1)
+            XCTAssertEqual(native.fallbackStops, 1)
+        }
+    }
+
+    @MainActor func testFailedRetryDiscoveryDoesNotArmLaterNativeAttempt() async throws {
+        try await withFixture { remote, native, api, transport in
+            let state = try await api.state()
+            await remote.update(state: state, track: nil, destination: "", ownsOutput: false)
+            await transport.failNextDiscovery()
+            await remote.retry(state: state, track: nil, destination: "", ownsOutput: false)
+            XCTAssertTrue(remote.needsPresentationRetry)
+            await remote.update(state: state, track: nil, destination: "", ownsOutput: false)
+            XCTAssertEqual(native.updates, 1)
+            XCTAssertEqual(native.fallbackStops, 1)
+        }
+    }
+
     @MainActor func testFallbackCannotPublishWithoutFreshLocalAuthorization() async throws {
         for kind in ["music", "audiobook"] {
             try await withFixture(kind: kind) { remote, native, api, transport in
@@ -840,6 +878,7 @@ private actor PresentationTransport: HTTPTransport {
     private let kind: String
     private var session = 1
     private var holdDiscovery = false
+    private var discoveryFailures = 0
     private(set) var discoveryWaiting = false
     private var holdPlayback = false
     private var playbackContinuation: CheckedContinuation<Void, Never>?
@@ -850,6 +889,7 @@ private actor PresentationTransport: HTTPTransport {
         let old = playbackContinuation; playbackContinuation = nil; old?.resume()
     }
     func setHoldDiscovery(_ hold: Bool) { holdDiscovery = hold }
+    func failNextDiscovery() { discoveryFailures += 1 }
     private(set) var grants = 0
     private(set) var legacyAuthorizationAttempts = 0
     private(set) var revocations = 0
@@ -868,6 +908,10 @@ private actor PresentationTransport: HTTPTransport {
             return HTTPResult(status: 200, data: Data(#"{"partial":false,"position_seconds":0,"server_time":1,"queue_revision":1,"owner_epoch":1,"owner_device_id":"other-owner","intent":1,"playing":false,"observed":"paused","seek_target_seconds":0,"seek_intent":0,"play_id":1,"current_track_id":1,"upcoming_track_ids":[]}"#.utf8))
         }
         if path.hasSuffix("/remote-media/discovery") {
+            if discoveryFailures > 0 {
+                discoveryFailures -= 1
+                throw URLError(.timedOut)
+            }
             if holdDiscovery {
                 discoveryWaiting = true
                 defer { discoveryWaiting = false }

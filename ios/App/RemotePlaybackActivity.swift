@@ -120,17 +120,9 @@ extension RemotePlaybackNativeSession {
     }
     func retry(state: PlaybackState?, track: Track?, destination: String, ownsOutput: Bool) async {
         guard !reconciling, !restoring, !Task.isCancelled else { return }
-        // Keep ordinary polls/foreground transitions on a stable fallback. A
-        // deliberate Retry may make one new native attempt for the same owner;
-        // update still obtains current discovery, authorization and LAN proof.
-        // Another system failure latches fallback again before later polls run.
-        if wifiAvailable, automatic, !ownsOutput, state?.ownerDeviceId != nil,
-           UIApplication.shared.applicationState == .active {
-            legacyFallback = nil
-        }
         nativeControls?.requestPresentationRetry()
         lastAttempt = .distantPast; lastDiscovery = .distantPast; error = nil
-        await update(state:state,track:track,destination:destination,ownsOutput:ownsOutput)
+        await update(state:state,track:track,destination:destination,ownsOutput:ownsOutput, retryNative: true)
     }
     private var activity: Activity<PlaybackActivityAttributes>?
     private var tokenTask: Task<Void, Never>?
@@ -200,7 +192,8 @@ extension RemotePlaybackNativeSession {
             }
         }
     }
-    func update(state: PlaybackState?, track: Track?, destination: String, ownsOutput: Bool) async {
+    func update(state: PlaybackState?, track: Track?, destination: String, ownsOutput: Bool,
+                retryNative: Bool = false) async {
         // Ownership revocation is not a refresh: it must fence an in-flight
         // connection even while that connection is awaiting the system/server.
         if ownsOutput { localPlaybackDidTakeOwnership(); return }
@@ -231,11 +224,14 @@ extension RemotePlaybackNativeSession {
                 discovery=next; lastDiscovery=Date()
             } catch {
                 guard generation==requestedGeneration else { return }
+                guard !Task.isCancelled, !RequestCancellation.matches(error) else { return }
                 self.error="Remote controls need the playing device and this device on the same network. Reopen Arrify to reconnect."
                 if active, !RemoteMediaFailure.isTransient(error) { await stop() }
                 return
             }
         }
+        guard requestedGeneration == generation, !Task.isCancelled, wifiAvailable, automatic,
+              UIApplication.shared.applicationState == .active else { return }
         guard let discovery, discovery.owner==state.ownerDeviceId, discovery.epoch==state.ownerEpoch else { return }
         waitingReason = UIApplication.shared.applicationState == .active
             ? "Preparing remote Lock Screen controls…"
@@ -245,6 +241,11 @@ extension RemotePlaybackNativeSession {
         // latches legacy presentation for this owner/content session, preventing
         // every foreground poll from replacing a working fallback card.
         let identity = PresentationIdentity(discovery)
+        // Consume the deliberate retry only after discovery and current-state
+        // guards succeed. Cancellation or a failed read must not arm a later
+        // ordinary poll to replace the fallback. Native setup still gets fresh
+        // authorization/LAN proof; another system failure relatches fallback.
+        if retryNative, legacyFallback == identity { legacyFallback = nil }
         let makeNative: (@MainActor () -> any RemotePlaybackNativeSession)?
         if legacyFallback == identity { makeNative = nil }
         else if let nativeFactory { makeNative = nativeFactory }
