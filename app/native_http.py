@@ -5,6 +5,7 @@ from .native_catalog import page as catalog_page
 from .native_playback import playback, snapshot, queue_page
 from . import native_library
 from .library import PlaybackConflict
+from .control_denials import control_denials
 
 PREFIX = '/api/v1/native/'
 
@@ -166,8 +167,10 @@ def dispatch(handler, path, data=None):
     except (ValueError, LookupError, TypeError):
         handler.json({'error': {'code': 'invalid_request', 'message': 'Invalid library request.', 'request_id': request_id}}, 400, headers)
     except PermissionError:
+        control_denials.record(path, data, 403, 'account_unavailable')
         handler.json({'error': {'code': 'account_unavailable', 'message': 'Account access is unavailable.', 'request_id': request_id}}, 403, headers)
     except NativeError as exc:
+        control_denials.record(path, data, exc.status, exc.code, exc.diagnostic_reason)
         if exc.status == 401:
             headers['WWW-Authenticate'] = 'Bearer realm="Arrify"'
         handler.json({'error': {'code': exc.code, 'message': exc.message, 'request_id': request_id}}, exc.status, headers)

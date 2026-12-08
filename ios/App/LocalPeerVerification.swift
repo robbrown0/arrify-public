@@ -74,9 +74,16 @@ import ArrifyCore
                     }
                 }
                 server.stateUpdateHandler = { [weak self] state in
-                    if case .failed = state {
-                        Task { @MainActor [weak self] in
-                            self?.listenerFailed(generation: generation)
+                    Task { @MainActor [weak self] in
+                        guard let self, self.listenerGeneration == generation else { return }
+                        switch state {
+                        case .ready: RemoteControlDiagnostics.record(.listenerReady, process: .application, stage: .ownerListener)
+                        case .waiting(let error):
+                            RemoteControlDiagnostics.failed(error, stage: .ownerListener, process: .application, event: .listenerWaiting)
+                        case .failed(let error):
+                            RemoteControlDiagnostics.failed(error, stage: .ownerListener, process: .application, event: .listenerFailed)
+                            self.listenerFailed(generation: generation)
+                        default: break
                         }
                     }
                 }
@@ -97,8 +104,16 @@ import ArrifyCore
         do {
             let hex = secret.withUnsafeBytes { $0.map { String(format: "%02x", $0) }.joined() }
             try await api.publishLocalPresence(owner: owner, epoch: epoch, service: advertised, secret: hex)
-            if service == advertised, generation == listenerGeneration { lastPublish = Date() }
-        } catch { /* Ordinary playback continues when local verification is unavailable. */ }
+            if service == advertised, generation == listenerGeneration {
+                if lastPublish == .distantPast {
+                    RemoteControlDiagnostics.record(.presencePublished, process: .application, stage: .ownerPublication)
+                }
+                lastPublish = Date()
+            }
+        } catch {
+            guard generation == listenerGeneration, !Task.isCancelled, !RequestCancellation.matches(error) else { return }
+            RemoteControlDiagnostics.failed(error, stage: .ownerPublication, process: .application)
+        }
     }
     func stop() {
         listenerGeneration = UUID()

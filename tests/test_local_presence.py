@@ -2,10 +2,12 @@ import hashlib
 import hmac
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 from app.accounts import Accounts
 from app.native_auth import NativeSessions, NativeError
 from app.local_presence import LocalPresence
+from app.control_denials import ControlDenialLog
 
 class LocalPresenceTests(unittest.TestCase):
     def setUp(self):
@@ -34,6 +36,49 @@ class LocalPresenceTests(unittest.TestCase):
         challenge=self.challenge()
         self.assertEqual(set(challenge),{'service','nonce'})
         self.assertNotIn(self.secret,str(challenge))
+    def test_refusal_reasons_distinguish_absent_stale_and_same_session_without_changing_response(self):
+        cases = [('same-owner-session', lambda: self.p.challenge(self.uid, self.owner['session_id'], 'device', 3, 'status')),
+                 ('presence-owner-mismatch', lambda: self.p.challenge(self.uid, self.remote['session_id'], 'device', 4, 'status')),
+                 ('presence-unavailable', lambda: (self.p.owners.clear(), self.challenge())[1])]
+        for reason, operation in cases:
+            with self.subTest(reason=reason), self.assertRaises(NativeError) as caught:
+                operation()
+            self.assertEqual((caught.exception.status, caught.exception.code, caught.exception.message),
+                             (403, 'local_network_required', 'The playing device is not available for local verification.'))
+            self.assertEqual(caught.exception.diagnostic_reason, reason)
+        # Refusal must not silently rebind authority or manufacture a challenge.
+        self.assertEqual(self.p.challenges, {})
+
+    def test_missing_binding_and_other_family_stay_forbidden(self):
+        with self.assertRaises(NativeError) as caught: self.publish(self.remote)
+        self.assertEqual(caught.exception.diagnostic_reason, 'binding-mismatch')
+        self.a.db.execute('DELETE FROM native_output_sessions WHERE user_id=?', (self.uid,))
+        with self.assertRaises(NativeError) as caught: self.publish()
+        self.assertEqual(caught.exception.diagnostic_reason, 'binding-unavailable')
+        self.assertEqual(caught.exception.code, 'owner_session_required')
+
+    def test_http_refusal_logs_internal_reason_but_keeps_public_error_and_authentication(self):
+        from app import native_http
+        self.p.owners.clear()
+        lines, responses = [], []
+        log = ControlDenialLog(emit=lambda fmt, *args: lines.append(fmt % args))
+        handler = SimpleNamespace(
+            server=SimpleNamespace(accounts=self.a, live_activities=SimpleNamespace(local_presence=self.p),
+                                   listening=SimpleNamespace(state=lambda uid: {'listening': self.status})),
+            headers={}, token=lambda: (self.remote['access_token'], 'native'),
+            json=lambda body, status=200, extra=None: responses.append((body, status, extra)))
+        body = dict(action='challenge', owner_device_id='device', owner_epoch=3, purpose='status')
+        with patch('app.native_http.control_denials', log):
+            self.assertTrue(native_http.dispatch(handler, '/api/v1/native/local-presence', body))
+        response, status, headers = responses[0]
+        self.assertEqual(status, 403)
+        self.assertEqual(response['error']['code'], 'local_network_required')
+        self.assertNotIn('diagnostic_reason', response['error'])
+        self.assertEqual(headers['X-Request-ID'], response['error']['request_id'])
+        self.assertEqual(lines, ['native-control-denied endpoint=local-presence action=challenge status=403 code=local_network_required reason=presence-unavailable'])
+        for private in [self.secret, self.owner['access_token'], self.remote['access_token'], self.remote['session_id'], response['error']['request_id']]:
+            self.assertNotIn(private, lines[0])
+        self.assertEqual(self.p.challenges, {})
     def test_one_use_scoped_to_family_account_epoch_owner_and_command(self):
         for wrong in [dict(uid=self.uid+1),dict(family=self.owner['session_id']),dict(owner='other'),dict(epoch=4),dict(purpose='pause')]:
             challenge=self.challenge();self.assertFalse(self.consume(challenge,**wrong));self.assertTrue(self.consume(challenge))

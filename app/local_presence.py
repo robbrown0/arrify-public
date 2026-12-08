@@ -50,7 +50,8 @@ class LocalPresence:
         if action == 'publish' and set(data) == {'action','owner_device_id','owner_epoch','service','secret'}:
             bound = self.a.db.execute('SELECT owner,epoch,family FROM native_output_sessions WHERE user_id=?', (uid,)).fetchone()
             if not bound or tuple(bound) != (owner, epoch, family):
-                raise NativeError(403, 'owner_session_required', 'The playing device must establish its playback session first.')
+                raise NativeError(403, 'owner_session_required', 'The playing device must establish its playback session first.',
+                                  diagnostic_reason='binding-unavailable' if not bound else 'binding-mismatch')
             if not all(isinstance(data[k], str) and re.fullmatch(r'[0-9a-f]{32}' if k == 'service' else r'[0-9a-f]{64}', data[k]) for k in ('service','secret')):
                 raise NativeError(400, 'invalid_request', 'Invalid local verification key.')
             self.owners[uid] = dict(owner=owner, epoch=epoch, family=family, service=data['service'], secret=data['secret'], expires=time.monotonic()+35)
@@ -65,7 +66,9 @@ class LocalPresence:
         if purpose not in ('status', 'pause', 'resume', 'previous', 'next', 'seek', 'skipBackward', 'skipForward', 'rate', 'receipt', 'back', 'forward'):
             raise NativeError(400, 'invalid_request', 'Unsupported local verification purpose.')
         if not record or (record['owner'], record['epoch']) != (owner, epoch) or record['family'] == family:
-            raise NativeError(403, 'local_network_required', 'The playing device is not available for local verification.')
+            reason = 'presence-unavailable' if not record else 'presence-owner-mismatch' if (record['owner'], record['epoch']) != (owner, epoch) else 'same-owner-session'
+            raise NativeError(403, 'local_network_required', 'The playing device is not available for local verification.',
+                              diagnostic_reason=reason)
         if sum(v['family'] == family for v in self.challenges.values()) >= 8:
             raise NativeError(429, 'rate_limited', 'Retry shortly.')
         nonce = secrets.token_hex(32)
