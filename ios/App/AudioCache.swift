@@ -16,6 +16,8 @@ import ArrifyCore
     private var persistenceScope: String?
     private var savedPlayback: MusicCacheSnapshot.Playback?
     private var persistenceRevoked = false
+    private var restoreTicket = UUID()
+    private var persistenceRestoring = false
     private let resumable: CacheResumableDownloads?
     private let transferMeasurement: @Sendable (Int64, Double, UUID) -> Void
     private var measurementTicket = UUID()
@@ -141,12 +143,18 @@ import ArrifyCore
     deinit { resumable?.shutdown(); for session in downloadSessions { session.invalidateAndCancel() } }
     /// Called after credentials were restored locally, before polling/downloads.
     /// No server request or token refresh is required to reopen completed files.
-    func restorePersistence(scope: String) async -> MusicCacheSnapshot.Playback? {
+    func restorePersistence(scope: String, isCurrent: @MainActor () -> Bool = { true }) async -> MusicCacheSnapshot.Playback? {
+        guard isCurrent() else { return nil }
         guard !scope.isEmpty, persistenceScope != scope else { return savedPlayback }
         if persistenceScope != nil { reset() }
+        let ticket = UUID(); restoreTicket = ticket
+        generation = UUID(); pausePrefetch()
+        persistenceRestoring = true
+        defer { if restoreTicket == ticket { persistenceRestoring = false } }
         let token = generation
         let snapshot = await persistence.restore(scope: scope)
-        guard generation == token, !Task.isCancelled else { return nil }
+        guard generation == token, restoreTicket == ticket, isCurrent(), persistence.canAdopt(scope: scope),
+              !Task.isCancelled else { return nil }
         directory = persistence.directory(scope: scope); persistenceScope = scope
         files = [:]; coverageMetadata = [:]; order = []
         for file in snapshot?.files ?? [] {
@@ -165,13 +173,19 @@ import ArrifyCore
         savedPlayback = value
         persistCompletedFiles()
     }
-    func revokePersistedPlayback() {
-        guard !persistenceRevoked else { return }
+    @discardableResult func revokePersistedPlayback() -> Bool {
+        guard !persistenceRevoked else { return true }
         persistenceRevoked = true; savedPlayback = nil
-        if let scope = persistenceScope { persistence.revoke(scope: scope) }
+        if let scope = persistenceScope { return persistence.revoke(scope: scope) }
+        return true
+    }
+    @discardableResult func forgetPlaybackCheckpoint() -> Bool {
+        guard savedPlayback != nil else { return true }
+        savedPlayback = nil
+        if let scope = persistenceScope { return persistence.invalidatePlayback(scope: scope) }
+        return true
     }
     func confirmPersistedPlayback() {
-        guard persistenceRevoked else { return }
         persistenceRevoked = false
         if let scope = persistenceScope { persistence.confirm(scope: scope) }
     }
@@ -335,6 +349,8 @@ import ArrifyCore
         update(id, state: "retrying")
     }
     func reset() {
+        restoreTicket = UUID()
+        persistenceRestoring = false
         if let scope = persistenceScope { persistence.clear(scope: scope) }
         else { try? FileManager.default.removeItem(at: directory) }
         persistenceScope = nil; savedPlayback = nil; persistenceRevoked = false
@@ -437,7 +453,7 @@ import ArrifyCore
             if let request = requestedPlayback { return permitsRequestedPlayback(request.token) }
             return !startupPending
         }
-        guard admissionIsCurrent(), plan.allowDownloads, uptime() >= priorityDeferredUntil else { return }
+        guard !persistenceRestoring, admissionIsCurrent(), plan.allowDownloads, uptime() >= priorityDeferredUntil else { return }
         let epoch = generation
         let pass = UUID(); fillGeneration = pass
         let preferred = ids ?? []

@@ -28,7 +28,9 @@ import ArrifyCore
     }
     private func install(_ store: MusicCachePersistence, scope: String, media: MediaItem,
                          payload: Data = Data([1, 2, 3, 4])) async throws -> MusicCacheSnapshot.File {
-        _ = await store.restore(scope: scope)
+        if !FileManager.default.fileExists(atPath: store.directory(scope: scope).path) {
+            _ = await store.restore(scope: scope)
+        }
         let name = UUID().uuidString + ".wav"
         try payload.write(to: store.directory(scope: scope).appendingPathComponent(name))
         return .init(name: name, media: media.localCacheMetadata(), bytes: payload.count)
@@ -150,6 +152,50 @@ import ArrifyCore
         let after = await transport.stateAttempts
         XCTAssertEqual(after, before, "Explicit cached Resume must not wait for preliminary server state")
         XCTAssertNil(player.message)
+    }
+    func testProductionFillCommitsCompletedFilesForNextInstance() async throws {
+        let directory = try root(); defer { try? FileManager.default.removeItem(at: directory) }
+        let disk = MusicCachePersistence(root: directory)
+        let api = APIClient(transport: UITestTransport(), store: UITestStore())
+        try await api.login(endpoint: "https://fixture.invalid", username: "fixture", password: "fixture", deviceName: "Test")
+        let cache = AudioCache(download: { url in
+            let temporary = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try Data([1, 2, 3, 4]).write(to: temporary)
+            return (temporary, HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }, freeSpace: { 2 << 30 }, persistence: disk)
+        _ = await cache.restorePersistence(scope: "fixture")
+        let item = try media()
+        let raw = try JSONSerialization.jsonObject(with: JSONEncoder().encode(item))
+        let manifest = try JSONDecoder().decode(Manifest.self, from: JSONSerialization.data(withJSONObject:
+            ["ownerEpoch": 1, "queueRevision": 1, "retryAfterSeconds": 1, "items": [raw]]))
+        await cache.fill(manifest, api: api)
+        XCTAssertEqual(cache.downloadedBytes, 4)
+        await disk.waitForIdle()
+        let restarted = AudioCache(persistence: MusicCachePersistence(root: directory))
+        _ = await restarted.restorePersistence(scope: "fixture")
+        XCTAssertEqual(restarted.downloadedBytes, 4)
+        XCTAssertNotNil(restarted.file(for: item))
+    }
+    func testKnownOwnershipHandoffCannotReviveOldLocalResumeAfterRestart() async throws {
+        let directory = try root(); defer { try? FileManager.default.removeItem(at: directory) }
+        let disk = MusicCachePersistence(root: directory), transport = CallResumeTransitionTransport()
+        let api = APIClient(transport: transport, store: UITestStore())
+        try await api.login(endpoint: "https://fixture.invalid", username: "fixture", password: "fixture", deviceName: "Test")
+        let player = PlaybackCoordinator(api: api, audioSession: UITestAudioSession(),
+            cache: AudioCache(persistence: disk), monitorNetwork: false)
+        defer { player.stop() }
+        let file = try await install(disk, scope: "fixture", media: media())
+        let checkpoint = MusicCacheSnapshot.Playback(state: try state(owner: player.deviceId).withLocalPlayback(playing: false),
+            position: 3, duration: 30, transitions: [], expected: [:], before: [:], submitted: [], reconcileRequired: false)
+        disk.save(.init(files: [file], playback: checkpoint), scope: "fixture")
+        await disk.waitForIdle(); await player.restoreMusicCache(scope: "fixture")
+        await transport.setOwner("another-device")
+        await player.reconcile(report: false)
+        await disk.waitForIdle()
+        let restarted = AudioCache(persistence: MusicCachePersistence(root: directory))
+        let restored = await restarted.restorePersistence(scope: "fixture")
+        XCTAssertNil(restored, "Already observed ownership loss must survive relaunch")
+        XCTAssertEqual(restarted.downloadedBytes, 4, "Ownership loss retains useful completed music")
     }
 }
 

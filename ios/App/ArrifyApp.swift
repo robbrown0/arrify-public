@@ -104,7 +104,9 @@ import AVKit
         // Stable server/account scope is available from locally restored
         // credentials. An expiring session ID is not a durable cache identity.
         if let stable {
-            await playback.restoreMusicCache(scope: stable)
+            await playback.restoreMusicCache(scope: stable) { [weak self] in
+                self?.authenticationGeneration == ticket && self?.signedIn == true
+            }
         }
     }
     private func recordInstalledBook(_ id: String) {
@@ -202,11 +204,12 @@ import AVKit
             if let saved = try await api.restore() {
                 let home=await api.connectionAddresses()?.homeAddress ?? ""
                 guard ticket==authenticationGeneration else { return false }
-                endpoint=saved; homeEndpoint=home; signedIn=true; restoring=false; error=nil
+                endpoint=saved; homeEndpoint=home; signedIn=true; restoring=true; error=nil
                 playback.remoteActivity.beginRestoringForSession()
                 guard ticket==authenticationGeneration, signedIn else { return false }
                 await configureResumeScope(authentication: ticket)
                 guard ticket==authenticationGeneration, signedIn else { return false }
+                restoring=false
                 playback.start()
                 if !homeQuickActions.hasPendingAction {
                     Task { [weak self] in
@@ -228,10 +231,11 @@ import AVKit
         do {
             try await api.login(endpoint: endpoint, homeEndpoint: homeEndpoint, username: username, password: password, deviceName: UIDevice.current.model)
             guard ticket==authenticationGeneration else { return }
-            signedIn = true; restoring=false; error = nil; playback.remoteActivity.beginRestoringForSession()
+            signedIn = true; restoring=true; error = nil; playback.remoteActivity.beginRestoringForSession()
             guard ticket==authenticationGeneration, signedIn else { return }
             await configureResumeScope(authentication: ticket)
             guard ticket==authenticationGeneration, signedIn else { return }
+            restoring=false
             homeQuickActions.restored(authentication: ticket, signedIn: true)
             playback.start()
             if !homeQuickActions.hasPendingAction {

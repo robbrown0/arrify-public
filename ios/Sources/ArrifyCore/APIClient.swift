@@ -773,6 +773,9 @@ public actor APIClient {
         path.scheme = nil; path.host = nil; path.port = nil
         return try path.path.hasPrefix("/api/v1/audiobooks/") ? selected.audiobookURL(path.string!) : selected.mediaURL(path.string!)
     }
+    /// A confirmed denial whose local durable fence cannot be stored must not
+    /// leave older credentials eligible for a later offline cache restoration.
+    public func invalidateCachedPlaybackPersistence() async { await invalidateSession() }
     public func logout() async {
         let address = await router.snapshot().address
         let saved = credential

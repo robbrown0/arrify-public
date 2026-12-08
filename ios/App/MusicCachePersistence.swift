@@ -22,6 +22,7 @@ struct MusicCacheSnapshot: Codable, Sendable {
     }
     var version = 1
     var denied = false
+    var scope: String?
     var files: [File]
     var playback: Playback?
 }
@@ -36,10 +37,13 @@ final class MusicCachePersistence: @unchecked Sendable {
     private let lock = NSLock()
     private final class Batch: @unchecked Sendable {
         let directory: URL
+        let barrier: UUID
         var pending: MusicCacheSnapshot?
-        init(_ directory: URL) { self.directory = directory }
+        init(_ directory: URL, barrier: UUID) { self.directory = directory; self.barrier = barrier }
     }
     private var batch: Batch?
+    private var barrier = UUID()
+    private var readyDirectories = Set<URL>()
     static let maximumBytes = 2 * 1024 * 1024
     init(root: URL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("ArrifyMusicCache-v1", isDirectory: true)) { self.root = root }
@@ -50,20 +54,47 @@ final class MusicCachePersistence: @unchecked Sendable {
     }
     func restore(scope: String) async -> MusicCacheSnapshot? {
         let directory = directory(scope: scope)
+        unmarkReady(directory)
         return await withCheckedContinuation { continuation in
             queue.async {
                 do {
                     var directory = directory
+                    for component in [self.root, directory] {
+                        if let values = try? component.resourceValues(forKeys: [.isSymbolicLinkKey]), values.isSymbolicLink == true {
+                            continuation.resume(returning: nil); return
+                        }
+                    }
                     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                         attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
+                    guard directory.resolvingSymlinksInPath().deletingLastPathComponent() == self.root.resolvingSymlinksInPath() else {
+                        continuation.resume(returning: nil); return
+                    }
                     var values = URLResourceValues(); values.isExcludedFromBackup = true
                     try directory.setResourceValues(values)
                     let index = directory.appendingPathComponent("index.json")
-                    guard let size = try? index.resourceValues(forKeys: [.fileSizeKey]).fileSize,
-                          size <= Self.maximumBytes else { continuation.resume(returning: nil); return }
+                    let indexValues: URLResourceValues
+                    do { indexValues = try index.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey]) }
+                    catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+                        self.markReady(directory)
+                        Self.pruneOrphans(directory: directory, retained: [])
+                        continuation.resume(returning: nil); return
+                    }
+                    guard indexValues.isSymbolicLink != true, indexValues.isRegularFile == true else {
+                        continuation.resume(returning: nil); return
+                    }
+                    self.markReady(directory)
+                    guard let size = indexValues.fileSize, size <= Self.maximumBytes else {
+                        Self.pruneOrphans(directory: directory, retained: [])
+                        continuation.resume(returning: nil); return
+                    }
                     let data = try Data(contentsOf: index)
-                    var snapshot = try JSONDecoder().decode(MusicCacheSnapshot.self, from: data)
-                    guard snapshot.version == 1, snapshot.files.count <= 64 else {
+                    var snapshot: MusicCacheSnapshot
+                    do { snapshot = try JSONDecoder().decode(MusicCacheSnapshot.self, from: data) }
+                    catch {
+                        Self.pruneOrphans(directory: directory, retained: [])
+                        continuation.resume(returning: nil); return
+                    }
+                    guard snapshot.version == 1, snapshot.scope == directory.lastPathComponent, snapshot.files.count <= 64 else {
                         continuation.resume(returning: nil); return
                     }
                     var ids = Set<Int>(), names = Set<String>()
@@ -80,23 +111,38 @@ final class MusicCachePersistence: @unchecked Sendable {
                     if FileManager.default.fileExists(atPath: directory.appendingPathComponent("denied").path) {
                         snapshot.playback = nil; snapshot.denied = true
                     }
+                    if FileManager.default.fileExists(atPath: directory.appendingPathComponent("resume-invalid").path) {
+                        snapshot.playback = nil
+                    }
                     // A crash between moving a blob and replacing the index
                     // leaves an orphan, not an unbounded permanent disk leak.
-                    let retained = Set(snapshot.files.map(\.name))
-                    if let entries = FileManager.default.enumerator(at: directory,
-                        includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
-                        options: [.skipsSubdirectoryDescendants, .skipsHiddenFiles]) {
-                        while let url = entries.nextObject() as? URL {
-                            guard !retained.contains(url.lastPathComponent),
-                                  UUID(uuidString: url.deletingPathExtension().lastPathComponent) != nil,
-                                  let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
-                                  values.isRegularFile == true, values.isSymbolicLink != true else { continue }
-                            try? FileManager.default.removeItem(at: url)
-                        }
-                    }
+                    Self.pruneOrphans(directory: directory, retained: Set(snapshot.files.map(\.name)))
                     continuation.resume(returning: snapshot)
                 } catch { continuation.resume(returning: nil) }
             }
+        }
+    }
+    private func markReady(_ directory: URL) {
+        lock.lock(); readyDirectories.insert(directory); lock.unlock()
+    }
+    private func unmarkReady(_ directory: URL) {
+        lock.lock(); readyDirectories.remove(directory); lock.unlock()
+    }
+    func canAdopt(scope: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return readyDirectories.contains(directory(scope: scope))
+    }
+    private static func pruneOrphans(directory: URL, retained: Set<String>) {
+        guard let entries = FileManager.default.enumerator(at: directory,
+            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
+            options: [.skipsSubdirectoryDescendants, .skipsHiddenFiles]) else { return }
+        while let url = entries.nextObject() as? URL {
+            guard !retained.contains(url.lastPathComponent),
+                  UUID(uuidString: url.deletingPathExtension().lastPathComponent) != nil,
+                  ["mp3", "m4a", "flac", "wav", "audio"].contains(url.pathExtension),
+                  let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+                  values.isRegularFile == true, values.isSymbolicLink != true else { continue }
+            try? FileManager.default.removeItem(at: url)
         }
     }
     static func valid(_ file: MusicCacheSnapshot.File) -> Bool {
@@ -105,6 +151,7 @@ final class MusicCachePersistence: @unchecked Sendable {
             ["mp3", "m4a", "flac", "wav", "audio"].contains(url.pathExtension) &&
             file.bytes > 0 && file.bytes <= 1024 * 1024 * 1024 && file.media.sizeBytes == file.bytes &&
             file.media.trackId > 0 && file.media.url == nil && file.media.urlExpires == nil &&
+            file.media.track?.artwork == nil && file.media.track?.popularity == nil &&
             !file.media.profile.isEmpty && file.media.profile.count <= 64 &&
             (file.media.sourceRevision.map { !$0.isEmpty && $0.count <= 512 } ?? false) &&
             (file.media.durationSeconds.map { $0.isFinite && $0 >= 0 } ?? true)
@@ -113,23 +160,34 @@ final class MusicCachePersistence: @unchecked Sendable {
         let state = playback.state
         let ids = [state.currentTrackId].compactMap { $0 } + (state.upcomingTrackIds ?? [])
         let keys = playback.transitions.compactMap { $0.cachedTransitionId ?? $0.transitionId }
-        return !state.partial && state.ownerDeviceId != nil && state.currentTrackId != nil &&
+        return valid(state) && !state.partial && state.ownerDeviceId != nil && state.currentTrackId != nil &&
             ids.count <= 64 && ids.allSatisfy { $0 > 0 } &&
             playback.position.isFinite && playback.position >= 0 && playback.duration.isFinite && playback.duration >= 0 &&
             state.positionSeconds.isFinite && state.serverTime.isFinite && state.seekTargetSeconds.isFinite &&
             playback.transitions.count <= 63 && keys.count == playback.transitions.count && Set(keys).count == keys.count &&
             Set(playback.expected.keys) == Set(keys) && Set(playback.before.keys) == Set(keys) &&
+            playback.expected.values.allSatisfy(valid) && playback.before.values.allSatisfy(valid) &&
             playback.submitted.isSubset(of: Set(keys)) && playback.transitions.allSatisfy {
                 ["play", "next"].contains($0.action) && $0.deviceId == state.ownerDeviceId &&
-                ($0.ids?.count ?? 0) <= 64 && ($0.cachedPrefixIds?.count ?? 0) <= 64 && ($0.cachedHistoryIds?.count ?? 0) <= 64 && $0.buffer == nil
+                [$0.ownerEpoch, $0.expectedRevision, $0.expectedIntent, $0.expectedPlayId].compactMap { $0 }.allSatisfy(safeCounter) &&
+                ($0.ids?.count ?? 0) <= 64 && ($0.cachedPrefixIds?.count ?? 0) <= 64 && ($0.cachedHistoryIds?.count ?? 0) <= 250 && $0.buffer == nil
             }
+    }
+    private static func safeCounter(_ value: Int) -> Bool { (0...9_007_199_254_740_000).contains(value) }
+    private static func valid(_ state: PlaybackState) -> Bool {
+        [state.queueRevision, state.ownerEpoch, state.intent, state.seekIntent, state.playId].allSatisfy(safeCounter) &&
+            state.positionSeconds.isFinite && state.positionSeconds >= 0 && state.serverTime.isFinite &&
+            state.seekTargetSeconds.isFinite && state.seekTargetSeconds >= 0 &&
+            (state.durationSeconds.map { $0.isFinite && $0 >= 0 } ?? true) &&
+            (state.upcomingTrackIds?.count ?? 0) <= 64 && (state.upcomingTrackIds ?? []).allSatisfy { $0 > 0 }
     }
     func save(_ snapshot: MusicCacheSnapshot, scope: String) {
         let directory = directory(scope: scope)
+        var snapshot = snapshot; snapshot.scope = directory.lastPathComponent
         lock.lock()
         if let batch, batch.directory == directory { batch.pending = snapshot }
         else {
-            let next = Batch(directory); next.pending = snapshot; batch = next
+            let next = Batch(directory, barrier: barrier); next.pending = snapshot; batch = next
             queue.async { self.drain(next) }
         }
         lock.unlock()
@@ -146,6 +204,15 @@ final class MusicCachePersistence: @unchecked Sendable {
                 let data = try JSONEncoder().encode(next)
                 guard data.count <= Self.maximumBytes else { continue }
                 try data.write(to: batch.directory.appendingPathComponent("index.json"), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+                lock.lock()
+                if batch.barrier != barrier {
+                    // An older write cannot resurrect eligibility after a
+                    // newer known handoff, queue conflict or denial.
+                    try? FileManager.default.removeItem(at: batch.directory.appendingPathComponent("index.json"))
+                } else if next.playback != nil {
+                    try? FileManager.default.removeItem(at: batch.directory.appendingPathComponent("resume-invalid"))
+                }
+                lock.unlock()
             } catch { /* Optional cache persistence never blocks audible playback. */ }
         }
     }
@@ -153,26 +220,38 @@ final class MusicCachePersistence: @unchecked Sendable {
         let directory = directory(scope: scope)
         lock.lock()
         if batch?.directory == directory { batch?.pending = nil; batch = nil }
+        barrier = UUID()
+        readyDirectories.remove(directory)
         queue.async { try? FileManager.default.removeItem(at: directory) }
         lock.unlock()
     }
     /// Rare confirmed account denial is a durable fence, unlike a timeout.
-    /// Drain earlier saves before committing the tiny marker; a killed process
-    /// must not regain local-resume eligibility from its older checkpoint.
-    func revoke(scope: String) {
+    /// Commit a tiny independent fence without waiting behind bulk disk work.
+    /// Holding this short lock also fences a stale writer's marker removal.
+    @discardableResult func invalidatePlayback(scope: String, denied: Bool = false) -> Bool {
         let directory = directory(scope: scope)
         lock.lock()
         if batch?.directory == directory { batch?.pending = nil; batch = nil }
-        lock.unlock()
-        queue.sync {
-            do { try Data([1]).write(to: directory.appendingPathComponent("denied"),
-                options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]) }
-            catch { try? FileManager.default.removeItem(at: directory.appendingPathComponent("index.json")) }
+        barrier = UUID()
+        defer { lock.unlock() }
+        do {
+            try Data([1]).write(to: directory.appendingPathComponent(denied ? "denied" : "resume-invalid"),
+                options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            return true
+        } catch {
+            try? FileManager.default.removeItem(at: directory.appendingPathComponent("index.json"))
+            return false
         }
     }
+    @discardableResult func revoke(scope: String) -> Bool { invalidatePlayback(scope: scope, denied: true) }
     func confirm(scope: String) {
         let directory = directory(scope: scope)
-        queue.async { try? FileManager.default.removeItem(at: directory.appendingPathComponent("denied")) }
+        lock.lock(); let token = barrier; lock.unlock()
+        queue.async {
+            self.lock.lock(); defer { self.lock.unlock() }
+            guard token == self.barrier else { return }
+            try? FileManager.default.removeItem(at: directory.appendingPathComponent("denied"))
+        }
     }
     func waitForIdle() async {
         await withCheckedContinuation { continuation in queue.async { continuation.resume() } }
