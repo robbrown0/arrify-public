@@ -1,0 +1,166 @@
+import XCTest
+import ArrifyCore
+@preconcurrency import AVFoundation
+@testable import Arrify
+
+@MainActor final class MusicCachePersistenceTests: XCTestCase {
+    private func root() throws -> URL {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+    private func media(id: Int = 1, bytes: Int = 4, revision: String = "v1") throws -> MediaItem {
+        let raw: [String: Any] = ["track_id": id, "source_revision": revision, "profile": "original",
+            "state": "ready", "size_bytes": bytes, "mime_type": "audio/wav", "duration_seconds": 30,
+            "url": "/api/v1/stream/1?native_grant=SECRET", "url_expires": 999999999,
+            "track": ["id": id, "title": "Local song", "artist": "Artist", "album": "Album",
+                      "artwork": "/cover?grant=SECRET"]]
+        let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try decoder.decode(MediaItem.self, from: JSONSerialization.data(withJSONObject: raw))
+    }
+    private func state(owner: String) throws -> PlaybackState {
+        let raw: [String: Any] = ["partial": false, "current_track_id": 1, "position_seconds": 3,
+            "server_time": 10, "queue_revision": 1, "owner_epoch": 1, "owner_device_id": owner,
+            "intent": 1, "playing": true, "observed": "playing", "seek_target_seconds": 3,
+            "seek_intent": 1, "play_id": 1, "upcoming_track_ids": [2, 3], "repeat_mode": "off"]
+        let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try decoder.decode(PlaybackState.self, from: JSONSerialization.data(withJSONObject: raw))
+    }
+    private func install(_ store: MusicCachePersistence, scope: String, media: MediaItem,
+                         payload: Data = Data([1, 2, 3, 4])) async throws -> MusicCacheSnapshot.File {
+        _ = await store.restore(scope: scope)
+        let name = UUID().uuidString + ".wav"
+        try payload.write(to: store.directory(scope: scope).appendingPathComponent(name))
+        return .init(name: name, media: media.localCacheMetadata(), bytes: payload.count)
+    }
+    func testCompletedFilesSurviveNewCacheInstanceWithoutNetworkAndExcludeCapabilities() async throws {
+        let directory = try root(); defer { try? FileManager.default.removeItem(at: directory) }
+        let disk = MusicCachePersistence(root: directory)
+        let original = try media(), record = try await install(disk, scope: "server/account-a", media: original)
+        disk.save(.init(files: [record], playback: nil), scope: "server/account-a")
+        await disk.waitForIdle()
+        let raw = try String(contentsOf: disk.directory(scope: "server/account-a").appendingPathComponent("index.json"), encoding: .utf8)
+        XCTAssertFalse(raw.contains("SECRET")); XCTAssertFalse(raw.contains("native_grant"))
+        let restarted = AudioCache(persistence: MusicCachePersistence(root: directory))
+        _ = await restarted.restorePersistence(scope: "server/account-a")
+        XCTAssertEqual(restarted.downloadedBytes, 4)
+        let url = try XCTUnwrap(restarted.file(for: original))
+        XCTAssertEqual(try Data(contentsOf: url), Data([1, 2, 3, 4]))
+        XCTAssertNil(restarted.completedMedia(1)?.url)
+        XCTAssertNil(restarted.completedMedia(1)?.track?.artwork)
+        XCTAssertNil(restarted.file(for: try media(revision: "replacement")))
+    }
+    func testAccountAndServerScopesCannotAdoptEachOthersFiles() async throws {
+        let directory = try root(); defer { try? FileManager.default.removeItem(at: directory) }
+        let disk = MusicCachePersistence(root: directory)
+        let record = try await install(disk, scope: "server-a/account-a", media: media())
+        disk.save(.init(files: [record], playback: nil), scope: "server-a/account-a")
+        await disk.waitForIdle()
+        let otherAccount = await disk.restore(scope: "server-a/account-b")
+        let otherServer = await disk.restore(scope: "server-b/account-a")
+        XCTAssertNil(otherAccount); XCTAssertNil(otherServer)
+        let original = await disk.restore(scope: "server-a/account-a")
+        XCTAssertEqual(original?.files.count, 1)
+    }
+    func testRestoreDropsTruncatedMissingAndUnversionedFilesIndividually() async throws {
+        let directory = try root(); defer { try? FileManager.default.removeItem(at: directory) }
+        let disk = MusicCachePersistence(root: directory), scope = "fixture"
+        let good = try await install(disk, scope: scope, media: media())
+        let truncated = try await install(disk, scope: scope, media: media(id: 2))
+        try Data([1]).write(to: disk.directory(scope: scope).appendingPathComponent(truncated.name))
+        let missing = MusicCacheSnapshot.File(name: UUID().uuidString + ".wav", media: try media(id: 3).localCacheMetadata(), bytes: 4)
+        let unversioned = try await install(disk, scope: scope, media: media(id: 4, revision: ""))
+        disk.save(.init(files: [good, truncated, missing, unversioned], playback: nil), scope: scope)
+        await disk.waitForIdle()
+        let restored = await disk.restore(scope: scope)
+        XCTAssertEqual(restored?.files.map(\.media.trackId), [1])
+    }
+    func testSignOutClearsPendingSavesBeforeSameAccountCanBeReused() async throws {
+        let directory = try root(); defer { try? FileManager.default.removeItem(at: directory) }
+        let disk = MusicCachePersistence(root: directory), scope = "fixture"
+        let record = try await install(disk, scope: scope, media: media())
+        for _ in 0..<30 { disk.save(.init(files: [record], playback: nil), scope: scope) }
+        disk.clear(scope: scope)
+        let afterSignOut = await disk.restore(scope: scope)
+        XCTAssertNil(afterSignOut)
+        let replacement = try await install(disk, scope: scope, media: media(id: 2))
+        disk.save(.init(files: [replacement], playback: nil), scope: scope)
+        await disk.waitForIdle()
+        let signedBackIn = await disk.restore(scope: scope)
+        XCTAssertEqual(signedBackIn?.files.map(\.media.trackId), [2])
+    }
+    func testKnownAccessDenialSurvivesRestartButTimeoutDoesNotRevokeFiles() async throws {
+        let directory = try root(); defer { try? FileManager.default.removeItem(at: directory) }
+        let disk = MusicCachePersistence(root: directory), scope = "fixture"
+        let record = try await install(disk, scope: scope, media: media())
+        let checkpoint = MusicCacheSnapshot.Playback(state: try state(owner: "owner"), position: 3, duration: 30,
+            transitions: [], expected: [:], before: [:], submitted: [], reconcileRequired: false)
+        disk.save(.init(files: [record], playback: checkpoint), scope: scope)
+        await disk.waitForIdle()
+        disk.revoke(scope: scope)
+        // Even an older queued snapshot cannot undo the separate denial fence.
+        disk.save(.init(files: [record], playback: checkpoint), scope: scope)
+        await disk.waitForIdle()
+        let denied = await MusicCachePersistence(root: directory).restore(scope: scope)
+        XCTAssertTrue(denied?.denied == true); XCTAssertNil(denied?.playback)
+        XCTAssertEqual(denied?.files.count, 1)
+        disk.confirm(scope: scope); await disk.waitForIdle()
+        let confirmed = await disk.restore(scope: scope)
+        XCTAssertNotNil(confirmed?.playback)
+    }
+    func testMalformedAndOversizedIndexesDoNotRestorePlaybackOrFollowTraversal() async throws {
+        let directory = try root(); defer { try? FileManager.default.removeItem(at: directory) }
+        let disk = MusicCachePersistence(root: directory), scope = "fixture"
+        _ = await disk.restore(scope: scope)
+        let index = disk.directory(scope: scope).appendingPathComponent("index.json")
+        try Data("{broken".utf8).write(to: index)
+        let malformed = await disk.restore(scope: scope); XCTAssertNil(malformed)
+        try Data(repeating: 0, count: MusicCachePersistence.maximumBytes + 1).write(to: index)
+        let oversized = await disk.restore(scope: scope); XCTAssertNil(oversized)
+        let traversal = MusicCacheSnapshot.File(name: "../" + UUID().uuidString + ".wav", media: try media().localCacheMetadata(), bytes: 4)
+        XCTAssertFalse(MusicCachePersistence.valid(traversal))
+    }
+    func testColdOfflineResumeUsesRealLocalAudioWithoutWaitingForServer() async throws {
+        let directory = try root(); defer { try? FileManager.default.removeItem(at: directory) }
+        let payloadURL = try UITestAudiobookAudio.make(seconds: 30)
+        defer { try? FileManager.default.removeItem(at: payloadURL) }
+        let payload = try Data(contentsOf: payloadURL), transport = ColdCacheTransport()
+        let api = APIClient(transport: transport, store: UITestStore())
+        try await api.login(endpoint: "https://fixture.invalid", username: "fixture", password: "fixture", deviceName: "Test")
+        let disk = MusicCachePersistence(root: directory)
+        let cache = AudioCache(persistence: disk)
+        let player = PlaybackCoordinator(api: api, audioSession: UITestAudioSession(), cache: cache, monitorNetwork: false)
+        defer { player.stop() }
+        let record = try await install(disk, scope: "fixture", media: media(bytes: payload.count), payload: payload)
+        let checkpoint = MusicCacheSnapshot.Playback(state: try state(owner: player.deviceId).withLocalPlayback(playing: false),
+            position: 3, duration: 30, transitions: [], expected: [:], before: [:], submitted: [], reconcileRequired: false)
+        disk.save(.init(files: [record], playback: checkpoint), scope: "fixture")
+        await disk.waitForIdle()
+        await transport.goOffline()
+        await player.restoreMusicCache(scope: "fixture")
+        XCTAssertEqual(player.state?.currentTrackId, 1)
+        XCTAssertFalse(player.isPlaying, "Cold restoration must never autoplay")
+        let before = await transport.stateAttempts
+        await player.send("resume")
+        for _ in 0..<300 {
+            if player.playbackProgressConfirmed { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(player.playbackProgressConfirmed, "Real AVPlayer must consume restored disk bytes offline")
+        let after = await transport.stateAttempts
+        XCTAssertEqual(after, before, "Explicit cached Resume must not wait for preliminary server state")
+        XCTAssertNil(player.message)
+    }
+}
+
+private actor ColdCacheTransport: HTTPTransport {
+    private let fixture = CallResumeTransitionTransport()
+    private var offline = false
+    private(set) var stateAttempts = 0
+    func goOffline() { offline = true }
+    func send(_ request: URLRequest) async throws -> HTTPResult {
+        if request.url?.path == "/api/v1/native/playback", request.httpMethod == "GET" { stateAttempts += 1 }
+        if offline { throw URLError(.notConnectedToInternet) }
+        return try await fixture.send(request)
+    }
+}

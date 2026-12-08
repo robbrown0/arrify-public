@@ -101,6 +101,11 @@ import AVKit
         let session = try? await api.sessionScope()
         guard ticket == authenticationGeneration, signedIn else { return }
         resumeHistoryScope = stable ?? session
+        // Stable server/account scope is available from locally restored
+        // credentials. An expiring session ID is not a durable cache identity.
+        if let stable {
+            await playback.restoreMusicCache(scope: stable)
+        }
     }
     private func recordInstalledBook(_ id: String) {
         guard signedIn, let scope = resumeHistoryScope else { return }
@@ -324,6 +329,7 @@ import AVKit
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in PerformanceDiagnostics.memoryWarning() }
             .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)) { _ in PerformanceDiagnostics.update(diagnosticContext) }
             .onChange(of: scenePhase) {
+                if scenePhase != .active { model.playback.checkpointMusicForBackground() }
                 if scenePhase == .active { model.playback.remoteActivity.foregroundEntered() }
                 Task { await AppRuntime.setPhoneActive(scenePhase == .active) }
                 PlaybackDiagnostics.event("scene=\(scenePhase)")

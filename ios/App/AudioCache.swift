@@ -2,7 +2,7 @@ import Foundation
 import Observation
 import ArrifyCore
 
-/// Bounded temporary read-ahead, scoped to this signed-in app lifetime.
+/// Bounded read-ahead. Completed bytes can survive restart in an account scope.
 /// Downloads go to disk, are size-checked, and are never counted as ready early.
 @MainActor @Observable final class AudioCache {
     private struct Entry { let key: String; let url: URL; let bytes: Int }
@@ -10,7 +10,12 @@ import ArrifyCore
     private var protectedFiles: Set<URL> = []
     private var retiredFiles: [URL: Int] = [:]
     private var bypassedFiles: Set<URL> = []
-    private let directory: URL
+    private var directory: URL
+    private let maintenance: CacheStartupMaintenance
+    private let persistence: MusicCachePersistence
+    private var persistenceScope: String?
+    private var savedPlayback: MusicCacheSnapshot.Playback?
+    private var persistenceRevoked = false
     private let resumable: CacheResumableDownloads?
     private let transferMeasurement: @Sendable (Int64, Double, UUID) -> Void
     private var measurementTicket = UUID()
@@ -97,7 +102,10 @@ import ArrifyCore
          onTransfer: @escaping @Sendable (Int64, Double, UUID) -> Void = { _, _, _ in },
          uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
          maintenance: CacheStartupMaintenance = .shared,
-         resumableDownloads: CacheResumableDownloads? = nil) {
+         resumableDownloads: CacheResumableDownloads? = nil,
+         persistence: MusicCachePersistence = MusicCachePersistence()) {
+        self.persistence = persistence
+        self.maintenance = maintenance
         self.transferMeasurement = onTransfer
         self.freeSpace = freeSpace
         self.uptime = uptime
@@ -131,6 +139,51 @@ import ArrifyCore
     // Invalidation releases the metrics delegate and callback resources. Pausing
     // prefetch only cancels tasks; it must keep this reusable session alive.
     deinit { resumable?.shutdown(); for session in downloadSessions { session.invalidateAndCancel() } }
+    /// Called after credentials were restored locally, before polling/downloads.
+    /// No server request or token refresh is required to reopen completed files.
+    func restorePersistence(scope: String) async -> MusicCacheSnapshot.Playback? {
+        guard !scope.isEmpty, persistenceScope != scope else { return savedPlayback }
+        if persistenceScope != nil { reset() }
+        let token = generation
+        let snapshot = await persistence.restore(scope: scope)
+        guard generation == token, !Task.isCancelled else { return nil }
+        directory = persistence.directory(scope: scope); persistenceScope = scope
+        files = [:]; coverageMetadata = [:]; order = []
+        for file in snapshot?.files ?? [] {
+            files[file.media.trackId] = Entry(key: key(file.media), url: directory.appendingPathComponent(file.name), bytes: file.bytes)
+            coverageMetadata[file.media.trackId] = file.media
+            order.append(file.media.trackId)
+        }
+        savedPlayback = snapshot?.playback
+        persistenceRevoked = snapshot?.denied ?? false
+        coverageRevision = UUID()
+        PlaybackDiagnostics.event("cache-restored files=\(files.count) bytes=\(downloadedBytes)")
+        return savedPlayback
+    }
+    func rememberPlayback(_ value: MusicCacheSnapshot.Playback?) {
+        guard !persistenceRevoked else { return }
+        savedPlayback = value
+        persistCompletedFiles()
+    }
+    func revokePersistedPlayback() {
+        guard !persistenceRevoked else { return }
+        persistenceRevoked = true; savedPlayback = nil
+        if let scope = persistenceScope { persistence.revoke(scope: scope) }
+    }
+    func confirmPersistedPlayback() {
+        guard persistenceRevoked else { return }
+        persistenceRevoked = false
+        if let scope = persistenceScope { persistence.confirm(scope: scope) }
+    }
+    private func persistCompletedFiles() {
+        guard let scope = persistenceScope else { return }
+        let records = order.compactMap { id -> MusicCacheSnapshot.File? in
+            guard let entry = files[id], !bypassedFiles.contains(entry.url), let media = coverageMetadata[id],
+                  let revision = media.sourceRevision, !revision.isEmpty else { return nil }
+            return .init(name: entry.url.lastPathComponent, media: media.localCacheMetadata(), bytes: entry.bytes)
+        }
+        persistence.save(MusicCacheSnapshot(files: records, playback: savedPlayback), scope: scope)
+    }
     func configure(_ value: PredictiveCachePlan, cellular: Bool) {
         let revokedCellular = cellularPrefetch && !cellular
         plan = value; cellularPrefetch = cellular
@@ -265,12 +318,14 @@ import ArrifyCore
     private func retire(_ entry: Entry) {
         if protectedFiles.contains(entry.url) { retiredFiles[entry.url] = entry.bytes }
         else { try? FileManager.default.removeItem(at: entry.url); bypassedFiles.remove(entry.url) }
+        persistCompletedFiles()
     }
     /// A playback failure doesn't prove damaged bytes. Bypass this instance for
     /// recovery, retain it while installed, and let capacity pressure retire it.
     func bypass(_ id: Int, matching url: URL) {
         guard files[id]?.url == url else { return }
         bypassedFiles.insert(url)
+        persistCompletedFiles()
         coverageRevision = UUID()
         PlaybackDiagnostics.event("cache-bypassed reason=playback-failure")
     }
@@ -280,6 +335,9 @@ import ArrifyCore
         update(id, state: "retrying")
     }
     func reset() {
+        if let scope = persistenceScope { persistence.clear(scope: scope) }
+        else { try? FileManager.default.removeItem(at: directory) }
+        persistenceScope = nil; savedPlayback = nil; persistenceRevoked = false
         measurementTicket = UUID()
         resumable?.revoke(); partialEligibility = []; manifestOwnerEpoch = nil
         generation = UUID(); fillGeneration = UUID()
@@ -289,8 +347,9 @@ import ArrifyCore
         activeDownload?.task.cancel(); wantedDownloadKeys = []
         files = [:]; items = []; coverageItems = []; coverageMetadata = [:]; coverageWindow = nil
         coverageRevision = UUID(); order = []; protectedFiles = []; retiredFiles = [:]; bypassedFiles = []
-        try? FileManager.default.removeItem(at: directory)
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        // Persistent cleanup is ordered with pending saves off the main actor.
+        // Reuse a fresh temporary namespace until credentials are configured.
+        directory = maintenance.makeAudioDirectory()
     }
     func prioritizePlaybackStartup() {
         mediaStartupPending = true
@@ -484,6 +543,7 @@ import ArrifyCore
                         try FileManager.default.moveItem(at: temporary, to: target)
                         if let old = self.files[item.trackId] { self.retire(old) }
                         self.files[item.trackId] = Entry(key: cacheKey, url: target, bytes: size)
+                        self.persistCompletedFiles()
                         self.failedTransfers.removeValue(forKey: item.trackId)
                         self.update(item.trackId, state: "ready", bytes: size)
                         PlaybackDiagnostics.event("cache-download-ready bytes=\(size)")

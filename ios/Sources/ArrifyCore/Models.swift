@@ -110,6 +110,21 @@ public struct PlaybackState: Codable, Sendable {
              lastTransitionId: lastTransitionId)
     }
 
+    /// A merged heartbeat may retain partial=true despite complete local queue
+    /// context. Store that bounded context paused, never a network capability.
+    public func localResumeCheckpoint(position: Double) -> Self? {
+        guard ownerDeviceId != nil, currentTrackId != nil, upcomingTrackIds != nil,
+              position.isFinite, position >= 0 else { return nil }
+        return Self(partial: false, currentTrackId: currentTrackId, positionSeconds: position,
+            serverTime: serverTime, queueRevision: queueRevision, ownerDeviceId: ownerDeviceId,
+            ownerActive: ownerActive, ownerEpoch: ownerEpoch, intent: intent, playing: false,
+            observed: "paused", seekTargetSeconds: position, seekIntent: seekIntent, playId: playId,
+            upcomingTrackIds: Array((upcomingTrackIds ?? []).prefix(63)), shuffle: shuffle,
+            repeatMode: repeatMode, queueControlsAvailable: queueControlsAvailable,
+            context: context, durationSeconds: durationSeconds, output: nil,
+            lastTransitionId: lastTransitionId)
+    }
+
     /// Predict only a known successor; no new rotation choices are made offline.
     public func advancingCached(to next: Int, automatic: Bool = true) -> Self? {
         guard playing, (!automatic || repeatMode != "one"), upcomingTrackIds?.first == next else { return nil }
@@ -194,7 +209,7 @@ public struct PlaybackState: Codable, Sendable {
         return merged
     }
 }
-public struct PlaybackCommand: Encodable, Sendable {
+public struct PlaybackCommand: Codable, Sendable {
     public var action: String
     public var deviceId: String
     public var deviceName: String?
@@ -243,6 +258,14 @@ public struct MediaItem: Codable, Sendable {
     public let sizeBytes: Int?
     public let mimeType: String?
     public var durationSeconds: Double? = nil
+
+    /// Completed local bytes never require a persisted streaming capability.
+    public func localCacheMetadata() -> Self {
+        let localTrack = track.map { Track(id: $0.id, title: $0.title, artist: $0.artist, album: $0.album, artwork: nil) }
+        return Self(track: localTrack, trackId: trackId, sourceRevision: sourceRevision,
+                    profile: profile, state: "ready", url: nil, urlExpires: nil,
+                    sizeBytes: sizeBytes, mimeType: mimeType, durationSeconds: durationSeconds)
+    }
 }
 public struct Manifest: Codable, Sendable {
     public let ownerEpoch: Int
@@ -318,7 +341,7 @@ public struct BufferEntry: Codable, Sendable, Identifiable {
         self.id = id; self.loadedBytes = loadedBytes; self.totalBytes = totalBytes; self.state = state
     }
 }
-public struct BufferReport: Encodable, Sendable {
+public struct BufferReport: Codable, Sendable {
     public let state = "active"
     public let storage = "disk"
     public let workerVersion = "ios-cache-v2"
