@@ -517,6 +517,9 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
     }
     func refresh() async {
         let ticket = accountGeneration
+        // Foreground/Home refresh can run before the scheduled full restore.
+        // Published resume rows must already have durable account-scoped places.
+        guard await restoreLocalState(), ticket == accountGeneration, !Task.isCancelled else { return }
         do {
             let status = try await api.audiobookStatus()
             guard ticket == accountGeneration else { return }
@@ -847,7 +850,7 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
             if offline, let stamp = downloads.records[value.id]?.remoteStamp { checkpoint.baseRemoteStamp = max(checkpoint.baseRemoteStamp, stamp) }
             pending[value.id] = Pending(checkpoint:checkpoint, lease:manifest?.lease, playing:true, dirty:false)
         }
-        persist(); systemControls()
+        persist(); systemControls(); startHeartbeat()
         onInstalledBook?(value.id)
         PlaybackDiagnostics.event(offline ? "audiobook-open-offline" : "audiobook-open-stream")
     }

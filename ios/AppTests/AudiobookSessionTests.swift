@@ -53,7 +53,8 @@ final class AudiobookSessionTests: XCTestCase {
         let music = PlaybackCoordinator(api:api,audioSession:UITestAudioSession())
         await transport.owner(music.deviceId); await transport.setResumePosition(20)
         let file = try UITestAudiobookAudio.make()
-        let books = AudiobookStore(api:api,music:music,audioSession:audio,localMedia:{ _,_ in file })
+        let engine = AVPlayer()
+        let books = AudiobookStore(api:api,music:music,audioSession:audio,localMedia:{ _,_ in file },player:engine)
         let automatic = books.automaticDownloads; books.automaticDownloads = false
         let inbox = HomeScreenQuickActionInbox(), authentication = UUID()
         defer { audio.release(); inbox.cancel(); books.automaticDownloads = automatic; books.clear(); music.stop(); try? FileManager.default.removeItem(at:file) }
@@ -78,6 +79,11 @@ final class AudiobookSessionTests: XCTestCase {
         for _ in 0..<500 where books.position < 20.25 { try await Task.sleep(for:.milliseconds(10)) }
         XCTAssertTrue(books.playing,books.message ?? "The adopted first Play stopped")
         XCTAssertGreaterThanOrEqual(books.position,20.25)
+        let pausedAt = books.position
+        engine.pause() // A decoder/output stop without a user Pause intent.
+        for _ in 0..<1000 where books.position < pausedAt+1 { try await Task.sleep(for:.milliseconds(10)) }
+        XCTAssertTrue(books.playing,books.message ?? "Adopted playback lost its recovery monitor")
+        XCTAssertGreaterThanOrEqual(books.position,pausedAt+1,"Recovery must run even though cancelled shortcut delivery skipped full restore")
         let begins = await transport.beginRequests
         XCTAssertEqual(begins,1)
     }
@@ -117,7 +123,11 @@ final class AudiobookSessionTests: XCTestCase {
         let books = AudiobookStore(api:api,music:music,audioSession:audio,localMedia:{ _,_ in file })
         let automatic = books.automaticDownloads; books.automaticDownloads = false
         defer { books.automaticDownloads = automatic; books.clear(); music.stop(); try? FileManager.default.removeItem(at:file) }
-        let original = try await api.audiobook("book-one")
+        // Exercise a foreground/Home refresh racing ahead of full restore.
+        // The public refresh path must initialize durable places before rows appear.
+        await transport.exposeContinueBook()
+        await books.refresh()
+        let original = try XCTUnwrap(books.resumeBooks.first)
         await transport.rejectEditionOnBegin(); books.play(original,startingAt:20)
         for _ in 0..<500 where books.recoveryBook == nil { try await Task.sleep(for:.milliseconds(10)) }
         XCTAssertEqual(books.recovery,.edition)
@@ -147,6 +157,9 @@ final class AudiobookSessionTests: XCTestCase {
         XCTAssertTrue(books.playing,books.message ?? "An explicit saved-place choice should play")
         XCTAssertFalse(books.conflict)
         XCTAssertGreaterThanOrEqual(books.position,19.95)
+        XCTAssertTrue(books.savedPlaces(for:original.id).contains {
+            AudiobookEdition.matches($0.checkpoint,original) && abs($0.checkpoint.position-20) < 0.01
+        },"Explicit recovery must retain the earlier edition's saved place")
     }
 
     @MainActor func testBookPriorityKeepsSupportingReadsBehindActualProgressAcrossMusicHandoff() async throws {
@@ -1080,6 +1093,8 @@ private actor BookSessionTransport: HTTPTransport {
     init(multipart: Bool = false, splitChapters: Bool = false) { self.multipart = multipart; self.splitChapters = splitChapters }
     private var resumePosition = 0.0
     func setResumePosition(_ value: Double) { resumePosition = value }
+    private var exposesContinueBook = false
+    func exposeContinueBook() { exposesContinueBook = true }
     private var rejectProgress = false
     private var rejectEdition = false
     private var source = "fixture"
@@ -1143,7 +1158,10 @@ private actor BookSessionTransport: HTTPTransport {
             object = book
         }
         else if path.hasSuffix("/status") { object = ["enabled":true,"preferences":preferences] }
-        else if path.hasSuffix("/continue") { object = ["items":[]] }
+        else if path.hasSuffix("/continue") {
+            var continued = book; continued["progress"] = ["currentTime":40,"lastUpdate":0,"isFinished":false]
+            object = ["items":exposesContinueBook ? [continued] : []]
+        }
         else if path.hasSuffix("/play") { object = ["book":book,"position":resumePosition,"lease":String(repeating:"a",count:43),"revision":1,"preferences":preferences,"music_epoch":1,"music_intent":1] }
         else if path.hasSuffix("/state") { object = ["active":true,"book_id":"book-one","lease":stateLease,"position":0,"preferences":preferences,"queue":[]] }
         else { object = ["saved":true,"pending":false,"active":true,"remote_stamp":0] }
