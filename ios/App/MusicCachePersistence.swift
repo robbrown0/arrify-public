@@ -32,6 +32,8 @@ struct MusicCacheSnapshot: Codable, Sendable {
 /// At most one pending write is retained when storage is slow.
 final class MusicCachePersistence: @unchecked Sendable {
     private let root: URL
+    private let beforeCommit: @Sendable () -> Void
+    private let readIndex: @Sendable (URL) throws -> Data
     private static let queue = DispatchQueue(label: "Arrify.music-cache-persistence", qos: .utility)
     private var queue: DispatchQueue { Self.queue }
     private let lock = NSLock()
@@ -46,7 +48,11 @@ final class MusicCachePersistence: @unchecked Sendable {
     private var readyDirectories = Set<URL>()
     static let maximumBytes = 2 * 1024 * 1024
     init(root: URL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        .appendingPathComponent("ArrifyMusicCache-v1", isDirectory: true)) { self.root = root }
+        .appendingPathComponent("ArrifyMusicCache-v1", isDirectory: true),
+        beforeCommit: @escaping @Sendable () -> Void = {},
+        readIndex: @escaping @Sendable (URL) throws -> Data = { try Data(contentsOf: $0) }) {
+        self.root = root; self.beforeCommit = beforeCommit; self.readIndex = readIndex
+    }
 
     func directory(scope: String) -> URL {
         let key = SHA256.hash(data: Data(scope.utf8)).map { String(format: "%02x", $0) }.joined()
@@ -82,21 +88,23 @@ final class MusicCachePersistence: @unchecked Sendable {
                     guard indexValues.isSymbolicLink != true, indexValues.isRegularFile == true else {
                         continuation.resume(returning: nil); return
                     }
-                    self.markReady(directory)
                     guard let size = indexValues.fileSize, size <= Self.maximumBytes else {
+                        self.markReady(directory)
                         Self.pruneOrphans(directory: directory, retained: [])
                         continuation.resume(returning: nil); return
                     }
-                    let data = try Data(contentsOf: index)
+                    let data = try self.readIndex(index)
                     var snapshot: MusicCacheSnapshot
                     do { snapshot = try JSONDecoder().decode(MusicCacheSnapshot.self, from: data) }
                     catch {
+                        self.markReady(directory)
                         Self.pruneOrphans(directory: directory, retained: [])
                         continuation.resume(returning: nil); return
                     }
                     guard snapshot.version == 1, snapshot.scope == directory.lastPathComponent, snapshot.files.count <= 64 else {
                         continuation.resume(returning: nil); return
                     }
+                    self.markReady(directory)
                     var ids = Set<Int>(), names = Set<String>()
                     snapshot.files = snapshot.files.filter { file in
                         guard Self.valid(file), ids.insert(file.media.trackId).inserted,
@@ -203,13 +211,10 @@ final class MusicCachePersistence: @unchecked Sendable {
             do {
                 let data = try JSONEncoder().encode(next)
                 guard data.count <= Self.maximumBytes else { continue }
+                beforeCommit()
                 try data.write(to: batch.directory.appendingPathComponent("index.json"), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
                 lock.lock()
-                if batch.barrier != barrier {
-                    // An older write cannot resurrect eligibility after a
-                    // newer known handoff, queue conflict or denial.
-                    try? FileManager.default.removeItem(at: batch.directory.appendingPathComponent("index.json"))
-                } else if next.playback != nil {
+                if batch.barrier == barrier, next.playback != nil {
                     try? FileManager.default.removeItem(at: batch.directory.appendingPathComponent("resume-invalid"))
                 }
                 lock.unlock()

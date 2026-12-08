@@ -176,13 +176,21 @@ import ArrifyCore
     @discardableResult func revokePersistedPlayback() -> Bool {
         guard !persistenceRevoked else { return true }
         persistenceRevoked = true; savedPlayback = nil
-        if let scope = persistenceScope { return persistence.revoke(scope: scope) }
+        if let scope = persistenceScope {
+            let fenced = persistence.revoke(scope: scope)
+            persistCompletedFiles()
+            return fenced
+        }
         return true
     }
     @discardableResult func forgetPlaybackCheckpoint() -> Bool {
         guard savedPlayback != nil else { return true }
         savedPlayback = nil
-        if let scope = persistenceScope { return persistence.invalidatePlayback(scope: scope) }
+        if let scope = persistenceScope {
+            let fenced = persistence.invalidatePlayback(scope: scope)
+            persistCompletedFiles()
+            return fenced
+        }
         return true
     }
     func confirmPersistedPlayback() {

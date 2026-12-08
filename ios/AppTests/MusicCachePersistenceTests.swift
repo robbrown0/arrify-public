@@ -197,6 +197,71 @@ import ArrifyCore
         XCTAssertNil(restored, "Already observed ownership loss must survive relaunch")
         XCTAssertEqual(restarted.downloadedBytes, 4, "Ownership loss retains useful completed music")
     }
+    func testHandoffDuringHeldCommitPreservesFilesWithoutRestoringOldPlayback() async throws {
+        let directory = try root(); defer { try? FileManager.default.removeItem(at: directory) }
+        let entered = expectation(description: "Index commit is held on the disk worker")
+        let gate = MusicCacheCommitGate(entered: entered)
+        defer { gate.release() }
+        let disk = MusicCachePersistence(root: directory, beforeCommit: { gate.hold() }), scope = "fixture"
+        let file = try await install(disk, scope: scope, media: media())
+        let checkpoint = MusicCacheSnapshot.Playback(state: try state(owner: "owner"), position: 3, duration: 30,
+            transitions: [], expected: [:], before: [:], submitted: [], reconcileRequired: false)
+        disk.save(.init(files: [file], playback: checkpoint), scope: scope)
+        await fulfillment(of: [entered], timeout: 3)
+        XCTAssertTrue(disk.invalidatePlayback(scope: scope), "Tiny handoff fence must not wait behind bulk storage")
+        gate.release(); await disk.waitForIdle()
+        let restored = await MusicCachePersistence(root: directory).restore(scope: scope)
+        XCTAssertEqual(restored?.files.count, 1)
+        XCTAssertNil(restored?.playback)
+        XCTAssertFalse(gate.ranOnMainThread)
+    }
+    func testProtectedOrTransientIndexReadDoesNotClaimEmptyScopeOrDeleteRecoverableFiles() async throws {
+        let directory = try root(); defer { try? FileManager.default.removeItem(at: directory) }
+        let disk = MusicCachePersistence(root: directory), scope = "fixture"
+        let file = try await install(disk, scope: scope, media: media())
+        disk.save(.init(files: [file], playback: nil), scope: scope); await disk.waitForIdle()
+        let inaccessible = MusicCachePersistence(root: directory, readIndex: { _ in
+            throw CocoaError(.fileReadNoPermission)
+        })
+        let cache = AudioCache(persistence: inaccessible)
+        _ = await cache.restorePersistence(scope: scope)
+        XCTAssertFalse(inaccessible.canAdopt(scope: scope))
+        XCTAssertEqual(cache.downloadedBytes, 0)
+        let recovered = await disk.restore(scope: scope)
+        XCTAssertEqual(recovered?.files.count, 1)
+    }
+    func testOldCacheFailureCannotInvalidateReplacementLogin() async throws {
+        let api = APIClient(transport: UITestTransport(), store: UITestStore())
+        try await api.login(endpoint: "https://fixture.invalid", username: "first", password: "fixture", deviceName: "Test")
+        let firstAuthority = await api.cachedPlaybackAuthority()
+        let first = try XCTUnwrap(firstAuthority)
+        try await api.login(endpoint: "https://fixture.invalid", username: "second", password: "fixture", deviceName: "Test")
+        let second = await api.cachedPlaybackAuthority()
+        XCTAssertNotEqual(first, second)
+        await api.invalidateCachedPlaybackPersistence(authority: first)
+        let remaining = await api.cachedPlaybackAuthority()
+        XCTAssertEqual(remaining, second)
+        _ = try await api.sessionScope()
+    }
+}
+
+private final class MusicCacheCommitGate: @unchecked Sendable {
+    private let gate = DispatchSemaphore(value: 0)
+    private let lock = NSLock()
+    private let entered: XCTestExpectation
+    private var released = false
+    private var onMain = false
+    var ranOnMainThread: Bool { lock.lock(); defer { lock.unlock() }; return onMain }
+    init(entered: XCTestExpectation) { self.entered = entered }
+    func hold() {
+        lock.lock(); onMain = onMain || Thread.isMainThread; let wait = !released; lock.unlock()
+        entered.fulfill()
+        if wait { _ = gate.wait(timeout: .now() + 10) }
+    }
+    func release() {
+        lock.lock(); let signal = !released; released = true; lock.unlock()
+        if signal { gate.signal() }
+    }
 }
 
 private actor ColdCacheTransport: HTTPTransport {

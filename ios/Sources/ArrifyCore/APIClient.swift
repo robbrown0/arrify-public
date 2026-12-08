@@ -775,7 +775,11 @@ public actor APIClient {
     }
     /// A confirmed denial whose local durable fence cannot be stored must not
     /// leave older credentials eligible for a later offline cache restoration.
-    public func invalidateCachedPlaybackPersistence() async { await invalidateSession() }
+    public func cachedPlaybackAuthority() -> UUID? { credential == nil ? nil : generation }
+    public func invalidateCachedPlaybackPersistence(authority: UUID) async {
+        guard credential != nil, generation == authority else { return }
+        await invalidateSession()
+    }
     public func logout() async {
         let address = await router.snapshot().address
         let saved = credential

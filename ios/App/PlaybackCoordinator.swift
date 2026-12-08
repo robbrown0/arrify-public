@@ -41,9 +41,13 @@ struct PlaybackNetworkSnapshot: Sendable {
     private var authorizedQueue: AuthorizedQueueWindow?
     private var restoredCacheEligibility = false
     private var lastCacheCheckpoint = -Double.infinity
+    private var cacheAuthority: UUID?
 
     func restoreMusicCache(scope: String, isCurrent: @MainActor () -> Bool = { true }) async {
         guard isCurrent() else { return }
+        let authority = await api.cachedPlaybackAuthority()
+        guard isCurrent(), let authority else { return }
+        cacheAuthority = authority
         // The default plan is512MB. Install the saved preference before any
         // protect/trim callback can mistakenly shrink a restored1GB cache.
         cache.configure(PredictiveCachePlan(byteLimit: resilience.options.cacheSize.bytes, allowDownloads: false),
@@ -69,6 +73,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         permission.userPause()
     }
     private func persistMusicCheckpoint(force: Bool = false) {
+        guard !permission.reconciling, !cachedReconcileRequired else { invalidateMusicCheckpoint(); return }
         guard ownsOutput, !permission.authorizationRevoked, !externalOutput,
               !commandMutationInFlight, cachedMutationDependency == nil,
               let current = state, let id = current.currentTrackId,
@@ -929,6 +934,7 @@ struct PlaybackNetworkSnapshot: Sendable {
     }
     func stop() {
         startAdmission = UUID()
+        cacheAuthority = nil
         restoredCacheEligibility = false; lastCacheCheckpoint = -Double.infinity
         resilience.stop(); authorizedQueue = nil
         pendingLocalStarts.removeAll()
@@ -2492,9 +2498,10 @@ struct PlaybackNetworkSnapshot: Sendable {
     }
     private func invalidateFailedCachePersistence() {
         let session = sessionGeneration
+        guard let authority = cacheAuthority else { return }
         Task { [weak self] in
             guard let self, self.sessionGeneration == session else { return }
-            await self.api.invalidateCachedPlaybackPersistence()
+            await self.api.invalidateCachedPlaybackPersistence(authority: authority)
         }
     }
     @discardableResult private func handlePlaybackAccessFailure(_ error: Error) -> Bool {
