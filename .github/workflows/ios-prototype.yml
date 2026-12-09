@@ -1,15 +1,15 @@
-name: iPad UI lifecycle capacity diagnostic
+name: Player handoff and iPhone UI lifecycle diagnostic
 on:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  ui-lifecycle-diagnostic:
+  handoff-and-ui-diagnostic:
     runs-on: xcode-27
     timeout-minutes: 60
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
-      DEVICE_FAMILY: iPad
+      DEVICE_FAMILY: iPhone
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - name: Reset and warm selected simulator
@@ -26,6 +26,10 @@ jobs:
           swift --version
           sysctl hw.ncpu hw.memsize
           vm_stat
+      - name: Verify actual music handoff and system activation lifecycle
+        run: |
+          set -o pipefail
+          xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator -resultBundlePath build/Handoff.xcresult -only-testing:ArrifyAppTests/SystemMediaControlTests -only-testing:ArrifyAppTests/PlaybackTransitionTests CODE_SIGNING_ALLOWED=NO -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600 test | tee build/handoff.log
       - name: Verify account deletion followed by fresh app launch and album paging
         run: |
           set -o pipefail
@@ -34,8 +38,10 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: ipad-ui-lifecycle-capacity
+          name: iphone-handoff-ui-lifecycle
           path: |
+            build/Handoff.xcresult
+            build/handoff.log
             build/UILifecycle.xcresult
             build/ui-lifecycle.log
           retention-days: 14
