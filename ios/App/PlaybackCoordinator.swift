@@ -805,6 +805,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         // already submitted keeps its immutable receipt for later reconciliation.
         cachedSyncGeneration = UUID(); cachedSyncTask?.cancel(); cachedSyncTask = nil
         systemSession.clear()
+        nowPlayingGate = NowPlayingUpdateGate()
         pendingLocalStarts.removeAll()
         routeCancelledStartIntent = nil
         controlRevision += 1

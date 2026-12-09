@@ -135,6 +135,8 @@ final class PlaybackTransitionTests: XCTestCase {
         await player.send("resume")
         for _ in 0..<100 where !player.isPlaying { try await Task.sleep(for:.milliseconds(20)) }
         XCTAssertTrue(player.isPlaying)
+        XCTAssertEqual(player.systemSession.info?[MPNowPlayingInfoPropertyPlaybackRate] as? Double, 1,
+                       "Returning from a book must republish the actual playing music rate")
         let started = ProcessInfo.processInfo.systemUptime
         await player.send("next")
         XCTAssertLessThan(ProcessInfo.processInfo.systemUptime-started,0.5)

@@ -3,20 +3,33 @@
 
 /// Tie system metadata and commands to the player that actually owns audio.
 /// Creating/publishing this session never activates, pauses or seeks the player.
-@MainActor final class PlayerSystemSession {
+@MainActor final class PlayerSystemSession: NSObject, MPNowPlayingSessionDelegate {
     private(set) var session: MPNowPlayingSession
     private var requesting=false
     private var generation=UUID()
-    init(player: AVPlayer) {
+    private var latestInfo: [String:Any]?
+    private var playing=false
+    private let canActivate: @MainActor (MPNowPlayingSession) -> Bool
+    private let activate: @MainActor (MPNowPlayingSession, @escaping @Sendable (Bool) -> Void) -> Void
+    init(player: AVPlayer,
+         canActivate: @escaping @MainActor (MPNowPlayingSession) -> Bool = { $0.canBecomeActive },
+         activate: @escaping @MainActor (MPNowPlayingSession, @escaping @Sendable (Bool) -> Void) -> Void = {
+             $0.becomeActiveIfPossible(completion: $1)
+         }) {
+        self.canActivate=canActivate; self.activate=activate
         session=MPNowPlayingSession(players:[player])
         session.automaticallyPublishesNowPlayingInfo=false
+        super.init()
+        session.delegate=self
     }
     var commands: MPRemoteCommandCenter { session.remoteCommandCenter }
     var info: [String:Any]? { session.nowPlayingInfoCenter.nowPlayingInfo }
     @discardableResult func replacePlayer(_ player: AVPlayer) -> Bool {
         guard !session.players.contains(where: { $0 === player }) else { return false }
-        generation=UUID(); requesting=false
+        generation=UUID(); requesting=false; playing=false
         let metadata=info
+        latestInfo=metadata
+        session.delegate=nil
         session.nowPlayingInfoCenter.nowPlayingInfo=nil
         // Removing a player from a manually published session can throw a KVO
         // exception on supported systems. Retire this owned center and create a
@@ -29,23 +42,52 @@
         for command in retired { command.isEnabled=false; command.removeTarget(nil) }
         session=MPNowPlayingSession(players:[player])
         session.automaticallyPublishesNowPlayingInfo=false
+        session.delegate=self
         session.nowPlayingInfoCenter.nowPlayingInfo=metadata
         return true
     }
     func publish(_ info: [String:Any], playing: Bool) {
+        latestInfo=info; self.playing=playing
         session.nowPlayingInfoCenter.nowPlayingInfo=info
-        guard playing, !session.isActive, !requesting else { return }
+        requestActivationIfNeeded()
+    }
+    private func requestActivationIfNeeded() {
+        guard playing, latestInfo != nil, !session.isActive, !requesting, canActivate(session) else { return }
         requesting=true
         let token=generation
-        session.becomeActiveIfPossible { [weak self] _ in
+        PlaybackDiagnostics.event("system-controls-activation requested")
+        activate(session) { [weak self] active in
             Task { @MainActor [weak self] in
                 guard let self, self.generation==token else { return }
                 self.requesting=false
+                PlaybackDiagnostics.event("system-controls-activation result=\(active ? "active" : "deferred")")
+                if active, self.playing { self.republish() }
             }
         }
     }
+    // A music/book handoff can become eligible after its last semantic metadata
+    // update. The update gate intentionally suppresses steady playback ticks, so
+    // eligibility must retry activation without waiting for a seek or new song.
+    nonisolated func nowPlayingSessionDidChangeCanBecomeActive(_ changed: MPNowPlayingSession) {
+        let identity=ObjectIdentifier(changed)
+        Task { @MainActor [weak self] in
+            guard let self, ObjectIdentifier(self.session)==identity else { return }
+            self.requestActivationIfNeeded()
+        }
+    }
+    nonisolated func nowPlayingSessionDidChangeActive(_ changed: MPNowPlayingSession) {
+        let identity=ObjectIdentifier(changed)
+        Task { @MainActor [weak self] in
+            guard let self, ObjectIdentifier(self.session)==identity, self.session.isActive else { return }
+            self.republish()
+        }
+    }
+    private func republish() {
+        guard let latestInfo else { return }
+        session.nowPlayingInfoCenter.nowPlayingInfo=latestInfo
+    }
     func clear() {
-        generation=UUID(); requesting=false
+        generation=UUID(); requesting=false; playing=false; latestInfo=nil
         session.nowPlayingInfoCenter.nowPlayingInfo=nil
     }
 }

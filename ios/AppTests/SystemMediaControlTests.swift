@@ -634,6 +634,58 @@ final class SystemMediaControlTests: XCTestCase {
         try await api.login(endpoint: "https://fixture.invalid", username: "fixture", password: "fixture", deviceName: "Test")
         return api
     }
+    @MainActor func testPlayingSessionRetriesWhenHandoffBecomesEligibleWithoutNewMetadata() async throws {
+        var eligible=false
+        var requests=0
+        var completion: (@Sendable (Bool) -> Void)?
+        let player=AVPlayer()
+        let controls=PlayerSystemSession(player:player, canActivate:{ _ in eligible }, activate:{ _, callback in
+            requests += 1; completion=callback
+        })
+        controls.publish([MPMediaItemPropertyTitle:"Music", MPNowPlayingInfoPropertyPlaybackRate:1.0],playing:true)
+        XCTAssertEqual(requests,0,"An ineligible handoff must wait for the system eligibility callback")
+        eligible=true
+        controls.nowPlayingSessionDidChangeCanBecomeActive(controls.session)
+        for _ in 0..<100 where requests==0 { await Task.yield() }
+        XCTAssertEqual(requests,1,"The steady metadata gate must not strand activation after an audiobook handoff")
+        controls.nowPlayingSessionDidChangeCanBecomeActive(controls.session)
+        await Task.yield()
+        XCTAssertEqual(requests,1,"Only one activation request may be in flight")
+        // The system can switch centers during activation. Completion must restore
+        // the latest actual playing rate, without waiting for a new song or seek.
+        controls.session.nowPlayingInfoCenter.nowPlayingInfo=nil
+        completion?(true)
+        for _ in 0..<100 where controls.info==nil { await Task.yield() }
+        XCTAssertEqual(controls.info?[MPMediaItemPropertyTitle] as? String,"Music")
+        XCTAssertEqual(controls.info?[MPNowPlayingInfoPropertyPlaybackRate] as? Double,1)
+        XCTAssertEqual(player.rate,0,"System activation must never start or change the audio player")
+        controls.clear()
+    }
+    @MainActor func testClearedPausedAndReplacedSessionsCannotReclaimControlsFromLateActivation() async {
+        for end in ["clear","pause","replace"] {
+            var requests=0
+            var completion: (@Sendable (Bool) -> Void)?
+            let controls=PlayerSystemSession(player:AVPlayer(),canActivate:{ _ in true },activate:{ _,callback in
+                requests += 1; completion=callback
+            })
+            controls.publish([MPMediaItemPropertyTitle:"Old music",MPNowPlayingInfoPropertyPlaybackRate:1.0],playing:true)
+            XCTAssertEqual(requests,1)
+            let retired=controls.session
+            if end=="clear" { controls.clear() }
+            else if end=="pause" {
+                controls.publish([MPMediaItemPropertyTitle:"Paused music",MPNowPlayingInfoPropertyPlaybackRate:0.0],playing:false)
+            } else { controls.replacePlayer(AVPlayer()) }
+            let metadata=controls.info
+            completion?(true)
+            controls.nowPlayingSessionDidChangeCanBecomeActive(retired)
+            for _ in 0..<20 { await Task.yield() }
+            XCTAssertEqual(requests,1,"A retired or paused session must not request another activation")
+            XCTAssertEqual(controls.info?[MPMediaItemPropertyTitle] as? String,metadata?[MPMediaItemPropertyTitle] as? String)
+            XCTAssertEqual(controls.info?[MPNowPlayingInfoPropertyPlaybackRate] as? Double,metadata?[MPNowPlayingInfoPropertyPlaybackRate] as? Double)
+            if end=="clear" { XCTAssertNil(controls.info) }
+            controls.clear()
+        }
+    }
     @MainActor func testReplacementPlayerKeepsCommandsAndMovesSessionBinding() {
         let old=AVPlayer(), replacement=AVPlayer(), other=AVPlayer()
         let controls=PlayerSystemSession(player:old), unrelated=PlayerSystemSession(player:other)
