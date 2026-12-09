@@ -6,7 +6,7 @@ from tools.testflight_internal import wait_for_internal_testing
 
 
 class InternalDistributionTests(unittest.TestCase):
-    def run_distribution(self, automatic=True, state='IN_BETA_TESTING', audience='INTERNAL_ONLY', requested='INTERNAL_ONLY', external_state='READY_FOR_BETA_SUBMISSION', external_groups=False, individual_testers=False, submissions=False, paginated=False):
+    def run_distribution(self, automatic=True, state='IN_BETA_TESTING', audience='INTERNAL_ONLY', requested='INTERNAL_ONLY', external_state='READY_FOR_BETA_SUBMISSION', external_groups=False, individual_testers=False, submissions=False, paginated=False, membership_paginated=False, external_all_builds=False, membership_forbidden=False, internal_paginated=False, external_after_assignment=False):
         writes = []
         def request(url, method='GET', payload=None, token=None):
             path = url.removeprefix(internal.API).split('?')[0]
@@ -21,14 +21,16 @@ class InternalDistributionTests(unittest.TestCase):
                 return {'data': {'attributes': {'internalBuildState': state, 'externalBuildState': external_state}}}
             if path == '/v1/betaAppReviewSubmissions':
                 return {'data': [{'id': 'review'}] if submissions else []}
-            if path == '/v1/builds/build/betaGroups':
-                return {'data': [{'id': 'external', 'attributes': {'isInternalGroup': False}}] if external_groups else [], 'links': {'next': 'next-page' if paginated else None}}
             if path == '/v1/builds/build/individualTesters':
                 return {'data': [{'id': 'tester'}] if individual_testers else []}
-            if path.endswith('/betaGroups'):
-                return {'data': [{'id': 'internal', 'attributes': {'isInternalGroup': True, 'hasAccessToAllBuilds': automatic}}, {'id': 'external', 'attributes': {'isInternalGroup': False}}]}
+            if path == '/v1/apps/app/betaGroups':
+                return {'data': [{'id': 'internal', 'attributes': {'isInternalGroup': True, 'hasAccessToAllBuilds': automatic}}, {'id': 'external', 'attributes': {'isInternalGroup': False, 'hasAccessToAllBuilds': external_all_builds}}], 'links': {'next': 'next-page' if paginated else None}}
             if path == '/v1/betaGroups/internal/relationships/builds':
-                return {'data': []}
+                return {'data': [], 'links': {'next': 'next-page' if internal_paginated else None}}
+            if path == '/v1/betaGroups/external/relationships/builds':
+                if membership_forbidden:
+                    raise RuntimeError('HTTP 403 FORBIDDEN_ERROR')
+                return {'data': [{'id': 'build'}] if external_groups or (external_after_assignment and writes) else [{'id': 'other-build'}], 'links': {'next': 'next-page' if membership_paginated else None}}
             self.fail('Unexpected endpoint: ' + path)
         self.distribution_writes = writes
         with patch.dict(os.environ, BUILD_NUMBER='8', APP_VERSION='0.3.0', BUILD_AUDIENCE_TYPE=requested), patch.object(internal, 'request', side_effect=request), patch.object(internal, 'signing_token', return_value='fixture'):
@@ -54,10 +56,20 @@ class InternalDistributionTests(unittest.TestCase):
         self.assertEqual(self.run_distribution(automatic=False, audience='APP_STORE_ELIGIBLE', requested='APP_STORE_ELIGIBLE'), ['/v1/betaGroups/internal/relationships/builds'])
 
     def test_staged_distribution_refuses_external_access_or_review_before_writing(self):
-        for scenario in ({'external_groups': True}, {'individual_testers': True}, {'submissions': True}, {'external_state': 'IN_BETA_TESTING'}, {'paginated': True}):
+        for scenario in ({'external_groups': True}, {'individual_testers': True}, {'submissions': True}, {'external_state': 'IN_BETA_TESTING'}, {'paginated': True}, {'membership_paginated': True}, {'external_all_builds': True}, {'membership_forbidden': True}, {'internal_paginated': True}):
             with self.subTest(scenario=scenario), self.assertRaises(RuntimeError):
                 self.run_distribution(automatic=False, audience='APP_STORE_ELIGIBLE', requested='APP_STORE_ELIGIBLE', **scenario)
             self.assertEqual(self.distribution_writes, [])
+
+    def test_staged_distribution_rechecks_external_access_after_assignment(self):
+        with self.assertRaisesRegex(RuntimeError, 'external group access'):
+            self.run_distribution(automatic=False, audience='APP_STORE_ELIGIBLE', requested='APP_STORE_ELIGIBLE', external_after_assignment=True)
+        self.assertEqual(self.distribution_writes, ['/v1/betaGroups/internal/relationships/builds'])
+
+    def test_internal_only_assignment_rejects_unexamined_membership(self):
+        with self.assertRaisesRegex(RuntimeError, 'fully examined'):
+            self.run_distribution(automatic=False, internal_paginated=True)
+        self.assertEqual(self.distribution_writes, [])
 
     def test_unknown_audience_is_rejected(self):
         with self.assertRaisesRegex(ValueError, 'Unknown build audience'):

@@ -26,7 +26,7 @@ def wait_for_internal_testing(api, build_id, sleep=time.sleep, attempts=30):
     raise RuntimeError('Internal distribution still pending; retry assignment later')
 
 
-def require_staged_build(api, build):
+def require_staged_build(api, build, app):
     """A promotable archive must still be held from external testers and review."""
     if build['attributes'].get('expired'):
         raise RuntimeError('Selected build is expired')
@@ -37,9 +37,20 @@ def require_staged_build(api, build):
     submissions = api('/v1/betaAppReviewSubmissions?' + urllib.parse.urlencode({'filter[build]': identifier}))
     if submissions['data'] or submissions.get('links', {}).get('next'):
         raise RuntimeError('Selected build already has a beta-review submission')
-    groups = api(f'/v1/builds/{identifier}/betaGroups?limit=200')
-    if groups.get('links', {}).get('next') or any(not g['attributes']['isInternalGroup'] for g in groups['data']):
-        raise RuntimeError('Selected build has external or unverified group access')
+    # Apple exposes build access through beta-group membership, not a GET of
+    # /builds/{id}/betaGroups. Inspect every app group before granting access.
+    groups = api(f'/v1/apps/{app}/betaGroups?limit=200')
+    if groups.get('links', {}).get('next'):
+        raise RuntimeError('Selected build has unverified group access')
+    for group in groups['data']:
+        linked = api(f"/v1/betaGroups/{group['id']}/relationships/builds?limit=200")
+        if linked.get('links', {}).get('next'):
+            raise RuntimeError('Selected build has unverified group access')
+        if not group['attributes']['isInternalGroup'] and (
+            group['attributes'].get('hasAccessToAllBuilds')
+            or any(item['id'] == identifier for item in linked['data'])
+        ):
+            raise RuntimeError('Selected build has external group access')
     testers = api(f'/v1/builds/{identifier}/individualTesters?limit=200')
     if testers['data'] or testers.get('links', {}).get('next'):
         raise RuntimeError('Selected build has individually assigned testers')
@@ -69,22 +80,27 @@ def main():
     if build['attributes'].get('buildAudienceType') != audience:
         raise RuntimeError('Selected build does not match the requested audience')
     if audience == 'APP_STORE_ELIGIBLE':
-        require_staged_build(api, build)
+        require_staged_build(api, build, app)
     detail = api(f"/v1/builds/{build['id']}/buildBetaDetail")['data']['attributes']
     print('Internal build state:', detail.get('internalBuildState'), flush=True)
-    groups = api(f'/v1/apps/{app}/betaGroups?limit=200')['data']
-    internal = [g for g in groups if g['attributes']['isInternalGroup']]
+    groups = api(f'/v1/apps/{app}/betaGroups?limit=200')
+    if groups.get('links', {}).get('next'):
+        raise RuntimeError('Internal groups are not fully examined')
+    internal = [g for g in groups['data'] if g['attributes']['isInternalGroup']]
     if not internal: raise RuntimeError('No internal test groups')
     for group in internal:
         print('Internal group automatic access:', bool(group['attributes'].get('hasAccessToAllBuilds')), flush=True)
         if group['attributes'].get('hasAccessToAllBuilds'):
             continue
         path = f"/v1/betaGroups/{group['id']}/relationships/builds"
-        if not any(x['id']==build['id'] for x in api(path+'?limit=200')['data']):
+        linked = api(path+'?limit=200')
+        if linked.get('links', {}).get('next'):
+            raise RuntimeError('Internal group builds are not fully examined')
+        if not any(x['id']==build['id'] for x in linked['data']):
             api(path,'POST',{'data':[{'type':'builds','id':build['id']}]})
     wait_for_internal_testing(api, build["id"])
     if audience == 'APP_STORE_ELIGIBLE':
-        require_staged_build(api, build)
+        require_staged_build(api, build, app)
     print(f'Arrify {version} ({number}) assigned to internal groups only. No beta-review submission.')
 
 if __name__ == '__main__':
