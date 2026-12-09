@@ -19,7 +19,7 @@ on:
         required: true
         type: string
       internal_only:
-        description: Restrict the archive to internal testers
+        description: Permanently restrict archive to internal testers; false permits later beta promotion
         type: boolean
         default: false
 permissions:

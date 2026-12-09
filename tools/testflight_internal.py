@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Assign an exact internal-only build; never touches external groups or review."""
+"""Assign an exact build to internal groups; never grants external access."""
 import os
 import re
 import time
@@ -26,6 +26,25 @@ def wait_for_internal_testing(api, build_id, sleep=time.sleep, attempts=30):
     raise RuntimeError('Internal distribution still pending; retry assignment later')
 
 
+def require_staged_build(api, build):
+    """A promotable archive must still be held from external testers and review."""
+    if build['attributes'].get('expired'):
+        raise RuntimeError('Selected build is expired')
+    identifier = build['id']
+    detail = api(f'/v1/builds/{identifier}/buildBetaDetail')['data']['attributes']
+    if detail.get('externalBuildState') not in ('READY_FOR_BETA_SUBMISSION', 'READY_FOR_BETA_TESTING'):
+        raise RuntimeError('External distribution is not held: ' + str(detail.get('externalBuildState')))
+    submissions = api('/v1/betaAppReviewSubmissions?' + urllib.parse.urlencode({'filter[build]': identifier}))
+    if submissions['data'] or submissions.get('links', {}).get('next'):
+        raise RuntimeError('Selected build already has a beta-review submission')
+    groups = api(f'/v1/builds/{identifier}/betaGroups?limit=200')
+    if groups.get('links', {}).get('next') or any(not g['attributes']['isInternalGroup'] for g in groups['data']):
+        raise RuntimeError('Selected build has external or unverified group access')
+    testers = api(f'/v1/builds/{identifier}/individualTesters?limit=200')
+    if testers['data'] or testers.get('links', {}).get('next'):
+        raise RuntimeError('Selected build has individually assigned testers')
+
+
 def main():
     number, version = os.environ['BUILD_NUMBER'], os.environ['APP_VERSION']
     if not re.fullmatch(r'[1-9][0-9]*', number) or not re.fullmatch(r'\d+\.\d+\.\d+', version):
@@ -44,7 +63,13 @@ def main():
         print('Waiting for Apple build processing', flush=True); time.sleep(20)
     else: raise RuntimeError('Apple processing still pending; retry assignment later')
     build = builds[0]
-    if build['attributes'].get('buildAudienceType') != 'INTERNAL_ONLY': raise RuntimeError('Refusing a build not marked internal-only')
+    audience = os.environ.get('BUILD_AUDIENCE_TYPE', 'INTERNAL_ONLY')
+    if audience not in ('INTERNAL_ONLY', 'APP_STORE_ELIGIBLE'):
+        raise ValueError('Unknown build audience')
+    if build['attributes'].get('buildAudienceType') != audience:
+        raise RuntimeError('Selected build does not match the requested audience')
+    if audience == 'APP_STORE_ELIGIBLE':
+        require_staged_build(api, build)
     detail = api(f"/v1/builds/{build['id']}/buildBetaDetail")['data']['attributes']
     print('Internal build state:', detail.get('internalBuildState'), flush=True)
     groups = api(f'/v1/apps/{app}/betaGroups?limit=200')['data']
@@ -58,6 +83,8 @@ def main():
         if not any(x['id']==build['id'] for x in api(path+'?limit=200')['data']):
             api(path,'POST',{'data':[{'type':'builds','id':build['id']}]})
     wait_for_internal_testing(api, build["id"])
+    if audience == 'APP_STORE_ELIGIBLE':
+        require_staged_build(api, build)
     print(f'Arrify {version} ({number}) assigned to internal groups only. No beta-review submission.')
 
 if __name__ == '__main__':
