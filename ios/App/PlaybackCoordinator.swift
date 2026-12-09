@@ -2286,6 +2286,13 @@ struct PlaybackNetworkSnapshot: Sendable {
             try await Task.sleep(for: .milliseconds(50))
         }
     }
+    private func cachedPlaybackMedia(_ id: Int) -> MediaItem? {
+        // Missing source metadata is a temporary lookup failure, not a revocation
+        // of previously authenticated local bytes. A known different revision
+        // or quality still has to match its own completed representation.
+        if let media = mediaWindow[id], let revision = media.sourceRevision, !revision.isEmpty { return media }
+        return cache.completedMedia(id)
+    }
     /// Called at end-of-item, before any network await. Only completed local
     /// files from the last authorized window qualify; unknown songs never do.
     private func cachedCurrentFile(forExplicitMusic: Bool = false) -> URL? {
@@ -2293,7 +2300,7 @@ struct PlaybackNetworkSnapshot: Sendable {
               !permission.reconciling, !cachedReconcileRequired,
               let state, let id = state.currentTrackId,
               completedKey != "\(id):\(state.ownerEpoch):\(state.playId)",
-              let media = mediaWindow[id] ?? cache.completedMedia(id), let file = cache.file(for: media) else { return nil }
+              let media = cachedPlaybackMedia(id), let file = cache.file(for: media) else { return nil }
         return file
     }
 
@@ -2606,7 +2613,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         guard (!commandMutationInFlight || cachedMutationDependency != nil), !permission.authorizationRevoked, player.status == .readyToPlay, player.currentItem?.status == .readyToPlay,
               cachedTransitions.count < 63, !cachedReconcileRequired, !busy, !recovering, let before = state,
               ownsOutput, let id = before.upcomingTrackIds?.first,
-              let media = mediaWindow[id] ?? cache.completedMedia(id), let file = cache.file(for: media),
+              let media = cachedPlaybackMedia(id), let file = cache.file(for: media),
               let after = before.advancingCached(to: id, automatic: automatic) else { return nil }
         return CachedSuccessor(before: before, after: after, id: id, file: file, media: media)
     }

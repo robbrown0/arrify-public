@@ -210,8 +210,6 @@ final class AudiobookSessionTests: XCTestCase {
         let begins = await transport.beginRequests
         XCTAssertEqual(begins, 1)
         await transport.releaseLibraryRead(); await warming.value
-        try await Task.sleep(for:.seconds(1))
-        print("BOOK_SHORTCUT_AFTER_ONE_SECOND result=\(resumed) playing=\(books.playing) preparing=\(books.preparing) position=\(books.position) message=\(books.message ?? "none")")
     }
 
     @MainActor func testCancelledHomeBookResumeCannotInstallLateOwnershipResponse() async throws {
