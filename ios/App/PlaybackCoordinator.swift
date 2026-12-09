@@ -39,6 +39,56 @@ struct PlaybackNetworkSnapshot: Sendable {
     let resilience: NetworkResilience
     var onNetworkPolicy: ((PredictiveCachePlan) -> Void)?
     private var authorizedQueue: AuthorizedQueueWindow?
+    private var restoredCacheEligibility = false
+    private var lastCacheCheckpoint = -Double.infinity
+    private var cacheAuthority: UUID?
+
+    func restoreMusicCache(scope: String, isCurrent: @MainActor () -> Bool = { true }) async {
+        guard isCurrent() else { return }
+        let session = sessionGeneration
+        let authority = await api.cachedPlaybackAuthority()
+        guard isCurrent(), session == sessionGeneration, let authority else { return }
+        cacheAuthority = authority
+        // The default plan is512MB. Install the saved preference before any
+        // protect/trim callback can mistakenly shrink a restored1GB cache.
+        cache.configure(PredictiveCachePlan(byteLimit: resilience.options.cacheSize.bytes, allowDownloads: false),
+                        cellular: resilience.options.cellularPrefetch)
+        guard let saved = await cache.restorePersistence(scope: scope, isCurrent: isCurrent),
+              isCurrent(), session == sessionGeneration, !Task.isCancelled, state == nil,
+              saved.state.ownerDeviceId == deviceId, MusicCachePersistence.valid(saved),
+              let id = saved.state.currentTrackId, let media = cache.completedMedia(id) else { return }
+        state = saved.state.withLocalPlayback(playing: false)
+        position = saved.position; duration = saved.duration
+        track = media.track; mediaWindow[id] = media
+        cachedTransitions = saved.transitions; cachedExpected = saved.expected
+        cachedBefore = saved.before
+        // A killed process may have sent a command after its last disk write.
+        // Treat every retained ID as possibly submitted: never compact/rebind
+        // its body on relaunch; the server's exact receipt handles retries.
+        cachedSubmitted = Set(saved.transitions.compactMap { $0.cachedTransitionId ?? $0.transitionId })
+        cachedReconcileRequired = saved.reconcileRequired
+        // Restoring a checkpoint never activates audio or changes the server.
+        // Only a subsequent explicit Play can consume the complete local file.
+        restoredCacheEligibility = true
+        permission.userPause()
+    }
+    private func persistMusicCheckpoint(force: Bool = false) {
+        guard !permission.reconciling, !cachedReconcileRequired else { invalidateMusicCheckpoint(); return }
+        guard ownsOutput, !permission.authorizationRevoked, !externalOutput,
+              !commandMutationInFlight, cachedMutationDependency == nil,
+              let current = state, let id = current.currentTrackId,
+              cache.completedMedia(id) != nil else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard force || now - lastCacheCheckpoint >= 5 else { return }
+        guard let snapshot = current.localResumeCheckpoint(position: max(0, position)) else { return }
+        let value = MusicCacheSnapshot.Playback(state: snapshot, position: max(0, position),
+            duration: max(0, duration), transitions: cachedTransitions, expected: cachedExpected,
+            before: cachedBefore, submitted: cachedSubmitted, reconcileRequired: cachedReconcileRequired)
+        guard MusicCachePersistence.valid(value) else { return }
+        lastCacheCheckpoint = now
+        cache.rememberPlayback(value)
+    }
+    func checkpointMusicForBackground() { persistMusicCheckpoint(force: true) }
     private let makePlayerItem: (URL) -> AVPlayerItem
     // Observe the presented control without retaining it between presentations.
     @ObservationIgnored weak var expandedVolumeView: MPVolumeView?
@@ -72,7 +122,9 @@ struct PlaybackNetworkSnapshot: Sendable {
     private var lastMutationResult: (operation: UUID, state: PlaybackState)?
     private var cachedSyncTask: Task<Void, Never>?
     private var cachedSyncGeneration = UUID()
-    private var cachedReconcileRequired = false
+    private var cachedReconcileRequired = false {
+        didSet { if cachedReconcileRequired { invalidateMusicCheckpoint() } }
+    }
     private struct CachedResumeCandidate {
         let projected: PlaybackState
         let controlRevision: Int
@@ -101,6 +153,7 @@ struct PlaybackNetworkSnapshot: Sendable {
     private var cachedSyncFailures = 0
     private var commandSequence = 0
     private var explicitPlaybackIntent = UUID()
+    private var startAdmission = UUID()
     struct RouteLossPause {
         let session: UUID
         let controlRevision: Int
@@ -319,7 +372,9 @@ struct PlaybackNetworkSnapshot: Sendable {
     @ObservationIgnored private var currentObservation: NSKeyValueObservation?
     private var diagnosticState: String?
     private var historyRequestKey: String?
-    private var permission = PlaybackPermission()
+    private var permission = PlaybackPermission() {
+        didSet { if permission.reconciling { invalidateMusicCheckpoint() } }
+    }
     private var commandInFlight = false
     private(set) var navigationPending = false
     private var navigationTarget: String?
@@ -620,6 +675,7 @@ struct PlaybackNetworkSnapshot: Sendable {
                 guard let self else { return }
                 guard self.updatePlaybackTimeline() else { return }
                 PlaybackDiagnostics.record("playback-tick position=\(self.position) duration=\(self.duration)")
+                self.persistMusicCheckpoint()
                 self.publishNowPlaying()
                 if self.player.currentItem?.status == .failed { self.recoverServerRoute() }
             }
@@ -877,6 +933,9 @@ struct PlaybackNetworkSnapshot: Sendable {
         }
     }
     func stop() {
+        startAdmission = UUID()
+        cacheAuthority = nil
+        restoredCacheEligibility = false; lastCacheCheckpoint = -Double.infinity
         resilience.stop(); authorizedQueue = nil
         pendingLocalStarts.removeAll()
         routeCancelledStartIntent = nil
@@ -1092,6 +1151,7 @@ struct PlaybackNetworkSnapshot: Sendable {
     }
     func send(_ action: String, ids: [Int]? = nil, seek: Double? = nil, automatic: Bool = false,
               source: LibrarySource? = nil, trackId: Int? = nil, shuffle: Bool? = nil, mode: String? = nil, index: Int? = nil, from: Int? = nil, to: Int? = nil, revision: Int? = nil, selection: UUID? = nil, expectedSource: LibrarySource? = nil, routeLoss: RouteLossPause? = nil) async {
+        defer { persistMusicCheckpoint(force: true) }
         let requestAuthorization = authorizationRevision
         let seekIdentity = action == "seek" ? state.map(PlaybackIdentity.init) : nil
         let seekSession = sessionGeneration
@@ -1111,11 +1171,13 @@ struct PlaybackNetworkSnapshot: Sendable {
         let operation = commandSequence
         var routeRevision = routeLoss?.controlRevision
         var localStart: UUID?
+        var startTicket: UUID?
         var priorityToken: UUID?
         defer { endUncommittedPlaybackPriority(priorityToken) }
         func trace(_ value: String) { PlaybackDiagnostics.event("\(value) op=\(operation)") }
         func requestIsCurrent() -> Bool {
             (selection == nil || selection == selectionToken) && seekStillMatches(state) &&
+                (startTicket == nil || startTicket == startAdmission) &&
                 (localStart.map { pendingLocalStarts.contains($0) } ?? true)
         }
         func routePauseIsCurrent(_ fresh: PlaybackState? = nil) -> Bool {
@@ -1141,6 +1203,12 @@ struct PlaybackNetworkSnapshot: Sendable {
             trace("navigation-coalesced")
             return
         }
+        // Repeated Play here taps must not form an unordered50ms polling
+        // backlog. A newer accepted start retires older UNSENT starts. A POST
+        // already on the wire still drains its immutable receipt below.
+        if explicitPlayback {
+            let ticket = UUID(); startAdmission = ticket; startTicket = ticket
+        } else if action == "pause" { startAdmission = UUID() }
         // Begin the replacement before the music/book handoff releases an older
         // token, so no supporting request can slip through that boundary.
         if explicitPlayback || (!automatic && action == "seek") {
@@ -1291,7 +1359,7 @@ struct PlaybackNetworkSnapshot: Sendable {
                 guard await withPlaybackPriority(priorityToken, operation: { await self.activateExplicitSession(generation:requestGeneration,revision:navigationRevision) }) else { finishNavigation(); return }
                 activatedForNavigation = true
             }
-            guard requestGeneration == sessionGeneration, controlRevision == navigationRevision,
+            guard requestGeneration == sessionGeneration, requestIsCurrent(), controlRevision == navigationRevision,
                   !pendingPause, !Task.isCancelled else { finishNavigation(); return }
             if state?.currentTrackId != tapTrack || state?.playId != tapPlay { finishNavigation(); return }
             if !commandInFlight || cachedMutationDependency != nil, advanceCachedSuccessor(automatic:false) {
@@ -1344,7 +1412,7 @@ struct PlaybackNetworkSnapshot: Sendable {
                 if navigation, controlRevision != navigationRevision { finishNavigation(); return }
             }
             trace("navigation-sync-finish ms=\(Int((ProcessInfo.processInfo.systemUptime-syncStarted)*1000)) cached=false")
-            guard requestGeneration == sessionGeneration, routePauseIsCurrent() else { return }
+            guard requestGeneration == sessionGeneration, requestIsCurrent(), routePauseIsCurrent() else { return }
             if !cachedTransitions.isEmpty || cachedReconcileRequired {
                 if action == "pause", routeLoss == nil { offlinePausePending = true }
                 message = action == "pause" ? nil : permission.reconciling
@@ -1387,11 +1455,12 @@ struct PlaybackNetworkSnapshot: Sendable {
         let generation = sessionGeneration
         do {
             let fresh: PlaybackState
-            if navigation, let known = state {
-                // Owner and remote Next/Previous carry revision and song fences.
+            if navigation || action == "takeover", let known = state {
+                // Next/Previous and explicit takeover carry revision fences.
                 // The server validates these atomically; a preliminary GET can
                 // block a safe command behind a stalled foreground state read.
                 // A stale command is rejected, reconciled, and never replayed.
+                // Play here must not wait for a redundant preliminary state GET.
                 fresh = known
                 trace("command-state-local")
             } else {
@@ -1451,7 +1520,7 @@ struct PlaybackNetworkSnapshot: Sendable {
                 if automatic && !ownsOutput { return }
             }
             trace("command-send")
-            guard commandRevision == controlRevision, routePauseIsCurrent(), !Task.isCancelled else { return }
+            guard commandRevision == controlRevision, requestIsCurrent(), routePauseIsCurrent(), !Task.isCancelled else { return }
             commandMutationInFlight = true
             let mutation = UUID()
             inFlightMutation = (mutation, fresh); lastMutationResult = nil
@@ -1463,6 +1532,7 @@ struct PlaybackNetworkSnapshot: Sendable {
             }
             if generation == sessionGeneration, requestAuthorization == authorizationRevision {
                 permission.confirmAuthorization()
+                cache.confirmPersistedPlayback()
             }
             if action == "takeover", generation == sessionGeneration, update.ownerDeviceId == deviceId,
                update.currentTrackId == fresh.currentTrackId, update.playId == fresh.playId, update.ownerEpoch > fresh.ownerEpoch {
@@ -1572,7 +1642,13 @@ struct PlaybackNetworkSnapshot: Sendable {
     /// successors; current servers generally return compact heartbeat replies.
     private func mergeState(_ update: PlaybackState) {
         let previousEpoch = state?.ownerEpoch
+        let previousIdentity = state.map(PlaybackIdentity.init)
         state = PlaybackState.merging(update, into: state)
+        if !ownsOutput { restoredCacheEligibility = false }
+        if !ownsOutput || state?.currentTrackId == nil ||
+            (previousIdentity != nil && state.map(PlaybackIdentity.init) != previousIdentity) {
+            invalidateMusicCheckpoint()
+        }
         if !ownsOutput || (previousEpoch != nil && previousEpoch != state?.ownerEpoch) {
             // The cache worker intentionally survives parent-task cancellation
             // for useful same-owner skips; changed authorization must revoke it
@@ -2200,7 +2276,7 @@ struct PlaybackNetworkSnapshot: Sendable {
     /// Called at end-of-item, before any network await. Only completed local
     /// files from the last authorized window qualify; unknown songs never do.
     private func cachedCurrentFile() -> URL? {
-        guard ownsOutput, permission.enabled, !externalOutput, !permission.authorizationRevoked,
+        guard ownsOutput, (permission.enabled || restoredCacheEligibility), !externalOutput, !permission.authorizationRevoked,
               !permission.reconciling, !cachedReconcileRequired,
               let state, let id = state.currentTrackId,
               completedKey != "\(id):\(state.ownerEpoch):\(state.playId)",
@@ -2209,7 +2285,7 @@ struct PlaybackNetworkSnapshot: Sendable {
     }
 
     private func hasCachedSelection(ids: [Int]?, source: LibrarySource?, trackId: Int?) -> Bool {
-        guard ownsOutput, permission.enabled, !permission.authorizationRevoked,
+        guard ownsOutput, (permission.enabled || restoredCacheEligibility), !permission.authorizationRevoked,
               !permission.reconciling, !cachedReconcileRequired else { return false }
         let candidates: [Int]
         if let trackId { candidates = [trackId] }
@@ -2226,7 +2302,7 @@ struct PlaybackNetworkSnapshot: Sendable {
     /// control capability and never extends an expired command authorization.
     private func startCachedSelection(ids: [Int]?, source: LibrarySource?, trackId: Int?, shuffle: Bool,
                                       selection: UUID?, localStart: UUID?, priority: UUID?, session: UUID) async -> Bool {
-        guard ownsOutput, permission.enabled, !permission.authorizationRevoked, !permission.reconciling,
+        guard ownsOutput, (permission.enabled || restoredCacheEligibility), !permission.authorizationRevoked, !permission.reconciling,
               !cachedReconcileRequired, !pendingPause,
               let before = state,
               !commandMutationInFlight || inFlightMutation != nil else { return false }
@@ -2410,11 +2486,24 @@ struct PlaybackNetworkSnapshot: Sendable {
         cachedControlRetryAfter = 0
     }
     private func revokePlaybackAuthorization() {
+        restoredCacheEligibility = false
+        if !cache.revokePersistedPlayback() { invalidateFailedCachePersistence() }
         authorizationRevision += 1
         permission.revokeAuthorization(); player.pause(); cancelRecovery(); cancelPreparation(); prepareTask = nil
         activationTask?.cancel(); activationTask = nil
         busy = false; preparationSeeking = false
         cache.playbackStarted(); endPlaybackPriority()
+    }
+    private func invalidateMusicCheckpoint() {
+        if !cache.forgetPlaybackCheckpoint() { invalidateFailedCachePersistence() }
+    }
+    private func invalidateFailedCachePersistence() {
+        let session = sessionGeneration
+        guard let authority = cacheAuthority else { return }
+        Task { [weak self] in
+            guard let self, self.sessionGeneration == session else { return }
+            await self.api.invalidateCachedPlaybackPersistence(authority: authority)
+        }
     }
     @discardableResult private func handlePlaybackAccessFailure(_ error: Error) -> Bool {
         guard case APIError.rejected(let status, _, _) = error, [401, 403].contains(status) else { return false }
@@ -2509,6 +2598,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         return CachedSuccessor(before: before, after: after, id: id, file: file, media: media)
     }
     private func advanceCachedSuccessor(automatic: Bool = true) -> Bool {
+        defer { persistMusicCheckpoint(force: true) }
         let started = ProcessInfo.processInfo.systemUptime
         // A queued successor cannot repair an engine still opening its first
         // item. Use normal authorized preparation so that selection gets a

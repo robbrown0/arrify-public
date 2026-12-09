@@ -36,6 +36,10 @@ extension RemoteMediaState: RemoteMediaSessionAttributes {}
 
 /// The extension has no playback engine and never activates an audio session.
 @MainActor final class RemoteMediaClient {
+    private struct Rejected: Decodable {
+        struct Body: Decodable { let code: String }
+        let error: Body
+    }
     let id: String
     private let session: URLSession
     private let transport: (any HTTPTransport)?
@@ -66,18 +70,22 @@ extension RemoteMediaState: RemoteMediaSessionAttributes {}
     deinit { session.invalidateAndCancel() }
     private func failed(_ error: any Error, stage: RemoteDiagnosticRing.Stage,
                         event: RemoteDiagnosticRing.Event = .requestFailed,
-                        action: RemoteDiagnosticRing.Action? = nil) {
+                        action: RemoteDiagnosticRing.Action? = nil, endpoint: String? = nil) {
         let failure: RemoteDiagnosticRing.Failure
         if let error = error as? RemoteMediaHTTPError {
             failure = error.status == 401 || error.status == 403 ? .authorization : .httpRejected
         } else { failure = .classify(error) }
         record(.init(event: event, timestamp: Date().timeIntervalSince1970,
-                     process: process, stage: stage, failure: failure, action: action))
+                     process: process, stage: stage, failure: failure, action: action,
+                     detail: .init(error, endpoint: endpoint, httpStatus: (error as? RemoteMediaHTTPError)?.status,
+                                   rejection: (error as? RemoteMediaHTTPError)?.rejection)))
     }
     private func request<T: Decodable>(_ body: [String:String], expected: RemoteMediaAccess? = nil) async throws -> T {
         var stage = RemoteDiagnosticRing.Stage.grantLoad
+        var endpoint: String?
         do {
             let access=try loadAccess(id)
+            endpoint = access.endpoint
             guard expected == nil || access == expected else { throw CancellationError() }
             stage = .requestBuild
             guard let base=URL(string:access.endpoint), ["https","http"].contains(base.scheme),
@@ -104,7 +112,9 @@ extension RemoteMediaState: RemoteMediaSessionAttributes {}
             }
             guard result.status==200 else {
                 let status = result.status
-                throw RemoteMediaHTTPError(status: status)
+                // Decode only a closed error code. Never retain response text.
+                let code = result.data.count <= 4096 ? (try? JSONDecoder().decode(Rejected.self, from: result.data).error.code) : nil
+                throw RemoteMediaHTTPError(status: status, rejection: code.flatMap { RemoteDiagnosticRing.ErrorDetail.Rejection(rawValue: $0) })
             }
             // Read from the vault again: sign-out/replacement while a request was in flight invalidates its result.
             stage = .grantLoad
@@ -116,7 +126,7 @@ extension RemoteMediaState: RemoteMediaSessionAttributes {}
             if let error = error as? RemoteMediaHTTPError {
                 event = error.status == 401 || error.status == 403 ? .authorizationFailed : .requestRejected
             } else { event = .requestFailed }
-            failed(error, stage: stage, event: event, action: RemoteDiagnosticRing.Action(rawValue: body["action"] ?? ""))
+            failed(error, stage: stage, event: event, action: RemoteDiagnosticRing.Action(rawValue: body["action"] ?? ""), endpoint: endpoint)
             throw error
         }
     }
@@ -203,7 +213,10 @@ private final class NoRemoteRedirects: NSObject, URLSessionTaskDelegate, Sendabl
 
 /// Only explicit transport/server failures preserve an existing session. Unknown
 /// errors (including malformed data, authorization and proof rejection) fail closed.
-struct RemoteMediaHTTPError: Error { let status: Int }
+struct RemoteMediaHTTPError: Error {
+    let status: Int
+    var rejection: RemoteDiagnosticRing.ErrorDetail.Rejection? = nil
+}
 enum RemoteMediaFailure {
     static func isTransient(_ error: Error) -> Bool {
         if let error = error as? RemoteMediaHTTPError {

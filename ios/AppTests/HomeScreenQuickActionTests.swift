@@ -141,9 +141,12 @@ import UIKit
 
 extension PlaybackTransitionTests {
     @MainActor func testColdShortcutRestoresAuthenticationThroughAppModelBeforeResumingMusic() async throws {
-        let (player, transport) = try await fixture(cachedNext: true)
-        let inbox = HomeScreenQuickActionInbox()
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        // Production establishes the authenticated disk scope before filling.
+        let (player, transport) = try await fixture(cachedNext: true, musicCacheDirectory: directory.appendingPathComponent("music"))
+        let completedBytes = player.cache.downloadedBytes
+        XCTAssertGreaterThan(completedBytes, 0)
+        let inbox = HomeScreenQuickActionInbox()
         defer { player.stop(); try? FileManager.default.removeItem(at: directory) }
         await player.send("pause")
         var result: Bool?, completions = 0
@@ -164,6 +167,7 @@ extension PlaybackTransitionTests {
         XCTAssertEqual(player.state?.currentTrackId, 1)
         let resumed = await transport.resumeRequests
         XCTAssertEqual(resumed, before, "Restored authentication must not turn a warm cached Resume into a server mutation")
+        XCTAssertEqual(player.cache.downloadedBytes, completedBytes, "Restoring the same authenticated scope must retain warm completed files")
         XCTAssertEqual(completions, 1, "Authenticated restoration executes the pending shortcut once")
     }
 

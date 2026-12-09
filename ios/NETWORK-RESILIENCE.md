@@ -2,8 +2,8 @@
 
 The initial implementation and expanded channel lookahead shipped in the internal
 [0.4.0 (64) release](../docs/releases/0.4.0-64.md). Completed-file retention is
-present in build 67's source. The additional resumable-transfer and cache-policy
-corrections described below are candidates, not yet distributed.
+present in build 67's source. The resumable-transfer/cache-policy paths are present
+in build 73. Restart persistence described below is a candidate, not yet distributed.
 Checked against Apple documentation and the hosted Xcode 27.1 SDK on
 2026-12-04 UTC. This complements the [stability investigation](../docs/PLAYBACK-STABILITY-20261204.md);
 the historical crash incidents are not closed by this implementation.
@@ -15,8 +15,9 @@ Settings → Device cache → Listening cache has a stepped slider: Off, Small
 the platform's binary memory formatting. Changes apply at the end of dragging;
 VoiceOver adjustments apply directly. Music quality is never changed.
 
-The cache stores upcoming music temporarily. It remains separate from permanent
-audiobook downloads and is cleared at sign-out or a fresh app process. Off stops
+The cache stores bounded upcoming music separately from permanent audiobook
+downloads. Build 73 clears music at a fresh app process; the restart-persistence
+candidate retains completed music until sign-out, eviction or invalidation. Off stops
 speculative music downloads; AVPlayer's ordinary streaming buffer remains. Files
 still installed in AVPlayer are retained until released, even if that temporarily
 exceeds a newly reduced limit. A 128-MiB free-space reserve and 256-MiB per-asset
@@ -52,6 +53,29 @@ supports local file URLs; the existing installed-file protection and on-access
 validation remain in place. Documentation checked 2026-12-04. No new Apple API,
 background execution or OS availability requirement is introduced by this fix.
 
+### Candidate: completed music survives restart
+
+Completed, revision-identified representations use server/account-scoped Application
+Support storage excluded from backup. Older saved logins without an account name
+use a narrower native session-family scope, stable across token rotation and restart;
+reauthentication can replace that legacy scope. Only the scope hash is stored.
+A bounded atomic index stores relative blob
+names and minimal media metadata, excluding stream URLs, credentials and control
+grants. Restoration runs off the main actor after credentials are restored locally,
+before initial playback controls become ready. Protected/transient index failures
+do not adopt an empty cache or delete recoverable bytes. Corrupt or missing records
+are discarded independently; orphan cleanup stays inside the claimed scope.
+
+A separate bounded checkpoint restores the last local queue and position paused.
+Explicit cached Resume does not require a preliminary server read. It never
+autoplays on launch. Known ownership loss, queue-conflict barriers and access denial
+invalidate older resume eligibility while retaining useful completed files.
+Already-sent transition IDs retain their immutable receipt semantics across restart.
+Asynchronous checkpoint writes can lose the newest uncommitted position or intent
+on abrupt termination. Incomplete transfers/resume blobs remain process-scoped.
+Selected capacity, installed-file protection and ordinary source/profile checks
+still apply. This does not import the old build's unindexed temporary files.
+
 Two clean successful transfers of at least 256 KiB, each at >=5 Mbps, accelerate
 eligible Wi-Fi/wired or explicitly opted-in cellular fill to the bounded window.
 The candidate also admits one useful next asset after the initial four positions
@@ -65,7 +89,7 @@ than qualifying clean-path speed samples. No synthetic speed test is run.
 Transfers remain serial and low priority.
 Fill is bounded to the known next 64 queue positions per manifest; short queues,
 large tracks and unavailable assets can leave space unused. This is neither a
-whole-library download nor a guarantee of persistent offline music.
+whole-library download nor a guarantee that every queued asset is available offline.
 
 Cellular prefetch is **off by default**, independently of cellular streaming.
 Constrained paths stop extra music downloads. Expensive paths need the cellular
@@ -119,11 +143,12 @@ per 30 seconds; equivalent callbacks do not reset backoff. Other failures retain
 their bounded history. The cache continues to prioritize active playback and
 commands over speculative work; no second speculative worker is added.
 
-Cold-launch disposal of stale audio directories and obsolete artwork runs on a
+Cold-launch disposal of stale temporary audio directories and obsolete artwork runs on a
 utility worker. Each live audio instance has a unique child beneath an excluded
 process root, so delayed maintenance cannot delete another live instance. The
 worker streams all top-level candidates rather than permanently skipping stale
-files behind an arbitrary enumeration cutoff. Permanent audiobooks are separate.
+files behind an arbitrary enumeration cutoff. The candidate's completed music
+store is outside those temporary roots. Permanent audiobooks are separate.
 
 These changes require exact-source hosted SDK/tests and physical impairment
 acceptance. Simulator range/timeout tests do not establish cellular handoff,

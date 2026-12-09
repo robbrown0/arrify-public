@@ -33,7 +33,7 @@ struct ListeningCacheSettings: View {
                 LabeledContent("Space used", value: ByteCountFormatter.string(fromByteCount: Int64(playback.cache.downloadedBytes), countStyle: .memory))
                 let seconds = max(0, readySeconds - max(0, playback.position - measuredPosition))
                 LabeledContent("Ready ahead", value: seconds >= 60 ? "At least \(Int(seconds / 60)) min" : seconds > 0 ? "Less than a minute" : "Not yet measured")
-                Text("Ready ahead counts complete files with known duration in the current queue. This temporary cache is separate from downloaded audiobooks; it is cleared when you sign out or restart Arrify.")
+                Text("Ready ahead counts complete files with known duration in the current queue. Completed music stays available after restarting Arrify and is cleared when you sign out. Downloaded audiobooks are stored separately.")
                     .font(.footnote).foregroundStyle(.secondary)
             }
             Section {

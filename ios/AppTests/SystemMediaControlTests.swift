@@ -282,8 +282,9 @@ final class SystemMediaControlTests: XCTestCase {
     @MainActor func testRouteLossDuringFirstLocalStateReadCannotClaimOrResumeOutput() async throws {
         for ownerKind in ["local", "remote", "unassigned"] {
             let audio = HeldFirstRouteActivation(); audio.release()
-            let (player, transport) = try await firstStartFixture(audio: audio, ownerKind: ownerKind)
+            let (player, transport) = try await firstStartFixture(audio: audio, ownerKind: ownerKind, readInitialState: false)
             defer { player.stop(); Task { await transport.releaseState() } }
+            XCTAssertNil(player.state, "Exercise the first read; known-state Takeover deliberately skips a redundant GET")
             let action = ownerKind == "remote" ? "takeover" : "resume"
             await transport.holdNextState()
             let start = Task { await player.send(action) }
@@ -338,12 +339,12 @@ final class SystemMediaControlTests: XCTestCase {
         XCTAssertEqual(retried, ["resume"])
     }
 
-    @MainActor private func firstStartFixture(audio: HeldFirstRouteActivation, ownerKind: String, playing: Bool = true) async throws -> (PlaybackCoordinator, RemoteLifecycleTransport) {
+    @MainActor private func firstStartFixture(audio: HeldFirstRouteActivation, ownerKind: String, playing: Bool = true, readInitialState: Bool = true) async throws -> (PlaybackCoordinator, RemoteLifecycleTransport) {
         let transport = RemoteLifecycleTransport(), api = try await remoteAPI(transport)
         let player = PlaybackCoordinator(api: api, audioSession: audio, updateLocalPresence: { _, _, _ in })
         await transport.setPlayback(owner: ownerKind == "local" ? player.deviceId : ownerKind == "remote" ? "other-owner" : nil,
                                     current: 1, playing: playing, active: true)
-        await player.reconcile(report: false)
+        if readInitialState { await player.reconcile(report: false) }
         return (player, transport)
     }
     @MainActor private func waitForActivation(_ audio: HeldFirstRouteActivation) async throws {

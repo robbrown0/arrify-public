@@ -98,9 +98,17 @@ import AVKit
     }
     private func configureResumeScope(authentication ticket: UUID) async {
         let stable = await api.artworkCacheScope()
+        let musicScope = await api.musicCacheScope()
         let session = try? await api.sessionScope()
         guard ticket == authenticationGeneration, signedIn else { return }
         resumeHistoryScope = stable ?? session
+        // Locally restored credentials supply the account scope, or a narrower
+        // legacy session-family scope that remains stable across token rotation.
+        if let musicScope {
+            await playback.restoreMusicCache(scope: musicScope) { [weak self] in
+                self?.authenticationGeneration == ticket && self?.signedIn == true
+            }
+        }
     }
     private func recordInstalledBook(_ id: String) {
         guard signedIn, let scope = resumeHistoryScope else { return }
@@ -197,11 +205,12 @@ import AVKit
             if let saved = try await api.restore() {
                 let home=await api.connectionAddresses()?.homeAddress ?? ""
                 guard ticket==authenticationGeneration else { return false }
-                endpoint=saved; homeEndpoint=home; signedIn=true; restoring=false; error=nil
+                endpoint=saved; homeEndpoint=home; signedIn=true; restoring=true; error=nil
                 playback.remoteActivity.beginRestoringForSession()
                 guard ticket==authenticationGeneration, signedIn else { return false }
                 await configureResumeScope(authentication: ticket)
                 guard ticket==authenticationGeneration, signedIn else { return false }
+                restoring=false
                 playback.start()
                 if !homeQuickActions.hasPendingAction {
                     Task { [weak self] in
@@ -223,10 +232,11 @@ import AVKit
         do {
             try await api.login(endpoint: endpoint, homeEndpoint: homeEndpoint, username: username, password: password, deviceName: UIDevice.current.model)
             guard ticket==authenticationGeneration else { return }
-            signedIn = true; restoring=false; error = nil; playback.remoteActivity.beginRestoringForSession()
+            signedIn = true; restoring=true; error = nil; playback.remoteActivity.beginRestoringForSession()
             guard ticket==authenticationGeneration, signedIn else { return }
             await configureResumeScope(authentication: ticket)
             guard ticket==authenticationGeneration, signedIn else { return }
+            restoring=false
             homeQuickActions.restored(authentication: ticket, signedIn: true)
             playback.start()
             if !homeQuickActions.hasPendingAction {
@@ -324,6 +334,7 @@ import AVKit
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in PerformanceDiagnostics.memoryWarning() }
             .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)) { _ in PerformanceDiagnostics.update(diagnosticContext) }
             .onChange(of: scenePhase) {
+                if scenePhase != .active { model.playback.checkpointMusicForBackground() }
                 if scenePhase == .active { model.playback.remoteActivity.foregroundEntered() }
                 Task { await AppRuntime.setPhoneActive(scenePhase == .active) }
                 PlaybackDiagnostics.event("scene=\(scenePhase)")
