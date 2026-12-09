@@ -9,7 +9,7 @@ on:
       app_version:
         description: Exact version of the uploaded build
         required: true
-        default: '0.4.0'
+        default: '0.4.1'
         type: string
       build_audience:
         description: Internal Only archive, or normal archive held for later beta promotion

@@ -18,6 +18,11 @@ on:
         description: New unused App Store build number
         required: true
         type: string
+      app_version:
+        description: Marketing version for the app and both extensions
+        required: true
+        type: string
+        default: '0.4.1'
       internal_only:
         description: Permanently restrict archive to internal testers; false permits later beta promotion
         type: boolean
@@ -68,6 +73,12 @@ jobs:
         env:
           SOURCE_SHA: ${{ inputs.source_sha }}
         run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+      - name: Check out release tooling without changing qualified app sources
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          path: release-tooling
+          persist-credentials: false
       - name: Download verified source receipt for private retention
         env:
           GH_TOKEN: ${{ github.token }}
@@ -79,10 +90,11 @@ jobs:
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
           BUILD_NUMBER: ${{ inputs.build_number }}
+          APP_VERSION: ${{ inputs.app_version }}
           INTERNAL_ONLY: ${{ inputs.internal_only }}
           RELEASE_DIAGNOSTICS_REPOSITORY: ${{ vars.RELEASE_DIAGNOSTICS_REPOSITORY }}
           RELEASE_DIAGNOSTICS_TOKEN: ${{ secrets.RELEASE_DIAGNOSTICS_TOKEN }}
-        run: bash ios/tools/testflight.sh
+        run: bash release-tooling/tools/testflight_archive.sh
       - name: Assign processed build to internal groups only
         if: inputs.internal_only
         env:
@@ -90,7 +102,7 @@ jobs:
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
           BUILD_NUMBER: ${{ inputs.build_number }}
-          APP_VERSION: '0.4.0'
+          APP_VERSION: ${{ inputs.app_version }}
         run: python3 tools/testflight_internal.py
       - name: Preserve size report
         if: always()
