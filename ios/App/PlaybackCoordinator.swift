@@ -1811,10 +1811,17 @@ struct PlaybackNetworkSnapshot: Sendable {
             prepareTask = Task { [weak self] in await self?.prepare(key: key, id: id, epoch: state.ownerEpoch, token: preparationToken) }
         }
         let applyingSeek = loadedKey == key && seekIntent != state.seekIntent
+        // Preparation owns the item's initial seek. Keep later intents pending
+        // until it finishes so an older resume position cannot overwrite them.
         if applyingSeek {
-            cancelRecovery()
-            seekIntent = state.seekIntent
-            beginLoadedSeek(state: state, key: key)
+            if preparationSeeking {
+                resumeCheckpoint = max(0, state.seekTargetSeconds)
+                position = resumeCheckpoint ?? position
+            } else {
+                cancelRecovery()
+                seekIntent = state.seekIntent
+                beginLoadedSeek(state: state, key: key)
+            }
         }
         if !state.playing {
             if !applyingSeek, seekCheckpoint == nil { cancelRecovery() }
@@ -2229,6 +2236,7 @@ struct PlaybackNetworkSnapshot: Sendable {
                         // failed first media open should use the same bounded
                         // recovery as a later stall, without replaying the command.
                         preparationSeeking = false; busy = false
+                        if let state, seekIntent != state.seekIntent { seekIntent = state.seekIntent }
                         recoverServerRoute()
                         if recovering {
                             PlaybackDiagnostics.event("preparation-recovering cached=\(url.isFileURL)")
@@ -2238,7 +2246,11 @@ struct PlaybackNetworkSnapshot: Sendable {
                     }
                     PlaybackDiagnostics.event("preparation-item-ready ms=\(Int((ProcessInfo.processInfo.systemUptime-itemStarted)*1000)) cached=\(url.isFileURL)")
                     guard !Task.isCancelled, desiredKey == key else { return }
-                    preparationSeeking = false; busy = false; playbackFailed = false; resumeCheckpoint = nil; resetProgressClock()
+                    preparationSeeking = false; busy = false; playbackFailed = false
+                    if let state, seekIntent != state.seekIntent {
+                        seekIntent = state.seekIntent
+                        beginLoadedSeek(state: state, key: key)
+                    } else { resumeCheckpoint = nil; resetProgressClock() }
                     playIfAllowed(); publishNowPlaying()
                     // Activation is asynchronous. Keep the assertion until media time advances,
                     // rather than leaving a suspension gap between preparation and playback.
