@@ -8,15 +8,18 @@
     private var requesting=false
     private var generation=UUID()
     private var latestInfo: [String:Any]?
+    private var publishedAt: TimeInterval=0
     private var playing=false
+    private let now: @MainActor () -> TimeInterval
     private let canActivate: @MainActor (MPNowPlayingSession) -> Bool
     private let activate: @MainActor (MPNowPlayingSession, @escaping @Sendable (Bool) -> Void) -> Void
     init(player: AVPlayer,
+         now: @escaping @MainActor () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
          canActivate: @escaping @MainActor (MPNowPlayingSession) -> Bool = { $0.canBecomeActive },
          activate: @escaping @MainActor (MPNowPlayingSession, @escaping @Sendable (Bool) -> Void) -> Void = {
              $0.becomeActiveIfPossible(completion: $1)
          }) {
-        self.canActivate=canActivate; self.activate=activate
+        self.now=now; self.canActivate=canActivate; self.activate=activate
         session=MPNowPlayingSession(players:[player])
         session.automaticallyPublishesNowPlayingInfo=false
         super.init()
@@ -47,7 +50,7 @@
         return true
     }
     func publish(_ info: [String:Any], playing: Bool) {
-        latestInfo=info; self.playing=playing
+        latestInfo=info; publishedAt=now(); self.playing=playing
         session.nowPlayingInfoCenter.nowPlayingInfo=info
         requestActivationIfNeeded()
     }
@@ -83,8 +86,12 @@
         }
     }
     private func republish() {
-        guard let latestInfo else { return }
-        session.nowPlayingInfoCenter.nowPlayingInfo=latestInfo
+        guard var info=latestInfo else { return }
+        if playing, let elapsed=info[MPNowPlayingInfoPropertyElapsedPlaybackTime] as? Double,
+           let rate=info[MPNowPlayingInfoPropertyPlaybackRate] as? Double, elapsed.isFinite, rate.isFinite, rate>0 {
+            info[MPNowPlayingInfoPropertyElapsedPlaybackTime]=elapsed+max(0,now()-publishedAt)*rate
+        }
+        session.nowPlayingInfoCenter.nowPlayingInfo=info
     }
     func clear() {
         generation=UUID(); requesting=false; playing=false; latestInfo=nil
