@@ -6,6 +6,7 @@
 @MainActor final class PlayerSystemSession: NSObject, MPNowPlayingSessionDelegate {
     private(set) var session: MPNowPlayingSession
     private var requesting=false
+    private var eligibilityChangedWhileRequesting=false
     private var generation=UUID()
     private var latestInfo: [String:Any]?
     private var publishedAt: TimeInterval=0
@@ -29,7 +30,7 @@
     var info: [String:Any]? { session.nowPlayingInfoCenter.nowPlayingInfo }
     @discardableResult func replacePlayer(_ player: AVPlayer) -> Bool {
         guard !session.players.contains(where: { $0 === player }) else { return false }
-        generation=UUID(); requesting=false; playing=false
+        generation=UUID(); requesting=false; eligibilityChangedWhileRequesting=false; playing=false
         let metadata=info
         latestInfo=metadata
         session.delegate=nil
@@ -63,8 +64,11 @@
             Task { @MainActor [weak self] in
                 guard let self, self.generation==token else { return }
                 self.requesting=false
+                let retry=self.eligibilityChangedWhileRequesting
+                self.eligibilityChangedWhileRequesting=false
                 PlaybackDiagnostics.event("system-controls-activation result=\(active ? "active" : "deferred")")
                 if active, self.playing { self.republish() }
+                else if retry { self.requestActivationIfNeeded() }
             }
         }
     }
@@ -75,6 +79,7 @@
         let identity=ObjectIdentifier(changed)
         Task { @MainActor [weak self] in
             guard let self, ObjectIdentifier(self.session)==identity else { return }
+            if self.requesting { self.eligibilityChangedWhileRequesting=true; return }
             self.requestActivationIfNeeded()
         }
     }
@@ -94,7 +99,7 @@
         session.nowPlayingInfoCenter.nowPlayingInfo=info
     }
     func clear() {
-        generation=UUID(); requesting=false; playing=false; latestInfo=nil
+        generation=UUID(); requesting=false; eligibilityChangedWhileRequesting=false; playing=false; latestInfo=nil
         session.nowPlayingInfoCenter.nowPlayingInfo=nil
     }
 }

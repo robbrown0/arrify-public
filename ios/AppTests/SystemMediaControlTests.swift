@@ -653,6 +653,9 @@ final class SystemMediaControlTests: XCTestCase {
         controls.nowPlayingSessionDidChangeCanBecomeActive(controls.session)
         await Task.yield()
         XCTAssertEqual(requests,1,"Only one activation request may be in flight")
+        completion?(false)
+        for _ in 0..<100 where requests<2 { await Task.yield() }
+        XCTAssertEqual(requests,2,"An eligibility change during a deferred activation must not be lost")
         // The system can switch centers during activation. Completion must restore
         // the latest actual playing rate, without waiting for a new song or seek.
         controls.session.nowPlayingInfoCenter.nowPlayingInfo=nil
