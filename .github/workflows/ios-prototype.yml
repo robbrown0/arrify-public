@@ -1,57 +1,41 @@
-name: Audiobook prepared shortcut before-and-after diagnostic
+name: iPad UI lifecycle capacity diagnostic
 on:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  book-shortcut-diagnostic:
-    runs-on: xcode-27
-    timeout-minutes: 45
+  ui-lifecycle-diagnostic:
+    runs-on: xcode-27-xlarge
+    timeout-minutes: 60
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
+      DEVICE_FAMILY: iPad
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          fetch-depth: 0
-      - name: Boot iPhone and record Apple toolchain
+      - name: Reset and warm selected simulator
         run: |
           mkdir -p build
-          xcodebuild -version
-          DEVICE=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(x["udid"] for group in d["devices"].values() for x in group if x["name"].startswith("iPhone")))')
+          DEVICE=$(xcrun simctl list devices available -j | python3 -c 'import json,os,sys; d=json.load(sys.stdin); print(next(x["udid"] for group in d["devices"].values() for x in group if x["name"].startswith(os.environ["DEVICE_FAMILY"])))')
           echo "DEVICE=$DEVICE" >> "$GITHUB_ENV"
+          xcrun simctl shutdown all
+          xcrun simctl erase "$DEVICE"
           xcrun simctl bootstatus "$DEVICE" -b
-      - name: Prove prepared shortcut regressions fail on original implementation
+      - name: Record Apple toolchain and runner capacity
+        run: |
+          xcodebuild -version
+          swift --version
+          sysctl hw.ncpu hw.memsize
+          vm_stat
+      - name: Verify account deletion followed by fresh app launch and album paging
         run: |
           set -o pipefail
-          cp ios/App/AudiobookStore.swift build/AudiobookStore.corrected.swift
-          trap 'cp build/AudiobookStore.corrected.swift ios/App/AudiobookStore.swift' EXIT
-          git show 5f1bda3297e4bb814dfde5a0cdeadbc5775c7ac4:ios/App/AudiobookStore.swift > ios/App/AudiobookStore.swift
-          set +e
-          xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator -resultBundlePath build/BookBefore.xcresult -only-testing:ArrifyAppTests/AudiobookSessionTests/testHomeBookResumeWaitsForPreparedPlayerToActuallyStart -only-testing:ArrifyAppTests/AudiobookSessionTests/testCancellingPreparedHomeBookResumeCannotStartAfterOutputBecomesReady CODE_SIGNING_ALLOWED=NO test | tee build/book-before.log
-          result=${PIPESTATUS[0]}
-          set -e
-          test "$result" -ne 0
-          python3 - <<'CHECK'
-          from pathlib import Path
-          log=Path('build/book-before.log').read_text()
-          assert 'A prepared shortcut must remain pending until its player actually starts' in log
-          assert 'Test Case' in log and 'testHomeBookResumeWaitsForPreparedPlayerToActuallyStart' in log
-          assert 'error: -[ArrifyAppTests.' in log
-          print('Original shortcut premature completion reproduced; expected failure is not release qualification.')
-          CHECK
-      - name: Verify corrected confirmation and cancellation with real player
-        run: |
-          set -o pipefail
-          git diff --exit-code -- ios/App/AudiobookStore.swift
-          xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator -resultBundlePath build/BookAfter.xcresult -only-testing:ArrifyAppTests/AudiobookSessionTests CODE_SIGNING_ALLOWED=NO test | tee build/book-after.log
-      - name: Retain diagnostic results
+          xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator -resultBundlePath build/UILifecycle.xcresult -only-testing:ArrifyUITests/LaunchTests/testAccountDeletionRequiresConfirmationAndPassword -only-testing:ArrifyUITests/LaunchTests/testAlbumGridKeepsPositionWhenTitlePagesAppendAndRetry CODE_SIGNING_ALLOWED=NO -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 900 test | tee build/ui-lifecycle.log
+      - name: Retain UI lifecycle results
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: audiobook-shortcut-before-and-after
+          name: ipad-ui-lifecycle-capacity
           path: |
-            build/book-before.log
-            build/book-after.log
-            build/BookBefore.xcresult
-            build/BookAfter.xcresult
+            build/UILifecycle.xcresult
+            build/ui-lifecycle.log
           retention-days: 14
