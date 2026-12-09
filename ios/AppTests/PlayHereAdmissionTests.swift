@@ -213,8 +213,21 @@ import ArrifyCore
     }
 
     func testSeekFollowingTakeoverUsesItsCommittedOwnershipReceipt() async throws {
+        let diagnostics = UserDefaults.standard.bool(forKey: "playbackDiagnostics")
+        UserDefaults.standard.set(true, forKey: "playbackDiagnostics")
+        defer { UserDefaults.standard.set(diagnostics, forKey: "playbackDiagnostics") }
+        let diagnosticStart = Date().timeIntervalSince1970
         let value = try await fixture(); defer { cleanup(value) }
         let player = value.player, transport = value.transport
+        let started = ProcessInfo.processInfo.systemUptime
+        var samples: [String] = []
+        let sampling = Task { @MainActor in
+            while !Task.isCancelled && samples.count < 300 {
+                samples.append("dt=\(ProcessInfo.processInfo.systemUptime - started) busy=\(player.busy) recovering=\(player.recovering) failed=\(player.playbackFailed) verified=\(player.playbackProgressConfirmed) engine=\(player.player.status.rawValue) item=\(player.player.currentItem?.status.rawValue ?? -1) control=\(player.player.timeControlStatus.rawValue) mediaTime=\(player.player.currentTime().seconds) seek=\(player.state?.seekIntent ?? -1) target=\(player.state?.seekTargetSeconds ?? -1)")
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+        }
+        defer { sampling.cancel() }
         var admitted = 0
         player.onUserPlaybackIntent = { admitted += 1 }
         await transport.holdNextCommittedPost()
@@ -233,8 +246,20 @@ import ArrifyCore
         XCTAssertEqual(commands.last?.position, 12)
         XCTAssertEqual(player.state?.ownerDeviceId, player.deviceId)
         XCTAssertEqual(player.state?.currentTrackId, 1)
-        try await wait("The retained seek must reach real playback at its target", seconds: 10) {
-            player.playbackProgressConfirmed && player.player.currentTime().seconds >= 12
+        do {
+            try await wait("The retained seek must reach real playback at its target", seconds: 10) {
+                player.playbackProgressConfirmed && player.player.currentTime().seconds >= 12
+            }
+        } catch {
+            print("SEEK_FAILURE_SAMPLES\n" + samples.joined(separator: "\n"))
+            if let export = try? await PlaybackDiagnostics.writer.export(),
+               let content = try? String(contentsOf: export, encoding: .utf8) {
+                let recent = content.split(separator: "\n").filter {
+                    Double($0.split(separator: " ", maxSplits: 1).first ?? "") ?? 0 >= diagnosticStart
+                }.suffix(100)
+                print("SEEK_FAILURE_DIAGNOSTICS\n" + recent.joined(separator: "\n"))
+            }
+            throw error
         }
     }
 }
