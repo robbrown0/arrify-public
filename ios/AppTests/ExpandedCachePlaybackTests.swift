@@ -1147,9 +1147,13 @@ extension PlaybackTransitionTests {
     @MainActor func testAudiobookReturnStartsRetainedMusicOfflineAndSkipsItsCachedQueue() async throws {
         for action in ["resume", "channel", "shortcut"] {
             let source = LibrarySource(kind: "channels", id: "spectrum")
-            let (player, transport) = try await fixture(cachedNext: true, windowSize: 4, source: source)
+            let (player, transport) = try await fixture(cachedNext: true, windowSize: 4, extendedCache: true, source: source)
             defer { player.stop() }
             try await settleSourceFixture(player)
+            // Collection Play needs the ordered queue metadata returned by the
+            // current server, not the fixture's legacy manifest without it.
+            let manifest = try await player.api.manifest(deviceId: player.deviceId, epoch: 1, profile: "original", windowCount: 4)
+            XCTAssertNotNil(AuthorizedQueueWindow(manifest: manifest, state: try XCTUnwrap(player.state)))
             let files = try (1...4).map { id in
                 let media = try XCTUnwrap(player.cache.completedMedia(id))
                 return try XCTUnwrap(player.cache.file(for: media))
@@ -1172,7 +1176,7 @@ extension PlaybackTransitionTests {
                     try await Task.sleep(for: .milliseconds(10))
                 }
                 XCTAssertEqual(player.state?.currentTrackId, id)
-                XCTAssertTrue(player.playbackProgressConfirmed, "Returning from a book must play retained music with the server unavailable")
+                XCTAssertTrue(player.playbackProgressConfirmed, "\(action), track \(id): returning from a book must play retained music with the server unavailable")
                 XCTAssertEqual((player.player.currentItem?.asset as? AVURLAsset)?.url, files[id - 1])
                 XCTAssertNil(player.message)
             }
