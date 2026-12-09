@@ -1,4 +1,4 @@
-name: Isolated iPad takeover seek diagnostic
+name: Isolated iPhone audiobook shortcut diagnostic
 on:
   workflow_dispatch:
 permissions:
@@ -11,21 +11,21 @@ jobs:
       DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-      - name: Select and boot iPad simulator
+      - name: Select and boot iPhone simulator
         run: |
           mkdir -p build
-          DEVICE=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(x["udid"] for group in d["devices"].values() for x in group if x["name"].startswith("iPad")))')
+          DEVICE=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(x["udid"] for group in d["devices"].values() for x in group if x["name"].startswith("iPhone")))')
           echo "DEVICE=$DEVICE" >> "$GITHUB_ENV"
           xcrun simctl bootstatus "$DEVICE" -b
-      - name: Verify controlled startup-seek regression against unchanged production source
+      - name: Capture shortcut completion versus actual audiobook playback
         run: |
           set -o pipefail
-          xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator -resultBundlePath build/SeekDiagnostic.xcresult -only-testing:ArrifyAppTests/PlayHereAdmissionTests/testLatestSeekDuringTakeoverPreparationWaitsForInitialSeek CODE_SIGNING_ALLOWED=NO test | tee build/seek-diagnostic.log
+          xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator -resultBundlePath build/SeekDiagnostic.xcresult -only-testing:ArrifyAppTests/AudiobookSessionTests/testHomeResumeBookUsesItsSavedCursorAfterMusicHandoffWithoutProviderWarmup -test-iterations 20 -run-tests-until-failure CODE_SIGNING_ALLOWED=NO test | tee build/seek-diagnostic.log
       - name: Retain all diagnostic results
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: ipad-seek-diagnostic
+          name: iphone-book-shortcut-diagnostic
           path: |
             build/seek-diagnostic.log
             build/SeekDiagnostic.xcresult

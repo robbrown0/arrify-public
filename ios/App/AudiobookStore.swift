@@ -697,7 +697,9 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
                 }
             } catch { return false }
             guard account == accountGeneration, ticket == generation, !Task.isCancelled else { return false }
-            return active && book?.id == selected.id && playing && !conflict
+            let result = active && book?.id == selected.id && playing && !conflict
+            print("BOOK_SHORTCUT_COMPLETION result=\(result) active=\(active) requested=\(wantsPlayback) preparing=\(preparing) playing=\(playing) control=\(player.timeControlStatus.rawValue) item=\(player.currentItem?.status.rawValue ?? -1) engine=\(player.status.rawValue) clock=\(player.currentTime().seconds) conflict=\(conflict) message=\(message ?? "none")")
+            return result
         } onCancel: { [weak self] in
             Task { @MainActor in
                 guard let self, self.accountGeneration == account, self.generation == ticket,
