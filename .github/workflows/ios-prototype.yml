@@ -1,10 +1,10 @@
-name: Cache retention before-and-after diagnostic
+name: Audiobook prepared shortcut before-and-after diagnostic
 on:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  cache-retention-diagnostic:
+  book-shortcut-diagnostic:
     runs-on: xcode-27
     timeout-minutes: 45
     env:
@@ -20,38 +20,38 @@ jobs:
           DEVICE=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(x["udid"] for group in d["devices"].values() for x in group if x["name"].startswith("iPhone")))')
           echo "DEVICE=$DEVICE" >> "$GITHUB_ENV"
           xcrun simctl bootstatus "$DEVICE" -b
-      - name: Prove the new cache regressions fail on the original implementation
+      - name: Prove prepared shortcut regressions fail on original implementation
         run: |
           set -o pipefail
-          cp ios/App/AudioCache.swift build/AudioCache.corrected.swift
-          trap 'cp build/AudioCache.corrected.swift ios/App/AudioCache.swift' EXIT
-          git show 374cd31e8e53a2525037ef22639f109466147742:ios/App/AudioCache.swift > ios/App/AudioCache.swift
+          cp ios/App/AudiobookStore.swift build/AudiobookStore.corrected.swift
+          trap 'cp build/AudiobookStore.corrected.swift ios/App/AudiobookStore.swift' EXIT
+          git show 5f1bda3297e4bb814dfde5a0cdeadbc5775c7ac4:ios/App/AudiobookStore.swift > ios/App/AudiobookStore.swift
           set +e
-          xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator -resultBundlePath build/CacheBefore.xcresult -only-testing:ArrifyAppTests/NetworkResilienceCacheTests/testShortManifestRetainsInstalledSuccessorsAsReusableCacheAfterPlayerReleasesThem -only-testing:ArrifyAppTests/MusicCachePersistenceTests/testUnavailableManifestCannotDeleteOrRelabelCompletedRepresentationAcrossRelaunch CODE_SIGNING_ALLOWED=NO test | tee build/cache-before.log
+          xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator -resultBundlePath build/BookBefore.xcresult -only-testing:ArrifyAppTests/AudiobookSessionTests/testHomeBookResumeWaitsForPreparedPlayerToActuallyStart -only-testing:ArrifyAppTests/AudiobookSessionTests/testCancellingPreparedHomeBookResumeCannotStartAfterOutputBecomesReady CODE_SIGNING_ALLOWED=NO test | tee build/book-before.log
           result=${PIPESTATUS[0]}
           set -e
           test "$result" -ne 0
           python3 - <<'CHECK'
           from pathlib import Path
-          log=Path('build/cache-before.log').read_text()
-          assert 'A shorter manifest must keep installed successors discoverable' in log
-          assert 'A lookup miss must not destroy the readable completed representation' in log
+          log=Path('build/book-before.log').read_text()
+          assert 'A prepared shortcut must remain pending until its player actually starts' in log
+          assert 'Test Case' in log and 'testHomeBookResumeWaitsForPreparedPlayerToActuallyStart' in log
           assert 'error: -[ArrifyAppTests.' in log
-          print('Both original cache defects reproduced; this expected failure is not release qualification.')
+          print('Original shortcut premature completion reproduced; expected failure is not release qualification.')
           CHECK
-      - name: Verify corrected cache retention and actual offline playback
+      - name: Verify corrected confirmation and cancellation with real player
         run: |
           set -o pipefail
-          git diff --exit-code -- ios/App/AudioCache.swift
-          xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator -resultBundlePath build/CacheAfter.xcresult -only-testing:ArrifyAppTests/NetworkResilienceCacheTests -only-testing:ArrifyAppTests/MusicCachePersistenceTests -only-testing:ArrifyAppTests/PlaybackTransitionTests -only-testing:ArrifyAppTests/MusicSeekRecoveryTests CODE_SIGNING_ALLOWED=NO test | tee build/cache-after.log
+          git diff --exit-code -- ios/App/AudiobookStore.swift
+          xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator -resultBundlePath build/BookAfter.xcresult -only-testing:ArrifyAppTests/AudiobookSessionTests CODE_SIGNING_ALLOWED=NO test | tee build/book-after.log
       - name: Retain diagnostic results
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: cache-retention-before-and-after
+          name: audiobook-shortcut-before-and-after
           path: |
-            build/cache-before.log
-            build/cache-after.log
-            build/CacheBefore.xcresult
-            build/CacheAfter.xcresult
+            build/book-before.log
+            build/book-after.log
+            build/BookBefore.xcresult
+            build/BookAfter.xcresult
           retention-days: 14
