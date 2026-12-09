@@ -434,9 +434,19 @@ public actor APIClient {
     }
     public struct RemoteMediaGrant: Decodable, Sendable { public let grant: String; public let expires: Double }
     public func createRemoteMedia(id: String, owner: String, epoch: Int, nonce: String, proof: String, kind: String = "music", sessionID: String = "", transport: String = "nowplaying") async throws -> (RemoteMediaGrant, String) {
+        let accountGeneration = generation
         struct Input: Encodable { let id: String; let ownerDeviceId: String; let ownerEpoch: Int; let nonce: String; let proof: String; let kind: String; let sessionId: String; let transport: String }
         let grant: RemoteMediaGrant = try await call("/api/v1/native/remote-media", method: "POST", body: Self.encoder().encode(Input(id:id, ownerDeviceId:owner, ownerEpoch:epoch, nonce:nonce, proof:proof, kind:kind, sessionId:sessionID, transport:transport)))
+        guard generation == accountGeneration, !Task.isCancelled else { throw CancellationError() }
+        if transport == "nowplaying" {
+            // RemoteMediaSessionExtension has a separate network sandbox. Its
+            // server calls must use the enrolled public origin even when the
+            // main app currently prefers the verified home address.
+            guard let saved = credential else { throw APIError.signInRequired }
+            return (grant, try Endpoint(saved.endpoint).url.absoluteString)
+        }
         let endpoint = try await router.selected()
+        guard generation == accountGeneration, !Task.isCancelled else { throw CancellationError() }
         return (grant, endpoint.url.absoluteString)
     }
     public func sessionScope() async throws -> String {
