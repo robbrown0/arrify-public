@@ -236,6 +236,40 @@ class AudiobookTests(unittest.TestCase):
         writes = [x for x in self.fixture.paths if x == ('PATCH', '/api/me/progress/book-one')]
         self.assertEqual(len(writes), 1)
 
+    def test_new_online_checkpoint_after_lost_provider_ack_does_not_conflict_with_its_own_write(self):
+        result = self.play(); self.fixture.lose_progress = True
+        first = self.books.progress(1, {'lease':result['lease'], 'device_id':self.device,
+                                      'seq':1, 'position':33, 'playing':True})
+        self.assertTrue(first['pending'])
+        self.assertEqual(self.books.remote_progress(1,'book-one')['currentTime'],33)
+        second = self.books.progress(1, {'lease':result['lease'], 'device_id':self.device,
+                                       'seq':2, 'position':45, 'playing':True})
+        self.assertFalse(second['pending'])
+        self.assertEqual(self.books.remote_progress(1,'book-one')['currentTime'],45)
+        self.assertEqual(self.books.checkpoint(1,'book-one')['seq'],2)
+        writes = [x for x in self.fixture.paths if x == ('PATCH','/api/me/progress/book-one')]
+        self.assertEqual(len(writes),2,'Do not replay the already accepted earlier position')
+
+    def test_rewind_after_lost_provider_ack_and_server_restart_preserves_newest_online_checkpoint(self):
+        result = self.play(); self.fixture.lose_progress = True
+        self.books.progress(1, {'lease':result['lease'], 'device_id':self.device,'seq':1,'position':33})
+        self.books.close(); self.books = Audiobooks(self.a,self.listening,self.tmp.name,self.fixture.fetch)
+        reply = self.books.progress(1, {'lease':result['lease'], 'device_id':self.device,'seq':2,'position':12})
+        self.assertFalse(reply['pending'])
+        self.assertEqual(self.books.remote_progress(1,'book-one')['currentTime'],12)
+        self.assertEqual(self.books.checkpoint(1,'book-one')['seq'],2)
+
+    def test_other_device_change_after_lost_online_ack_is_not_overwritten(self):
+        result = self.play(); self.fixture.lose_progress = True
+        self.books.progress(1, {'lease':result['lease'], 'device_id':self.device,'seq':1,'position':33})
+        self.books.provider.user(1,'PATCH','/api/me/progress/book-one',{'currentTime':90,'isFinished':False})
+        with self.assertRaises(BookError) as failure:
+            self.books.progress(1, {'lease':result['lease'], 'device_id':self.device,'seq':2,'position':45})
+        self.assertEqual(failure.exception.status,409)
+        self.assertEqual(self.books.remote_progress(1,'book-one')['currentTime'],90)
+        self.assertEqual(self.books.checkpoint(1,'book-one')['position'],33,
+                         'Keep the unresolved durable request intact while the newer client journal retains its place')
+
     def test_offline_progress_survives_restart_and_stale_device_cannot_overwrite(self):
         first = self.play(); self.fixture.offline = True
         value = self.books.progress(1, {'lease': first['lease'], 'device_id': self.device, 'seq': 1, 'position': 40})
