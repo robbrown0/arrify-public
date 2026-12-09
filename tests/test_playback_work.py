@@ -313,13 +313,15 @@ class PriorityHTTPTests(unittest.TestCase):
             accounts.append((pair, device, state['listening']['epoch']))
         release, entered = threading.Event(), threading.Event()
         counter, lock = [0], threading.Lock()
+        budget=self.s.playback_work.background_limit
+        offered=budget*2
         original = self.s.library.music._track_file
 
         def held(track):
             if track == 2:
                 with lock:
                     counter[0] += 1
-                    if counter[0] == 12: entered.set()
+                    if counter[0] == budget: entered.set()
                 if not release.wait(12): raise AssertionError('Held background work not released')
             return original(track)
 
@@ -328,8 +330,8 @@ class PriorityHTTPTests(unittest.TestCase):
             return self.request('/api/v1/native/playback/manifest', pair['access_token'],
                                 {'device_id': device, 'owner_epoch': epoch})
 
-        with patch.object(self.s.library.music, '_track_file', side_effect=held), ThreadPoolExecutor(24) as pool:
-            futures = [pool.submit(speculative, index) for index in range(24)]
+        with patch.object(self.s.library.music, '_track_file', side_effect=held), ThreadPoolExecutor(offered) as pool:
+            futures = [pool.submit(speculative, index) for index in range(offered)]
             try:
                 self.assertTrue(entered.wait(5), 'Fill the complete supporting-work allowance')
                 self.assertEqual(self.request('/api/v1/native/catalog', self.pair['access_token'])[0], 200)
@@ -350,8 +352,8 @@ class PriorityHTTPTests(unittest.TestCase):
             finally:
                 release.set()
                 results = [future.result(8) for future in futures]
-        self.assertEqual(sum(result[0] == 200 for result in results), 12)
-        self.assertEqual(sum(result[0] == 503 for result in results), 12)
+        self.assertEqual(sum(result[0] == 200 for result in results), budget)
+        self.assertEqual(sum(result[0] == 503 for result in results), offered-budget)
         for status, _, headers in results:
             if status == 503: self.assertEqual(headers['X-Arrify-Deferred'], 'playback-priority')
         self.assertEqual((self.s.playback_work.media, self.s.playback_work.background), (0, 0))

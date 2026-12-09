@@ -8,25 +8,56 @@ class PlaybackWorkBusy(Exception):
 
 
 class PlaybackWork:
-    # Production has24 HTTP workers. Bulk/listeners<=12 and short metadata<=4
-    # consume at most16 supporting slots, leaving4 current-media and4 control
-    # slots. Existing SSE limits remain8 globally/4 per account. These reserves
-    # bound admission; they cannot guarantee latency during slow I/O or a flood.
-    def __init__(self, media_limit=20, background_limit=12, account_limit=4, account_media_limit=8):
+    # The default preserves existing small/embedded configurations. Production
+    # explicitly selects the larger balanced budget below.
+    def __init__(self, media_limit=20, background_limit=12, account_limit=4, account_media_limit=8,
+                 metadata_limit=None, account_metadata_limit=None, account_support_limit=None):
         if not 0 < account_limit <= background_limit < media_limit or not account_limit <= account_media_limit < media_limit:
             raise ValueError('Invalid work limits')
         self.media_limit, self.background_limit, self.account_limit = media_limit, background_limit, account_limit
         self.account_media_limit = account_media_limit
-        self.metadata_limit = max(0, min(4, media_limit - background_limit - 1))
+        self.metadata_limit = max(0, min(4, media_limit - background_limit - 1)) if metadata_limit is None else metadata_limit
         # Retain old legal small configurations; reserve up to two account media
         # credits when the existing heavy-vs-bulk margin permits it.
-        self.account_support_limit = account_media_limit - min(2, account_media_limit - account_limit)
+        self.account_support_limit = (account_media_limit - min(2, account_media_limit - account_limit)
+                                      if account_support_limit is None else account_support_limit)
+        self.account_metadata_limit = (min(self.metadata_limit, self.account_support_limit)
+                                       if account_metadata_limit is None else account_metadata_limit)
+        if (not 0 <= self.metadata_limit < media_limit - background_limit or
+                not 0 <= self.account_metadata_limit <= self.metadata_limit or
+                not account_limit <= self.account_support_limit <= account_media_limit or
+                self.account_metadata_limit > self.account_support_limit):
+            raise ValueError('Invalid supporting work limits')
         self.lock = threading.Lock()
         self.local = threading.local()
         self.media = self.background = self.metadata = 0
         self.accounts = {}
         self.background_accounts = {}
         self.metadata_accounts = {}
+        self.rejections = {}
+
+    @classmethod
+    def server_capacity(cls):
+        #48 workers: supporting work<=32 leaves8 media and8 control workers.
+        # One account gets12 supporting credits, reserving4 of its16 for media.
+        # Existing SSE limits remain8 globally/4 per account.
+        return cls(media_limit=40, background_limit=20, account_limit=8, account_media_limit=16,
+                   metadata_limit=12, account_metadata_limit=8, account_support_limit=12)
+
+    def health(self):
+        with self.lock:
+            return {'limits': {'classified': self.media_limit, 'background': self.background_limit,
+                               'metadata': self.metadata_limit, 'per_account': self.account_media_limit,
+                               'background_per_account': self.account_limit,
+                               'metadata_per_account': self.account_metadata_limit,
+                               'supporting_per_account': self.account_support_limit},
+                    'active': {'classified': self.media, 'background': self.background, 'metadata': self.metadata},
+                    'rejections': dict(self.rejections)}
+
+    def _reject(self, reason):
+        # Called only under self.lock. Closed reason names, no account/URL data.
+        self.rejections[reason] = self.rejections.get(reason, 0) + 1
+        raise PlaybackWorkBusy()
 
     def _support(self, account):
         return self.background_accounts.get(account, 0) + self.metadata_accounts.get(account, 0)
@@ -41,10 +72,10 @@ class PlaybackWork:
             lease['account'] = account
             return
         supporting = lease['background'] or lease['scope'] == 'metadata'
-        if self.accounts.get(account, 0) >= self.account_media_limit or (supporting and self._support(account) >= self.account_support_limit):
-            raise PlaybackWorkBusy()
-        if lease['background'] and self.background_accounts.get(account, 0) >= self.account_limit: raise PlaybackWorkBusy()
-        if lease['scope'] == 'metadata' and self.metadata_accounts.get(account, 0) >= self.metadata_limit: raise PlaybackWorkBusy()
+        if self.accounts.get(account, 0) >= self.account_media_limit: self._reject('account_classified')
+        if supporting and self._support(account) >= self.account_support_limit: self._reject('account_supporting')
+        if lease['background'] and self.background_accounts.get(account, 0) >= self.account_limit: self._reject('account_background')
+        if lease['scope'] == 'metadata' and self.metadata_accounts.get(account, 0) >= self.account_metadata_limit: self._reject('account_metadata')
         self.accounts[account] = self.accounts.get(account, 0) + 1
         lease['account_counted'] = True
         if lease['background']:
@@ -75,15 +106,16 @@ class PlaybackWork:
             if lease['scope'] != scope: raise ValueError('Work class changed')
             if account is not None and (type(account) is not int or account <= 0): raise ValueError('Invalid admission account')
             if account is not None and lease['account'] is not None and account != lease['account']: raise ValueError('Work account changed')
-            if owner and self.media >= self.media_limit: raise PlaybackWorkBusy()
+            if owner and self.media >= self.media_limit: self._reject('global_classified')
             if owner and scope == 'metadata':
-                if self.metadata >= self.metadata_limit: raise PlaybackWorkBusy()
+                if self.metadata >= self.metadata_limit: self._reject('global_metadata')
                 self.metadata += 1; added_metadata = True
             if kind in ('background', 'events') and not lease['background']:
                 uid = lease['account'] if lease['account'] is not None else account
-                if self.background >= self.background_limit or (scope != 'events' and uid is not None and
-                    (self.background_accounts.get(uid, 0) >= self.account_limit or self._support(uid) >= self.account_support_limit)):
-                    raise PlaybackWorkBusy()
+                if self.background >= self.background_limit: self._reject('global_background')
+                if scope != 'events' and uid is not None:
+                    if self.background_accounts.get(uid, 0) >= self.account_limit: self._reject('account_background')
+                    if self._support(uid) >= self.account_support_limit: self._reject('account_supporting')
                 self.background += 1; lease['background'] = added_background = True
                 if lease['account'] is not None and scope != 'events':
                     self.background_accounts[lease['account']] = self.background_accounts.get(lease['account'], 0) + 1
