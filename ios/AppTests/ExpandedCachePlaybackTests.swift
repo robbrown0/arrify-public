@@ -1144,6 +1144,47 @@ extension PlaybackTransitionTests {
         XCTAssertTrue(player.isCurrentSource(latestSource))
     }
 
+    @MainActor func testAudiobookReturnStartsRetainedMusicOfflineAndSkipsItsCachedQueue() async throws {
+        for action in ["resume", "channel", "shortcut"] {
+            let source = LibrarySource(kind: "channels", id: "spectrum")
+            let (player, transport) = try await fixture(cachedNext: true, windowSize: 4, source: source)
+            defer { player.stop() }
+            try await settleSourceFixture(player)
+            let files = try (1...4).map { id in
+                let media = try XCTUnwrap(player.cache.completedMedia(id))
+                return try XCTUnwrap(player.cache.file(for: media))
+            }
+            let bytes = player.cache.downloadedBytes
+            player.suspendForAudiobook()
+            await player.reconcile(report: false)
+            await transport.setNetworkUnavailable(true)
+            var musicIntent = false
+            player.onExplicitMusic = { musicIntent = true }
+            if action == "channel" { await player.play(source: source) }
+            else if action == "shortcut" {
+                let resumed = await player.resumeMusicFromQuickAction()
+                XCTAssertTrue(resumed)
+            } else { await player.send("resume") }
+            for id in 1...3 {
+                if id > 1 { await player.send("next") }
+                for _ in 0..<500 where !player.playbackProgressConfirmed || player.state?.currentTrackId != id {
+                    player.checkPlaybackProgress()
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                XCTAssertEqual(player.state?.currentTrackId, id)
+                XCTAssertTrue(player.playbackProgressConfirmed, "Returning from a book must play retained music with the server unavailable")
+                XCTAssertEqual((player.player.currentItem?.asset as? AVURLAsset)?.url, files[id - 1])
+                XCTAssertNil(player.message)
+            }
+            XCTAssertTrue(musicIntent)
+            XCTAssertEqual(player.cache.downloadedBytes, bytes)
+            let selections = await transport.cachedSelectionCommits
+            let nexts = await transport.nextCommits
+            XCTAssertEqual(selections, 0)
+            XCTAssertEqual(nexts, 0, "Playback and repeated skips must precede server acknowledgement")
+        }
+    }
+
     @MainActor func testMusicCacheSurvivesAudiobookSuspensionAndExplicitMusicResume() async throws {
         let (player, transport) = try await fixture(cachedNext: true, windowSize: 4)
         defer { player.stop() }

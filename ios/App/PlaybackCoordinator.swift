@@ -1118,10 +1118,11 @@ struct PlaybackNetworkSnapshot: Sendable {
         return await resume()
     }
     /// Home Screen Resume selects the existing music queue, never the last
-    /// audiobook. Fresh ownership is checked before stopping a local book.
+    /// audiobook. Readable owned music starts locally; other sessions require
+    /// fresh ownership before stopping a local book.
     func resumeMusicFromQuickAction() async -> Bool {
         let session = sessionGeneration
-        let cached = cachedCurrentFile() != nil
+        let cached = cachedCurrentFile(forExplicitMusic: true) != nil
         let priority = beginPlaybackPriority(retainingActiveDownload: cached)
         defer { endUncommittedPlaybackPriority(priority) }
         do {
@@ -1198,7 +1199,6 @@ struct PlaybackNetworkSnapshot: Sendable {
         }
         defer { if userPlaybackRequest { pendingUserPlaybackRequests -= 1 } }
         let navigation = !automatic && ["next", "previous"].contains(action)
-        let wasExternalOutput = externalOutput
         if navigation && (navigationPending || endedInFlight) {
             trace("navigation-coalesced")
             return
@@ -1214,8 +1214,8 @@ struct PlaybackNetworkSnapshot: Sendable {
         if explicitPlayback || (!automatic && action == "seek") {
             priorityToken = beginPlaybackPriority(retainingActiveDownload:
                 (navigation && action == "next" && cachedSuccessor(automatic: false) != nil) ||
-                (action == "resume" && !wasExternalOutput && cachedCurrentFile() != nil) ||
-                (action == "play" && !wasExternalOutput && hasCachedSelection(ids: ids, source: source, trackId: trackId)))
+                (action == "resume" && cachedCurrentFile(forExplicitMusic: true) != nil) ||
+                (action == "play" && hasCachedSelection(ids: ids, source: source, trackId: trackId)))
         }
         if explicitPlayback || (!automatic && action == "seek") {
             onExplicitMusic?(); externalOutput = false
@@ -1246,15 +1246,16 @@ struct PlaybackNetworkSnapshot: Sendable {
             trace("cached-resume stage=local-check cached=\(cachedCurrentFile() != nil) granted=\(ownsOutput) pending=\(cachedTransitions.count) reason=\(reason)")
         }
         let requestGeneration = sessionGeneration
-        if action == "play", !automatic, !wasExternalOutput,
+        if action == "play", !automatic,
            await startCachedSelection(ids: ids, source: source, trackId: trackId, shuffle: shuffle ?? false,
                                       selection: selection, localStart: localStart, priority: priorityToken,
                                       session: requestGeneration) { return }
         // Already downloaded audio belongs to this signed-in local session.
         // Explicit Pause/Resume must not need a route probe, token refresh or GET.
-        // A remote controller, a new owner, and an unknown file use the normal
-        // authorization path. Do not reinterpret a book handoff as local music.
-        if !automatic, !wasExternalOutput, ["pause", "resume"].contains(action),
+        // Explicit music intent has already released audiobook output above.
+        // Reuse its retained music files and queue; ownership, confirmed account
+        // denials, conflicts and unknown files still use the existing fences.
+        if !automatic, ["pause", "resume"].contains(action),
            (!commandMutationInFlight || cachedMutationDependency != nil), !pendingPause, !permission.reconciling, !cachedReconcileRequired,
            expectedSource.map({ state?.context?.matches($0) == true }) ?? true,
            let file = cachedCurrentFile(), let before = state, let cachedID = before.currentTrackId {
@@ -2275,8 +2276,8 @@ struct PlaybackNetworkSnapshot: Sendable {
     }
     /// Called at end-of-item, before any network await. Only completed local
     /// files from the last authorized window qualify; unknown songs never do.
-    private func cachedCurrentFile() -> URL? {
-        guard ownsOutput, (permission.enabled || restoredCacheEligibility), !externalOutput, !permission.authorizationRevoked,
+    private func cachedCurrentFile(forExplicitMusic: Bool = false) -> URL? {
+        guard ownsOutput, (permission.enabled || restoredCacheEligibility), (!externalOutput || forExplicitMusic), !permission.authorizationRevoked,
               !permission.reconciling, !cachedReconcileRequired,
               let state, let id = state.currentTrackId,
               completedKey != "\(id):\(state.ownerEpoch):\(state.playId)",
