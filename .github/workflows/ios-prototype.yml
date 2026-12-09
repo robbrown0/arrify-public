@@ -17,10 +17,10 @@ jobs:
           DEVICE=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(x["udid"] for group in d["devices"].values() for x in group if x["name"].startswith("iPad")))')
           echo "DEVICE=$DEVICE" >> "$GITHUB_ENV"
           xcrun simctl bootstatus "$DEVICE" -b
-      - name: Repeat unchanged seek assertions with detailed state capture
+      - name: Verify controlled startup-seek regression against unchanged production source
         run: |
           set -o pipefail
-          xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator -resultBundlePath build/SeekDiagnostic.xcresult -only-testing:ArrifyAppTests/PlayHereAdmissionTests/testSeekFollowingTakeoverUsesItsCommittedOwnershipReceipt -test-iterations 20 -run-tests-until-failure CODE_SIGNING_ALLOWED=NO test | tee build/seek-diagnostic.log
+          xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator -resultBundlePath build/SeekDiagnostic.xcresult -only-testing:ArrifyAppTests/PlayHereAdmissionTests/testLatestSeekDuringTakeoverPreparationWaitsForInitialSeek CODE_SIGNING_ALLOWED=NO test | tee build/seek-diagnostic.log
       - name: Retain all diagnostic results
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

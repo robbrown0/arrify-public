@@ -25,7 +25,10 @@ import ArrifyCore
             try await Task.sleep(for: .milliseconds(10))
         }
     }
-    private func fixture(reconcile: Bool = true) async throws -> Fixture {
+    private func fixture(reconcile: Bool = true, preparedSeek: PlaybackCoordinator.PreparedSeek? = nil,
+                         seek: @escaping @MainActor (AVPlayer, Double) async -> Bool = { player, target in
+                             await player.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+                         }) async throws -> Fixture {
         let audio = try UITestAudiobookAudio.make(seconds: 60)
         let bytes = try Data(contentsOf: audio)
         let transport = PlayHereAdmissionTransport(mediaBytes: bytes.count)
@@ -38,7 +41,8 @@ import ArrifyCore
             return (temporary, HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
         })
         let player = PlaybackCoordinator(api: api, audioSession: UITestAudioSession(), cache: cache,
-            makePlayerItem: { _ in AVPlayerItem(url: audio) }, monitorNetwork: false)
+            makePlayerItem: { _ in AVPlayerItem(url: audio) }, monitorNetwork: false,
+            seekPlayer: seek, preparedSeek: preparedSeek)
         if reconcile {
             await player.reconcile(report: false)
             XCTAssertNotEqual(player.state?.ownerDeviceId, player.deviceId)
@@ -212,22 +216,39 @@ import ArrifyCore
         XCTAssertFalse(player.playbackProgressConfirmed)
     }
 
+    func testLatestSeekDuringTakeoverPreparationWaitsForInitialSeek() async throws {
+        let initial = HeldTakeoverPreparationSeek()
+        var loadedTargets: [Double] = []
+        let value = try await fixture(preparedSeek: { initial.hold($0, target: $1, complete: $2) }, seek: { player, target in
+            loadedTargets.append(target)
+            return await player.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        })
+        defer { initial.release(); cleanup(value) }
+        let player = value.player, transport = value.transport
+        await player.send("takeover")
+        try await wait("The initial resume seek must be held after item readiness") { initial.waiting }
+        XCTAssertEqual(initial.target, 3)
+        await player.send("seek", seek: 12)
+        await player.send("seek", seek: 27)
+        // Give any incorrectly concurrent loaded seek a chance to enter its hook.
+        await Task.yield()
+        XCTAssertTrue(loadedTargets.isEmpty, "The older preparation seek must finish before a newer seek can touch this item")
+        XCTAssertEqual(player.player.rate, 0, "Preparation cannot play the obsolete resume position")
+        await initial.landAndRelease()
+        try await wait("Only the latest target must reach real playback", seconds: 10) {
+            player.playbackProgressConfirmed && player.player.currentTime().seconds >= 27
+        }
+        XCTAssertEqual(loadedTargets, [27], "Intermediate seeks must not revive after preparation")
+        let commands = await transport.commands
+        XCTAssertEqual(commands.map(\.action), ["takeover", "seek", "seek"])
+        XCTAssertEqual(commands.last?.position, 27)
+        XCTAssertFalse(player.recovering)
+        XCTAssertFalse(player.playbackFailed)
+    }
+
     func testSeekFollowingTakeoverUsesItsCommittedOwnershipReceipt() async throws {
-        let diagnostics = UserDefaults.standard.bool(forKey: "playbackDiagnostics")
-        UserDefaults.standard.set(true, forKey: "playbackDiagnostics")
-        defer { UserDefaults.standard.set(diagnostics, forKey: "playbackDiagnostics") }
-        let diagnosticStart = Date().timeIntervalSince1970
         let value = try await fixture(); defer { cleanup(value) }
         let player = value.player, transport = value.transport
-        let started = ProcessInfo.processInfo.systemUptime
-        var samples: [String] = []
-        let sampling = Task { @MainActor in
-            while !Task.isCancelled && samples.count < 300 {
-                samples.append("dt=\(ProcessInfo.processInfo.systemUptime - started) busy=\(player.busy) recovering=\(player.recovering) failed=\(player.playbackFailed) verified=\(player.playbackProgressConfirmed) engine=\(player.player.status.rawValue) item=\(player.player.currentItem?.status.rawValue ?? -1) control=\(player.player.timeControlStatus.rawValue) mediaTime=\(player.player.currentTime().seconds) seek=\(player.state?.seekIntent ?? -1) target=\(player.state?.seekTargetSeconds ?? -1)")
-                try? await Task.sleep(for: .milliseconds(50))
-            }
-        }
-        defer { sampling.cancel() }
         var admitted = 0
         player.onUserPlaybackIntent = { admitted += 1 }
         await transport.holdNextCommittedPost()
@@ -246,22 +267,26 @@ import ArrifyCore
         XCTAssertEqual(commands.last?.position, 12)
         XCTAssertEqual(player.state?.ownerDeviceId, player.deviceId)
         XCTAssertEqual(player.state?.currentTrackId, 1)
-        do {
-            try await wait("The retained seek must reach real playback at its target", seconds: 10) {
-                player.playbackProgressConfirmed && player.player.currentTime().seconds >= 12
-            }
-        } catch {
-            print("SEEK_FAILURE_SAMPLES\n" + samples.joined(separator: "\n"))
-            if let export = try? await PlaybackDiagnostics.writer.export(),
-               let content = try? String(contentsOf: export, encoding: .utf8) {
-                let recent = content.split(separator: "\n").filter {
-                    Double($0.split(separator: " ", maxSplits: 1).first ?? "") ?? 0 >= diagnosticStart
-                }.suffix(100)
-                print("SEEK_FAILURE_DIAGNOSTICS\n" + recent.joined(separator: "\n"))
-            }
-            throw error
+        try await wait("The retained seek must reach real playback at its target", seconds: 10) {
+            player.playbackProgressConfirmed && player.player.currentTime().seconds >= 12
         }
     }
+}
+
+@MainActor private final class HeldTakeoverPreparationSeek {
+    private var pending: (AVPlayer, Double, @MainActor (Bool) -> Void)?
+    var waiting: Bool { pending != nil }
+    var target: Double? { pending?.1 }
+    func hold(_ player: AVPlayer, target: Double, complete: @escaping @MainActor (Bool) -> Void) {
+        pending = (player, target, complete)
+    }
+    func landAndRelease() async {
+        guard let (player, target, complete) = pending else { return }
+        pending = nil
+        let finished = await player.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        complete(finished)
+    }
+    func release() { let completion = pending?.2; pending = nil; completion?(false) }
 }
 
 private actor PlayHereAdmissionTransport: HTTPTransport {
