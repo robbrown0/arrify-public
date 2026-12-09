@@ -1,43 +1,31 @@
-name: Now Playing SDK qualification
+name: Inspect retained failed UI result
 on:
   workflow_dispatch:
-    inputs:
-      inspect_only:
-        description: Inspect installed Apple SDK contracts without compiling the app
-        type: boolean
-        default: false
 permissions:
   contents: read
+  actions: read
 jobs:
-  sdk:
+  inspect-result:
     runs-on: xcode-27
-    timeout-minutes: 30
+    timeout-minutes: 15
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-      - name: Inspect installed SDK contracts
+      - name: Export failure attachments from retained original result
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-version
-          mkdir evidence
-          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
-          cp "$SDK/System/Library/Frameworks/NowPlaying.framework/Modules/NowPlaying.swiftmodule/arm64e-apple-ios.swiftinterface" evidence/NowPlaying.swiftinterface
-          for FRAMEWORK in MetricKit StateReporting; do
-            cp "$SDK/System/Library/Frameworks/$FRAMEWORK.framework/Modules/$FRAMEWORK.swiftmodule/arm64e-apple-ios.swiftinterface" "evidence/$FRAMEWORK.swiftinterface"
-          done
-          for FRAMEWORK in CarPlay AVFAudio; do
-            mkdir -p "evidence/$FRAMEWORK"
-            cp "$SDK/System/Library/Frameworks/$FRAMEWORK.framework/Headers/"*.h "evidence/$FRAMEWORK/"
-          done
-          xcrun simctl list devices available -j > evidence/devices.json
-      - name: Compile controls for physical devices
-        if: '!inputs.inspect_only'
-        run: |
-          set -o pipefail
-          xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -configuration Release -destination 'generic/platform=iOS' -derivedDataPath build/device CODE_SIGNING_ALLOWED=NO build 2>&1 | tee evidence/build.log
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+          mkdir -p build/result build/failure-attachments
+          gh api repos/robbrown0/arrify-public/actions/artifacts/16341819375/zip > build/result.zip
+          unzip -q build/result.zip -d build/result
+          xcrun xcresulttool export attachments --path build/result/iPhoneTests.xcresult --output-path build/failure-attachments --only-failures
+          xcrun xcresulttool get test-results tests --path build/result/iPhoneTests.xcresult > build/tests.json
+      - name: Retain exported original failure
         if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: nowplaying-sdk
-          path: evidence
+          name: original-phone-ui-failure
+          path: |
+            build/failure-attachments
+            build/tests.json
+          retention-days: 14
