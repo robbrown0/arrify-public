@@ -52,6 +52,34 @@ import ArrifyCore
         XCTAssertNil(restarted.completedMedia(1)?.track?.artwork)
         XCTAssertNil(restarted.file(for: try media(revision: "replacement")))
     }
+    func testUnavailableManifestCannotDeleteOrRelabelCompletedRepresentationAcrossRelaunch() async throws {
+        let directory = try root(); defer { try? FileManager.default.removeItem(at: directory) }
+        let disk = MusicCachePersistence(root: directory), scope = "server/account-a"
+        let original = try media(), record = try await install(disk, scope: scope, media: original)
+        disk.save(.init(files: [record], playback: nil), scope: scope); await disk.waitForIdle()
+        let cache = AudioCache(persistence: disk)
+        defer { cache.reset() }
+        _ = await cache.restorePersistence(scope: scope)
+        let url = try XCTUnwrap(cache.file(for: original))
+        let client = APIClient(transport: UITestTransport(), store: UITestStore())
+        try await client.login(endpoint: "https://fixture.invalid", username: "fixture", password: "fixture", deviceName: "Test")
+        let unavailable = try JSONDecoder().decode(Manifest.self, from: Data("""
+            {"ownerEpoch":1,"queueRevision":1,"retryAfterSeconds":1,"items":[
+                {"trackId":1,"state":"unavailable","profile":"original"}
+            ]}
+            """.utf8))
+        await cache.fill(unavailable, api: client)
+        XCTAssertNil(cache.file(for: try media(revision: "replacement")), "Different source revisions remain cache misses")
+        XCTAssertEqual(cache.file(for: original), url, "A lookup miss must not destroy the readable completed representation")
+        XCTAssertEqual(cache.completedMedia(1)?.sourceRevision, original.sourceRevision)
+        cache.rememberPlayback(nil); await disk.waitForIdle()
+        let restarted = AudioCache(persistence: MusicCachePersistence(root: directory))
+        _ = await restarted.restorePersistence(scope: scope)
+        XCTAssertEqual(restarted.file(for: original), url, "Disk metadata must describe the bytes actually downloaded")
+        XCTAssertNil(restarted.file(for: try media(revision: "replacement")))
+        XCTAssertEqual(try Data(contentsOf: url), Data([1, 2, 3, 4]))
+    }
+
     func testAccountAndServerScopesCannotAdoptEachOthersFiles() async throws {
         let directory = try root(); defer { try? FileManager.default.removeItem(at: directory) }
         let disk = MusicCachePersistence(root: directory)
