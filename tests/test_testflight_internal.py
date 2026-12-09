@@ -6,7 +6,7 @@ from tools.testflight_internal import wait_for_internal_testing
 
 
 class InternalDistributionTests(unittest.TestCase):
-    def run_distribution(self, automatic=True, state='IN_BETA_TESTING'):
+    def run_distribution(self, automatic=True, state='IN_BETA_TESTING', audience='INTERNAL_ONLY', requested='INTERNAL_ONLY', external_state='READY_FOR_BETA_SUBMISSION', external_groups=False, individual_testers=False, submissions=False, paginated=False):
         writes = []
         def request(url, method='GET', payload=None, token=None):
             path = url.removeprefix(internal.API).split('?')[0]
@@ -16,15 +16,22 @@ class InternalDistributionTests(unittest.TestCase):
             if path == '/v1/apps':
                 return {'data': [{'id': 'app'}]}
             if path == '/v1/builds':
-                return {'data': [{'id': 'build', 'attributes': {'processingState': 'VALID', 'buildAudienceType': 'INTERNAL_ONLY'}, 'relationships': {'preReleaseVersion': {'data': {'id': 'version'}}}}], 'included': [{'id': 'version', 'type': 'preReleaseVersions', 'attributes': {'version': '0.3.0'}}]}
+                return {'data': [{'id': 'build', 'attributes': {'processingState': 'VALID', 'buildAudienceType': audience}, 'relationships': {'preReleaseVersion': {'data': {'id': 'version'}}}}], 'included': [{'id': 'version', 'type': 'preReleaseVersions', 'attributes': {'version': '0.3.0'}}]}
             if path.endswith('/buildBetaDetail'):
-                return {'data': {'attributes': {'internalBuildState': state}}}
+                return {'data': {'attributes': {'internalBuildState': state, 'externalBuildState': external_state}}}
+            if path == '/v1/betaAppReviewSubmissions':
+                return {'data': [{'id': 'review'}] if submissions else []}
+            if path == '/v1/builds/build/betaGroups':
+                return {'data': [{'id': 'external', 'attributes': {'isInternalGroup': False}}] if external_groups else [], 'links': {'next': 'next-page' if paginated else None}}
+            if path == '/v1/builds/build/individualTesters':
+                return {'data': [{'id': 'tester'}] if individual_testers else []}
             if path.endswith('/betaGroups'):
                 return {'data': [{'id': 'internal', 'attributes': {'isInternalGroup': True, 'hasAccessToAllBuilds': automatic}}, {'id': 'external', 'attributes': {'isInternalGroup': False}}]}
             if path == '/v1/betaGroups/internal/relationships/builds':
                 return {'data': []}
             self.fail('Unexpected endpoint: ' + path)
-        with patch.dict(os.environ, BUILD_NUMBER='8', APP_VERSION='0.3.0'), patch.object(internal, 'request', side_effect=request), patch.object(internal, 'signing_token', return_value='fixture'):
+        self.distribution_writes = writes
+        with patch.dict(os.environ, BUILD_NUMBER='8', APP_VERSION='0.3.0', BUILD_AUDIENCE_TYPE=requested), patch.object(internal, 'request', side_effect=request), patch.object(internal, 'signing_token', return_value='fixture'):
             internal.main()
         return writes
 
@@ -37,6 +44,25 @@ class InternalDistributionTests(unittest.TestCase):
     def test_pending_state_does_not_report_success(self):
         with self.assertRaisesRegex(RuntimeError, 'not ready'):
             self.run_distribution(state='PROCESSING')
+
+    def test_promotable_build_requires_explicit_audience_selection(self):
+        with self.assertRaisesRegex(RuntimeError, 'requested audience'):
+            self.run_distribution(audience='APP_STORE_ELIGIBLE')
+        self.assertEqual(self.distribution_writes, [])
+
+    def test_promotable_stage_only_assigns_internal_groups(self):
+        self.assertEqual(self.run_distribution(automatic=False, audience='APP_STORE_ELIGIBLE', requested='APP_STORE_ELIGIBLE'), ['/v1/betaGroups/internal/relationships/builds'])
+
+    def test_staged_distribution_refuses_external_access_or_review_before_writing(self):
+        for scenario in ({'external_groups': True}, {'individual_testers': True}, {'submissions': True}, {'external_state': 'IN_BETA_TESTING'}, {'paginated': True}):
+            with self.subTest(scenario=scenario), self.assertRaises(RuntimeError):
+                self.run_distribution(automatic=False, audience='APP_STORE_ELIGIBLE', requested='APP_STORE_ELIGIBLE', **scenario)
+            self.assertEqual(self.distribution_writes, [])
+
+    def test_unknown_audience_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, 'Unknown build audience'):
+            self.run_distribution(requested='unexpected')
+        self.assertEqual(self.distribution_writes, [])
 
 
 class InternalDistributionPollingTests(unittest.TestCase):

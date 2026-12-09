@@ -3,14 +3,22 @@ on:
   workflow_dispatch:
     inputs:
       build_number:
-        description: Already uploaded internal-only build number
+        description: Exact already uploaded build number
         required: true
         type: string
       app_version:
         description: Exact version of the uploaded build
         required: true
-        default: '0.3.0'
+        default: '0.4.1'
         type: string
+      build_audience:
+        description: Internal Only archive, or normal archive held for later beta promotion
+        required: true
+        type: choice
+        default: INTERNAL_ONLY
+        options:
+          - INTERNAL_ONLY
+          - APP_STORE_ELIGIBLE
 permissions:
   contents: read
 concurrency:
@@ -31,4 +39,5 @@ jobs:
           ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
           BUILD_NUMBER: ${{ inputs.build_number }}
           APP_VERSION: ${{ inputs.app_version }}
+          BUILD_AUDIENCE_TYPE: ${{ inputs.build_audience }}
         run: python3 tools/testflight_internal.py

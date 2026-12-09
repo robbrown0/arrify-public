@@ -23,6 +23,8 @@ jobs:
         run: python3 -m unittest discover -s ios/tools -p test_ui_test_shards.py -v
       - name: Verify private release retention and symbolication boundaries
         run: python3 -m unittest discover -s ios/tools -p test_release_diagnostics.py -v
+      - name: Verify release version and preserved distribution guards
+        run: python3 -m unittest discover -s tools/tests -p test_testflight_archive_version.py -v
   server:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
