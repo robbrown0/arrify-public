@@ -212,6 +212,57 @@ final class AudiobookSessionTests: XCTestCase {
         await transport.releaseLibraryRead(); await warming.value
     }
 
+    @MainActor func testHomeBookResumeWaitsForPreparedPlayerToActuallyStart() async throws {
+        try await homeBookResumeWithHeldStart(cancel: false)
+    }
+
+    @MainActor func testCancellingPreparedHomeBookResumeCannotStartAfterOutputBecomesReady() async throws {
+        try await homeBookResumeWithHeldStart(cancel: true)
+    }
+
+    @MainActor private func homeBookResumeWithHeldStart(cancel: Bool) async throws {
+        let transport = BookSessionTransport()
+        let api = APIClient(transport: transport, store: UITestStore())
+        try await api.login(endpoint: "https://fixture.invalid", username: "fixture", password: "fixture", deviceName: "Test")
+        let music = PlaybackCoordinator(api: api, audioSession: UITestAudioSession())
+        await transport.owner(music.deviceId)
+        await transport.setResumePosition(42.25)
+        let file = try UITestAudiobookAudio.make(), player = HeldStartBookPlayer()
+        let books = AudiobookStore(api: api, music: music, audioSession: UITestAudioSession(),
+                                  player: player, localMedia: { _, _ in file })
+        let automatic = books.automaticDownloads; books.automaticDownloads = false
+        defer { books.automaticDownloads = automatic; books.clear(); music.stop(); try? FileManager.default.removeItem(at: file) }
+        var result: Bool?
+        let resume = Task { let value = await books.resumeLastFromQuickAction(lastBookID: "book-one"); result = value; return value }
+        defer { resume.cancel() }
+        for _ in 0..<500 where !player.startHeld { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(player.startHeld, "Exercise the prepared player before output starts")
+        XCTAssertTrue(books.active); XCTAssertFalse(books.preparing); XCTAssertFalse(books.playing)
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertNil(result, "A prepared shortcut must remain pending until its player actually starts")
+        if cancel {
+            resume.cancel()
+            let resumed = await resume.value
+            XCTAssertFalse(resumed)
+            for _ in 0..<100 where books.showsPauseControl { try await Task.sleep(for: .milliseconds(10)) }
+            let saved = books.position
+            player.releaseStart()
+            try await Task.sleep(for: .milliseconds(150))
+            XCTAssertFalse(books.playing); XCTAssertFalse(books.showsPauseControl)
+            XCTAssertEqual(player.rate, 0, "Cancelling the waiting shortcut must discard the held Play")
+            XCTAssertEqual(books.position, saved, accuracy: 0.05)
+        } else {
+            player.releaseStart()
+            let resumed = await resume.value
+            XCTAssertTrue(resumed, books.message ?? "The prepared shortcut did not confirm actual playback")
+            for _ in 0..<500 where books.position < 42.5 { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertTrue(books.playing)
+            XCTAssertGreaterThanOrEqual(books.position, 42.5, "The real player clock must advance beyond the saved cursor")
+        }
+        let begins = await transport.beginRequests
+        XCTAssertEqual(begins, 1)
+    }
+
     @MainActor func testCancelledHomeBookResumeCannotInstallLateOwnershipResponse() async throws {
         let transport = BookSessionTransport()
         let api = APIClient(transport: transport, store: UITestStore())
@@ -1008,6 +1059,38 @@ final class AudiobookSessionTests: XCTestCase {
         }
     }
 
+}
+
+/// Hold only the output start, after the real item has loaded and sought.
+/// Releasing delegates to AVPlayer so success still requires real clock progress.
+private final class HeldStartBookPlayer: AVPlayer, @unchecked Sendable {
+    private let startLock = NSLock()
+    private var holdingStart = true
+    private var pendingRate: Float?
+    var startHeld: Bool { startLock.withLock { pendingRate != nil } }
+    override var rate: Float {
+        get { super.rate }
+        set {
+            let held = startLock.withLock {
+                if holdingStart, newValue > 0 { pendingRate = newValue; return true }
+                if newValue == 0 { pendingRate = nil }
+                return false
+            }
+            if !held { super.rate = newValue }
+        }
+    }
+    override func pause() {
+        startLock.withLock { pendingRate = nil }
+        super.pause()
+    }
+    func releaseStart() {
+        let requested = startLock.withLock {
+            holdingStart = false
+            let value = pendingRate; pendingRate = nil
+            return value
+        }
+        if let requested { rate = requested }
+    }
 }
 
 private actor BookPageTransport: HTTPTransport {

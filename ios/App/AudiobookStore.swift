@@ -695,8 +695,21 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
                 while account == accountGeneration, ticket == generation, preparing, !Task.isCancelled {
                     try await Task.sleep(for: .milliseconds(50))
                 }
+                // A ready item and completed seek can precede AVPlayer actually
+                // starting. Keep this shortcut pending during that transition;
+                // reporting failure here makes a successful first Play look lost.
+                let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+                while account == accountGeneration, ticket == generation, !Task.isCancelled,
+                      active, wantsPlayback, book?.id == selected.id, !conflict, !interrupted,
+                      player.status != .failed, player.currentItem?.status != .failed,
+                      player.timeControlStatus != .playing, ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(50))
+                }
             } catch { return false }
             guard account == accountGeneration, ticket == generation, !Task.isCancelled else { return false }
+            if active, wantsPlayback, player.timeControlStatus == .playing {
+                receivePlaybackTime(player.currentTime().seconds)
+            }
             return active && book?.id == selected.id && playing && !conflict
         } onCancel: { [weak self] in
             Task { @MainActor in
