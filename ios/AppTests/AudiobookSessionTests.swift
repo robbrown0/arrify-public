@@ -229,7 +229,7 @@ final class AudiobookSessionTests: XCTestCase {
         await transport.setResumePosition(42.25)
         let file = try UITestAudiobookAudio.make(), player = HeldStartBookPlayer()
         let books = AudiobookStore(api: api, music: music, audioSession: UITestAudioSession(),
-                                  player: player, localMedia: { _, _ in file })
+                                  localMedia: { _, _ in file }, player: player)
         let automatic = books.automaticDownloads; books.automaticDownloads = false
         defer { books.automaticDownloads = automatic; books.clear(); music.stop(); try? FileManager.default.removeItem(at: file) }
         var result: Bool?
