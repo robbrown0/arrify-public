@@ -589,7 +589,7 @@ struct SettingsView: View {
                 }
                 Section("Device cache") {
                     NavigationLink("Listening cache") { ListeningCacheSettings(playback: model.playback) }
-                    CacheStatusView(cache: model.playback.cache)
+                    CacheStatusView(cache: model.playback.cache, items: model.playback.cacheStatusItems)
                 }
                 Section("Account") {
                     NavigationLink { DeleteAccountView(model: model, signedIn: true) } label: { Text("Delete account").foregroundStyle(.red) }.accessibilityIdentifier("deleteAccountSettings")

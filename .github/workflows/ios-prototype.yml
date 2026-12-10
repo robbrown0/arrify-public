@@ -39,6 +39,10 @@ on:
         description: Playback app regressions plus Home and saved-song recovery UI checks
         type: boolean
         default: false
+      cache_recovery_only:
+        description: Cached recovery, trustworthy readiness, offline skips and cache retention
+        type: boolean
+        default: false
       music_startup_only:
         description: Media startup, requested successor admission, and seek recovery checks
         type: boolean
@@ -91,8 +95,8 @@ jobs:
       max-parallel: 4
       matrix:
         device: ${{ fromJSON((inputs.ipad_only || inputs.volume_alignment_only) && '["iPad"]' || '["iPhone","iPad"]') }}
-        suite: ${{ fromJSON((inputs.queue_interaction_only || inputs.diagnostic_share_only || inputs.album_grid_only || inputs.book_ui_only || inputs.book_shelf_recovery_only) && '["ui"]' || (inputs.playback_priority_only || inputs.search_keyboard_only || inputs.remote_reliability_only || inputs.carplay_only || inputs.book_artwork_only || inputs.music_startup_only || inputs.book_controls_only || inputs.book_paging_only || inputs.volume_alignment_only || inputs.navigation_refresh_only || inputs.read_recovery_only || inputs.audiobooks_only) && '["targeted"]' || '["app","ui"]') }}
-        shard: ${{ fromJSON((inputs.queue_interaction_only || inputs.playback_priority_only || inputs.search_keyboard_only || inputs.diagnostic_share_only || inputs.remote_reliability_only || inputs.carplay_only || inputs.book_artwork_only || inputs.album_grid_only || inputs.book_ui_only || inputs.book_shelf_recovery_only || inputs.music_startup_only || inputs.book_controls_only || inputs.book_paging_only || inputs.volume_alignment_only || inputs.navigation_refresh_only || inputs.read_recovery_only || inputs.audiobooks_only) && '["all"]' || '["0","1"]') }}
+        suite: ${{ fromJSON((inputs.queue_interaction_only || inputs.diagnostic_share_only || inputs.album_grid_only || inputs.book_ui_only || inputs.book_shelf_recovery_only) && '["ui"]' || (inputs.playback_priority_only || inputs.search_keyboard_only || inputs.remote_reliability_only || inputs.carplay_only || inputs.book_artwork_only || inputs.cache_recovery_only || inputs.music_startup_only || inputs.book_controls_only || inputs.book_paging_only || inputs.volume_alignment_only || inputs.navigation_refresh_only || inputs.read_recovery_only || inputs.audiobooks_only) && '["targeted"]' || '["app","ui"]') }}
+        shard: ${{ fromJSON((inputs.queue_interaction_only || inputs.playback_priority_only || inputs.search_keyboard_only || inputs.diagnostic_share_only || inputs.remote_reliability_only || inputs.carplay_only || inputs.book_artwork_only || inputs.album_grid_only || inputs.book_ui_only || inputs.book_shelf_recovery_only || inputs.cache_recovery_only || inputs.music_startup_only || inputs.book_controls_only || inputs.book_paging_only || inputs.volume_alignment_only || inputs.navigation_refresh_only || inputs.read_recovery_only || inputs.audiobooks_only) && '["all"]' || '["0","1"]') }}
         exclude:
           - { suite: app, shard: '1' }
     runs-on: xcode-27
@@ -153,6 +157,7 @@ jobs:
           UI_SHARD: ${{ matrix.shard }}
           NAVIGATION_ONLY: ${{ inputs.navigation_refresh_only }}
           RECOVERY_ONLY: ${{ inputs.read_recovery_only }}
+          CACHE_RECOVERY_ONLY: ${{ inputs.cache_recovery_only }}
           MUSIC_STARTUP_ONLY: ${{ inputs.music_startup_only }}
           AUDIOBOOKS_ONLY: ${{ inputs.audiobooks_only }}
           BOOK_PAGING_ONLY: ${{ inputs.book_paging_only }}
@@ -177,6 +182,19 @@ jobs:
             python3 ios/tools/ui_test_shards.py --shard "$UI_SHARD" > build/ui-test-selection.txt
             ONLY_TESTS=()
             while IFS= read -r flag; do ONLY_TESTS+=("$flag"); done < build/ui-test-selection.txt
+          fi
+          if [ "$CACHE_RECOVERY_ONLY" = "true" ]; then
+            ONLY_TESTS=(
+              -only-testing:ArrifyAppTests/PlaybackTransitionTests
+              -only-testing:ArrifyAppTests/ListeningCacheCoverageTests
+              -only-testing:ArrifyAppTests/NetworkResilienceCacheTests
+              -only-testing:ArrifyAppTests/CachePartialRetentionTests
+              -only-testing:ArrifyAppTests/CacheResumptionTests
+              -only-testing:ArrifyAppTests/MusicStartupRecoveryTests
+              -only-testing:ArrifyAppTests/MusicSeekRecoveryTests
+              -only-testing:ArrifyAppTests/MusicCachePersistenceTests
+              -only-testing:ArrifyAppTests/DurableMusicCacheFailureTests
+            )
           fi
           if [ "$MUSIC_STARTUP_ONLY" = "true" ]; then
             ONLY_TESTS=(

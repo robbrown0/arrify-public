@@ -208,18 +208,60 @@ final class NetworkResiliencePolicyTests: XCTestCase {
         XCTAssertEqual(CachedAudioCoverage.seconds(durations: [600], ready: [true], position: 10), 590)
         XCTAssertEqual(CachedAudioCoverage.seconds(durations: [600], ready: [true], rate: 0), 0)
     }
-    func testMultipathCannotBroadenEndpointsOrRemoteAuthorization() {
+    func testMultipathTreatsBothConfiguredHTTPSOriginsEqually() {
         let publicAddress = "https://music.example.com"
-        XCTAssertTrue(MultipathPolicy.eligible(URL(string: publicAddress + "/media")!, publicAddress: publicAddress, homeAddress: nil))
-        for address in ["http://music.example.com", "https://other.example.com", "https://music.example.com:444", "https://192.168.1.2", "https://host.local", "https://[::1]"] {
-            XCTAssertFalse(MultipathPolicy.eligible(URL(string: address)!, publicAddress: publicAddress, homeAddress: nil))
+        let homeOrigins = ["https://192.168.1.2:8443", "https://host.local", "https://music.lan",
+                           "https://podflix.internal", "https://[fd00::1]:9443", "https://arrify"]
+        for homeAddress in homeOrigins {
+            for selected in [publicAddress, homeAddress] {
+                XCTAssertTrue(MultipathPolicy.eligible(URL(string: selected + "/api/v1/stream/1?native_grant=fixture")!,
+                    publicAddress: publicAddress, homeAddress: homeAddress), "Eligibility follows the selected configured origin, not its public/private label: \(selected)")
+                XCTAssertTrue(MultipathPolicy.eligible(URL(string: selected + "/api/v1/stream/1")!,
+                    publicAddress: homeAddress, homeAddress: publicAddress), "Swapping address roles cannot change transport eligibility")
+            }
         }
-        XCTAssertFalse(MultipathPolicy.eligible(URL(string: publicAddress)!, publicAddress: publicAddress, homeAddress: publicAddress))
+        XCTAssertTrue(MultipathPolicy.eligible(URL(string: publicAddress)!, publicAddress: publicAddress, homeAddress: publicAddress),
+                      "The same configured origin in both fields must not disable multipath")
+        XCTAssertTrue(MultipathPolicy.eligible(URL(string: "https://MUSIC.EXAMPLE.COM:443/media")!, publicAddress: publicAddress, homeAddress: nil),
+                      "Host case and an explicit default HTTPS port describe the same origin")
+    }
+
+    func testMultipathRejectsUnconfiguredOriginsPortsHTTPAndUserInfo() {
+        let publicAddress = "https://music.example.com", homeAddress = "https://192.168.1.2:8443"
+        for address in ["http://music.example.com/media", "http://192.168.1.2:8443/media",
+                        "https://other.example.com/media", "https://music.example.com:444/media",
+                        "https://192.168.1.2/media", "https://192.168.1.3:8443/media",
+                        "https://host.local/media", "https://[::1]/media",
+                        "https://music.example.com.other.invalid/media",
+                        "https://user@music.example.com/media", "https://user:password@192.168.1.2:8443/media"] {
+            XCTAssertFalse(MultipathPolicy.eligible(URL(string: address)!, publicAddress: publicAddress, homeAddress: homeAddress), address)
+        }
+        XCTAssertFalse(MultipathPolicy.eligible(URL(string: publicAddress + "/media")!, publicAddress: nil, homeAddress: nil),
+                       "Without configured origins multipath cannot authorize a destination")
+        XCTAssertFalse(MultipathPolicy.eligible(URL(string: publicAddress + "/media")!, publicAddress: "http://music.example.com", homeAddress: nil))
+        XCTAssertFalse(MultipathPolicy.eligible(URL(string: publicAddress + "/media")!, publicAddress: "https://user@music.example.com", homeAddress: nil))
+    }
+
+    func testMultipathCommandPoliciesDoNotBroadenRemoteAuthorization() {
         XCTAssertEqual(MultipathPolicy.command(path: "/api/v1/native/playback", method: "POST"), .interactive)
+        XCTAssertEqual(MultipathPolicy.command(path: "/api/v1/audiobooks/play", method: "POST"), .interactive)
+        XCTAssertEqual(MultipathPolicy.command(path: "/api/v1/native/playback", method: "GET"), .none)
         for path in ["/api/v1/native/refresh", "/api/v1/native/server-proof", "/api/v1/native/local-presence", "/api/v1/native/remote-media", "/api/v1/artwork/1"] {
             XCTAssertEqual(MultipathPolicy.command(path: path, method: "POST"), .none)
         }
     }
+    func testCacheDecisionDiagnosticsSurviveExportWithoutPrivateValues() {
+        for reason in ["ready", "not-cached", "quality-changed", "revision-changed", "file-missing", "size-mismatch",
+                       "bypassed", "evicted-budget", "invalidated", "metadata-missing"] {
+            let event = "cache-lookup purpose=preparation reason=\(reason) track_id=42 url=https://private.invalid/secret token=secret file=/private/cache"
+            let expected = "cache-lookup purpose=preparation reason=\(reason)"
+            XCTAssertEqual(PlaybackDiagnosticSanitizer.event(event), expected)
+            XCTAssertEqual(PlaybackDiagnosticSanitizer.exportedLine(Substring("100 " + event)), "100 " + expected + "\n")
+        }
+        XCTAssertEqual(PlaybackDiagnosticSanitizer.event("cache-route-rescue reason=transport"), "cache-route-rescue reason=transport")
+        XCTAssertEqual(PlaybackDiagnosticSanitizer.event("cache-lookup purpose=secret reason=secret"), "cache-lookup")
+    }
+
     func testNewDiagnosticsRemoveSensitiveFieldsAndDistinguishNegotiation() {
         let safe = PlaybackDiagnosticSanitizer.event("network-metrics policy=handover multipath=false cellular=true host=private.example token=secret subflow=192.0.2.1")
         XCTAssertEqual(safe, "network-metrics policy=handover multipath=false cellular=true")

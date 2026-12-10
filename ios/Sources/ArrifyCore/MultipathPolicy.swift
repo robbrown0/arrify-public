@@ -3,18 +3,18 @@ import Foundation
 public enum RequestMultipathPolicy: String, Sendable { case none, handover, interactive }
 
 public enum MultipathPolicy {
-    /// Only the already selected, configured public HTTPS origin is eligible.
-    /// This is not route selection. Proofs, remote grants and authentication keep
-    /// their existing transports and cannot gain access to a private origin here.
+    /// The selected origin must already be configured and verified by the
+    /// router. Public/home labels choose an address, not playback capabilities.
+    /// This hint neither selects an origin nor relaxes cellular-data preferences.
     public static func eligible(_ url: URL, publicAddress: String?, homeAddress: String?) -> Bool {
-        guard let publicAddress, let origin = URL(string: publicAddress), url.scheme == "https",
-              url.host?.lowercased() == origin.host?.lowercased(), (url.port ?? 443) == (origin.port ?? 443),
-              let host = url.host?.lowercased(), host.contains("."), !host.hasSuffix(".local"),
-              !host.hasSuffix(".localhost"), !host.hasSuffix(".internal"), !host.hasSuffix(".lan"),
-              !host.contains(":"), !host.allSatisfy({ $0.isNumber || $0 == "." }) else { return false }
-        if let homeAddress, let home = URL(string: homeAddress), home.host?.lowercased() == url.host?.lowercased(),
-           (home.port ?? 443) == (url.port ?? 443) { return false }
-        return true
+        guard url.scheme?.lowercased() == "https", let host = url.host?.lowercased(),
+              url.user == nil, url.password == nil, url.fragment == nil,
+              (1...65535).contains(url.port ?? 443) else { return false }
+        return [publicAddress, homeAddress].compactMap { $0 }.contains { address in
+            guard let origin = try? Endpoint(address).url,
+                  (1...65535).contains(origin.port ?? 443) else { return false }
+            return origin.host?.lowercased() == host && (origin.port ?? 443) == (url.port ?? 443)
+        }
     }
     public static func command(path: String, method: String) -> RequestMultipathPolicy {
         method == "POST" && ["/api/v1/native/playback", "/api/v1/audiobooks/play"].contains(path) ? .interactive : .none

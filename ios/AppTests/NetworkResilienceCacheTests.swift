@@ -712,6 +712,46 @@ final class NetworkResilienceCacheTests: XCTestCase {
         XCTAssertTrue(requests.allSatisfy { !$0.constrained && $0.background })
     }
 
+    @MainActor func testVerifiedHomeAndPublicCacheTransfersUseTheSameTransportPreferences() async throws {
+        let saved = NetworkResilienceSettings.current
+        defer { NetworkResilienceSettings.save(saved) }
+        let transport = CacheRouteEvidenceTransport(entered: {}, holdPublicProof: false)
+        let client = APIClient(transport: transport, store: UITestStore())
+        try await client.login(endpoint: "https://public.test", homeEndpoint: "https://home.test",
+                               username: "fixture", password: "fixture", deviceName: "Test")
+        let probe = ResilienceDownloadProbe()
+        let cache = AudioCache(requestDownload: { request, multipath in
+            try await probe.download(request, multipath: multipath)
+        }, freeSpace: { 2 << 30 })
+        defer { cache.reset() }
+        var trackID = 0
+        for home in [false, true] {
+            for multipathEnabled in [false, true] {
+                for cellularAllowed in [false, true] {
+                    trackID += 1
+                    await transport.setHomeAvailable(home)
+                    await client.networkChanged()
+                    var options = saved; options.multipath = multipathEnabled
+                    NetworkResilienceSettings.save(options)
+                    cache.configure(PredictiveCachePlan(), cellular: cellularAllowed)
+                    await cache.fill(try manifest([trackID]), api: client)
+                    let requests = await probe.requests
+                    let request = try XCTUnwrap(requests.last)
+                    XCTAssertEqual(requests.count, trackID, "Each case must make a new uncached transfer")
+                    XCTAssertEqual(request.url.host, home ? "home.test" : "public.test", "The request must use the actually verified selected origin")
+                    XCTAssertEqual(request.url.lastPathComponent, String(trackID))
+                    XCTAssertEqual(request.multipath, multipathEnabled && !ProcessInfo.processInfo.isLowPowerModeEnabled,
+                                   "Origin designation must not change the user's multipath choice")
+                    XCTAssertEqual(request.cellular, cellularAllowed)
+                    XCTAssertEqual(request.expensive, cellularAllowed)
+                    XCTAssertFalse(request.constrained)
+                    XCTAssertTrue(request.background)
+                    XCTAssertEqual(cache.items.first?.state, "ready")
+                }
+            }
+        }
+    }
+
     @MainActor func testRevokingCellularPrefetchRejectsLateCompletion() async throws {
         let api = try await api(), manifest = try manifest([1])
         let entered = expectation(description: "Cellular-enabled prefetch entered")
@@ -917,6 +957,48 @@ final class NetworkResilienceCacheTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: original[0].path))
     }
 
+    @MainActor func testPublicAndHomeRouteGrantChangesReuseTheSameCompletedRepresentation() async throws {
+        for initialHome in [false, true] {
+            let transport = CacheRouteEvidenceTransport(entered: {}, holdPublicProof: false)
+            await transport.setHomeAvailable(initialHome)
+            let client = APIClient(transport: transport, store: UITestStore())
+            try await client.login(endpoint: "https://public.test", homeEndpoint: "https://home.test",
+                                   username: "fixture", password: "fixture", deviceName: "Test")
+            let probe = ResilienceDownloadProbe()
+            let cache = AudioCache(download: { try await probe.download($0) }, freeSpace: { 2 << 30 })
+            defer { cache.reset() }
+            var completed: URL?
+            for (index, home) in [initialHome, !initialHome, initialHome].enumerated() {
+                await transport.setHomeAvailable(home)
+                await client.networkChanged()
+                // A stream capability may be reissued with a different path,
+                // query and expiry while its media identity remains unchanged.
+                let path = index == 1 ? "/api/v1/stream/reissued/1" : "/api/v1/stream/1"
+                let item: [String: Any] = ["track_id": 1, "source_revision": "fixture-v1", "profile": "original",
+                    "state": "ready", "size_bytes": 4, "mime_type": "audio/mpeg", "duration_seconds": 120,
+                    "url": path + "?native_grant=fixture-\(index)&profile=original",
+                    "url_expires": Int(Date().timeIntervalSince1970) + 3600 + index * 900]
+                let raw = try JSONSerialization.data(withJSONObject: ["owner_epoch": 1, "queue_revision": 1,
+                    "retry_after_seconds": 1, "items": [item]])
+                let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
+                let media = try decoder.decode(Manifest.self, from: raw)
+                let route = try await client.mediaURL(media.items[0])
+                XCTAssertEqual(route.host, home ? "home.test" : "public.test", "Exercise actual verified public/home selection in both directions")
+                let connection = await client.connection()
+                XCTAssertEqual(connection.home, home)
+                await cache.fill(media, api: client)
+                let file = try XCTUnwrap(cache.file(for: media.items[0]))
+                if let completed { XCTAssertEqual(file, completed, "Server route and capability renewal must not change the cache key") }
+                else { completed = file }
+                XCTAssertEqual(cache.items.first?.state, "ready")
+                XCTAssertEqual(cache.downloadedBytes, 4)
+                XCTAssertEqual(try Data(contentsOf: file), Data([1, 2, 3, 4]))
+            }
+            let downloads = await probe.calls
+            XCTAssertEqual(downloads, [1], "Switching public↔home must reuse bytes rather than duplicate the download")
+        }
+    }
+
     @MainActor func testRetainedFilesStillRequireMatchingSourceAndQualityAndAreClearedOnReset() async throws {
         let api = try await api(), original = try manifest([1, 2, 3, 4])
         let probe = ResilienceDownloadProbe()
@@ -957,6 +1039,27 @@ final class NetworkResilienceCacheTests: XCTestCase {
         XCTAssertNotNil(cache.file(for: changed.items[0]))
         XCTAssertFalse(FileManager.default.fileExists(atPath: old.path), "Actual replacement may reclaim the old bytes to respect the budget")
         XCTAssertEqual(cache.downloadedBytes, 4)
+        let calls = await probe.calls
+        XCTAssertEqual(calls, [1, 1])
+    }
+
+    @MainActor func testBypassedSameRepresentationCanBeReplacedWithinFullCacheBudget() async throws {
+        let api = try await api(), media = try manifest([1])
+        let probe = ResilienceDownloadProbe()
+        let cache = AudioCache(download: { try await probe.download($0) }, freeSpace: { 2 << 30 })
+        defer { cache.reset() }
+        cache.configure(PredictiveCachePlan(byteLimit: 4), cellular: false)
+        await cache.fill(media, api: api)
+        let old = try XCTUnwrap(cache.file(for: media.items[0]))
+        cache.bypass(1, matching: old)
+        XCTAssertNil(cache.file(for: media.items[0]))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: old.path))
+        await cache.fill(media, api: api)
+        let replacement = try XCTUnwrap(cache.file(for: media.items[0]), "A bypassed resident must not permanently consume the only slot for its own replacement")
+        XCTAssertNotEqual(replacement, old)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: old.path))
+        XCTAssertEqual(cache.downloadedBytes, 4)
+        XCTAssertEqual(cache.items.first?.state, "ready")
         let calls = await probe.calls
         XCTAssertEqual(calls, [1, 1])
     }
@@ -1102,6 +1205,7 @@ private actor TimedOutCacheProbe {
 
 private actor ResilienceDownloadProbe {
     struct Request: Sendable {
+        let url: URL
         let cellular: Bool
         let expensive: Bool
         let constrained: Bool
@@ -1121,7 +1225,7 @@ private actor ResilienceDownloadProbe {
         self.held = held; self.entered = entered; self.cancelled = cancelled
     }
     func download(_ request: URLRequest, multipath: Bool) async throws -> (URL, URLResponse) {
-        requests.append(Request(cellular: request.allowsCellularAccess, expensive: request.allowsExpensiveNetworkAccess,
+        requests.append(Request(url: try XCTUnwrap(request.url), cellular: request.allowsCellularAccess, expensive: request.allowsExpensiveNetworkAccess,
                                 constrained: request.allowsConstrainedNetworkAccess,
                                 background: request.networkServiceType == .background, multipath: multipath))
         return try await download(XCTUnwrap(request.url))
@@ -1249,8 +1353,13 @@ private actor CacheRouteEvidenceDownload {
 private actor CacheRouteEvidenceTransport: HTTPTransport {
     private let key = P256.Signing.PrivateKey()
     private let entered: @Sendable () -> Void
+    private let holdPublicProof: Bool
+    private var homeAvailable = true
     private var continuation: CheckedContinuation<Void, Never>?
-    init(entered: @escaping @Sendable () -> Void) { self.entered = entered }
+    init(entered: @escaping @Sendable () -> Void, holdPublicProof: Bool = true) {
+        self.entered = entered; self.holdPublicProof = holdPublicProof
+    }
+    func setHomeAvailable(_ value: Bool) { homeAvailable = value }
     func release() { continuation?.resume(); continuation = nil }
     func send(_ request: URLRequest) async throws -> HTTPResult {
         let path = try XCTUnwrap(request.url).path
@@ -1259,7 +1368,8 @@ private actor CacheRouteEvidenceTransport: HTTPTransport {
                                "features": ["rotating_refresh", "native_media_manifest_v1", "native_catalog_v1", "native_playback_v1"]])
         }
         if path.hasSuffix("server-proof") {
-            if request.url?.host == "public.test" {
+            if request.url?.host == "home.test", !homeAvailable { throw URLError(.notConnectedToInternet) }
+            if request.url?.host == "public.test", holdPublicProof {
                 await withCheckedContinuation { continuation = $0; entered() }
             }
             let input = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(request.httpBody)) as? [String: String])

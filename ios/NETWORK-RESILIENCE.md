@@ -102,6 +102,44 @@ Missing duration or a missing file ends the estimate. File inspection occurs
 outside the settings render pass. Do not label a requested cache target as
 achieved coverage, or a complete file as media-integrity/decoding proof.
 
+### Candidate: cache-first recovery and trustworthy readiness
+
+Completed usable audio remains eligible when VPN or server connectivity fails.
+Explicit Next may leave a failed, opening or recovering current item when its
+ordered successor is complete and the existing owner/queue/receipt checks hold.
+Automatic completion retains its current-item health and occurrence checks.
+
+Preparation and recovery share one URL resolver. It checks matching local bytes
+before network work, after each successful await, and after allowlisted transient
+transport failures. Cancellation, access denial, queue conflicts and server identity
+rejections cannot be converted into cached playback. Recovery reopens usable local
+media within its existing three-attempt/30-second budget. An audio-session failure
+does not condemn the file; a nonprogressing local URL is skipped only within that
+recovery. Rebuilding the music engine also rebinds its owned native control session,
+retires the old command center and resets metadata publication before normal
+playback updates. It does not claim another player’s controls or activate audio
+by itself. Actual failed media instances retain streaming fallback. An unprotected
+bypassed instance may be reclaimed when replacing it within a full cache.
+
+The Current/Next status projects the actual known queue and validates the same
+representation and completed-file eligibility as playback. It updates from playback
+and cache events plus the existing watchdog, without filesystem work in SwiftUI
+rendering or an additional timer. Repeated queue occurrences stay visible; heartbeat
+reports count each resident file once. Bounded cache-decision diagnostics distinguish
+missing files, size mismatch, source/quality changes, bypass and capacity eviction,
+without track identifiers, paths, grants or credentials.
+
+Public and home origins share cache identity and playback/recovery rules. Both
+configured, verified HTTPS origins may use the same optional multipath policy;
+the label only controls address preference. The transport hint keeps the chosen
+URL, TLS/proof checks and data preferences. It does not force private traffic
+through the public origin, and actual handover still requires server/network
+support. See [Apple’s multipath guidance](https://developer.apple.com/documentation/foundation/improving-network-reliability-using-multipath-tcp).
+
+These are app changes. Physical VPN and audio-route acceptance remains separate
+from simulator regression qualification, and external beta distribution stays held
+until the corrected candidate qualifies.
+
 ### Candidate: resumable music prefetch
 
 The existing single speculative worker owns a reusable foreground download-task
@@ -198,14 +236,15 @@ enables the existing optional automatic-download preference.
 
 | Traffic | Multipath policy | Boundary |
 | --- | --- | --- |
-| Main-app music playback commands and audiobook start | Interactive | Only already selected configured public HTTPS origin; independent toggle |
-| Temporary music downloads | Handover | Same public-origin check, data preference and constrained-path restriction |
+| Main-app music playback commands and audiobook start | Interactive | Already selected, verified configured HTTPS origin (public or home); independent toggle |
+| Temporary music downloads | Handover | Same configured-origin check, data preference and constrained-path restriction |
 | Authentication, server/local proofs, remote-control grants, metadata, artwork, event stream, progress sync | None | Existing transport, ownership and same-network rules preserved |
 | Permanent background audiobook downloads | None | Existing background behavior retained; Multipath not qualified for this path |
 | AVPlayer media requests | System-managed | App URLSession settings do not configure AVPlayer |
 
 Aggregate mode is not used. Transport policy never chooses a different URL;
-private/home origins and literal IP/local hosts are ineligible. Redirects remain
+public and home origins have the same eligibility, including configured private
+IP/local hosts. Only the router’s verified selected origin is used. Redirects remain
 rejected for API calls and are now rejected for music downloads. Turning off
 Multipath affects subsequent eligible requests, without replaying a mutation or
 reconstructing successful playback. The system may use ordinary TCP or HTTP/3.

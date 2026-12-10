@@ -414,6 +414,9 @@ extension PlaybackTransitionTests {
             }
             XCTAssertEqual(player.state?.currentTrackId, id)
             XCTAssertTrue(player.playbackProgressConfirmed)
+            let rows = player.cache.statusItems(state: player.state, profile: "original")
+            XCTAssertEqual(Array(rows.prefix(4).map(\.id)), Array(id...(id + 3)), "Displayed Current/Next must follow the audible offline occurrence")
+            XCTAssertTrue(rows.prefix(4).allSatisfy { $0.state == "ready" })
         }
         let commits = await transport.nextCommits
         let requests = await transport.offlineRequests
@@ -434,6 +437,63 @@ extension PlaybackTransitionTests {
         XCTAssertEqual(player.state?.currentTrackId, 7)
         XCTAssertTrue(player.playbackProgressConfirmed)
         XCTAssertGreaterThan(player.player.currentTime().seconds, clock)
+    }
+
+    @MainActor func testPathLossAndRepeatedVPNStyleCallbacksPreserveAudioAcrossCachedSkips() async throws {
+        let settings = NetworkResilienceSettings.current
+        let invalidations = CachePathInvalidationProbe()
+        let (player, transport) = try await fixture(cachedNext: true, windowSize: 4, queueSize: 12, extendedCache: true,
+            monitorNetwork: false, onNetworkInvalidation: { await invalidations.record() })
+        defer { player.stop(); NetworkResilienceSettings.save(settings) }
+        try await settleSourceFixture(player)
+        let media = try (1...12).map { try XCTUnwrap(player.cache.completedMedia($0)) }
+        let files = try media.map { try XCTUnwrap(player.cache.file(for: $0)) }
+        var options = player.resilience.options
+        options.cacheSize = .large; options.predictions = false
+        player.resilience.options = options
+        await transport.setNetworkUnavailable(true)
+        player.start()
+        var readyCallbacks = 0
+        player.onNetworkAvailable = { readyCallbacks += 1 }
+        let paths: [PlaybackNetworkSnapshot] = [
+            .init(satisfied: true, wifi: true, path: .init(.wifi)),
+            .init(satisfied: false, wifi: false, path: .init(.unavailable)),
+            .init(satisfied: true, wifi: false, path: .init(.cellular, expensive: true)),
+            .init(satisfied: false, wifi: false, path: .init(.unavailable)),
+            .init(satisfied: true, wifi: true, path: .init(.wifi)),
+            .init(satisfied: true, wifi: true, path: .init(.wifi)),
+            .init(satisfied: true, wifi: true, path: .init(.wifi, constrained: true))
+        ]
+        var expectedReady = 0
+        for (index, path) in paths.enumerated() {
+            let current = try XCTUnwrap(player.player.currentItem), clock = current.currentTime().seconds
+            player.receiveNetworkPath(path)
+            if path.satisfied { expectedReady += 1 }
+            for _ in 0..<400 {
+                if await invalidations.count >= index, readyCallbacks >= expectedReady { break }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            let count = await invalidations.count
+            XCTAssertGreaterThanOrEqual(count, index, "Identical interface flags still represent a new VPN/gateway generation")
+            XCTAssertTrue(player.player.currentItem === current, "A network callback must not replace the current cached player item")
+            for _ in 0..<300 where current.currentTime().seconds <= clock + 0.05 {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertGreaterThan(current.currentTime().seconds, clock + 0.05)
+            await player.send("next")
+            let target = index + 2
+            for _ in 0..<500 where player.state?.currentTrackId != target || !player.playbackProgressConfirmed {
+                player.checkPlaybackProgress(); try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertEqual(player.state?.currentTrackId, target)
+            XCTAssertTrue(player.playbackProgressConfirmed)
+            XCTAssertEqual((player.player.currentItem?.asset as? AVURLAsset)?.url, files[target - 1])
+            XCTAssertEqual(player.cache.statusItems(state: player.state, profile: "original").first?.id, target)
+        }
+        for (item, file) in zip(media, files) { XCTAssertEqual(player.cache.file(for: item), file) }
+        let failedRequests = await transport.offlineRequests, commits = await transport.nextCommits
+        XCTAssertGreaterThan(failedRequests, 0, "The path workers must encounter actual failed server requests")
+        XCTAssertEqual(commits, 0, "All \(paths.count) local skips must work before any server acknowledgement")
     }
 
     @MainActor func testStalePausedForegroundReadCannotUndoCachedResume() async throws {
@@ -765,6 +825,28 @@ extension PlaybackTransitionTests {
             XCTAssertTrue(player.playbackProgressConfirmed, "Missing server media metadata must not block readable authorized local files")
             XCTAssertEqual((player.player.currentItem?.asset as? AVURLAsset)?.url, files[index])
         }
+    }
+
+    @MainActor func testUnavailableManifestDoesNotBlockOfflineRecoveryOfCompletedCurrentAudio() async throws {
+        let (player, transport) = try await fixture(cachedNext: true, windowSize: 4, extendedCache: true)
+        defer { player.stop() }
+        try await settleSourceFixture(player)
+        let media = try XCTUnwrap(player.cache.completedMedia(1)), file = try XCTUnwrap(player.cache.file(for: media))
+        await transport.useUnavailableRepresentations()
+        await player.send("shuffle")
+        for _ in 0..<500 { if await transport.preparingManifestResponses > 0 { break }; try await Task.sleep(for: .milliseconds(10)) }
+        let responses = await transport.preparingManifestResponses
+        XCTAssertGreaterThan(responses, 0, "Replace the media window with actual unavailable placeholders")
+        await transport.setNetworkUnavailable(true)
+        player.recoverServerRoute()
+        for _ in 0..<600 where player.recovering || !player.playbackProgressConfirmed {
+            player.checkPlaybackProgress(); try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(player.playbackProgressConfirmed)
+        XCTAssertFalse(player.playbackFailed)
+        XCTAssertFalse(player.recovering)
+        XCTAssertEqual((player.player.currentItem?.asset as? AVURLAsset)?.url, file)
+        XCTAssertEqual(player.cache.file(for: media), file)
     }
 
     @MainActor func testCachedNextAndNaturalEndPreserveUsefulPredictiveTransfer() async throws {
@@ -1429,6 +1511,11 @@ extension PlaybackTransitionTests {
             await probe.releaseDownloads(); await speculative.value
         }
     }
+}
+
+private actor CachePathInvalidationProbe {
+    private(set) var count = 0
+    func record() { count += 1 }
 }
 
 @MainActor private final class ReconciliationAssertions: PlaybackBackgroundTasks {

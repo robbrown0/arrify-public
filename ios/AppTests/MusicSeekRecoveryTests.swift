@@ -274,25 +274,27 @@ import ArrifyCore
         try await wait { player.playbackProgressConfirmed && player.player.currentTime().seconds > 57.1 && !player.recovering }
     }
 
-    func testFailedFreshLocalSeekRetryFallsThroughToStreamWithoutQuarantiningHealthyFile() async throws {
+    func testActivationFailureAfterFreshLocalSeekRetriesCacheWithoutRequestingStream() async throws {
         var requested: [URL] = []
         let audio = SeekRecoveryAudio()
         let (player, transport, file) = try await fixture(audio: audio, seek: { _, _ in false }, requested: { requested.append($0) })
         defer { Task { await transport.releaseCurrentManifest() }; player.stop(); try? FileManager.default.removeItem(at: file) }
-        audio.failActivation = audio.activations + 1
+        let initialActivations = audio.activations
+        audio.failActivation = initialActivations + 1
         let manifest = try await player.api.manifest(deviceId: player.deviceId, epoch: 1, profile: "original", currentOnly: true)
         let media = try XCTUnwrap(manifest.items.first { $0.trackId == 1 })
         let cached = try XCTUnwrap(player.cache.file(for: media))
         await transport.holdCurrentManifest()
         await player.send("seek", seek: 84)
-        try await wait { await transport.currentManifestWaiting }
-        XCTAssertEqual(requested.count, 2); XCTAssertEqual(requested.last, cached)
-        XCTAssertEqual(player.cache.file(for: media), cached, "An activation/clock failure is not proof of corrupt bytes")
-        await transport.releaseCurrentManifest()
         try await wait { player.playbackProgressConfirmed && player.player.currentTime().seconds > 84.1 && !player.recovering }
-        XCTAssertEqual(requested.count, 3, "A failed local attempt must fall through rather than loop over the same file")
-        XCTAssertEqual(requested.last?.isFileURL, false)
+        let manifestWaiting = await transport.currentManifestWaiting
+        XCTAssertFalse(manifestWaiting, "An audio-session activation failure must not require a server manifest for healthy cached audio")
+        XCTAssertEqual(audio.activations, initialActivations + 2, "Retry the one failed activation once, without an unbounded recovery loop")
+        XCTAssertEqual(requested.count, 3, "Initial playback plus two bounded local recovery attempts")
+        XCTAssertTrue(requested.allSatisfy { $0 == cached }, "Both recovery attempts must use the same completed file")
         XCTAssertEqual(player.cache.file(for: media), cached)
+        let commands = await transport.seekCommands
+        XCTAssertEqual(commands, [84], "Audio-session recovery never replays the acknowledged Seek")
     }
 }
 
