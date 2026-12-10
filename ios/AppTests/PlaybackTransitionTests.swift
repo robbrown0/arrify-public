@@ -1668,24 +1668,6 @@ final class PlaybackTransitionTests: XCTestCase {
         XCTAssertEqual(player.state?.currentTrackId, 2, "The retired recovery response cannot restore the previous song")
     }
 
-    @MainActor func testExplicitCachedNextCanReplaceUnknownCurrentItemWhileOffline() async throws {
-        let (player, transport, server) = try await startup()
-        defer { player.stop(); server.stop() }
-        let first = try XCTUnwrap(player.player.currentItem)
-        XCTAssertEqual(first.status, .unknown, "The real accepted HTTP request must still be waiting for headers")
-        let media = try XCTUnwrap(player.cache.completedMedia(2)), next = try XCTUnwrap(player.cache.file(for: media))
-        await transport.setNetworkUnavailable(true)
-        await player.send("next")
-        for _ in 0..<500 where player.state?.currentTrackId != 2 || !player.playbackProgressConfirmed {
-            player.checkPlaybackProgress(); try await Task.sleep(for: .milliseconds(10))
-        }
-        XCTAssertEqual(player.state?.currentTrackId, 2)
-        XCTAssertTrue(player.playbackProgressConfirmed, "An unknown current item does not invalidate a witnessed complete successor")
-        XCTAssertFalse(player.player.currentItem === first)
-        XCTAssertEqual((player.player.currentItem?.asset as? AVURLAsset)?.url, next)
-        XCTAssertNotNil(player.cache.file(for: media))
-    }
-
     @MainActor func testExplicitCachedNextRebuildsEngineAfterRealCurrentItemFailureOffline() async throws {
         let (player, transport) = try await fixture(cachedNext: true)
         let invalid = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
@@ -2002,6 +1984,24 @@ final class PlaybackTransitionTests: XCTestCase {
 }
 
 final class MusicStartupRecoveryTests: XCTestCase {
+    @MainActor func testExplicitCachedNextCanReplaceUnknownCurrentItemWhileOffline() async throws {
+        let (player, transport, server) = try await startup()
+        defer { player.stop(); server.stop() }
+        let first = try XCTUnwrap(player.player.currentItem)
+        XCTAssertEqual(first.status, .unknown, "The real accepted HTTP request must still be waiting for headers")
+        let media = try XCTUnwrap(player.cache.completedMedia(2)), next = try XCTUnwrap(player.cache.file(for: media))
+        await transport.setNetworkUnavailable(true)
+        await player.send("next")
+        for _ in 0..<500 where player.state?.currentTrackId != 2 || !player.playbackProgressConfirmed {
+            player.checkPlaybackProgress(); try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(player.state?.currentTrackId, 2)
+        XCTAssertTrue(player.playbackProgressConfirmed, "An unknown current item does not invalidate a witnessed complete successor")
+        XCTAssertFalse(player.player.currentItem === first)
+        XCTAssertEqual((player.player.currentItem?.asset as? AVURLAsset)?.url, next)
+        XCTAssertNotNil(player.cache.file(for: media))
+    }
+
     override func setUp() { super.setUp(); executionTimeAllowance = 60 }
 
     @MainActor func testPreparationDeadlineRecordsOpeningFailureBeforeCancellingUnknownItem() async throws {
