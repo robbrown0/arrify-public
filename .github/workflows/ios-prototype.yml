@@ -1,57 +1,39 @@
-name: Pending ownership read regression diagnostic
+name: Completed keyboard visibility regression diagnostic
 on:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  ownership-refresh:
+  search-keyboard:
     runs-on: xcode-27
     timeout-minutes: 60
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-      - name: Reset and warm selected iPad
+      - name: Reset and warm selected iPhone
         run: |
           mkdir -p build
-          DEVICE=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(x["udid"] for group in d["devices"].values() for x in group if x["name"].startswith("iPad")))')
+          DEVICE=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(x["udid"] for group in d["devices"].values() for x in group if x["name"].startswith("iPhone")))')
           echo "DEVICE=$DEVICE" >> "$GITHUB_ENV"
           xcrun simctl shutdown all
           xcrun simctl erase "$DEVICE"
           xcrun simctl bootstatus "$DEVICE" -b
-      - name: Prove dropped read-only ownership refresh on original implementation
+      - name: Verify actual keyboard visibility and search playback flows
         run: |
-          cp ios/App/PlaybackCoordinator.swift build/corrected-PlaybackCoordinator.swift
-          git fetch --no-tags --depth=1 origin ce4843091df1ca53ba3ec30f7b57e51b73951080
-          git show ce4843091df1ca53ba3ec30f7b57e51b73951080:ios/App/PlaybackCoordinator.swift > ios/App/PlaybackCoordinator.swift
-          set +e
           set -o pipefail
-          xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator -resultBundlePath build/Original.xcresult -only-testing:ArrifyAppTests/PlaybackTransitionTests/testRepeatedInactiveFencesExplicitMusicActivationAndRemoteOwnership CODE_SIGNING_ALLOWED=NO -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600 test 2>&1 | tee build/original-tests.log
-          RESULT=${PIPESTATUS[0]}
-          set -e
-          test "$RESULT" -ne 0
-          python3 - <<'CHECK'
-          from pathlib import Path
-          import re
-          s=Path('build/original-tests.log').read_text()
-          assert re.search(r'error:.*testRepeatedInactiveFencesExplicitMusicActivationAndRemoteOwnership.*XCTAssertFalse failed',s)
-          assert re.search(r"Test Case .*testRepeatedInactiveFencesExplicitMusicActivationAndRemoteOwnership.* failed",s)
-          assert 'exceeded execution time allowance' not in s
-          print('Original dropped ownership refresh reproduced with held stale read')
-          CHECK
-      - name: Verify corrected ownership refresh and playback lifecycle regressions
+          xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator -resultBundlePath build/Search.xcresult -only-testing:ArrifyUITests/LaunchTests/testTakeoverFooterClearsAllDestinations -only-testing:ArrifyUITests/LaunchTests/testSearchFirstFocusDuringLocalPlayback -only-testing:ArrifyUITests/LaunchTests/testSearchFirstFocusWithRemotePlaybackAndTakeover -only-testing:ArrifyUITests/LaunchTests/testLongTitlePlayerDismissalRestoresSearchResponsiveness CODE_SIGNING_ALLOWED=NO -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 900 test 2>&1 | tee build/search-tests.log
+      - name: Export search failure evidence
+        if: always()
         run: |
-          cp build/corrected-PlaybackCoordinator.swift ios/App/PlaybackCoordinator.swift
-          set -o pipefail
-          xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator -resultBundlePath build/Corrected.xcresult -only-testing:ArrifyAppTests/PlaybackTransitionTests -only-testing:ArrifyAppTests/AudioSessionLifecycleTests -only-testing:ArrifyAppTests/SystemMediaControlTests CODE_SIGNING_ALLOWED=NO -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600 test 2>&1 | tee build/corrected-tests.log
-      - name: Preserve original failure and corrected results
+          xcrun xcresulttool export attachments --path build/Search.xcresult --output-path build/screenshots
+      - name: Preserve keyboard regression results
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: pending-ownership-refresh
+          name: completed-search-keyboard-visibility
           path: |
-            build/Original.xcresult
-            build/Corrected.xcresult
-            build/original-tests.log
-            build/corrected-tests.log
+            build/Search.xcresult
+            build/search-tests.log
+            build/screenshots
           retention-days: 14

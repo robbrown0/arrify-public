@@ -500,6 +500,8 @@ private struct PhoneSearchPlayerLayout<Content: View>: View {
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) { _ in
             guard isActive else { return }
             PlaybackDiagnostics.event("search-keyboard-did-show")
+            // The Search tab can become active after willShow was delivered.
+            keyboardVisible = true
         }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
             guard isActive else { return }
@@ -509,6 +511,7 @@ private struct PhoneSearchPlayerLayout<Content: View>: View {
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidHideNotification)) { _ in
             guard isActive else { return }
             PlaybackDiagnostics.event("search-keyboard-did-hide")
+            keyboardVisible = false
         }
     }
 }
