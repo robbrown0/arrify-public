@@ -30,6 +30,7 @@ jobs:
         run: |
           mkdir -p build
           cp ios/App/AudiobookStore.swift "$RUNNER_TEMP/corrected-AudiobookStore.swift"
+          git fetch --no-tags --depth=1 origin 27e62d490b068535ece60854e2e4c1e8d5dab2bf
           git show 27e62d490b068535ece60854e2e4c1e8d5dab2bf:ios/App/AudiobookStore.swift > ios/App/AudiobookStore.swift
           set +e
           xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator -resultBundlePath build/OriginalDevicePlace.xcresult -only-testing:ArrifyAppTests/AudiobookDownloadTests/testDevicePlaceRecoveryClearsOldOnlineConflictAndKeepsCachedAudioPlaying -only-testing:ArrifyAppTests/AudiobookDownloadTests/testDevicePlaceRecoveryWaitsForSaveAndDoesNotAdoptADifferentSyncedPlace CODE_SIGNING_ALLOWED=NO -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600 test 2>&1 | tee build/original-device-place.log
