@@ -724,10 +724,13 @@ extension PlaybackTransitionTests {
         try await settleSourceFixture(player)
         await transport.usePreparingRepresentations()
         await player.send("shuffle")
-        for _ in 0..<500 where player.cache.completedMedia(1)?.state != "queued" { try await Task.sleep(for: .milliseconds(10)) }
+        for _ in 0..<500 {
+            if await transport.preparingManifestResponses > 0 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
         let responses = await transport.preparingManifestResponses
         XCTAssertGreaterThan(responses, 0)
-        XCTAssertEqual(player.cache.completedMedia(1)?.state, "queued")
+        XCTAssertEqual(player.cache.completedMedia(1)?.state, "ready", "Completed bytes retain their own ready representation metadata")
         let revision = player.state?.queueRevision
         await player.send("pause")
         XCTAssertEqual(player.state?.queueRevision, revision, "Readable local bytes must qualify independently of server rendering status")
@@ -737,6 +740,33 @@ extension PlaybackTransitionTests {
         XCTAssertTrue(player.playbackProgressConfirmed)
         XCTAssertNil(player.message)
     }
+    @MainActor func testUnavailableManifestStillAllowsResumeAndTwoCachedSkipsOffline() async throws {
+        let (player, transport) = try await fixture(cachedNext: true, windowSize: 4, extendedCache: true)
+        defer { player.stop() }
+        try await settleSourceFixture(player)
+        let media = try [1, 2, 3].map { try XCTUnwrap(player.cache.completedMedia($0)) }
+        let files = try media.map { try XCTUnwrap(player.cache.file(for: $0)) }
+        await transport.useUnavailableRepresentations()
+        await player.send("shuffle")
+        for _ in 0..<500 {
+            if await transport.preparingManifestResponses > 0 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let responses = await transport.preparingManifestResponses
+        XCTAssertGreaterThan(responses, 0, "The server must actually return unavailable placeholders")
+        await player.send("pause")
+        await transport.setNetworkUnavailable(true)
+        for (index, id) in [1, 2, 3].enumerated() {
+            await player.send(id == 1 ? "resume" : "next")
+            for _ in 0..<500 where player.state?.currentTrackId != id || !player.playbackProgressConfirmed {
+                player.checkPlaybackProgress(); try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertEqual(player.state?.currentTrackId, id)
+            XCTAssertTrue(player.playbackProgressConfirmed, "Missing server media metadata must not block readable authorized local files")
+            XCTAssertEqual((player.player.currentItem?.asset as? AVURLAsset)?.url, files[index])
+        }
+    }
+
     @MainActor func testCachedNextAndNaturalEndPreserveUsefulPredictiveTransfer() async throws {
         for automatic in [false, true] {
             let probe = StartupCacheProbe()
@@ -771,6 +801,42 @@ extension PlaybackTransitionTests {
             let after = await probe.calls
             XCTAssertEqual(after, before, "The useful asset must complete with one GET, not restart after the transition")
         }
+    }
+
+    @MainActor func testTwoSkipsUseRetainedQueuedFilesAfterCurrentOnlyRefreshWithoutNetwork() async throws {
+        let (player, transport) = try await fixture(cachedNext: true, windowSize: 4, queueSize: 12,
+                                                  extendedCache: true, preloadCachedAssets: true)
+        defer { player.stop() }
+        try await settleSourceFixture(player)
+        let full = try await player.api.manifest(deviceId: player.deviceId, epoch: 1, profile: "original", windowCount: 64)
+        let nextMedia = try [2, 3].map { id in try XCTUnwrap(full.items.first { $0.trackId == id }) }
+        let nextFiles = try nextMedia.map { try XCTUnwrap(player.cache.file(for: $0)) }
+        let currentFile = try XCTUnwrap((player.player.currentItem?.asset as? AVURLAsset)?.url)
+        XCTAssertGreaterThanOrEqual(player.player.items().count, 3, "Exercise successors actually installed in AVQueuePlayer")
+        var response = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(full)) as? [String: Any])
+        let items = try XCTUnwrap(response["items"] as? [[String: Any]])
+        response["items"] = Array(items.prefix(1)); response["queueTrackIds"] = [1]
+        let currentOnly = try JSONDecoder().decode(Manifest.self, from: JSONSerialization.data(withJSONObject: response))
+        await player.cache.fill(currentOnly, api: player.api)
+        var plan = player.cache.plan; plan.allowDownloads = false
+        player.cache.configure(plan, cellular: false)
+        await transport.setNetworkUnavailable(true)
+        // Releasing queued items must not release their completed cache files.
+        for item in player.player.items().dropFirst() { player.player.remove(item) }
+        player.cache.protect([currentFile])
+        XCTAssertTrue(nextFiles.allSatisfy { FileManager.default.fileExists(atPath: $0.path) })
+        for (index, id) in [2, 3].enumerated() {
+            await player.send("next")
+            for _ in 0..<500 where player.state?.currentTrackId != id || !player.playbackProgressConfirmed {
+                player.checkPlaybackProgress(); try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertEqual(player.state?.currentTrackId, id)
+            XCTAssertTrue(player.playbackProgressConfirmed, "Each skip must reach real local playback while every server request fails")
+            XCTAssertEqual((player.player.currentItem?.asset as? AVURLAsset)?.url, nextFiles[index])
+            XCTAssertEqual(player.cache.file(for: nextMedia[index]), nextFiles[index])
+        }
+        let commits = await transport.nextCommits
+        XCTAssertEqual(commits, 0, "Playback must not depend on a successful server skip")
     }
 
     @MainActor func testShortCacheRefreshRetainsMusicWithoutReplacingThePlayingItem() async throws {
@@ -1142,6 +1208,51 @@ extension PlaybackTransitionTests {
         let sources = await transport.selectedSources
         XCTAssertEqual(sources, [latestSource])
         XCTAssertTrue(player.isCurrentSource(latestSource))
+    }
+
+    @MainActor func testAudiobookReturnStartsRetainedMusicOfflineAndSkipsItsCachedQueue() async throws {
+        for action in ["resume", "channel", "shortcut"] {
+            let source = LibrarySource(kind: "channels", id: "spectrum")
+            let (player, transport) = try await fixture(cachedNext: true, windowSize: 4, extendedCache: true, source: source)
+            defer { player.stop() }
+            try await settleSourceFixture(player)
+            // Collection Play needs the ordered queue metadata returned by the
+            // current server, not the fixture's legacy manifest without it.
+            let manifest = try await player.api.manifest(deviceId: player.deviceId, epoch: 1, profile: "original", windowCount: 4)
+            XCTAssertNotNil(AuthorizedQueueWindow(manifest: manifest, state: try XCTUnwrap(player.state)))
+            let files = try (1...4).map { id in
+                let media = try XCTUnwrap(player.cache.completedMedia(id))
+                return try XCTUnwrap(player.cache.file(for: media))
+            }
+            let bytes = player.cache.downloadedBytes
+            player.suspendForAudiobook()
+            await player.reconcile(report: false)
+            await transport.setNetworkUnavailable(true)
+            var musicIntent = false
+            player.onExplicitMusic = { musicIntent = true }
+            if action == "channel" { await player.play(source: source) }
+            else if action == "shortcut" {
+                let resumed = await player.resumeMusicFromQuickAction()
+                XCTAssertTrue(resumed)
+            } else { await player.send("resume") }
+            for id in 1...3 {
+                if id > 1 { await player.send("next") }
+                for _ in 0..<500 where !player.playbackProgressConfirmed || player.state?.currentTrackId != id {
+                    player.checkPlaybackProgress()
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                XCTAssertEqual(player.state?.currentTrackId, id)
+                XCTAssertTrue(player.playbackProgressConfirmed, "\(action), track \(id): returning from a book must play retained music with the server unavailable")
+                XCTAssertEqual((player.player.currentItem?.asset as? AVURLAsset)?.url, files[id - 1])
+                XCTAssertNil(player.message)
+            }
+            XCTAssertTrue(musicIntent)
+            XCTAssertEqual(player.cache.downloadedBytes, bytes)
+            let selections = await transport.cachedSelectionCommits
+            let nexts = await transport.nextCommits
+            XCTAssertEqual(selections, 0)
+            XCTAssertEqual(nexts, 0, "Playback and repeated skips must precede server acknowledgement")
+        }
     }
 
     @MainActor func testMusicCacheSurvivesAudiobookSuspensionAndExplicitMusicResume() async throws {

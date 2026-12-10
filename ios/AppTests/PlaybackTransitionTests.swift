@@ -135,6 +135,8 @@ final class PlaybackTransitionTests: XCTestCase {
         await player.send("resume")
         for _ in 0..<100 where !player.isPlaying { try await Task.sleep(for:.milliseconds(20)) }
         XCTAssertTrue(player.isPlaying)
+        XCTAssertEqual(player.systemSession.info?[MPNowPlayingInfoPropertyPlaybackRate] as? Double, 1,
+                       "Returning from a book must republish the actual playing music rate")
         let started = ProcessInfo.processInfo.systemUptime
         await player.send("next")
         XCTAssertLessThan(ProcessInfo.processInfo.systemUptime-started,0.5)
@@ -2120,8 +2122,10 @@ private final class SilentMediaConnection: @unchecked Sendable {
 actor CallResumeTransitionTransport: HTTPTransport {
     private var networkUnavailable = false
     private var preparingRepresentations = false
+    private var unavailableRepresentations = false
     private(set) var preparingManifestResponses = 0
     func usePreparingRepresentations() { preparingRepresentations = true }
+    func useUnavailableRepresentations() { unavailableRepresentations = true }
     private var accountForbidden = false
     private(set) var offlineRequests = 0
     private(set) var stateRequests = 0
@@ -2479,11 +2483,13 @@ actor CallResumeTransitionTransport: HTTPTransport {
             if honorsCurrentOnly && currentOnly { ids = [current] }
             else if let cachedQueue { ids = Array(([current] + cachedQueue).prefix(count)) }
             else { ids = Array((rollingWindow ? current : 1)...min(windowSize, rollingWindow ? current + count - 1 : windowSize)) }
-            if preparingRepresentations { preparingManifestResponses += 1 }
+            if preparingRepresentations || unavailableRepresentations { preparingManifestResponses += 1 }
+            let sourceRevision: Any
+            if unavailableRepresentations { sourceRevision = NSNull() } else { sourceRevision = "fixture" }
             var result: [String: Any] = [
                 "owner_epoch": 1, "queue_revision": revision, "retry_after_seconds": 1,
-                "items": ids.map { ["track_id": $0, "profile": "original", "state": preparingRepresentations || (prepareRequested && $0 == 5) ? "queued" : "ready",
-                    "url": "/api/v1/stream/\($0)", "mime_type": "audio/wav", "size_bytes": size, "source_revision": "fixture", "duration_seconds": 180] as [String: Any] }
+                "items": ids.map { ["track_id": $0, "profile": "original", "state": unavailableRepresentations ? "unavailable" : preparingRepresentations || (prepareRequested && $0 == 5) ? "queued" : "ready",
+                    "url": "/api/v1/stream/\($0)", "mime_type": "audio/wav", "size_bytes": size, "source_revision": sourceRevision, "duration_seconds": 180] as [String: Any] }
             ]
             if extendedManifest || honorsCurrentOnly { result["window_count"] = count; result["queue_track_ids"] = ids }
             return HTTPResult(status: 200, data: try JSONSerialization.data(withJSONObject: result))

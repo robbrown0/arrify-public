@@ -695,8 +695,21 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
                 while account == accountGeneration, ticket == generation, preparing, !Task.isCancelled {
                     try await Task.sleep(for: .milliseconds(50))
                 }
+                // A ready item and completed seek can precede AVPlayer actually
+                // starting. Keep this shortcut pending during that transition;
+                // reporting failure here makes a successful first Play look lost.
+                let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+                while account == accountGeneration, ticket == generation, !Task.isCancelled,
+                      active, wantsPlayback, book?.id == selected.id, !conflict, !interrupted,
+                      player.status != .failed, player.currentItem?.status != .failed,
+                      player.timeControlStatus != .playing, ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(50))
+                }
             } catch { return false }
             guard account == accountGeneration, ticket == generation, !Task.isCancelled else { return false }
+            if active, wantsPlayback, player.timeControlStatus == .playing {
+                receivePlaybackTime(player.currentTime().seconds)
+            }
             return active && book?.id == selected.id && playing && !conflict
         } onCancel: { [weak self] in
             Task { @MainActor in
@@ -1310,7 +1323,10 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
             await synchronize(force:true, bookID:book.id)
             guard account == accountGeneration, token == generation, self.book?.id == book.id, !Task.isCancelled else { return }
             if pending[book.id]?.dirty != true {
-                if old.checkpoint.isStatusChange != true { play(remote) }
+                // The device place is now the provider's acknowledged position.
+                // Explicitly retire the older online checkpoint as well; a normal
+                // cached reconnect would try to flush that conflicting write again.
+                if old.checkpoint.isStatusChange != true { play(remote,useRemote:true,startingAt:old.checkpoint.position) }
                 else { recoveryBook = nil; recoveryCheckpoint = nil; message = nil }
             } else { conflict = true; recovery = .position }
         } catch { if account == accountGeneration, token == generation { message = "Connect to choose where to resume. Your saved place is safe." } }

@@ -5,7 +5,7 @@ import ArrifyCore
 /// Bounded read-ahead. Completed bytes can survive restart in an account scope.
 /// Downloads go to disk, are size-checked, and are never counted as ready early.
 @MainActor @Observable final class AudioCache {
-    private struct Entry { let key: String; let url: URL; let bytes: Int }
+    private struct Entry { let key: String; let url: URL; let bytes: Int; let media: MediaItem }
     private var files: [Int: Entry] = [:]
     private var protectedFiles: Set<URL> = []
     private var retiredFiles: [URL: Int] = [:]
@@ -158,7 +158,7 @@ import ArrifyCore
         directory = persistence.directory(scope: scope); persistenceScope = scope
         files = [:]; coverageMetadata = [:]; order = []
         for file in snapshot?.files ?? [] {
-            files[file.media.trackId] = Entry(key: key(file.media), url: directory.appendingPathComponent(file.name), bytes: file.bytes)
+            files[file.media.trackId] = Entry(key: key(file.media), url: directory.appendingPathComponent(file.name), bytes: file.bytes, media: file.media)
             coverageMetadata[file.media.trackId] = file.media
             order.append(file.media.trackId)
         }
@@ -200,8 +200,9 @@ import ArrifyCore
     private func persistCompletedFiles() {
         guard let scope = persistenceScope else { return }
         let records = order.compactMap { id -> MusicCacheSnapshot.File? in
-            guard let entry = files[id], !bypassedFiles.contains(entry.url), let media = coverageMetadata[id],
-                  let revision = media.sourceRevision, !revision.isEmpty else { return nil }
+            guard let entry = files[id], !bypassedFiles.contains(entry.url) else { return nil }
+            let media = entry.media
+            guard let revision = media.sourceRevision, !revision.isEmpty else { return nil }
             return .init(name: entry.url.lastPathComponent, media: media.localCacheMetadata(), bytes: entry.bytes)
         }
         persistence.save(MusicCacheSnapshot(files: records, playback: savedPlayback), scope: scope)
@@ -317,12 +318,14 @@ import ArrifyCore
     /// across a short manifest refresh. Callers must separately establish the
     /// authorized current song/ordered queue; this never grants a new queue.
     func completedMedia(_ id: Int) -> MediaItem? {
-        guard let item = coverageMetadata[id], file(for: item) != nil else { return nil }
+        guard let item = files[id]?.media, file(for: item) != nil else { return nil }
         return item
     }
     func file(for item: MediaItem) -> URL? {
         guard let entry = files[item.trackId] else { return nil }
-        guard entry.key == key(item) else { invalidate(item.trackId); return nil }
+        // A lookup for another revision/profile (or an unavailable manifest
+        // placeholder) is a miss, not evidence that the completed file is bad.
+        guard entry.key == key(item) else { return nil }
         guard let bytes = try? FileManager.default.attributesOfItem(atPath: entry.url.path)[.size] as? NSNumber,
               bytes.intValue == entry.bytes else { invalidate(item.trackId); return nil }
         return bypassedFiles.contains(entry.url) ? nil : entry.url
@@ -491,11 +494,10 @@ import ArrifyCore
         resumable?.retainOnly(wantedKeys, capacity: Int64(max(0, plan.byteLimit - downloadedBytes)))
         wantedDownloadKeys = wantedKeys
         if let active = activeDownload, !wantedKeys.contains(active.key) { active.task.cancel() }
-        // An installed item that leaves the queue keeps its existing retirement
-        // lifetime. Other complete files remain reusable until capacity is needed.
-        for id in Array(files.keys) where !wanted.contains(id) && protectedFiles.contains(files[id]!.url) {
-            if let old = files.removeValue(forKey: id) { retire(old) }
-        }
+        // A shorter manifest only changes download eligibility. In particular,
+        // keep installed successors discoverable after their AVPlayerItems are
+        // released. Actual budget pressure, replacement or invalid bytes retire
+        // completed files; omission from a response does not.
         trimToBudget()
         items = window.map { item in
             let ready = file(for: item) != nil
@@ -566,7 +568,7 @@ import ArrifyCore
                         try FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: temporary.path)
                         try FileManager.default.moveItem(at: temporary, to: target)
                         if let old = self.files[item.trackId] { self.retire(old) }
-                        self.files[item.trackId] = Entry(key: cacheKey, url: target, bytes: size)
+                        self.files[item.trackId] = Entry(key: cacheKey, url: target, bytes: size, media: item)
                         self.persistCompletedFiles()
                         self.failedTransfers.removeValue(forKey: item.trackId)
                         self.update(item.trackId, state: "ready", bytes: size)
@@ -633,7 +635,12 @@ import ArrifyCore
         // leave first; only later-priority requested files may then be reclaimed.
         // Never evict a nearer ready song merely to download a farther one.
         if let index = order.firstIndex(of: id) {
-            let candidates = order.dropFirst(index + 1).reversed().compactMap { candidate -> (Int, Entry)? in
+            var candidates: [(Int, Entry)] = []
+            // A real replacement download may reclaim its older representation
+            // when the byte/entry budget requires it. Mere lookup never does.
+            if let representation, let old = files[id], old.key != representation,
+               !protectedFiles.contains(old.url) { candidates.append((id, old)) }
+            candidates += order.dropFirst(index + 1).reversed().compactMap { candidate -> (Int, Entry)? in
                 guard let entry = files[candidate], !protectedFiles.contains(entry.url) else { return nil }
                 return (candidate, entry)
             }

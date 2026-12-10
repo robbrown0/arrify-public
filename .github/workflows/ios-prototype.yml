@@ -88,6 +88,7 @@ jobs:
   qualify:
     strategy:
       fail-fast: false
+      max-parallel: 4
       matrix:
         device: ${{ fromJSON((inputs.ipad_only || inputs.volume_alignment_only) && '["iPad"]' || '["iPhone","iPad"]') }}
         suite: ${{ fromJSON((inputs.queue_interaction_only || inputs.diagnostic_share_only || inputs.album_grid_only || inputs.book_ui_only || inputs.book_shelf_recovery_only) && '["ui"]' || (inputs.playback_priority_only || inputs.search_keyboard_only || inputs.remote_reliability_only || inputs.carplay_only || inputs.book_artwork_only || inputs.music_startup_only || inputs.book_controls_only || inputs.book_paging_only || inputs.volume_alignment_only || inputs.navigation_refresh_only || inputs.read_recovery_only || inputs.audiobooks_only) && '["targeted"]' || '["app","ui"]') }}
@@ -95,7 +96,7 @@ jobs:
         exclude:
           - { suite: app, shard: '1' }
     runs-on: xcode-27
-    timeout-minutes: 60
+    timeout-minutes: 90
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
     steps:
@@ -112,13 +113,20 @@ jobs:
       - name: Warm the selected simulator
         env:
           DEVICE_FAMILY: ${{ matrix.device }}
+          TEST_SUITE: ${{ matrix.suite }}
         run: |
           DEVICE=$(xcrun simctl list devices available -j | python3 -c 'import json,os,sys; d=json.load(sys.stdin); print(next(x["udid"] for group in d["devices"].values() for x in group if x["name"].startswith(os.environ["DEVICE_FAMILY"])))')
+          if [ "$TEST_SUITE" = "ui" ]; then
+            xcrun simctl shutdown all
+            xcrun simctl erase "$DEVICE"
+          fi
           xcrun simctl bootstatus "$DEVICE" -b
       - name: Record Apple toolchain
         run: |
           xcodebuild -version
           swift --version
+          sysctl hw.ncpu hw.memsize
+          vm_stat
       - name: Test API contracts
         if: matrix.suite != 'ui'
         working-directory: ios
@@ -230,7 +238,7 @@ jobs:
             ONLY_TESTS=(-only-testing:ArrifyAppTests/MusicCachePersistenceTests -only-testing:ArrifyAppTests/DurableMusicCacheFailureTests -only-testing:ArrifyAppTests/PlayHereAdmissionTests -only-testing:ArrifyAppTests/RemotePresentationCompatibilityTests -only-testing:ArrifyAppTests/PlaybackDiagnosticsTests -only-testing:ArrifyAppTests/PlaybackTransitionTests -only-testing:ArrifyAppTests/MusicStartupRecoveryTests -only-testing:ArrifyAppTests/NetworkResilienceCacheTests -only-testing:ArrifyAppTests/CachePartialRetentionTests -only-testing:ArrifyAppTests/CacheResumptionTests -only-testing:ArrifyAppTests/HomeScreenQuickActionTests -only-testing:ArrifyAppTests/AudiobookSessionTests -only-testing:ArrifyAppTests/AudiobookDownloadTests)
           fi
           set -o pipefail
-          xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator -resultBundlePath "build/${DEVICE_FAMILY}Tests.xcresult" "${ONLY_TESTS[@]}" CODE_SIGNING_ALLOWED=NO -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 900 test | tee build/ui-test.log
+          xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator -resultBundlePath "build/${DEVICE_FAMILY}Tests.xcresult" "${ONLY_TESTS[@]}" CODE_SIGNING_ALLOWED=NO -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 900 test | tee build/ui-test.log
           if [ "$UI_SHARD" != "all" ]; then
             python3 ios/tools/ui_test_shards.py --shard "$UI_SHARD" --audit-log build/ui-test.log
           fi

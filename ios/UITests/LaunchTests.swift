@@ -861,8 +861,11 @@ final class LaunchTests: XCTestCase {
         app.textFields["username"].tap(); app.textFields["username"].typeText("listener")
         app.secureTextFields["password"].tap(); app.secureTextFields["password"].typeText("fixture")
         app.buttons["signIn"].tap()
-        XCTAssertTrue(app.buttons["Settings"].firstMatch.waitForExistence(timeout: 10))
-        app.buttons["Settings"].firstMatch.tap()
+        let settings = app.buttons["Settings"].firstMatch
+        let signedIn = settings.waitForExistence(timeout: 10)
+        if !signedIn { print("Account deletion sign-in failure hierarchy:\n" + app.debugDescription) }
+        XCTAssertTrue(signedIn)
+        settings.tap()
         XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 10))
         let entry = app.descendants(matching: .any)["deleteAccountSettings"].firstMatch
         // SwiftUI can report off-screen Form rows as hittable on iPad.
