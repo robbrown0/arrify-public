@@ -161,8 +161,14 @@ extension PlaybackTransitionTests {
     @MainActor func testRepeatedInactiveFencesExplicitMusicActivationAndRemoteOwnership() async throws {
         let audio = LifecycleAudioSession()
         let (player, transport) = try await fixture(cachedNext: true, audioSession: audio)
-        defer { audio.release(); player.stop() }
+        defer { audio.release(); player.stop(); Task { await transport.releasePoll() } }
+        for _ in 0..<500 where player.reconciling { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertFalse(player.reconciling)
+        await transport.delayPoll()
         player.handleAudioSessionLifecycle(.inactive(.system))
+        for _ in 0..<200 { if await transport.pollWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+        let pollWaiting = await transport.pollWaiting
+        XCTAssertTrue(pollWaiting, "Hold the older lifecycle read before changing playback ownership")
         audio.hold = true
         let request = Task { await player.send("resume") }
         for _ in 0..<200 where !audio.waiting { try await Task.sleep(for: .milliseconds(10)) }
@@ -172,6 +178,10 @@ extension PlaybackTransitionTests {
         XCTAssertEqual(player.player.rate, 0, "A later inactive event invalidates pending explicit activation")
         await transport.setOwner("other-fixture-device")
         await player.reconcile(report: false)
+        // The older read captured this device's ownership. Its revision was
+        // invalidated above; the overlapping read-only demand must run afterward.
+        await transport.releasePoll()
+        for _ in 0..<200 where player.ownsOutput { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertFalse(player.ownsOutput)
         let activations = audio.activations
         player.handleAudioSessionLifecycle(.active)

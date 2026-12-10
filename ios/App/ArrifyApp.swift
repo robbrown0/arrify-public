@@ -480,6 +480,8 @@ private struct PhoneSearchPlayerLayout<Content: View>: View {
             content.frame(maxWidth: .infinity, maxHeight: .infinity)
             // iOS places the search field directly above its keyboard. Keep
             // playback controls out of that input area and restore them afterward.
+            // Keep the native route picker mounted while UIKit changes keyboard
+            // and search controllers, rather than replacing it mid-transition.
             footer
                 .frame(height: isActive && keyboardVisible ? 0 : nil)
                 .opacity(isActive && keyboardVisible ? 0 : 1)

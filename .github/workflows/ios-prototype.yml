@@ -1,79 +1,57 @@
-name: Search keyboard and playback footer diagnostic
+name: Pending ownership read regression diagnostic
 on:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  search-layout:
-    strategy:
-      fail-fast: false
-      matrix:
-        layout: [original, stable-footer]
+  ownership-refresh:
     runs-on: xcode-27
     timeout-minutes: 60
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
-      DEVICE_FAMILY: iPhone
-      LAYOUT: ${{ matrix.layout }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-      - name: Select original or stable footer and trace keyboard events
-        run: |
-          if [ "$LAYOUT" = original ]; then
-            git fetch --no-tags --depth=1 origin c7641cca7ae1b82cc8194e34bf1334ce3276a5f7
-            git show c7641cca7ae1b82cc8194e34bf1334ce3276a5f7:ios/App/ArrifyApp.swift > ios/App/ArrifyApp.swift
-          fi
-          python3 - <<'PY'
-          from pathlib import Path
-          p=Path('ios/App/ArrifyApp.swift');s=p.read_text()
-          for event in ['search-keyboard-will-show','search-keyboard-did-show','search-keyboard-will-hide','search-keyboard-did-hide']:
-              s=s.replace('PlaybackDiagnostics.event("'+event+'")','PlaybackDiagnostics.event("'+event+'"); print("UI SEARCH TRACE '+event+'")')
-          p.write_text(s)
-          PY
-      - name: Reset and warm selected simulator
+      - name: Reset and warm selected iPad
         run: |
           mkdir -p build
-          DEVICE=$(xcrun simctl list devices available -j | python3 -c 'import json,os,sys; d=json.load(sys.stdin); print(next(x["udid"] for group in d["devices"].values() for x in group if x["name"].startswith(os.environ["DEVICE_FAMILY"])))')
+          DEVICE=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(x["udid"] for group in d["devices"].values() for x in group if x["name"].startswith("iPad")))')
           echo "DEVICE=$DEVICE" >> "$GITHUB_ENV"
           xcrun simctl shutdown all
           xcrun simctl erase "$DEVICE"
           xcrun simctl bootstatus "$DEVICE" -b
-      - name: Build unchanged search tests before capture
+      - name: Prove dropped read-only ownership refresh on original implementation
         run: |
-          set -o pipefail
-          xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator CODE_SIGNING_ALLOWED=NO build-for-testing 2>&1 | tee build/search-build.log
-      - name: Check first focus and repeated keyboard dismissal during real playback
-        run: |
-          set -o pipefail
-          xcrun simctl io "$DEVICE" recordVideo --codec=h264 build/search-screen.mov > build/video.log 2>&1 &
-          VIDEO_PID=$!
-          trap 'kill -INT "$VIDEO_PID" 2>/dev/null || true; wait "$VIDEO_PID" 2>/dev/null || true' EXIT
+          cp ios/App/PlaybackCoordinator.swift build/corrected-PlaybackCoordinator.swift
+          git fetch --no-tags --depth=1 origin ce4843091df1ca53ba3ec30f7b57e51b73951080
+          git show ce4843091df1ca53ba3ec30f7b57e51b73951080:ios/App/PlaybackCoordinator.swift > ios/App/PlaybackCoordinator.swift
           set +e
-          xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator -resultBundlePath build/Search.xcresult -only-testing:ArrifyUITests/LaunchTests/testSearchFirstFocusDuringLocalPlayback -only-testing:ArrifyUITests/LaunchTests/testSearchFirstFocusWithRemotePlaybackAndTakeover -only-testing:ArrifyUITests/LaunchTests/testLongTitlePlayerDismissalRestoresSearchResponsiveness CODE_SIGNING_ALLOWED=NO -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 900 test-without-building 2>&1 | tee build/search-tests.log
+          set -o pipefail
+          xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator -resultBundlePath build/Original.xcresult -only-testing:ArrifyAppTests/PlaybackTransitionTests/testRepeatedInactiveFencesExplicitMusicActivationAndRemoteOwnership CODE_SIGNING_ALLOWED=NO -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600 test 2>&1 | tee build/original-tests.log
           RESULT=${PIPESTATUS[0]}
           set -e
-          printf '%s\n' "$RESULT" > build/xcode-exit-code.txt
-          exit "$RESULT"
-      - name: Retain keyboard traces and independently finalized recording
-        if: always()
+          test "$RESULT" -ne 0
+          python3 - <<'CHECK'
+          from pathlib import Path
+          import re
+          s=Path('build/original-tests.log').read_text()
+          assert re.search(r'error:.*testRepeatedInactiveFencesExplicitMusicActivationAndRemoteOwnership.*XCTAssertFalse failed',s)
+          assert re.search(r"Test Case .*testRepeatedInactiveFencesExplicitMusicActivationAndRemoteOwnership.* failed",s)
+          assert 'exceeded execution time allowance' not in s
+          print('Original dropped ownership refresh reproduced with held stale read')
+          CHECK
+      - name: Verify corrected ownership refresh and playback lifecycle regressions
         run: |
-          CONTAINER=$(xcrun simctl get_app_container "$DEVICE" com.robnets.arrify data)
-          if [ -d "$CONTAINER/Library/Application Support/PlaybackDiagnostics" ]; then
-            cp -R "$CONTAINER/Library/Application Support/PlaybackDiagnostics" build/PlaybackDiagnostics
-          fi
-          xcrun xcresulttool export attachments --path build/Search.xcresult --output-path build/screenshots
-      - name: Preserve original and candidate search results
+          cp build/corrected-PlaybackCoordinator.swift ios/App/PlaybackCoordinator.swift
+          set -o pipefail
+          xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator -resultBundlePath build/Corrected.xcresult -only-testing:ArrifyAppTests/PlaybackTransitionTests -only-testing:ArrifyAppTests/AudioSessionLifecycleTests -only-testing:ArrifyAppTests/SystemMediaControlTests CODE_SIGNING_ALLOWED=NO -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600 test 2>&1 | tee build/corrected-tests.log
+      - name: Preserve original failure and corrected results
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: search-layout-${{ matrix.layout }}
+          name: pending-ownership-refresh
           path: |
-            build/Search.xcresult
-            build/search-tests.log
-            build/search-build.log
-            build/search-screen.mov
-            build/video.log
-            build/xcode-exit-code.txt
-            build/PlaybackDiagnostics
-            build/screenshots
+            build/Original.xcresult
+            build/Corrected.xcresult
+            build/original-tests.log
+            build/corrected-tests.log
           retention-days: 14
