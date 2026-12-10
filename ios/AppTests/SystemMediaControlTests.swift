@@ -636,13 +636,15 @@ final class SystemMediaControlTests: XCTestCase {
     }
     @MainActor func testPlayingSessionRetriesWhenHandoffBecomesEligibleWithoutNewMetadata() async throws {
         var eligible=false
+        var now=100.0
         var requests=0
         var completion: (@Sendable (Bool) -> Void)?
         let player=AVPlayer()
-        let controls=PlayerSystemSession(player:player, canActivate:{ _ in eligible }, activate:{ _, callback in
+        let controls=PlayerSystemSession(player:player, now:{ now }, canActivate:{ _ in eligible }, activate:{ _, callback in
             requests += 1; completion=callback
         })
-        controls.publish([MPMediaItemPropertyTitle:"Music", MPNowPlayingInfoPropertyPlaybackRate:1.0],playing:true)
+        controls.publish([MPMediaItemPropertyTitle:"Music", MPNowPlayingInfoPropertyPlaybackRate:1.0,
+                          MPNowPlayingInfoPropertyElapsedPlaybackTime:10.0],playing:true)
         XCTAssertEqual(requests,0,"An ineligible handoff must wait for the system eligibility callback")
         eligible=true
         controls.nowPlayingSessionDidChangeCanBecomeActive(controls.session)
@@ -651,13 +653,19 @@ final class SystemMediaControlTests: XCTestCase {
         controls.nowPlayingSessionDidChangeCanBecomeActive(controls.session)
         await Task.yield()
         XCTAssertEqual(requests,1,"Only one activation request may be in flight")
+        completion?(false)
+        for _ in 0..<100 where requests<2 { await Task.yield() }
+        XCTAssertEqual(requests,2,"An eligibility change during a deferred activation must not be lost")
         // The system can switch centers during activation. Completion must restore
         // the latest actual playing rate, without waiting for a new song or seek.
         controls.session.nowPlayingInfoCenter.nowPlayingInfo=nil
+        now=103.5
         completion?(true)
         for _ in 0..<100 where controls.info==nil { await Task.yield() }
         XCTAssertEqual(controls.info?[MPMediaItemPropertyTitle] as? String,"Music")
         XCTAssertEqual(controls.info?[MPNowPlayingInfoPropertyPlaybackRate] as? Double,1)
+        XCTAssertEqual(controls.info?[MPNowPlayingInfoPropertyElapsedPlaybackTime] as? Double,13.5,
+                       "Delayed activation must not rewind the displayed music clock")
         XCTAssertEqual(player.rate,0,"System activation must never start or change the audio player")
         controls.clear()
     }

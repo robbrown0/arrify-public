@@ -1,10 +1,10 @@
-name: Player handoff and iPhone UI lifecycle diagnostic
+name: Device saved-place recovery regression diagnostic
 on:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  handoff-and-ui-diagnostic:
+  device-place-recovery:
     runs-on: xcode-27
     timeout-minutes: 60
     env:
@@ -26,22 +26,37 @@ jobs:
           swift --version
           sysctl hw.ncpu hw.memsize
           vm_stat
-      - name: Verify actual music handoff and system activation lifecycle
+      - name: Prove device-place recovery fails before explicit checkpoint cleanup
+        run: |
+          mkdir -p build
+          cp ios/App/AudiobookStore.swift "$RUNNER_TEMP/corrected-AudiobookStore.swift"
+          git show 27e62d490b068535ece60854e2e4c1e8d5dab2bf:ios/App/AudiobookStore.swift > ios/App/AudiobookStore.swift
+          set +e
+          xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator -resultBundlePath build/OriginalDevicePlace.xcresult -only-testing:ArrifyAppTests/AudiobookDownloadTests/testDevicePlaceRecoveryClearsOldOnlineConflictAndKeepsCachedAudioPlaying -only-testing:ArrifyAppTests/AudiobookDownloadTests/testDevicePlaceRecoveryWaitsForSaveAndDoesNotAdoptADifferentSyncedPlace CODE_SIGNING_ALLOWED=NO -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600 test 2>&1 | tee build/original-device-place.log
+          RESULT=${PIPESTATUS[0]}
+          set -e
+          cp "$RUNNER_TEMP/corrected-AudiobookStore.swift" ios/App/AudiobookStore.swift
+          python3 - "$RESULT" <<'PYTHON'
+          import pathlib,re,sys
+          log=pathlib.Path('build/original-device-place.log').read_text()
+          assert int(sys.argv[1]) != 0 and '** TEST FAILED **' in log
+          assert 'Acknowledged device-place recovery must keep playing instead of stopping at the next reconnect' in log
+          for name in ['testDevicePlaceRecoveryClearsOldOnlineConflictAndKeepsCachedAudioPlaying','testDevicePlaceRecoveryWaitsForSaveAndDoesNotAdoptADifferentSyncedPlace']:
+              assert re.search(r'Test Case [^\n]*'+name+r'[^\n]* failed \(',log),name
+          print('Both original device-place recovery failures reproduced')
+          PYTHON
+      - name: Verify corrected recovery and all book session and download regressions
         run: |
           set -o pipefail
-          xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator -resultBundlePath build/Handoff.xcresult -only-testing:ArrifyAppTests/SystemMediaControlTests -only-testing:ArrifyAppTests/PlaybackTransitionTests CODE_SIGNING_ALLOWED=NO -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600 test | tee build/handoff.log
-      - name: Verify account deletion followed by fresh app launch and album paging
-        run: |
-          set -o pipefail
-          xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator -resultBundlePath build/UILifecycle.xcresult -only-testing:ArrifyUITests/LaunchTests/testAccountDeletionRequiresConfirmationAndPassword -only-testing:ArrifyUITests/LaunchTests/testAlbumGridKeepsPositionWhenTitlePagesAppendAndRetry CODE_SIGNING_ALLOWED=NO -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 900 test | tee build/ui-lifecycle.log
-      - name: Retain UI lifecycle results
+          xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator -resultBundlePath build/CorrectedDevicePlace.xcresult -only-testing:ArrifyAppTests/AudiobookDownloadTests -only-testing:ArrifyAppTests/AudiobookSessionTests CODE_SIGNING_ALLOWED=NO -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600 test 2>&1 | tee build/corrected-device-place.log
+      - name: Retain original and corrected device-place evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: iphone-handoff-ui-lifecycle
+          name: device-place-recovery-before-and-after
           path: |
-            build/Handoff.xcresult
-            build/handoff.log
-            build/UILifecycle.xcresult
-            build/ui-lifecycle.log
+            build/OriginalDevicePlace.xcresult
+            build/CorrectedDevicePlace.xcresult
+            build/original-device-place.log
+            build/corrected-device-place.log
           retention-days: 14
