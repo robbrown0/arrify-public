@@ -4,7 +4,9 @@ import threading
 
 
 class PlaybackWorkBusy(Exception):
-    pass
+    def __init__(self, reason='unknown', active=None, limit=None):
+        super().__init__()
+        self.reason, self.active, self.limit = reason, active, limit
 
 
 class PlaybackWork:
@@ -41,7 +43,7 @@ class PlaybackWork:
         #48 workers: supporting work<=32 leaves8 media and8 control workers.
         # One account gets12 supporting credits, reserving4 of its16 for media.
         # Existing SSE limits remain8 globally/4 per account.
-        return cls(media_limit=40, background_limit=20, account_limit=8, account_media_limit=16,
+        return cls(media_limit=40, background_limit=20, account_limit=10, account_media_limit=16,
                    metadata_limit=12, account_metadata_limit=8, account_support_limit=12)
 
     def health(self):
@@ -54,10 +56,10 @@ class PlaybackWork:
                     'active': {'classified': self.media, 'background': self.background, 'metadata': self.metadata},
                     'rejections': dict(self.rejections)}
 
-    def _reject(self, reason):
+    def _reject(self, reason, active, limit):
         # Called only under self.lock. Closed reason names, no account/URL data.
         self.rejections[reason] = self.rejections.get(reason, 0) + 1
-        raise PlaybackWorkBusy()
+        raise PlaybackWorkBusy(reason, active, limit)
 
     def _support(self, account):
         return self.background_accounts.get(account, 0) + self.metadata_accounts.get(account, 0)
@@ -72,10 +74,10 @@ class PlaybackWork:
             lease['account'] = account
             return
         supporting = lease['background'] or lease['scope'] == 'metadata'
-        if self.accounts.get(account, 0) >= self.account_media_limit: self._reject('account_classified')
-        if supporting and self._support(account) >= self.account_support_limit: self._reject('account_supporting')
-        if lease['background'] and self.background_accounts.get(account, 0) >= self.account_limit: self._reject('account_background')
-        if lease['scope'] == 'metadata' and self.metadata_accounts.get(account, 0) >= self.account_metadata_limit: self._reject('account_metadata')
+        if self.accounts.get(account, 0) >= self.account_media_limit: self._reject('account_classified', self.accounts.get(account, 0), self.account_media_limit)
+        if supporting and self._support(account) >= self.account_support_limit: self._reject('account_supporting', self._support(account), self.account_support_limit)
+        if lease['background'] and self.background_accounts.get(account, 0) >= self.account_limit: self._reject('account_background', self.background_accounts.get(account, 0), self.account_limit)
+        if lease['scope'] == 'metadata' and self.metadata_accounts.get(account, 0) >= self.account_metadata_limit: self._reject('account_metadata', self.metadata_accounts.get(account, 0), self.account_metadata_limit)
         self.accounts[account] = self.accounts.get(account, 0) + 1
         lease['account_counted'] = True
         if lease['background']:
@@ -106,16 +108,16 @@ class PlaybackWork:
             if lease['scope'] != scope: raise ValueError('Work class changed')
             if account is not None and (type(account) is not int or account <= 0): raise ValueError('Invalid admission account')
             if account is not None and lease['account'] is not None and account != lease['account']: raise ValueError('Work account changed')
-            if owner and self.media >= self.media_limit: self._reject('global_classified')
+            if owner and self.media >= self.media_limit: self._reject('global_classified', self.media, self.media_limit)
             if owner and scope == 'metadata':
-                if self.metadata >= self.metadata_limit: self._reject('global_metadata')
+                if self.metadata >= self.metadata_limit: self._reject('global_metadata', self.metadata, self.metadata_limit)
                 self.metadata += 1; added_metadata = True
             if kind in ('background', 'events') and not lease['background']:
                 uid = lease['account'] if lease['account'] is not None else account
-                if self.background >= self.background_limit: self._reject('global_background')
+                if self.background >= self.background_limit: self._reject('global_background', self.background, self.background_limit)
                 if scope != 'events' and uid is not None:
-                    if self.background_accounts.get(uid, 0) >= self.account_limit: self._reject('account_background')
-                    if self._support(uid) >= self.account_support_limit: self._reject('account_supporting')
+                    if self.background_accounts.get(uid, 0) >= self.account_limit: self._reject('account_background', self.background_accounts.get(uid, 0), self.account_limit)
+                    if self._support(uid) >= self.account_support_limit: self._reject('account_supporting', self._support(uid), self.account_support_limit)
                 self.background += 1; lease['background'] = added_background = True
                 if lease['account'] is not None and scope != 'events':
                     self.background_accounts[lease['account']] = self.background_accounts.get(lease['account'], 0) + 1

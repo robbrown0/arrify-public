@@ -296,6 +296,41 @@ class PriorityHTTPTests(unittest.TestCase):
         finally:
             connection.close()
 
+    def test_prefetch_limit_logs_exact_endpoint_but_keeps_current_playback_available(self):
+        from app.work_deferrals import WorkDeferralLog
+        status, raw, _ = self.request('/api/v1/native/playback/manifest', self.pair['access_token'],
+            {'device_id': 'a' * 32, 'owner_epoch': self.state['listening']['epoch'], 'current_only': True})
+        self.assertEqual(status, 200)
+        url = json.loads(raw)['items'][0]['url']
+        work, release, messages = self.s.playback_work, threading.Event(), []
+        gates = [threading.Event() for _ in range(10)]
+        def hold(gate):
+            with work.admit('background', 1):
+                gate.set()
+                if not release.wait(10): raise AssertionError('Background test not released')
+        logger = WorkDeferralLog(emit=lambda fmt, *args: messages.append(fmt % args))
+        with patch('app.server.work_deferrals', logger), ThreadPoolExecutor(10) as pool:
+            jobs = [pool.submit(hold, gate) for gate in gates]
+            try:
+                for gate in gates: self.assertTrue(gate.wait(3))
+                status, _, headers = self.request(url, **{'X-Arrify-Work': 'prefetch'})
+                self.assertEqual(status, 503)
+                self.assertEqual(headers['Retry-After'], '1')
+                self.assertEqual(headers['X-Arrify-Deferred'], 'playback-priority')
+                self.assertEqual(len(messages), 1)
+                self.assertIn('endpoint=/api/v1/stream/:id', messages[0])
+                self.assertIn('reason=account_background active=10 limit=10', messages[0])
+                self.assertNotIn('grant=', messages[0])
+                with patch.object(logger, 'emit', side_effect=OSError('sink unavailable')):
+                    self.assertEqual(self.request(url, **{'X-Arrify-Work': 'prefetch'})[0], 503)
+                self.assertEqual(self.request(url)[0], 200)
+                self.assertEqual(self.request('/api/v1/native/playback', self.pair['access_token'])[0], 200)
+                self.assertFalse(release.is_set())
+            finally:
+                release.set()
+                for job in jobs: job.result(3)
+        self.assertEqual(self.request(url, **{'X-Arrify-Work': 'prefetch'})[0], 200)
+
     def test_held_speculative_manifests_leave_authenticated_play_and_current_stream_capacity(self):
         from app.search import Search
         self.s.library.index_lock = threading.RLock()

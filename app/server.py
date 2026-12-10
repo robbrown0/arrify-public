@@ -23,6 +23,7 @@ from .avatars import Avatars
 from .branding import Branding
 from .diagnostics import Diagnostics
 from .playback_work import PlaybackWork, PlaybackWorkBusy, request_work
+from .work_deferrals import work_deferrals
 from .stream_grants import StreamGrants
 from .request_submission import RequestSubmissions, RequestLimit
 from .request_progress import mark_background_requested
@@ -202,7 +203,8 @@ class Handler(BaseHTTPRequestHandler):
             kind=request_work(self.command,urlparse(self.path).path)
             if kind=='media' and self.headers.get('X-Arrify-Work')=='prefetch':kind='background'
             with work.admit(kind) if work and kind else nullcontext():fn()
-        except PlaybackWorkBusy:
+        except PlaybackWorkBusy as exc:
+            work_deferrals.record(self.command, self.path, kind, exc)
             # Intentional scheduling deferral is not transport/authorization failure.
             headers={'Retry-After':'1','X-Arrify-Deferred':'playback-priority'}
             if self.path.startswith('/api/v1/native/'):

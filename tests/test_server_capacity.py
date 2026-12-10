@@ -14,6 +14,32 @@ class ExpandedServerCapacityTests(unittest.TestCase):
             entered.set()
             if not release.wait(10): raise AssertionError('Capacity test was not released')
 
+    def test_ten_background_requests_keep_metadata_and_four_media_slots_available(self):
+        work = PlaybackWork.server_capacity()
+        release = threading.Event()
+        specs = [('background', 1)] * 10 + [('metadata', 1)] * 2 + [('media', 1)] * 4
+        gates = [threading.Event() for _ in specs]
+        with ThreadPoolExecutor(16) as pool:
+            jobs = []
+            try:
+                for i, (kind, account) in enumerate(specs):
+                    jobs.append(pool.submit(self.hold, work, kind, account, gates[i], release))
+                    self.assertTrue(gates[i].wait(3))
+                    if i == 9:
+                        with self.assertRaises(PlaybackWorkBusy) as caught:
+                            with work.admit('background', 1): self.fail('Eleventh background request admitted')
+                        self.assertEqual((caught.exception.reason, caught.exception.active, caught.exception.limit),
+                                         ('account_background', 10, 10))
+                self.assertEqual(work.accounts[1], 16)
+                self.assertEqual(work.background_accounts[1], 10)
+                self.assertEqual(work.metadata_accounts[1], 2)
+                with work.admit('background', 2): self.assertEqual(work.background_accounts[2], 1)
+                self.assertFalse(release.is_set())
+            finally:
+                release.set()
+                for job in jobs: job.result(3)
+        self.assertEqual(work.health()['active'], {'classified': 0, 'background': 0, 'metadata': 0})
+
     def test_two_devices_can_hold_eight_metadata_reads_and_four_bulk_reads_with_media_reserved(self):
         work=PlaybackWork.server_capacity()
         release=threading.Event()
