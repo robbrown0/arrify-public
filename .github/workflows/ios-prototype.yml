@@ -1,4 +1,4 @@
-name: Completed keyboard visibility regression diagnostic
+name: Established search footer regression diagnostic
 on:
   workflow_dispatch:
 permissions:
@@ -19,7 +19,7 @@ jobs:
           xcrun simctl shutdown all
           xcrun simctl erase "$DEVICE"
           xcrun simctl bootstatus "$DEVICE" -b
-      - name: Verify actual keyboard visibility and search playback flows
+      - name: Verify established search footer and playback flows
         run: |
           set -o pipefail
           xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator -resultBundlePath build/Search.xcresult -only-testing:ArrifyUITests/LaunchTests/testTakeoverFooterClearsAllDestinations -only-testing:ArrifyUITests/LaunchTests/testSearchFirstFocusDuringLocalPlayback -only-testing:ArrifyUITests/LaunchTests/testSearchFirstFocusWithRemotePlaybackAndTakeover -only-testing:ArrifyUITests/LaunchTests/testLongTitlePlayerDismissalRestoresSearchResponsiveness CODE_SIGNING_ALLOWED=NO -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 900 test 2>&1 | tee build/search-tests.log
@@ -31,7 +31,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: completed-search-keyboard-visibility
+          name: established-search-footer
           path: |
             build/Search.xcresult
             build/search-tests.log
