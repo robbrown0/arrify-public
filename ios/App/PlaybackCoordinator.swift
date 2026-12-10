@@ -996,7 +996,9 @@ struct PlaybackNetworkSnapshot: Sendable {
         }
         guard !endedInFlight, !commandInFlight else { return }
         if reconciling {
-            // Preserve interruption/heartbeat reports that overlap an older poll.
+            // A read-only refresh can observe a new owner after an older poll
+            // started. Keep that demand even when no heartbeat is requested.
+            liveUpdatePending = true
             reportPending = reportPending || report
             return
         }
