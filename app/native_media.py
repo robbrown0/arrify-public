@@ -3,6 +3,7 @@ from contextlib import ExitStack, nullcontext
 from .manifest_timings import ManifestTimings
 from .catalog_lookup import observe_lookup
 from .playback_work import PlaybackWorkBusy
+from .work_deferrals import work_deferrals
 from .render_cache import RenderBusy
 import base64
 from collections import OrderedDict
@@ -184,6 +185,12 @@ class NativeMedia:
                         # Both lanes still share the existing global transcode cap.
                         # A rendition already running for this key is coalesced above.
                         self.s.render_cache.render(filename, profile, 0, self.s.transcodes)
+                except PlaybackWorkBusy as exc:
+                    # This job runs after the manifest response; distinguish a
+                    # deferred rendition from an HTTP 503 without logging files.
+                    work_deferrals.record('POST', '/api/v1/native/playback/manifest',
+                                          'media' if current else 'background', exc, operation='rendition')
+                    raise
                 finally:
                     job['completed'] = self.now()
                     slot.release()

@@ -309,7 +309,7 @@ class PriorityHTTPTests(unittest.TestCase):
                 gate.set()
                 if not release.wait(10): raise AssertionError('Background test not released')
         logger = WorkDeferralLog(emit=lambda fmt, *args: messages.append(fmt % args))
-        with patch('app.server.work_deferrals', logger), ThreadPoolExecutor(10) as pool:
+        with patch('app.server.work_deferrals', logger), patch('app.native_media.work_deferrals', logger), ThreadPoolExecutor(10) as pool:
             jobs = [pool.submit(hold, gate) for gate in gates]
             try:
                 for gate in gates: self.assertTrue(gate.wait(3))
@@ -321,6 +321,13 @@ class PriorityHTTPTests(unittest.TestCase):
                 self.assertIn('endpoint=/api/v1/stream/:id', messages[0])
                 self.assertIn('reason=account_background active=10 limit=10', messages[0])
                 self.assertNotIn('grant=', messages[0])
+                media = self.s.native_media
+                self.assertEqual(media.prepare(str(self.audio), 'aac', account=1), 'preparing')
+                job = media.jobs[str(self.s.render_cache.target(str(self.audio), 'aac', 0))]
+                with self.assertRaises(PlaybackWorkBusy): job['future'].result(3)
+                self.assertEqual(len(messages), 2)
+                self.assertIn('operation=rendition reason=account_background active=10 limit=10', messages[-1])
+                self.assertIn('status=deferred', messages[-1])
                 with patch.object(logger, 'emit', side_effect=OSError('sink unavailable')):
                     self.assertEqual(self.request(url, **{'X-Arrify-Work': 'prefetch'})[0], 503)
                 self.assertEqual(self.request(url)[0], 200)

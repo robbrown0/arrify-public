@@ -74,7 +74,7 @@ class WorkDeferralLog:
         self.recent = deque(maxlen=60)
         self.suppressed = 0
 
-    def record(self, method, path, request_class, refusal):
+    def record(self, method, path, request_class, refusal, operation='http'):
         # Logging is best effort and cannot change admission or its HTTP reply.
         try:
             now = self.clock()
@@ -85,14 +85,17 @@ class WorkDeferralLog:
                     return
                 self.recent.append(now)
                 suppressed, self.suppressed = self.suppressed, 0
+            operation = 'rendition' if operation == 'rendition' else 'http'
             method = method if method in {'GET', 'HEAD', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'} else 'other'
             request_class = request_class if request_class in {'media', 'background', 'metadata', 'events'} else 'control'
             reason = refusal.reason if refusal.reason in REASONS else 'unknown'
             active = refusal.active if type(refusal.active) is int and 0 <= refusal.active <= 1_000_000 else -1
             limit = refusal.limit if type(refusal.limit) is int and 0 <= refusal.limit <= 1_000_000 else -1
             at = datetime.fromtimestamp(self.wall(), timezone.utc).isoformat(timespec='milliseconds')
-            self.emit('work-deferred at=%s method=%s endpoint=%s request_class=%s reason=%s active=%s limit=%s status=503 retry_after=1 suppressed=%s',
-                      at, method, endpoint_name(path), request_class, reason, active, limit, suppressed)
+            status, retry_after = ('503', '1') if operation == 'http' else ('deferred', 'none')
+            self.emit('work-deferred at=%s method=%s endpoint=%s request_class=%s operation=%s reason=%s active=%s limit=%s status=%s retry_after=%s suppressed=%s',
+                      at, method, endpoint_name(path), request_class, operation, reason, active, limit,
+                      status, retry_after, suppressed)
         except Exception:
             pass
 

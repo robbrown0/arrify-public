@@ -41,6 +41,15 @@ class WorkDeferralEvidenceTests(unittest.TestCase):
         self.assertEqual(len(messages), 61)
         self.assertIn('suppressed=15', messages[-1])
 
+    def test_background_rendition_is_not_misreported_as_http_failure(self):
+        messages = []
+        log = WorkDeferralLog(emit=lambda fmt, *args: messages.append(fmt % args))
+        log.record('POST', '/api/v1/native/playback/manifest', 'background',
+                   PlaybackWorkBusy('account_background', 10, 10), operation='rendition')
+        self.assertIn('operation=rendition', messages[0])
+        self.assertIn('status=deferred retry_after=none', messages[0])
+        self.assertNotIn('status=503', messages[0])
+
     def test_diagnostic_sink_failure_does_not_escape_to_request(self):
         def broken(*args): raise OSError('log sink unavailable')
         log = WorkDeferralLog(emit=broken)
