@@ -864,6 +864,20 @@ final class AudiobookDownloadTests: XCTestCase {
         XCTAssertFalse(unresolved)
         XCTAssertTrue(downloads.complete("book-one"),"Recovery must retain the completed local audio")
         if moveSyncedPlace { XCTAssertTrue(books.savedPlaces(for:"book-one").contains { abs($0.checkpoint.position-80)<0.1 }) }
+        if !holdAcknowledgement {
+            books.stopForMusic();await books.synchronize(force:true,bookID:"book-one")
+            let restoredDownloads=AudiobookDownloads(api:api,configuration:Self.configuration)
+            let restored=AudiobookStore(api:api,music:music,audioSession:DownloadPlaybackAudio(),downloads:restoredDownloads)
+            defer { restored.clear() }
+            await restored.restore()
+            XCTAssertTrue(restoredDownloads.complete("book-one"))
+            restored.play(try XCTUnwrap(restoredDownloads.records["book-one"]?.book))
+            for _ in 0..<500 where !restored.playing || restored.position<=chosen+1.5 { try await Task.sleep(for:.milliseconds(10)) }
+            await restored.networkAvailable()
+            XCTAssertTrue(restored.playing,"The resolved checkpoint must stay resolved after store recreation")
+            XCTAssertFalse(restored.conflict)
+            XCTAssertGreaterThan(restored.position,chosen+1.5)
+        }
     }
     @MainActor func testCleanDownloadedCopyAdoptsNewerServerPositionBeforePlayback() async throws {
         let transport = DownloadContractTransport(fail:false)
