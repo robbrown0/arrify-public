@@ -678,6 +678,10 @@ struct PlaybackNetworkSnapshot: Sendable {
         statusObservation = nil; currentObservation = nil; itemObservation = nil
         player = AVQueuePlayer(); player.allowsExternalPlayback = false
         player.actionAtItemEnd = .pause; installTimeObserver()
+        if systemSession.replacePlayer(player) {
+            nowPlayingGate = NowPlayingUpdateGate()
+            configureSystemControls()
+        }
     }
     private func installTimeObserver() {
         statusObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] _, _ in

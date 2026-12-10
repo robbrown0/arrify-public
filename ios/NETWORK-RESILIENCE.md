@@ -115,7 +115,10 @@ transport failures. Cancellation, access denial, queue conflicts and server iden
 rejections cannot be converted into cached playback. Recovery reopens usable local
 media within its existing three-attempt/30-second budget. An audio-session failure
 does not condemn the file; a nonprogressing local URL is skipped only within that
-recovery. Actual failed media instances retain streaming fallback. An unprotected
+recovery. Rebuilding the music engine also rebinds its owned native control session,
+retires the old command center and resets metadata publication before normal
+playback updates. It does not claim another player’s controls or activate audio
+by itself. Actual failed media instances retain streaming fallback. An unprotected
 bypassed instance may be reclaimed when replacing it within a full cache.
 
 The Current/Next status projects the actual known queue and validates the same

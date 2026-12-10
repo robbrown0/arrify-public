@@ -1670,6 +1670,7 @@ final class PlaybackTransitionTests: XCTestCase {
 
     @MainActor func testExplicitCachedNextRebuildsEngineAfterRealCurrentItemFailureOffline() async throws {
         let (player, transport) = try await fixture(cachedNext: true)
+        let oldSession = player.systemSession.session, oldCommands = player.systemSession.commands
         let invalid = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
         defer { player.stop(); try? FileManager.default.removeItem(at: invalid) }
         try Data(repeating: 0, count: 8192).write(to: invalid)
@@ -1690,6 +1691,16 @@ final class PlaybackTransitionTests: XCTestCase {
         XCTAssertEqual(player.state?.currentTrackId, 2)
         XCTAssertTrue(player.playbackProgressConfirmed)
         XCTAssertEqual((player.player.currentItem?.asset as? AVURLAsset)?.url, file)
+        XCTAssertFalse(player.systemSession.session === oldSession)
+        XCTAssertEqual(player.systemSession.session.players.count, 1)
+        XCTAssertTrue(player.systemSession.session.players.first === player.player,
+                      "Native controls must follow the engine that now owns cached audio")
+        XCTAssertFalse(player.systemSession.commands === oldCommands)
+        XCTAssertFalse(oldCommands.playCommand.isEnabled)
+        XCTAssertFalse(oldCommands.pauseCommand.isEnabled)
+        XCTAssertFalse(oldCommands.nextTrackCommand.isEnabled)
+        XCTAssertTrue(player.systemSession.commands.nextTrackCommand.isEnabled)
+        XCTAssertTrue(player.systemSession.commands.previousTrackCommand.isEnabled)
     }
 
     @MainActor func testDeniedRecoveryManifestCannotBeHiddenByCacheCompletedDuringItsAwait() async throws {
@@ -1875,6 +1886,48 @@ final class PlaybackTransitionTests: XCTestCase {
         XCTAssertEqual(player.player.rate, 0)
     }
 
+    @MainActor func testMediaServiceResetRebindsNativeSessionAndRepublishesSameSongOnOfflineResume() async throws {
+        let (player, transport) = try await fixture(cachedNext: true)
+        defer { player.stop() }
+        for _ in 0..<400 {
+            if player.systemSession.info?[MPMediaItemPropertyTitle] as? String != nil,
+               player.systemSession.info?[MPNowPlayingInfoPropertyPlaybackRate] as? Double == 1 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let title = try XCTUnwrap(player.systemSession.info?[MPMediaItemPropertyTitle] as? String)
+        XCTAssertEqual(player.systemSession.info?[MPNowPlayingInfoPropertyPlaybackRate] as? Double, 1)
+        let oldEngine = player.player, oldSession = player.systemSession.session, oldCommands = player.systemSession.commands
+        let media = try XCTUnwrap(player.cache.completedMedia(1)), file = try XCTUnwrap(player.cache.file(for: media))
+        let occurrence = player.state?.playId
+        await transport.setNetworkUnavailable(true)
+        NotificationCenter.default.post(name: AVAudioSession.mediaServicesWereResetNotification, object: nil)
+        XCTAssertFalse(player.player === oldEngine)
+        XCTAssertFalse(player.systemSession.session === oldSession)
+        XCTAssertTrue(player.systemSession.session.players.first === player.player)
+        XCTAssertEqual(player.systemSession.session.players.count, 1)
+        XCTAssertFalse(player.systemSession.commands === oldCommands)
+        XCTAssertFalse(oldCommands.playCommand.isEnabled)
+        XCTAssertFalse(oldCommands.pauseCommand.isEnabled)
+        XCTAssertFalse(oldCommands.nextTrackCommand.isEnabled)
+        XCTAssertNil(oldSession.nowPlayingInfoCenter.nowPlayingInfo)
+        XCTAssertEqual(player.player.rate, 0, "A media reset must not autoplay without fresh user intent")
+        XCTAssertFalse(player.showsPauseControl)
+        await player.send("resume")
+        for _ in 0..<600 where !player.playbackProgressConfirmed || player.player.currentTime().seconds <= 0.1 {
+            player.checkPlaybackProgress(); try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(player.playbackProgressConfirmed)
+        XCTAssertGreaterThan(player.player.currentTime().seconds, 0.1)
+        XCTAssertEqual(player.state?.currentTrackId, 1)
+        XCTAssertEqual(player.state?.playId, occurrence)
+        XCTAssertEqual((player.player.currentItem?.asset as? AVURLAsset)?.url, file)
+        XCTAssertEqual(player.systemSession.info?[MPMediaItemPropertyTitle] as? String, title)
+        XCTAssertEqual(player.systemSession.info?[MPNowPlayingInfoPropertyPlaybackRate] as? Double, 1,
+                       "Same-song recovery must publish into the new native session despite the old metadata gate")
+        XCTAssertTrue(player.systemSession.commands.nextTrackCommand.isEnabled)
+        XCTAssertTrue(player.systemSession.commands.previousTrackCommand.isEnabled)
+    }
+
     @MainActor func testWallClockWatchdogRecoversNearEndWithoutSkippingAndIgnoresUserPause() async throws {
         let (player, transport) = try await fixture()
         defer { player.stop() }
@@ -1987,6 +2040,7 @@ final class MusicStartupRecoveryTests: XCTestCase {
     @MainActor func testExplicitCachedNextCanReplaceUnknownCurrentItemWhileOffline() async throws {
         let (player, transport, server) = try await startup()
         defer { player.stop(); server.stop() }
+        let oldSession = player.systemSession.session, oldCommands = player.systemSession.commands
         let first = try XCTUnwrap(player.player.currentItem)
         XCTAssertEqual(first.status, .unknown, "The real accepted HTTP request must still be waiting for headers")
         let media = try XCTUnwrap(player.cache.completedMedia(2)), next = try XCTUnwrap(player.cache.file(for: media))
@@ -2000,6 +2054,15 @@ final class MusicStartupRecoveryTests: XCTestCase {
         XCTAssertFalse(player.player.currentItem === first)
         XCTAssertEqual((player.player.currentItem?.asset as? AVURLAsset)?.url, next)
         XCTAssertNotNil(player.cache.file(for: media))
+        XCTAssertFalse(player.systemSession.session === oldSession)
+        XCTAssertEqual(player.systemSession.session.players.count, 1)
+        XCTAssertTrue(player.systemSession.session.players.first === player.player)
+        XCTAssertFalse(player.systemSession.commands === oldCommands)
+        XCTAssertFalse(oldCommands.playCommand.isEnabled)
+        XCTAssertFalse(oldCommands.pauseCommand.isEnabled)
+        XCTAssertFalse(oldCommands.nextTrackCommand.isEnabled)
+        XCTAssertTrue(player.systemSession.commands.nextTrackCommand.isEnabled)
+        XCTAssertTrue(player.systemSession.commands.previousTrackCommand.isEnabled)
     }
 
     override func setUp() { super.setUp(); executionTimeAllowance = 60 }
