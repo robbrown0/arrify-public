@@ -165,6 +165,39 @@ final class ListeningCacheCoverageTests: XCTestCase {
         XCTAssertNotNil(cache.file(for: old), "A quality mismatch does not damage or delete the old representation")
     }
 
+    @MainActor func testPreparingManifestWithoutSizeKeepsCompletedRepresentationReadyAndReportable() async throws {
+        let (cache, api) = try await fixture(); defer { cache.reset() }
+        let current = try state([1]), complete = try manifest([1], profile: "aac")
+        cache.rememberCoverage(complete, state: current); await cache.fill(complete, api: api)
+        let file = try XCTUnwrap(cache.file(for: complete.items[0])), bytes = cache.downloadedBytes
+        // The server retains the source revision and requested profile while
+        // preparing a rendition, but deliberately supplies no stream or size.
+        let raw = try JSONSerialization.data(withJSONObject: ["owner_epoch": 1, "queue_revision": 1,
+            "window_count": 4, "queue_track_ids": [1], "retry_after_seconds": 1,
+            "items": [["track_id": 1, "source_revision": "fixture-v1", "profile": "aac", "state": "queued",
+                       "size_bytes": NSNull(), "url": NSNull(), "url_expires": NSNull(), "mime_type": "audio/mp4"]]])
+        let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let preparing = try decoder.decode(Manifest.self, from: raw)
+        XCTAssertNil(preparing.items[0].sizeBytes)
+        XCTAssertNil(preparing.items[0].url)
+        cache.rememberCoverage(preparing, state: current)
+        for rows in [cache.statusItems(state: current, profile: "aac"), cache.bufferItems(state: current, profile: "aac")] {
+            let row = try XCTUnwrap(rows.first)
+            XCTAssertEqual(row.state, "ready", "Preparing server media must not hide matching completed local bytes")
+            XCTAssertEqual(row.loadedBytes, bytes)
+            XCTAssertEqual(row.totalBytes, bytes, "The server rejects loaded bytes greater than a missing/zero total")
+        }
+        XCTAssertEqual(cache.file(for: preparing.items[0]), file)
+        XCTAssertEqual(cache.downloadedBytes, bytes)
+        cache.bypass(1, matching: file)
+        for rows in [cache.statusItems(state: current, profile: "aac"), cache.bufferItems(state: current, profile: "aac")] {
+            let row = try XCTUnwrap(rows.first)
+            XCTAssertNotEqual(row.state, "ready")
+            XCTAssertEqual(row.loadedBytes, 0)
+        }
+        XCTAssertEqual(cache.downloadedBytes, bytes, "A bypass changes eligibility without discarding retained bytes")
+    }
+
     @MainActor func testVerifiedTwentySevenItemWindowOutlivesThreeSuccessorStatusPreview() async throws {
         let (cache, api) = try await fixture(); defer { cache.reset() }
         let expanded = try manifest(Array(1...27)), status = try state()

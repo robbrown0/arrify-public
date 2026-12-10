@@ -384,7 +384,7 @@ import ArrifyCore
             let sameRepresentation = media.map { scheduledKeys[id] == key($0) && $0.profile == profile } ?? false
             let phase = sameRepresentation ? scheduled?.state : nil
             return BufferEntry(id: id, loadedBytes: local != nil ? files[id]?.bytes ?? 0 : (phase == "downloading" ? scheduled?.loadedBytes ?? 0 : 0),
-                totalBytes: min(256 * 1024 * 1024, max(0, media?.sizeBytes ?? 0)),
+                totalBytes: min(256 * 1024 * 1024, max(0, local != nil ? files[id]?.bytes ?? 0 : media?.sizeBytes ?? 0)),
                 state: local != nil ? "ready" : (phase == "ready" ? "retrying" : phase ?? "queued"))
         }
     }
