@@ -2081,12 +2081,12 @@ struct PlaybackNetworkSnapshot: Sendable {
                 var openingLocalMedia = false
                 do {
                     try Task.checkCancellation()
-                    func valid() -> Bool {
+                    @MainActor func valid() -> Bool {
                         self.recoveryGeneration == token && self.sessionGeneration == recoverySession &&
                             self.loadedKey == key && self.state.map(PlaybackIdentity.init) == recoveryIdentity &&
                             self.permission.allowsPlayback(ownsOutput: self.ownsOutput, serverPlaying: self.state?.playing == true, mediaReady: true)
                     }
-                    func local() -> URL? {
+                    @MainActor func local() -> URL? {
                         guard let media = self.cachedPlaybackMedia(id), let file = self.cache.file(for: media),
                               !unresponsiveLocalFiles.contains(file) else { return nil }
                         return file
@@ -2283,7 +2283,7 @@ struct PlaybackNetworkSnapshot: Sendable {
                 guard let item = manifest.items.first(where: { $0.trackId == id }) else { throw APIError.invalidResponse }
                 if item.state == "ready" || cache.file(for: item) != nil {
                     cache.traceLookup(item, purpose: "preparation")
-                    func valid() -> Bool {
+                    @MainActor func valid() -> Bool {
                         self.preparationGeneration == preparationToken && self.desiredKey == key && self.ownsOutput &&
                             self.state?.ownerEpoch == epoch && self.state?.currentTrackId == id &&
                             !self.permission.authorizationRevoked && !self.permission.reconciling && !self.cachedReconcileRequired
