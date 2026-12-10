@@ -1506,18 +1506,20 @@ final class PlaybackTransitionTests: XCTestCase {
         let (player, _) = try await fixture(cachedNext: true)
         defer { player.stop() }
         let media = try XCTUnwrap(player.cache.completedMedia(1)), file = try XCTUnwrap(player.cache.file(for: media))
-        let remoteURL = URL(string: "https://fixture.invalid/api/v1/stream/1")!
-        var called = false
-        let immediate = try await player.resolvePlaybackURL(local: { file }, valid: { true }, remote: {
-            called = true; return remoteURL
-        })
-        XCTAssertEqual(immediate, file)
-        XCTAssertFalse(called, "Usable cached audio must not start a route lookup or grant request")
-        var completed: URL?
-        let raced = try await player.resolvePlaybackURL(local: { completed }, valid: { true }, remote: {
-            completed = file; return remoteURL
-        })
-        XCTAssertEqual(raced, file, "The last cache lookup must happen after the remote await, immediately before URL selection")
+        for origin in ["https://public.fixture.invalid", "https://192.168.1.60:9443"] {
+            let remoteURL = URL(string: origin + "/api/v1/stream/1")!
+            var called = false
+            let immediate = try await player.resolvePlaybackURL(local: { file }, valid: { true }, remote: {
+                called = true; return remoteURL
+            })
+            XCTAssertEqual(immediate, file)
+            XCTAssertFalse(called, "Usable cached audio must not start a route lookup or grant request for \(origin)")
+            var completed: URL?
+            let raced = try await player.resolvePlaybackURL(local: { completed }, valid: { true }, remote: {
+                completed = file; return remoteURL
+            })
+            XCTAssertEqual(raced, file, "The last cache lookup must happen after the remote await for either public or private routes")
+        }
     }
 
     @MainActor func testPlaybackURLResolutionUsesNewCacheOnlyForTransientTransportFailures() async throws {

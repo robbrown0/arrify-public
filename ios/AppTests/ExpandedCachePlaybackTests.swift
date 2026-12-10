@@ -458,9 +458,11 @@ extension PlaybackTransitionTests {
         let paths: [PlaybackNetworkSnapshot] = [
             .init(satisfied: true, wifi: true, path: .init(.wifi)),
             .init(satisfied: false, wifi: false, path: .init(.unavailable)),
+            .init(satisfied: true, wifi: false, path: .init(.cellular, expensive: true)),
+            .init(satisfied: false, wifi: false, path: .init(.unavailable)),
             .init(satisfied: true, wifi: true, path: .init(.wifi)),
             .init(satisfied: true, wifi: true, path: .init(.wifi)),
-            .init(satisfied: true, wifi: true, path: .init(.wifi))
+            .init(satisfied: true, wifi: true, path: .init(.wifi, constrained: true))
         ]
         var expectedReady = 0
         for (index, path) in paths.enumerated() {
@@ -491,7 +493,7 @@ extension PlaybackTransitionTests {
         for (item, file) in zip(media, files) { XCTAssertEqual(player.cache.file(for: item), file) }
         let failedRequests = await transport.offlineRequests, commits = await transport.nextCommits
         XCTAssertGreaterThan(failedRequests, 0, "The path workers must encounter actual failed server requests")
-        XCTAssertEqual(commits, 0, "All five local skips must work before any server acknowledgement")
+        XCTAssertEqual(commits, 0, "All \(paths.count) local skips must work before any server acknowledgement")
     }
 
     @MainActor func testStalePausedForegroundReadCannotUndoCachedResume() async throws {

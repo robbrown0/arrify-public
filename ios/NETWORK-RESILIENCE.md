@@ -126,6 +126,13 @@ reports count each resident file once. Bounded cache-decision diagnostics distin
 missing files, size mismatch, source/quality changes, bypass and capacity eviction,
 without track identifiers, paths, grants or credentials.
 
+Public and home origins share cache identity and playback/recovery rules. Both
+configured, verified HTTPS origins may use the same optional multipath policy;
+the label only controls address preference. The transport hint keeps the chosen
+URL, TLS/proof checks and data preferences. It does not force private traffic
+through the public origin, and actual handover still requires server/network
+support. See [Apple’s multipath guidance](https://developer.apple.com/documentation/foundation/improving-network-reliability-using-multipath-tcp).
+
 These are app changes. Physical VPN and audio-route acceptance remains separate
 from simulator regression qualification, and external beta distribution stays held
 until the corrected candidate qualifies.
@@ -226,14 +233,15 @@ enables the existing optional automatic-download preference.
 
 | Traffic | Multipath policy | Boundary |
 | --- | --- | --- |
-| Main-app music playback commands and audiobook start | Interactive | Only already selected configured public HTTPS origin; independent toggle |
-| Temporary music downloads | Handover | Same public-origin check, data preference and constrained-path restriction |
+| Main-app music playback commands and audiobook start | Interactive | Already selected, verified configured HTTPS origin (public or home); independent toggle |
+| Temporary music downloads | Handover | Same configured-origin check, data preference and constrained-path restriction |
 | Authentication, server/local proofs, remote-control grants, metadata, artwork, event stream, progress sync | None | Existing transport, ownership and same-network rules preserved |
 | Permanent background audiobook downloads | None | Existing background behavior retained; Multipath not qualified for this path |
 | AVPlayer media requests | System-managed | App URLSession settings do not configure AVPlayer |
 
 Aggregate mode is not used. Transport policy never chooses a different URL;
-private/home origins and literal IP/local hosts are ineligible. Redirects remain
+public and home origins have the same eligibility, including configured private
+IP/local hosts. Only the router’s verified selected origin is used. Redirects remain
 rejected for API calls and are now rejected for music downloads. Turning off
 Multipath affects subsequent eligible requests, without replaying a mutation or
 reconstructing successful playback. The system may use ordinary TCP or HTTP/3.

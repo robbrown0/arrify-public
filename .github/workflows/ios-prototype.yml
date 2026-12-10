@@ -186,7 +186,6 @@ jobs:
           if [ "$CACHE_RECOVERY_ONLY" = "true" ]; then
             ONLY_TESTS=(
               -only-testing:ArrifyAppTests/PlaybackTransitionTests
-              -only-testing:ArrifyAppTests/ExpandedCachePlaybackTests
               -only-testing:ArrifyAppTests/ListeningCacheCoverageTests
               -only-testing:ArrifyAppTests/NetworkResilienceCacheTests
               -only-testing:ArrifyAppTests/CachePartialRetentionTests
