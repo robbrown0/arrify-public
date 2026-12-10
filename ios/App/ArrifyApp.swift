@@ -480,16 +480,8 @@ private struct PhoneSearchPlayerLayout<Content: View>: View {
             content.frame(maxWidth: .infinity, maxHeight: .infinity)
             // iOS places the search field directly above its keyboard. Keep
             // playback controls out of that input area and restore them afterward.
-            // Keep the native route picker mounted while UIKit changes keyboard
-            // and search controllers, rather than replacing it mid-transition.
-            footer
-                .frame(height: isActive && keyboardVisible ? 0 : nil)
-                .opacity(isActive && keyboardVisible ? 0 : 1)
-                .clipped()
-                .allowsHitTesting(!isActive || !keyboardVisible)
-                .accessibilityHidden(isActive && keyboardVisible)
+            if !isActive || !keyboardVisible { footer }
         }
-        .animation(nil, value: keyboardVisible)
         .onChange(of: isActive) { if !isActive { keyboardVisible = false } }
         .onDisappear { keyboardVisible = false }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
@@ -500,8 +492,6 @@ private struct PhoneSearchPlayerLayout<Content: View>: View {
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) { _ in
             guard isActive else { return }
             PlaybackDiagnostics.event("search-keyboard-did-show")
-            // The Search tab can become active after willShow was delivered.
-            keyboardVisible = true
         }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
             guard isActive else { return }
@@ -511,7 +501,6 @@ private struct PhoneSearchPlayerLayout<Content: View>: View {
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidHideNotification)) { _ in
             guard isActive else { return }
             PlaybackDiagnostics.event("search-keyboard-did-hide")
-            keyboardVisible = false
         }
     }
 }
