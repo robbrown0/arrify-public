@@ -833,7 +833,11 @@ final class AudiobookDownloadTests: XCTestCase {
         await books.restore()
         await transport.simulateOlderConflictedOnlineCheckpoint()
         books.play(try XCTUnwrap(downloads.records["book-one"]?.book))
-        for _ in 0..<500 where !books.conflict || books.recoveryBook==nil { try await Task.sleep(for:.milliseconds(10)) }
+        for _ in 0..<500 {
+            if books.conflict,books.recoveryBook != nil { break }
+            if books.playing { await books.networkAvailable() }
+            try await Task.sleep(for:.milliseconds(10))
+        }
         XCTAssertTrue(books.conflict,"Exercise the cached start followed by a real reconnect conflict")
         let chosen=try XCTUnwrap(books.deviceSavedPosition)
         XCTAssertEqual(chosen,20,accuracy:0.5)
