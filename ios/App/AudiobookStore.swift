@@ -1323,7 +1323,10 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
             await synchronize(force:true, bookID:book.id)
             guard account == accountGeneration, token == generation, self.book?.id == book.id, !Task.isCancelled else { return }
             if pending[book.id]?.dirty != true {
-                if old.checkpoint.isStatusChange != true { play(remote) }
+                // The device place is now the provider's acknowledged position.
+                // Explicitly retire the older online checkpoint as well; a normal
+                // cached reconnect would try to flush that conflicting write again.
+                if old.checkpoint.isStatusChange != true { play(remote,useRemote:true,startingAt:old.checkpoint.position) }
                 else { recoveryBook = nil; recoveryCheckpoint = nil; message = nil }
             } else { conflict = true; recovery = .position }
         } catch { if account == accountGeneration, token == generation { message = "Connect to choose where to resume. Your saved place is safe." } }

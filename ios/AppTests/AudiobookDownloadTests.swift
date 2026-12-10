@@ -811,6 +811,56 @@ final class AudiobookDownloadTests: XCTestCase {
         XCTAssertFalse(downloads.complete("book-one")); XCTAssertNil(downloads.file(book,part:part))
         downloads.clear(); await api.logout()
     }
+    @MainActor func testDevicePlaceRecoveryClearsOldOnlineConflictAndKeepsCachedAudioPlaying() async throws {
+        try await verifyDevicePlaceRecovery(holdAcknowledgement:false,moveSyncedPlace:false)
+    }
+    @MainActor func testDevicePlaceRecoveryWaitsForSaveAndDoesNotAdoptADifferentSyncedPlace() async throws {
+        try await verifyDevicePlaceRecovery(holdAcknowledgement:true,moveSyncedPlace:true)
+    }
+    @MainActor private func verifyDevicePlaceRecovery(holdAcknowledgement: Bool, moveSyncedPlace: Bool) async throws {
+        let transport=DownloadContractTransport(fail:false,longAudio:true)
+        let api=APIClient(transport:transport,store:UITestStore())
+        try await api.login(endpoint:"https://book-download.invalid",username:"fixture",password:"fixture",deviceName:"Test")
+        let downloads=AudiobookDownloads(api:api,configuration:Self.configuration)
+        await transport.serverPosition(20,stamp:100)
+        await downloads.download("book-one")
+        for _ in 0..<300 where !downloads.complete("book-one") { try await Task.sleep(for:.milliseconds(20)) }
+        XCTAssertTrue(downloads.complete("book-one"))
+        let music=PlaybackCoordinator(api:api,audioSession:UITestAudioSession())
+        let books=AudiobookStore(api:api,music:music,audioSession:DownloadPlaybackAudio(),downloads:downloads)
+        let automatic=books.automaticDownloads;books.automaticDownloads=false
+        defer { books.automaticDownloads=automatic;books.clear();music.stop();Task { await transport.releaseProgress() } }
+        await books.restore()
+        await transport.simulateOlderConflictedOnlineCheckpoint()
+        books.play(try XCTUnwrap(downloads.records["book-one"]?.book))
+        for _ in 0..<500 where !books.conflict || books.recoveryBook==nil { try await Task.sleep(for:.milliseconds(10)) }
+        XCTAssertTrue(books.conflict,"Exercise the cached start followed by a real reconnect conflict")
+        let chosen=try XCTUnwrap(books.deviceSavedPosition)
+        XCTAssertEqual(chosen,20,accuracy:0.5)
+        if moveSyncedPlace { await transport.serverPosition(80,stamp:200) }
+        if holdAcknowledgement { await transport.blockProgress() }
+        let choice=Task { await books.keepLocalPosition() }
+        if holdAcknowledgement {
+            for _ in 0..<500 { if await transport.progressReadWaiting { break };try await Task.sleep(for:.milliseconds(10)) }
+            let waiting=await transport.progressReadWaiting
+            XCTAssertTrue(waiting)
+            XCTAssertFalse(books.playing,"Choosing a position must wait for its durable save acknowledgement")
+            let unresolved=await transport.hasOlderConflictedOnlineCheckpoint()
+            XCTAssertTrue(unresolved)
+            await transport.releaseProgress()
+        }
+        await choice.value
+        for _ in 0..<500 where !books.playing || books.position<=chosen+1 { try await Task.sleep(for:.milliseconds(10)) }
+        await books.synchronize(force:true,bookID:"book-one")
+        XCTAssertTrue(books.playing,"Acknowledged device-place recovery must keep playing instead of stopping at the next reconnect")
+        XCTAssertFalse(books.conflict,books.message ?? "The old online checkpoint reopened the conflict")
+        XCTAssertGreaterThan(books.position,chosen+1,"Confirm sustained native audio-clock progress beyond the saved place")
+        XCTAssertLessThan(books.position,chosen+10,"Keep the selected device place rather than adopting the other saved position")
+        let unresolved=await transport.hasOlderConflictedOnlineCheckpoint()
+        XCTAssertFalse(unresolved)
+        XCTAssertTrue(downloads.complete("book-one"),"Recovery must retain the completed local audio")
+        if moveSyncedPlace { XCTAssertTrue(books.savedPlaces(for:"book-one").contains { abs($0.checkpoint.position-80)<0.1 }) }
+    }
     @MainActor func testCleanDownloadedCopyAdoptsNewerServerPositionBeforePlayback() async throws {
         let transport = DownloadContractTransport(fail:false)
         let api = APIClient(transport:transport,store:UITestStore())
@@ -1041,6 +1091,10 @@ private actor DownloadContractTransport: HTTPTransport {
     func releaseStateRead() { blockedState = false; stateWaiter?.resume(); stateWaiter = nil }
     func denyStateRead(status: Int) { deniedState = status }
     private var offline = false
+    private var modelCheckpointConflict=false
+    private var olderOnlineCheckpointConflicted=false
+    func simulateOlderConflictedOnlineCheckpoint() { modelCheckpointConflict=true;olderOnlineCheckpointConflicted=true }
+    func hasOlderConflictedOnlineCheckpoint() -> Bool { olderOnlineCheckpointConflicted }
     private(set) var acceptedOfflinePositions: [Double] = []
     func setOffline(_ value: Bool) { offline = value }
     func serverPosition(_ position: Double,stamp: Double) { remotePosition = position; remoteStamp = stamp }
@@ -1084,9 +1138,25 @@ private actor DownloadContractTransport: HTTPTransport {
             if blockedState { await withCheckedContinuation { stateWaiter = $0 } }
         }
         if offline { throw URLError(.notConnectedToInternet) }
+        if modelCheckpointConflict {
+            let payload=request.httpBody.flatMap { try? JSONSerialization.jsonObject(with:$0) as? [String:Any] } ?? [:]
+            if path.hasSuffix("/audiobooks/play") {
+                if payload["use_remote"] as? Bool == true { olderOnlineCheckpointConflicted=false }
+                else if olderOnlineCheckpointConflicted {
+                    return HTTPResult(status:409,data:Data(#"{"error":{"code":"audiobook_conflict","message":"An older online checkpoint still conflicts."}}"#.utf8))
+                }
+            }
+            if path.hasSuffix("/audiobooks/progress"),olderOnlineCheckpointConflicted {
+                return HTTPResult(status:409,data:Data(#"{"error":{"code":"audiobook_conflict","message":"An older online checkpoint still conflicts."}}"#.utf8))
+            }
+        }
         if path.hasSuffix("/offline-progress"), let data = request.httpBody,
            let value = try JSONSerialization.jsonObject(with:data) as? [String:Any], let position = value["position"] as? Double { acceptedOfflinePositions.append(position) }
         if blocked && (path.hasSuffix("/offline-progress") || path.hasSuffix("/native/playback")) { await withCheckedContinuation { waiter = $0 } }
+        if modelCheckpointConflict, path.hasSuffix("/offline-progress") || path.hasSuffix("/audiobooks/progress"),
+           let data=request.httpBody,let value=try JSONSerialization.jsonObject(with:data) as? [String:Any],let position=value["position"] as? Double {
+            remotePosition=position;remoteStamp += 1
+        }
         let object: [String:Any]
         if path.hasSuffix("capabilities") {
             object = ["server_id":"book-download-test", "features":["rotating_refresh","refresh_recovery_v1","native_media_manifest_v1","native_catalog_v1","native_playback_v1"]]
