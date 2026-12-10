@@ -23,6 +23,7 @@ from .avatars import Avatars
 from .branding import Branding
 from .diagnostics import Diagnostics
 from .playback_work import PlaybackWork, PlaybackWorkBusy, request_work
+from .work_deferrals import work_deferrals
 from .stream_grants import StreamGrants
 from .request_submission import RequestSubmissions, RequestLimit
 from .request_progress import mark_background_requested
@@ -60,15 +61,24 @@ WEB_ASSETS=WebAssets(WEB)
 class ArrifyHTTPServer(ThreadingHTTPServer):
     """Bound native threads when HTTP/2 proxies fan out artwork requests."""
     request_queue_size=256
+    worker_limit=48
+    request_limit=96
     def __init__(self,*args,**kwargs):
-        self.workers=ThreadPoolExecutor(max_workers=24,thread_name_prefix='arrify-http')
-        self.request_slots=threading.BoundedSemaphore(48)
-        self.playback_work=PlaybackWork()
+        self.workers=ThreadPoolExecutor(max_workers=self.worker_limit,thread_name_prefix='arrify-http')
+        self.request_slots=threading.BoundedSemaphore(self.request_limit)
+        self.request_rejections=0
+        self.request_rejections_lock=threading.Lock()
+        self.playback_work=PlaybackWork.server_capacity()
         super().__init__(*args,**kwargs)
+    def admission_health(self):
+        with self.request_rejections_lock: rejected=self.request_rejections
+        return {'workers':self.worker_limit,'accepted_requests':self.request_limit,
+                'request_rejections':rejected,'work':self.playback_work.health()}
     def process_request(self,request,client_address):
         # Bound accepted work as well as active threads. ThreadPoolExecutor's
         # default queue is unbounded and otherwise retains sockets under load.
         if not self.request_slots.acquire(blocking=False):
+            with self.request_rejections_lock:self.request_rejections+=1
             body=b'{"error":"Arrify is busy. Try again in a moment."}'
             try:
                 request.settimeout(.5)
@@ -193,7 +203,8 @@ class Handler(BaseHTTPRequestHandler):
             kind=request_work(self.command,urlparse(self.path).path)
             if kind=='media' and self.headers.get('X-Arrify-Work')=='prefetch':kind='background'
             with work.admit(kind) if work and kind else nullcontext():fn()
-        except PlaybackWorkBusy:
+        except PlaybackWorkBusy as exc:
+            work_deferrals.record(self.command, self.path, kind, exc)
             # Intentional scheduling deferral is not transport/authorization failure.
             headers={'Retry-After':'1','X-Arrify-Deferred':'playback-priority'}
             if self.path.startswith('/api/v1/native/'):
@@ -228,7 +239,10 @@ class Handler(BaseHTTPRequestHandler):
         if native_http.dispatch(self,path):return
         if path.startswith('/api/v1/audiobooks/') or path=='/api/v1/admin/audiobooks':
             if audiobooks_http.dispatch(self,path):return
-        if path=='/health': return self.json({'manifest_timings':self.server.native_media.timings.health() if getattr(self.server,'native_media',None) else None,'status':'ok','build':build_identity(),'catalog_tracks':len(lib.tracks),'refresh_error':lib.refresh_error,'last_refresh_success':lib.last_refresh_success,'active_streams':len(self.server.active_streams.snapshot()['items']), 'audiobook_playing':self.server.audiobooks.active_count() if getattr(self.server,'audiobooks',None) else 0})
+        if path=='/health':
+            body={'manifest_timings':self.server.native_media.timings.health() if getattr(self.server,'native_media',None) else None,'status':'ok','build':build_identity(),'catalog_tracks':len(lib.tracks),'refresh_error':lib.refresh_error,'last_refresh_success':lib.last_refresh_success,'active_streams':len(self.server.active_streams.snapshot()['items']), 'audiobook_playing':self.server.audiobooks.active_count() if getattr(self.server,'audiobooks',None) else 0}
+            if hasattr(self.server,'admission_health'):body['request_capacity']=self.server.admission_health()
+            return self.json(body)
         if path=='/api/v1/branding':return self.json(self.server.branding.status())
         if path=='/api/v1/branding/icon':return self.send(200,self.server.branding.image(),'image/png')
         if path=='/api/v1/setup':

@@ -72,20 +72,20 @@ class ReviewSecurityTests(unittest.TestCase):
             nonlocal count
             with lock:
                 count+=1
-                if count==24:started.set()
+                if count==server.worker_limit:started.set()
             release.wait(5)
         server.process_request_thread=handle
         server.shutdown_request=Mock()
         try:
-            for i in range(48):server.process_request(Mock(),('127.0.0.1',i))
+            for i in range(server.request_limit):server.process_request(Mock(),('127.0.0.1',i))
             self.assertTrue(started.wait(2))
             rejected=Mock();server.process_request(rejected,('127.0.0.1',999))
             self.assertIn(b'503 Service Unavailable',rejected.sendall.call_args.args[0]);server.shutdown_request.assert_called_with(rejected)
             release.set();server.workers.shutdown(wait=True)
-            self.assertEqual(count,48)
+            self.assertEqual(count,server.request_limit)
             # Every accepted future returned its admission slot.
-            slots=[server.request_slots.acquire(blocking=False) for _ in range(49)]
-            self.assertEqual(sum(slots),48)
+            slots=[server.request_slots.acquire(blocking=False) for _ in range(server.request_limit+1)]
+            self.assertEqual(sum(slots),server.request_limit)
         finally:release.set();server.server_close()
 
     def test_legacy_password_is_preserved_then_upgraded_after_successful_login(self):

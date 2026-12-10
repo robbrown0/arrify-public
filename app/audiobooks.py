@@ -397,6 +397,13 @@ class Audiobooks:
             if type(seq) is not int or not 1 <= seq <= 2**53: raise BookError('Invalid progress sequence.', 400)
             checkpoint = self.checkpoint(uid, state['book_id'])
             if seq <= checkpoint.get('seq', 0): return {'saved': True, 'pending': checkpoint.get('dirty', False), 'remote_stamp':checkpoint.get('remote_stamp', 0)}
+            # The provider may have accepted the earlier position even when its
+            # acknowledgement was lost. Resolve that durable write before a
+            # newer target replaces the evidence needed to recognize our own
+            # update. A genuinely different remote position still conflicts.
+            if checkpoint.get('dirty'):
+                self.flush(uid, state['book_id'])
+                checkpoint = self.checkpoint(uid, state['book_id'])
             position = number(data.get('position'), state['book']['duration'])
             state.update(position=position, playing=bool(data.get('playing')), seq=seq, expires=self.now()+3600, reported_at=self.now())
             checkpoint.update(seq=seq, position=position, dirty=True,
