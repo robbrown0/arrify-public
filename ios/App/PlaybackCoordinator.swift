@@ -222,7 +222,7 @@ struct PlaybackNetworkSnapshot: Sendable {
     private var receiverMetadataKey: String?
     var contextName: String { state?.context?.name ?? "Queue" }
     let deviceId: String
-    var state: PlaybackState?
+    var state: PlaybackState? { didSet { requestCacheStatusRefresh() } }
     var track: Track?
     let artworkStore: ArtworkStore
     var artwork: UIImage?
@@ -286,6 +286,27 @@ struct PlaybackNetworkSnapshot: Sendable {
     var connectionInterrupted = false
     private var connectionFailures = 0
     var profile = "original"
+    private(set) var cacheStatusItems: [BufferEntry] = []
+    @ObservationIgnored private var cacheStatusRefreshPending = false
+    private func requestCacheStatusRefresh() {
+        guard !cacheStatusRefreshPending else { return }
+        cacheStatusRefreshPending = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.cacheStatusRefreshPending = false
+            self.refreshCacheStatus()
+        }
+    }
+    private func refreshCacheStatus() {
+        // File validation runs on playback events/the existing watchdog, never
+        // inside a SwiftUI render pass. Multiple cache mutations coalesce.
+        let next = cache.statusItems(state: ownsOutput ? state : nil, profile: loadedProfile)
+        guard next.count != cacheStatusItems.count || zip(next, cacheStatusItems).contains(where: { pair in
+            pair.0.id != pair.1.id || pair.0.loadedBytes != pair.1.loadedBytes ||
+                pair.0.totalBytes != pair.1.totalBytes || pair.0.state != pair.1.state
+        }) else { return }
+        cacheStatusItems = next
+    }
     var isPlaying: Bool { player.timeControlStatus == .playing }
     var playbackProgressConfirmed: Bool { isPlaying && loadedKey != nil && progressVerifiedKey == loadedKey && !recovering && !playbackFailed }
     var showsConnectionRecoveryNotice: Bool {
@@ -313,7 +334,7 @@ struct PlaybackNetworkSnapshot: Sendable {
     private var prepareTask: Task<Void, Never>?
     private var preparationGeneration = UUID()
     private var endedTransitionID: String?
-    private var loadedProfile = "original"
+    private var loadedProfile = "original" { didSet { requestCacheStatusRefresh() } }
     private var retryPreparation = false
     private var loadedKey: String?
     private var completedKey: String?
@@ -535,6 +556,8 @@ struct PlaybackNetworkSnapshot: Sendable {
                 if owner.liveUpdatePending { await owner.reconcile(report: false) }
             }
         }
+        self.cache.onStatusChange = { [weak self] in self?.requestCacheStatusRefresh() }
+        requestCacheStatusRefresh()
         audioLifecycleObservation = AudioSessionLifecycleObservation(mode: audioLifecycle) { [weak self] event in
             self?.handleAudioSessionLifecycle(event)
         }
@@ -720,6 +743,7 @@ struct PlaybackNetworkSnapshot: Sendable {
     }
     /// Wall-clock observation still runs when AVPlayer's media-time observer stops.
     func checkPlaybackProgress(now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        refreshCacheStatus()
         synchronizeCachedControl()
         if now >= cachedSyncAfter, !cachedTransitions.isEmpty || cachedReconcileRequired {
             synchronizeCachedTransitions()
@@ -1027,7 +1051,7 @@ struct PlaybackNetworkSnapshot: Sendable {
                 heartbeat.expectedCurrent = state?.currentTrackId; heartbeat.position = position
                 heartbeat.duration = timeline.duration ?? 0
                 let buffered = player.currentItem?.loadedTimeRanges.compactMap { $0.timeRangeValue }.map { max(0, $0.end.seconds - position) }.max() ?? 0
-                heartbeat.buffer = BufferReport(items: cache.items, playerSeconds: Int(min(86400, max(0, buffered.isFinite ? buffered : 0))),
+                heartbeat.buffer = BufferReport(items: cache.bufferItems(state: state, profile: loadedProfile), playerSeconds: Int(min(86400, max(0, buffered.isFinite ? buffered : 0))),
                                                 limitBytes: cache.plan.byteLimit, residentBytes: cache.downloadedBytes)
                 let sequence = heartbeatSequence.next()
                 UserDefaults.standard.set(sequence, forKey: "arrify.native.heartbeat-sequence")
@@ -1372,6 +1396,9 @@ struct PlaybackNetworkSnapshot: Sendable {
                 synchronizeCachedTransitions()
                 return
             }
+        }
+        if navigation, action == "next" {
+            cache.traceLookup(state?.upcomingTrackIds?.first.flatMap { cachedPlaybackMedia($0) }, purpose: "next-miss")
         }
         if let priorityToken, navigation, action == "next" {
             cache.prioritizePlaybackCommand(priorityToken, retainingActiveDownload: false)
@@ -1973,6 +2000,27 @@ struct PlaybackNetworkSnapshot: Sendable {
         cachedMetadata = cachedMetadata.filter { mediaWindow[$0.key] != nil }
         for item in manifest.items { if let track = item.track { cachedMetadata[item.trackId] = track } }
     }
+    /// Route selection may suspend or fail while a complete file arrives. Local
+    /// bytes rescue transport trouble only; cancellation and access/identity
+    /// rejections still pass through their normal playback barriers.
+    func resolvePlaybackURL(local: @MainActor () -> URL?, valid: @MainActor () -> Bool,
+                            remote: @MainActor () async throws -> URL) async throws -> URL {
+        guard valid(), !Task.isCancelled else { throw CancellationError() }
+        if let file = local() { return file }
+        let url: URL
+        do { url = try await remote() }
+        catch {
+            guard valid(), !Task.isCancelled else { throw CancellationError() }
+            guard !RequestCancellation.matches(error), let network = error as? URLError,
+                  [.notConnectedToInternet, .networkConnectionLost, .timedOut,
+                   .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed].contains(network.code),
+                  let file = local() else { throw error }
+            PlaybackDiagnostics.event("cache-route-rescue reason=transport")
+            return file
+        }
+        guard valid(), !Task.isCancelled else { throw CancellationError() }
+        return local() ?? url
+    }
     /// This only replaces the authorized current item; it never advances the queue.
     func recoverServerRoute() {
         guard ProcessInfo.processInfo.systemUptime >= routeSettlingUntil else { return }
@@ -1995,16 +2043,22 @@ struct PlaybackNetworkSnapshot: Sendable {
         // can fail a replacement item that recovery is already repairing.
         cancelPreparation()
         let key = loadedKey
+        let recoveryIdentity = state.map(PlaybackIdentity.init)
+        let recoverySession = sessionGeneration
         let sample = player.currentTime().seconds
         let resumePosition = resumeCheckpoint ?? (current.status != .failed && sample.isFinite ? max(0, sample) : position)
         resumeCheckpoint = resumePosition
         let originalURL = (current.asset as? AVURLAsset)?.url
-        let localSeekRetry = seekCheckpoint?.key == key && current.status == .readyToPlay && current.error == nil && player.error == nil
         seekGeneration = UUID(); seekTask?.cancel(); seekTask = nil; current.cancelPendingSeeks()
-        if let originalURL, originalURL.isFileURL, !localSeekRetry { cache.bypass(id, matching: originalURL) }
+        // A stalled clock or failed audio engine does not condemn the file.
+        // Only an item failure disqualifies this instance from subsequent use.
+        if let originalURL, originalURL.isFileURL, current.status == .failed || current.error != nil {
+            cache.bypass(id, matching: originalURL)
+        }
         aheadTask?.cancel(); aheadTask = nil; aheadGeneration = UUID(); aheadCompletedRevision = nil
         player.pause(); message = "Reconnecting playback…"
-        PlaybackDiagnostics.event("recovery-start cached=\(mediaWindow[id].flatMap { cache.file(for: $0) } != nil)")
+        PlaybackDiagnostics.event("recovery-start cached=\(cachedPlaybackMedia(id).flatMap { cache.file(for: $0) } != nil)")
+        cache.traceLookup(cachedPlaybackMedia(id), purpose: "recovery")
         recoveryDeadlineTask = Task { @MainActor [weak self] in
             do { try await Task.sleep(for: .seconds(30)) } catch { return }
             guard let self, self.recoveryGeneration == token else { return }
@@ -2013,30 +2067,43 @@ struct PlaybackNetworkSnapshot: Sendable {
         routeRecoveryTask = Task { @MainActor [weak self] in
             guard let self else { return }
             var retryURL = originalURL
-            var skipLocalSeekRetry = false
+            // A nonprogressing local open/seek gets one try per URL during
+            // this bounded recovery, without poisoning later offline playback.
+            var unresponsiveLocalFiles: Set<URL> = []
             for attempt in 0..<3 {
                 // Fence errors from manifest/activation awaits to the item this
                 // attempt owned, updating the fence when it installs a new item.
                 var attemptedItem = self.player.currentItem
+                var openingLocalMedia = false
                 do {
                     try Task.checkCancellation()
-                    let url: URL
-                    if !skipLocalSeekRetry, let media = self.mediaWindow[id], let local = self.cache.file(for: media) {
-                        url = local
-                    } else if attempt == 2, let retryURL, !retryURL.isFileURL,
-                              let alternate = try await self.api.alternateMediaURL(retryURL) {
-                        url = alternate
-                    } else {
+                    func valid() -> Bool {
+                        self.recoveryGeneration == token && self.sessionGeneration == recoverySession &&
+                            self.loadedKey == key && self.state.map(PlaybackIdentity.init) == recoveryIdentity &&
+                            self.permission.allowsPlayback(ownsOutput: self.ownsOutput, serverPlaying: self.state?.playing == true, mediaReady: true)
+                    }
+                    func local() -> URL? {
+                        guard let media = self.cachedPlaybackMedia(id), let file = self.cache.file(for: media),
+                              !unresponsiveLocalFiles.contains(file) else { return nil }
+                        return file
+                    }
+                    let url = try await self.resolvePlaybackURL(local: local, valid: valid) {
+                        if attempt == 2, let retryURL, !retryURL.isFileURL,
+                           let alternate = try await self.api.alternateMediaURL(retryURL) { return alternate }
                         PlaybackDiagnostics.event("recovery-manifest-start attempt=\(attempt + 1)")
                         let manifest = try await self.api.manifest(deviceId: self.deviceId, epoch: epoch, profile: self.loadedProfile, retry: true, currentOnly: true)
+                        guard valid(), !Task.isCancelled else { throw CancellationError() }
                         guard manifest.ownerEpoch == epoch,
-                              let media = manifest.items.first(where: { $0.trackId == id && $0.state == "ready" }) else { throw self.playbackFailure(.manifestUnavailable) }
-                        guard self.recoveryGeneration == token, !Task.isCancelled else { return }
+                              let media = manifest.items.first(where: { $0.trackId == id }) else { throw self.playbackFailure(.manifestUnavailable) }
                         PlaybackDiagnostics.event("recovery-manifest-ready")
                         self.remember(manifest)
-                        url = try await self.api.mediaURL(media)
+                        self.cache.traceLookup(self.cachedPlaybackMedia(id), purpose: "recovery-manifest")
+                        return try await self.resolvePlaybackURL(local: local, valid: valid) {
+                            guard media.state == "ready" else { throw self.playbackFailure(.manifestUnavailable) }
+                            return try await self.api.mediaURL(media)
+                        }
                     }
-                    guard self.recoveryGeneration == token, self.loadedKey == key, self.ownsOutput, !Task.isCancelled else { return }
+                    guard valid(), !Task.isCancelled else { return }
                     if !url.isFileURL { retryURL = url }
                     PlaybackDiagnostics.event("recovery-item-install attempt=\(attempt + 1) cached=\(url.isFileURL)")
                     // An engine still opening its first item can retain that
@@ -2045,22 +2112,13 @@ struct PlaybackNetworkSnapshot: Sendable {
                     if self.player.status == .failed || self.player.currentItem?.status == .unknown { self.resetPlayerEngine() }
                     let replacement = self.makePlayerItem(url)
                     attemptedItem = replacement
+                    openingLocalMedia = url.isFileURL
                     self.player.removeAllItems(); self.queuedTracks = [ObjectIdentifier(replacement): id]
                     self.player.insert(replacement, after: nil); self.protectInstalledCache()
                     let itemStarted = ProcessInfo.processInfo.systemUptime
-                    do { try await self.readyAndSeek(replacement, position: resumePosition) }
-                    catch {
-                        // Cancellation/replacement says nothing about the file's
-                        // integrity. Preserve useful local media for its next use.
-                        if RequestCancellation.matches(error) || Task.isCancelled { throw error }
-                        guard self.recoveryGeneration == token, self.player.currentItem === replacement else { throw CancellationError() }
-                        if url.isFileURL {
-                            if localSeekRetry, replacement.status != .failed, replacement.error == nil, self.player.error == nil {
-                                skipLocalSeekRetry = true
-                            } else { self.cache.bypass(id, matching: url) }
-                        }
-                        throw error
-                    }
+                    try await self.readyAndSeek(replacement, position: resumePosition)
+                    // Activation belongs to the audio session, not to this file.
+                    openingLocalMedia = false
                     PlaybackDiagnostics.event("recovery-item-ready ms=\(Int((ProcessInfo.processInfo.systemUptime - itemStarted) * 1000))")
                     guard self.recoveryGeneration == token, !Task.isCancelled,
                           self.permission.allowsPlayback(ownsOutput: self.ownsOutput, serverPlaying: self.state?.playing == true, mediaReady: true) else { return }
@@ -2071,6 +2129,7 @@ struct PlaybackNetworkSnapshot: Sendable {
                         throw CancellationError()
                     }
                     self.player.play()
+                    openingLocalMedia = url.isFileURL
                     // Ready/seek success is not proof of recovered playback. Observe actual progress
                     // before ending the retry cycle, so a failed cache can fall through to streaming.
                     let clockAfterSeek = self.player.currentTime().seconds
@@ -2103,12 +2162,15 @@ struct PlaybackNetworkSnapshot: Sendable {
                         self.routeRecoveryTask = nil; self.recovering = false
                         return
                     }
+                    if self.handlePlaybackReadFailure(error) { return }
                     self.player.pause()
                     if let failedItem = self.player.currentItem,
                        let failedURL = (failedItem.asset as? AVURLAsset)?.url, failedURL.isFileURL {
-                        if localSeekRetry, failedItem.status != .failed, failedItem.error == nil, self.player.error == nil {
-                            skipLocalSeekRetry = true
-                        } else { self.cache.bypass(id, matching: failedURL) }
+                        if failedItem.status == .failed || failedItem.error != nil {
+                            self.cache.bypass(id, matching: failedURL)
+                        } else if openingLocalMedia {
+                            unresponsiveLocalFiles.insert(failedURL)
+                        }
                     }
                     PlaybackDiagnostics.event("recovery-attempt-failed attempt=\(attempt + 1) \(PlaybackFailure.fields(error))")
                     do { try await Task.sleep(for: .seconds(1)) } catch { return }
@@ -2216,9 +2278,16 @@ struct PlaybackNetworkSnapshot: Sendable {
                 remember(manifest)
                 guard let item = manifest.items.first(where: { $0.trackId == id }) else { throw APIError.invalidResponse }
                 if item.state == "ready" || cache.file(for: item) != nil {
-                    let url: URL
-                    if let local = cache.file(for: item) { url = local } else { url = try await api.mediaURL(item) }
-                    guard !Task.isCancelled, desiredKey == key else { return }
+                    cache.traceLookup(item, purpose: "preparation")
+                    func valid() -> Bool {
+                        self.preparationGeneration == preparationToken && self.desiredKey == key && self.ownsOutput &&
+                            self.state?.ownerEpoch == epoch && self.state?.currentTrackId == id &&
+                            !self.permission.authorizationRevoked && !self.permission.reconciling && !self.cachedReconcileRequired
+                    }
+                    let url = try await resolvePlaybackURL(local: { self.cache.file(for: item) }, valid: valid) {
+                        try await self.api.mediaURL(item)
+                    }
+                    guard valid(), !Task.isCancelled else { return }
                     PlaybackDiagnostics.event("preparation-item-install cached=\(url.isFileURL)")
                     let current = makePlayerItem(url)
                     player.removeAllItems(); queuedTracks = [ObjectIdentifier(current): id]; queuedEpoch = epoch
@@ -2266,6 +2335,7 @@ struct PlaybackNetworkSnapshot: Sendable {
             throw playbackFailure(.manifestExhausted)
         } catch where RequestCancellation.matches(error) || Task.isCancelled {} catch {
             if desiredKey == key, preparationGeneration == preparationToken {
+                if handlePlaybackReadFailure(error) { return }
                 if let target = playbackPriority?.target, target == desiredKey { endPlaybackPriority() }
                 cache.playbackStarted()
                 preparationSeeking = false; busy = false; playbackFailed = true; finishNavigation()
@@ -2293,8 +2363,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         // Missing source metadata is a temporary lookup failure, not a revocation
         // of previously authenticated local bytes. A known different revision
         // or quality still has to match its own completed representation.
-        if let media = mediaWindow[id], let revision = media.sourceRevision, !revision.isEmpty { return media }
-        return cache.completedMedia(id)
+        return cache.playbackMedia(id, preferred: mediaWindow[id])
     }
     /// Called at end-of-item, before any network await. Only completed local
     /// files from the last authorized window qualify; unknown songs never do.
@@ -2536,6 +2605,32 @@ struct PlaybackNetworkSnapshot: Sendable {
         return true
     }
 
+    /// A failed read cannot turn a known denial/conflict into offline consent.
+    @discardableResult private func handlePlaybackReadFailure(_ error: Error) -> Bool {
+        if handlePlaybackAccessFailure(error) { return true }
+        if case APIError.signInRequired = error {
+            revokePlaybackAuthorization(); message = Self.accountAccessMessage; return true
+        }
+        if case APIError.rejected(let status, _, _) = error, status == 409 {
+            cachedResumeCandidate = nil; cachedReconcileRequired = true
+            permission.beginReconciliation(); cancelPreparation(); cancelRecovery()
+            activationTask?.cancel(); activationTask = nil
+            player.pause(); busy = false; preparationSeeking = false
+            cache.playbackStarted(); endPlaybackPriority(); finishNavigation()
+            message = Self.changedQueueMessage
+            cachedSyncAfter = 0; synchronizeCachedTransitions()
+            return true
+        }
+        if case APIError.serverChanged = error {
+            // Explicit Resume may clear a user pause, but must not clear a
+            // known identity rejection without newer authenticated evidence.
+            revokePlaybackAuthorization(); finishNavigation()
+            message = "The server identity changed. Sign in again to continue."
+            return true
+        }
+        return false
+    }
+
     /// A same-owner heartbeat already has durable sequence/current/intent
     /// fencing. Use it to report real local intent without consuming a queue
     /// revision or replaying an ambiguous Resume mutation after a lost response.
@@ -2613,8 +2708,12 @@ struct PlaybackNetworkSnapshot: Sendable {
     /// Permission may need explicit session activation. All file/queue/owner
     /// eligibility is still knowable synchronously before that activation waits.
     private func cachedSuccessor(automatic: Bool) -> CachedSuccessor? {
-        guard (!commandMutationInFlight || cachedMutationDependency != nil), !permission.authorizationRevoked, player.status == .readyToPlay, player.currentItem?.status == .readyToPlay,
-              cachedTransitions.count < 63, !cachedReconcileRequired, !busy, !recovering, let before = state,
+        // Explicit Next can leave a failed/stalled current item using the
+        // already witnessed cached queue. Automatic completion still requires
+        // a healthy current item and must not skip an opening/recovering song.
+        guard !automatic || (player.status == .readyToPlay && player.currentItem?.status == .readyToPlay && !busy && !recovering),
+              (!commandMutationInFlight || cachedMutationDependency != nil), !permission.authorizationRevoked,
+              cachedTransitions.count < 63, !cachedReconcileRequired, let before = state,
               ownsOutput, let id = before.upcomingTrackIds?.first,
               let media = cachedPlaybackMedia(id), let file = cache.file(for: media),
               let after = before.advancingCached(to: id, automatic: automatic) else { return nil }
@@ -2623,12 +2722,12 @@ struct PlaybackNetworkSnapshot: Sendable {
     private func advanceCachedSuccessor(automatic: Bool = true) -> Bool {
         defer { persistMusicCheckpoint(force: true) }
         let started = ProcessInfo.processInfo.systemUptime
-        // A queued successor cannot repair an engine still opening its first
-        // item. Use normal authorized preparation so that selection gets a
-        // fresh engine; keep the immediate path for healthy buffered playback.
+        // Explicit intent can replace an unhealthy current engine with an
+        // authorized complete successor without waiting for a server request.
         guard let successor = cachedSuccessor(automatic: automatic),
               permission.allowsPlayback(ownsOutput: ownsOutput, serverPlaying: successor.before.playing, mediaReady: true) else { return false }
         let before = successor.before, after = successor.after, id = successor.id, file = successor.file
+        cache.traceLookup(successor.media, purpose: "next")
         // Next itself sets playing on the server. Retire an older same-song
         // report; its current/intent fences prevent a late heartbeat rewinding it.
         retireCachedControl()
@@ -2642,6 +2741,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         aheadTask?.cancel(); aheadTask = nil; aheadCompletedRevision = nil
         cache.prioritizeCachedTransition(keeping: Set([id] + (after.upcomingTrackIds ?? [])))
         cancelPreparation(); cancelRecovery()
+        if player.status == .failed || player.currentItem?.status != .readyToPlay { resetPlayerEngine() }
         let token = preparationGeneration
         preparationBackgroundTask = backgroundTasks.begin("Prepare current song") { [weak self] in
             guard let self, self.preparationGeneration == token else { return }

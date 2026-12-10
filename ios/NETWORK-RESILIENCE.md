@@ -102,6 +102,34 @@ Missing duration or a missing file ends the estimate. File inspection occurs
 outside the settings render pass. Do not label a requested cache target as
 achieved coverage, or a complete file as media-integrity/decoding proof.
 
+### Candidate: cache-first recovery and trustworthy readiness
+
+Completed usable audio remains eligible when VPN or server connectivity fails.
+Explicit Next may leave a failed, opening or recovering current item when its
+ordered successor is complete and the existing owner/queue/receipt checks hold.
+Automatic completion retains its current-item health and occurrence checks.
+
+Preparation and recovery share one URL resolver. It checks matching local bytes
+before network work, after each successful await, and after allowlisted transient
+transport failures. Cancellation, access denial, queue conflicts and server identity
+rejections cannot be converted into cached playback. Recovery reopens usable local
+media within its existing three-attempt/30-second budget. An audio-session failure
+does not condemn the file; a nonprogressing local URL is skipped only within that
+recovery. Actual failed media instances retain streaming fallback. An unprotected
+bypassed instance may be reclaimed when replacing it within a full cache.
+
+The Current/Next status projects the actual known queue and validates the same
+representation and completed-file eligibility as playback. It updates from playback
+and cache events plus the existing watchdog, without filesystem work in SwiftUI
+rendering or an additional timer. Repeated queue occurrences stay visible; heartbeat
+reports count each resident file once. Bounded cache-decision diagnostics distinguish
+missing files, size mismatch, source/quality changes, bypass and capacity eviction,
+without track identifiers, paths, grants or credentials.
+
+These are app changes. Physical VPN and audio-route acceptance remains separate
+from simulator regression qualification, and external beta distribution stays held
+until the corrected candidate qualifies.
+
 ### Candidate: resumable music prefetch
 
 The existing single speculative worker owns a reusable foreground download-task

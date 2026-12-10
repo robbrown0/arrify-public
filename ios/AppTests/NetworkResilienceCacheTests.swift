@@ -961,6 +961,27 @@ final class NetworkResilienceCacheTests: XCTestCase {
         XCTAssertEqual(calls, [1, 1])
     }
 
+    @MainActor func testBypassedSameRepresentationCanBeReplacedWithinFullCacheBudget() async throws {
+        let api = try await api(), media = try manifest([1])
+        let probe = ResilienceDownloadProbe()
+        let cache = AudioCache(download: { try await probe.download($0) }, freeSpace: { 2 << 30 })
+        defer { cache.reset() }
+        cache.configure(PredictiveCachePlan(byteLimit: 4), cellular: false)
+        await cache.fill(media, api: api)
+        let old = try XCTUnwrap(cache.file(for: media.items[0]))
+        cache.bypass(1, matching: old)
+        XCTAssertNil(cache.file(for: media.items[0]))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: old.path))
+        await cache.fill(media, api: api)
+        let replacement = try XCTUnwrap(cache.file(for: media.items[0]), "A bypassed resident must not permanently consume the only slot for its own replacement")
+        XCTAssertNotEqual(replacement, old)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: old.path))
+        XCTAssertEqual(cache.downloadedBytes, 4)
+        XCTAssertEqual(cache.items.first?.state, "ready")
+        let calls = await probe.calls
+        XCTAssertEqual(calls, [1, 1])
+    }
+
     @MainActor func testEntryBoundIncludesRetainedAndInstalledRetiredFilesAcrossQueues() async throws {
         let api = try await api(), old = try manifest(Array(1...64)), next = try manifest(Array(65...128))
         let probe = ResilienceDownloadProbe()

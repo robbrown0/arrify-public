@@ -10,6 +10,8 @@ import ArrifyCore
     private var protectedFiles: Set<URL> = []
     private var retiredFiles: [URL: Int] = [:]
     private var bypassedFiles: Set<URL> = []
+    private var lastMisses: [Int: String] = [:]
+    private var scheduledKeys: [Int: String] = [:]
     private var directory: URL
     private let maintenance: CacheStartupMaintenance
     private let persistence: MusicCachePersistence
@@ -94,6 +96,7 @@ import ArrifyCore
     private var priorityDeferredUntil = -Double.infinity
     var startupPending: Bool { mediaStartupPending || commandPriority != nil }
     var items: [BufferEntry] = []
+    var onStatusChange: (@MainActor () -> Void)?
     var downloadedBytes: Int { files.values.reduce(0) { $0 + $1.bytes } + retiredFiles.values.reduce(0, +) }
     init(download: (@Sendable (URL) async throws -> (URL, URLResponse))? = nil,
          requestDownload: (@Sendable (URLRequest, Bool) async throws -> (URL, URLResponse))? = nil,
@@ -165,6 +168,7 @@ import ArrifyCore
         savedPlayback = snapshot?.playback
         persistenceRevoked = snapshot?.denied ?? false
         coverageRevision = UUID()
+        onStatusChange?()
         PlaybackDiagnostics.event("cache-restored files=\(files.count) bytes=\(downloadedBytes)")
         return savedPlayback
     }
@@ -221,6 +225,7 @@ import ArrifyCore
         for id in order.reversed() where downloadedBytes > plan.byteLimit {
             guard let entry = files[id], !protectedFiles.contains(entry.url) else { continue }
             files.removeValue(forKey: id); retire(entry)
+            rememberMiss(id, reason: "evicted-budget")
             update(id, state: "budget")
         }
     }
@@ -312,6 +317,7 @@ import ArrifyCore
             coverageMetadata[item.trackId] = item
         }
         coverageRevision = UUID()
+        onStatusChange?()
     }
     private func key(_ item: MediaItem) -> String { "\(item.trackId):\(item.sourceRevision ?? ""):\(item.profile)" }
     /// Representation metadata for completed bytes, including files retained
@@ -321,14 +327,72 @@ import ArrifyCore
         guard let item = files[id]?.media, file(for: item) != nil else { return nil }
         return item
     }
+    /// One eligibility check backs both playback and the readiness display.
+    /// Presentation uses the read-only result; playback may retire missing bytes.
+    private func lookup(_ item: MediaItem) -> (url: URL?, reason: String?) {
+        guard let entry = files[item.trackId] else { return (nil, lastMisses[item.trackId] ?? "not-cached") }
+        guard entry.media.profile == item.profile else { return (nil, "quality-changed") }
+        guard entry.key == key(item) else { return (nil, "revision-changed") }
+        guard let bytes = try? FileManager.default.attributesOfItem(atPath: entry.url.path)[.size] as? NSNumber else {
+            return (nil, "file-missing")
+        }
+        guard bytes.intValue == entry.bytes else { return (nil, "size-mismatch") }
+        guard !bypassedFiles.contains(entry.url) else { return (nil, "bypassed") }
+        return (entry.url, nil)
+    }
     func file(for item: MediaItem) -> URL? {
-        guard let entry = files[item.trackId] else { return nil }
-        // A lookup for another revision/profile (or an unavailable manifest
-        // placeholder) is a miss, not evidence that the completed file is bad.
-        guard entry.key == key(item) else { return nil }
-        guard let bytes = try? FileManager.default.attributesOfItem(atPath: entry.url.path)[.size] as? NSNumber,
-              bytes.intValue == entry.bytes else { invalidate(item.trackId); return nil }
-        return bypassedFiles.contains(entry.url) ? nil : entry.url
+        let result = lookup(item)
+        if result.reason == "file-missing" || result.reason == "size-mismatch" {
+            invalidate(item.trackId)
+            rememberMiss(item.trackId, reason: result.reason!)
+        }
+        return result.url
+    }
+    private func rememberMiss(_ id: Int, reason: String) {
+        if lastMisses[id] == nil, lastMisses.count >= Self.maximumEntries, let old = lastMisses.keys.first {
+            lastMisses.removeValue(forKey: old)
+        }
+        lastMisses[id] = reason
+    }
+    /// Missing manifest metadata cannot revoke previously authenticated bytes.
+    /// A known changed representation must still match its own completed file.
+    func playbackMedia(_ id: Int, preferred: MediaItem?) -> MediaItem? {
+        let candidate = preferred ?? coverageMetadata[id]
+        if let candidate, let revision = candidate.sourceRevision, !revision.isEmpty { return candidate }
+        guard let completed = completedMedia(id), candidate.map({ $0.profile == completed.profile }) ?? true else { return nil }
+        return completed
+    }
+    func traceLookup(_ media: MediaItem?, purpose: String) {
+        let reason = media.map { lookup($0).reason ?? "ready" } ?? "metadata-missing"
+        PlaybackDiagnostics.event("cache-lookup purpose=\(purpose) reason=\(reason)")
+    }
+    /// Queue-aligned status is independent of the last scheduling pass. Never
+    /// label the old fill window as Current/Next after an offline transition.
+    func statusItems(state: PlaybackState?, profile: String) -> [BufferEntry] {
+        guard let state, let current = state.currentTrackId else { return [] }
+        let verified = coverageWindow?.ids(matching: state)
+        guard !state.partial || verified != nil else { return [] }
+        let ids = state.repeatMode == "one" ? [current] : verified ?? [current] + (state.upcomingTrackIds ?? [])
+        return ids.prefix(Self.maximumEntries).map { id in
+            let preferred = coverageMetadata[id]
+            let media: MediaItem?
+            if let preferred, let revision = preferred.sourceRevision, !revision.isEmpty { media = preferred }
+            else if let completed = files[id]?.media, preferred.map({ $0.profile == completed.profile }) ?? true { media = completed }
+            else { media = nil }
+            let local = media.flatMap { $0.profile == profile ? lookup($0).url : nil }
+            let scheduled = items.first { $0.id == id }
+            let sameRepresentation = media.map { scheduledKeys[id] == key($0) && $0.profile == profile } ?? false
+            let phase = sameRepresentation ? scheduled?.state : nil
+            return BufferEntry(id: id, loadedBytes: local != nil ? files[id]?.bytes ?? 0 : (phase == "downloading" ? scheduled?.loadedBytes ?? 0 : 0),
+                totalBytes: min(256 * 1024 * 1024, max(0, media?.sizeBytes ?? 0)),
+                state: local != nil ? "ready" : (phase == "ready" ? "retrying" : phase ?? "queued"))
+        }
+    }
+    /// The UI represents occurrences; the existing server report represents
+    /// unique resident files and must never count repeated songs twice.
+    func bufferItems(state: PlaybackState?, profile: String) -> [BufferEntry] {
+        var seen: Set<Int> = []
+        return statusItems(state: state, profile: profile).filter { seen.insert($0.id).inserted }
     }
     /// AVFoundation may reopen an asset later (including after a route change).
     /// Keep files referenced by installed items until those items are replaced.
@@ -350,6 +414,7 @@ import ArrifyCore
     func bypass(_ id: Int, matching url: URL) {
         guard files[id]?.url == url else { return }
         bypassedFiles.insert(url)
+        update(id, state: "retrying")
         persistCompletedFiles()
         coverageRevision = UUID()
         PlaybackDiagnostics.event("cache-bypassed reason=playback-failure")
@@ -357,6 +422,7 @@ import ArrifyCore
     func invalidate(_ id: Int, matching url: URL? = nil) {
         if let url, files[id]?.url != url { return }
         if let entry = files.removeValue(forKey: id) { retire(entry) }
+        rememberMiss(id, reason: "invalidated")
         update(id, state: "retrying")
     }
     func reset() {
@@ -372,11 +438,13 @@ import ArrifyCore
         failedTransfers = [:]
         lastNetworkPath = nil; lastRecoveryAdmission = -Double.infinity
         activeDownload?.task.cancel(); wantedDownloadKeys = []
+        lastMisses = [:]; scheduledKeys = [:]
         files = [:]; items = []; coverageItems = []; coverageMetadata = [:]; coverageWindow = nil
         coverageRevision = UUID(); order = []; protectedFiles = []; retiredFiles = [:]; bypassedFiles = []
         // Persistent cleanup is ordered with pending saves off the main actor.
         // Reuse a fresh temporary namespace until credentials are configured.
         directory = maintenance.makeAudioDirectory()
+        onStatusChange?()
     }
     func prioritizePlaybackStartup() {
         mediaStartupPending = true
@@ -499,6 +567,7 @@ import ArrifyCore
         // released. Actual budget pressure, replacement or invalid bytes retire
         // completed files; omission from a response does not.
         trimToBudget()
+        scheduledKeys = Dictionary(window.map { ($0.trackId, key($0)) }, uniquingKeysWith: { first, _ in first })
         items = window.map { item in
             let ready = file(for: item) != nil
             return BufferEntry(id: item.trackId, loadedBytes: ready ? files[item.trackId]!.bytes : 0,
@@ -570,6 +639,7 @@ import ArrifyCore
                         if let old = self.files[item.trackId] { self.retire(old) }
                         self.files[item.trackId] = Entry(key: cacheKey, url: target, bytes: size, media: item)
                         self.persistCompletedFiles()
+                        self.lastMisses.removeValue(forKey: item.trackId)
                         self.failedTransfers.removeValue(forKey: item.trackId)
                         self.update(item.trackId, state: "ready", bytes: size)
                         PlaybackDiagnostics.event("cache-download-ready bytes=\(size)")
@@ -638,7 +708,7 @@ import ArrifyCore
             var candidates: [(Int, Entry)] = []
             // A real replacement download may reclaim its older representation
             // when the byte/entry budget requires it. Mere lookup never does.
-            if let representation, let old = files[id], old.key != representation,
+            if let representation, let old = files[id], (old.key != representation || bypassedFiles.contains(old.url)),
                !protectedFiles.contains(old.url) { candidates.append((id, old)) }
             candidates += order.dropFirst(index + 1).reversed().compactMap { candidate -> (Int, Entry)? in
                 guard let entry = files[candidate], !protectedFiles.contains(entry.url) else { return nil }
@@ -659,6 +729,7 @@ import ArrifyCore
                    files.count + retiredFiles.count < Self.maximumEntries,
                    available >= reserve { break }
                 files.removeValue(forKey: candidate); retire(entry)
+                rememberMiss(candidate, reason: "evicted-budget")
                 update(candidate, state: "budget")
                 guard let remaining = freeSpace() else {
                     update(id, state: "storage-full"); return false
@@ -793,6 +864,7 @@ import ArrifyCore
     private func update(_ id: Int, state: String, bytes: Int = 0) {
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
         items[index].state = state; items[index].loadedBytes = bytes
+        onStatusChange?()
     }
 }
 

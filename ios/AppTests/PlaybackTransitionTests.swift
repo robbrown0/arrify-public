@@ -216,7 +216,7 @@ final class PlaybackTransitionTests: XCTestCase {
         }
     }
 
-    @MainActor func fixture(cachedNext: Bool = false, windowSize: Int = 2, queueSize: Int? = nil, extendedCache: Bool = false, preloadCachedAssets: Bool = false, downloadProbe: StartupCacheProbe? = nil, makePlayerItem: ((URL) -> AVPlayerItem)? = nil, onHistoryRecorded: (@MainActor () -> Void)? = nil, audioSession: any PlaybackAudioSession = UITestAudioSession(), backgroundTasks: any PlaybackBackgroundTasks = SystemPlaybackBackgroundTasks(), audioLifecycle: AudioSessionLifecycleObservation.Mode = .automatic, currentOnlyStartup: Bool = false, restrictDownloadsAfterWarmup: Bool = false, holdFutureManifest: Bool = false, source: LibrarySource? = nil, musicCacheDirectory: URL? = nil) async throws -> (PlaybackCoordinator, CallResumeTransitionTransport) {
+    @MainActor func fixture(cachedNext: Bool = false, windowSize: Int = 2, queueSize: Int? = nil, extendedCache: Bool = false, preloadCachedAssets: Bool = false, downloadProbe: StartupCacheProbe? = nil, makePlayerItem: ((URL) -> AVPlayerItem)? = nil, onHistoryRecorded: (@MainActor () -> Void)? = nil, audioSession: any PlaybackAudioSession = UITestAudioSession(), backgroundTasks: any PlaybackBackgroundTasks = SystemPlaybackBackgroundTasks(), audioLifecycle: AudioSessionLifecycleObservation.Mode = .automatic, currentOnlyStartup: Bool = false, restrictDownloadsAfterWarmup: Bool = false, holdFutureManifest: Bool = false, source: LibrarySource? = nil, musicCacheDirectory: URL? = nil, monitorNetwork: Bool = true, onNetworkInvalidation: (@Sendable () async -> Void)? = nil) async throws -> (PlaybackCoordinator, CallResumeTransitionTransport) {
         let transport = CallResumeTransitionTransport()
         if currentOnlyStartup { await transport.honorCurrentOnlyStartup() }
         let api = APIClient(transport: transport, store: UITestStore())
@@ -255,6 +255,9 @@ final class PlaybackTransitionTests: XCTestCase {
             } else { item = AVPlayerItem(url: url) }
             if arranging, initialItem == nil { initialItem = item }
             return item
+        }, monitorNetwork: monitorNetwork, invalidateNetwork: {
+            await onNetworkInvalidation?()
+            await api.networkChanged()
         })
         var fixtureReady = false
         defer { if !fixtureReady { coordinator.stop() } }
@@ -1499,6 +1502,288 @@ final class PlaybackTransitionTests: XCTestCase {
                        AVAudioSessionInterruptionOptionKey: AVAudioSession.InterruptionOptions.shouldResume.rawValue])
         XCTAssertFalse(player.showsPauseControl)
     }
+    @MainActor func testPlaybackURLResolutionPrefersCacheBeforeAndAfterRemoteSuccess() async throws {
+        let (player, _) = try await fixture(cachedNext: true)
+        defer { player.stop() }
+        let media = try XCTUnwrap(player.cache.completedMedia(1)), file = try XCTUnwrap(player.cache.file(for: media))
+        let remoteURL = URL(string: "https://fixture.invalid/api/v1/stream/1")!
+        var called = false
+        let immediate = try await player.resolvePlaybackURL(local: { file }, valid: { true }, remote: {
+            called = true; return remoteURL
+        })
+        XCTAssertEqual(immediate, file)
+        XCTAssertFalse(called, "Usable cached audio must not start a route lookup or grant request")
+        var completed: URL?
+        let raced = try await player.resolvePlaybackURL(local: { completed }, valid: { true }, remote: {
+            completed = file; return remoteURL
+        })
+        XCTAssertEqual(raced, file, "The last cache lookup must happen after the remote await, immediately before URL selection")
+    }
+
+    @MainActor func testPlaybackURLResolutionUsesNewCacheOnlyForTransientTransportFailures() async throws {
+        let (player, _) = try await fixture(cachedNext: true)
+        defer { player.stop() }
+        let media = try XCTUnwrap(player.cache.completedMedia(1)), file = try XCTUnwrap(player.cache.file(for: media))
+        for code in [URLError.Code.timedOut, .networkConnectionLost, .notConnectedToInternet] {
+            var completed: URL?
+            let result = try await player.resolvePlaybackURL(local: { completed }, valid: { true }, remote: {
+                completed = file; throw URLError(code)
+            })
+            XCTAssertEqual(result, file, "A completed local file may rescue a transient transport failure: \(code)")
+        }
+        let terminal: [Error] = [
+            APIError.rejected(status: 403, code: "account_disabled", message: "Account unavailable."),
+            APIError.rejected(status: 409, code: "playback_changed", message: "Playback changed."),
+            APIError.serverChanged, APIError.signInRequired, APIError.invalidResponse,
+            URLError(.serverCertificateUntrusted), URLError(.cancelled), CancellationError()
+        ]
+        for error in terminal {
+            var completed: URL?
+            do {
+                _ = try await player.resolvePlaybackURL(local: { completed }, valid: { true }, remote: {
+                    completed = file; throw error
+                })
+                XCTFail("A local file cannot erase an account, identity, conflict, trust, protocol or cancellation barrier: \(type(of: error))")
+            } catch { /* Expected: the remote failure keeps its original semantics. */ }
+        }
+    }
+
+    @MainActor func testPlaybackURLResolutionRejectsCacheAfterSelectionWasSuperseded() async throws {
+        let (player, _) = try await fixture(cachedNext: true)
+        defer { player.stop() }
+        let media = try XCTUnwrap(player.cache.completedMedia(1)), file = try XCTUnwrap(player.cache.file(for: media))
+        for transportFails in [false, true] {
+            var valid = true, completed: URL?
+            do {
+                _ = try await player.resolvePlaybackURL(local: { completed }, valid: { valid }, remote: {
+                    completed = file; valid = false
+                    if transportFails { throw URLError(.networkConnectionLost) }
+                    return URL(string: "https://fixture.invalid/api/v1/stream/1")!
+                })
+                XCTFail("A newer Pause, selection or owner must win even if cache becomes ready during the retired request")
+            } catch { /* Expected cancellation/retired-operation failure. */ }
+        }
+    }
+
+    @MainActor func testHealthyCachedRecoveryReopensLocallyWhenEveryServerRequestFails() async throws {
+        let (player, transport) = try await fixture(cachedNext: true)
+        defer { player.stop() }
+        let media = try XCTUnwrap(player.cache.completedMedia(1)), file = try XCTUnwrap(player.cache.file(for: media))
+        let first = try XCTUnwrap(player.player.currentItem), playID = player.state?.playId
+        await transport.setNetworkUnavailable(true)
+        player.recoverServerRoute()
+        for _ in 0..<600 where player.recovering || !player.playbackProgressConfirmed {
+            player.checkPlaybackProgress(); try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertFalse(player.recovering)
+        XCTAssertTrue(player.playbackProgressConfirmed, "A no-progress recovery must reopen complete local audio without needing a server grant")
+        XCTAssertFalse(player.playbackFailed)
+        XCTAssertFalse(player.player.currentItem === first)
+        XCTAssertEqual((player.player.currentItem?.asset as? AVURLAsset)?.url, file)
+        XCTAssertEqual(player.cache.file(for: media), file)
+        XCTAssertEqual(player.state?.currentTrackId, 1)
+        XCTAssertEqual(player.state?.playId, playID)
+    }
+
+    @MainActor func testRecoveryRechecksCacheCompletedWhileManifestWasHeld() async throws {
+        var requestedURLs: [URL] = []
+        let (player, transport) = try await fixture(cachedNext: true, makePlayerItem: { url in
+            requestedURLs.append(url); return AVPlayerItem(url: url)
+        })
+        defer { player.stop(); Task { await transport.releaseCurrentManifest() } }
+        for _ in 0..<300 where !player.playbackProgressConfirmed {
+            player.checkPlaybackProgress(); try await Task.sleep(for: .milliseconds(10))
+        }
+        let saved = try await player.api.manifest(deviceId: player.deviceId, epoch: 1, profile: "original", currentOnly: true)
+        let media = try XCTUnwrap(saved.items.first { $0.trackId == 1 })
+        player.cache.invalidate(1)
+        await transport.holdCurrentManifest()
+        player.recoverServerRoute()
+        for _ in 0..<300 { if await transport.currentManifestWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+        let held = await transport.currentManifestWaiting
+        XCTAssertTrue(held, "Exercise an actual recovery manifest await before completing the cached file")
+        await player.cache.fill(saved, api: player.api)
+        let completed = try XCTUnwrap(player.cache.file(for: media))
+        let before = requestedURLs.count
+        await transport.releaseCurrentManifest()
+        for _ in 0..<300 where requestedURLs.count == before { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertGreaterThan(requestedURLs.count, before)
+        if requestedURLs.count > before {
+            XCTAssertEqual(requestedURLs[before], completed, "The FIRST replacement must use the newly ready file; a later retry must not hide an initial server-stream miss")
+        }
+        for _ in 0..<600 where player.recovering || !player.playbackProgressConfirmed {
+            player.checkPlaybackProgress(); try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(player.playbackProgressConfirmed)
+        XCTAssertFalse(player.playbackFailed)
+        XCTAssertEqual((player.player.currentItem?.asset as? AVURLAsset)?.url, completed)
+    }
+
+    @MainActor func testRecoveryActivationFailurePreservesCacheForTheNextLocalAttempt() async throws {
+        let audio = DelayedActivationSession()
+        let (player, transport) = try await fixture(cachedNext: true, audioSession: audio)
+        defer { audio.release(); player.stop() }
+        let media = try XCTUnwrap(player.cache.completedMedia(1)), file = try XCTUnwrap(player.cache.file(for: media))
+        audio.hold = true; audio.failure = URLError(.timedOut)
+        await transport.setNetworkUnavailable(true)
+        player.recoverServerRoute()
+        for _ in 0..<400 where !audio.waiting { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(audio.waiting, "Hold recovery activation after the local replacement becomes ready")
+        XCTAssertEqual(player.player.currentItem?.status, .readyToPlay)
+        audio.failure = nil; audio.release()
+        // The held call captured its failure; only the next activation succeeds.
+        for _ in 0..<600 where player.recovering || !player.playbackProgressConfirmed {
+            XCTAssertEqual(player.cache.file(for: media), file, "An audio-session failure must not quarantine playable local bytes")
+            player.checkPlaybackProgress(); try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertFalse(player.recovering)
+        XCTAssertTrue(player.playbackProgressConfirmed)
+        XCTAssertFalse(player.playbackFailed)
+        XCTAssertEqual((player.player.currentItem?.asset as? AVURLAsset)?.url, file)
+        XCTAssertEqual(player.cache.file(for: media), file)
+    }
+
+    @MainActor func testExplicitCachedNextEscapesHeldCurrentRecoveryWhileOffline() async throws {
+        let (player, transport) = try await fixture(cachedNext: true)
+        defer { player.stop(); Task { await transport.releaseCurrentManifest() } }
+        let next = try XCTUnwrap(player.cache.completedMedia(2)), file = try XCTUnwrap(player.cache.file(for: next))
+        player.cache.invalidate(1)
+        await transport.holdCurrentManifest()
+        player.recoverServerRoute()
+        for _ in 0..<300 { if await transport.currentManifestWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+        let held = await transport.currentManifestWaiting
+        XCTAssertTrue(held)
+        XCTAssertTrue(player.recovering)
+        await transport.setNetworkUnavailable(true)
+        let skip = Task { await player.send("next") }
+        for _ in 0..<500 where player.state?.currentTrackId != 2 || !player.playbackProgressConfirmed {
+            player.checkPlaybackProgress(); try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(player.state?.currentTrackId, 2, "A stalled current item must not force a ready explicit Next through the unavailable server")
+        XCTAssertTrue(player.playbackProgressConfirmed)
+        XCTAssertEqual((player.player.currentItem?.asset as? AVURLAsset)?.url, file)
+        await transport.releaseCurrentManifest(); await skip.value
+        XCTAssertEqual(player.state?.currentTrackId, 2, "The retired recovery response cannot restore the previous song")
+    }
+
+    @MainActor func testExplicitCachedNextCanReplaceUnknownCurrentItemWhileOffline() async throws {
+        let (player, transport, server) = try await startup()
+        defer { player.stop(); server.stop() }
+        let first = try XCTUnwrap(player.player.currentItem)
+        XCTAssertEqual(first.status, .unknown, "The real accepted HTTP request must still be waiting for headers")
+        let media = try XCTUnwrap(player.cache.completedMedia(2)), next = try XCTUnwrap(player.cache.file(for: media))
+        await transport.setNetworkUnavailable(true)
+        await player.send("next")
+        for _ in 0..<500 where player.state?.currentTrackId != 2 || !player.playbackProgressConfirmed {
+            player.checkPlaybackProgress(); try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(player.state?.currentTrackId, 2)
+        XCTAssertTrue(player.playbackProgressConfirmed, "An unknown current item does not invalidate a witnessed complete successor")
+        XCTAssertFalse(player.player.currentItem === first)
+        XCTAssertEqual((player.player.currentItem?.asset as? AVURLAsset)?.url, next)
+        XCTAssertNotNil(player.cache.file(for: media))
+    }
+
+    @MainActor func testExplicitCachedNextRebuildsEngineAfterRealCurrentItemFailureOffline() async throws {
+        let (player, transport) = try await fixture(cachedNext: true)
+        let invalid = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
+        defer { player.stop(); try? FileManager.default.removeItem(at: invalid) }
+        try Data(repeating: 0, count: 8192).write(to: invalid)
+        let next = try XCTUnwrap(player.cache.completedMedia(2)), file = try XCTUnwrap(player.cache.file(for: next))
+        await transport.setNetworkUnavailable(true)
+        // Install a real failed AVFoundation item without changing the last
+        // authenticated current/next queue. Its untracked identity prevents
+        // automatic recovery from replacing it before explicit Next is tested.
+        let failed = AVPlayerItem(url: invalid), engine = player.player
+        engine.removeAllItems(); engine.insert(failed, after: nil); engine.play()
+        for _ in 0..<400 where failed.status != .failed { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(failed.status, .failed, "Use an actual media-open failure rather than a synthetic status flag")
+        await player.send("next")
+        for _ in 0..<500 where player.state?.currentTrackId != 2 || !player.playbackProgressConfirmed {
+            player.checkPlaybackProgress(); try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertFalse(player.player === engine, "A failed current item must receive a fresh playback engine")
+        XCTAssertEqual(player.state?.currentTrackId, 2)
+        XCTAssertTrue(player.playbackProgressConfirmed)
+        XCTAssertEqual((player.player.currentItem?.asset as? AVURLAsset)?.url, file)
+    }
+
+    @MainActor func testDeniedRecoveryManifestCannotBeHiddenByCacheCompletedDuringItsAwait() async throws {
+        let (player, transport) = try await fixture(cachedNext: true)
+        defer { player.stop(); Task { await transport.releaseCurrentManifest() } }
+        let saved = try await player.api.manifest(deviceId: player.deviceId, epoch: 1, profile: "original", currentOnly: true)
+        let media = try XCTUnwrap(saved.items.first { $0.trackId == 1 })
+        player.cache.invalidate(1)
+        await transport.holdCurrentManifest()
+        player.recoverServerRoute()
+        for _ in 0..<300 { if await transport.currentManifestWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+        let held = await transport.currentManifestWaiting
+        XCTAssertTrue(held)
+        await player.cache.fill(saved, api: player.api)
+        XCTAssertNotNil(player.cache.file(for: media), "Make local media ready before the held denial returns")
+        await transport.setManifestDenied(true); await transport.releaseCurrentManifest()
+        for _ in 0..<500 where player.recovering { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertFalse(player.recovering)
+        XCTAssertEqual(player.player.rate, 0, "A confirmed account denial must stop local output")
+        XCTAssertFalse(player.showsPauseControl)
+        await transport.setNetworkUnavailable(true)
+        await player.send("resume")
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(player.player.rate, 0, "The denied account cannot regain offline playback from retained bytes")
+    }
+
+    @MainActor func testIdentityRejectedRecoveryCannotResumeOfflineFromCompletedAudio() async throws {
+        let (player, transport) = try await fixture(cachedNext: true)
+        defer { player.stop(); Task { await transport.releaseCurrentManifest() } }
+        let saved = try await player.api.manifest(deviceId: player.deviceId, epoch: 1, profile: "original", currentOnly: true)
+        let media = try XCTUnwrap(saved.items.first { $0.trackId == 1 })
+        player.cache.invalidate(1)
+        await transport.holdCurrentManifest()
+        player.recoverServerRoute()
+        for _ in 0..<300 { if await transport.currentManifestWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+        let held = await transport.currentManifestWaiting
+        XCTAssertTrue(held)
+        await player.cache.fill(saved, api: player.api)
+        let file = try XCTUnwrap(player.cache.file(for: media))
+        await transport.setManifestFailure(.serverChanged); await transport.releaseCurrentManifest()
+        for _ in 0..<500 where player.recovering { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertFalse(player.recovering)
+        XCTAssertEqual(player.player.rate, 0)
+        XCTAssertEqual(player.cache.file(for: media), file, "An identity rejection is not evidence of damaged cached bytes")
+        await transport.setNetworkUnavailable(true)
+        await player.send("resume")
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(player.player.rate, 0, "Explicit Resume must not clear a confirmed server-identity rejection")
+        XCTAssertFalse(player.showsPauseControl)
+    }
+
+    @MainActor func testRecoveryQueueConflictBlocksCachedResumeUntilCanonicalReadCompletes() async throws {
+        let (player, transport) = try await fixture(cachedNext: true)
+        defer { player.stop(); Task { await transport.releaseCurrentManifest(); await transport.releaseStateRequests() } }
+        let saved = try await player.api.manifest(deviceId: player.deviceId, epoch: 1, profile: "original", currentOnly: true)
+        let media = try XCTUnwrap(saved.items.first { $0.trackId == 1 })
+        player.cache.invalidate(1)
+        await transport.holdCurrentManifest()
+        player.recoverServerRoute()
+        for _ in 0..<300 { if await transport.currentManifestWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+        let manifestHeld = await transport.currentManifestWaiting
+        XCTAssertTrue(manifestHeld)
+        await player.cache.fill(saved, api: player.api)
+        XCTAssertNotNil(player.cache.file(for: media))
+        await transport.holdStateRequests()
+        await transport.setManifestFailure(.rejected(status: 409, code: "playback_changed", message: "Playback changed."))
+        await transport.releaseCurrentManifest()
+        for _ in 0..<500 { if await transport.stateRequestWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+        let verificationHeld = await transport.stateRequestWaiting
+        XCTAssertTrue(verificationHeld, "The conflict must enter an actual canonical playback-state read")
+        XCTAssertEqual(player.player.rate, 0)
+        let resume = Task { await player.send("resume") }
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(player.player.rate, 0, "The cached file must not bypass a known queue conflict while verification is held")
+        resume.cancel()
+        await transport.releaseStateRequests(); await resume.value
+    }
+
     @MainActor func testRecoveryUsesReplacementCacheAtSamePositionWithoutQueueAdvance() async throws {
         let (player, transport) = try await fixture()
         defer { player.stop() }
@@ -1525,6 +1810,9 @@ final class PlaybackTransitionTests: XCTestCase {
     @MainActor func testRecoveryExhaustsAndPauseCancelsRetryWithoutAutoplay() async throws {
         let (player, transport) = try await fixture()
         defer { player.stop() }
+        // Exhaustion is meaningful only when no usable complete local file can
+        // rescue this current occurrence. Healthy cached recovery is covered above.
+        player.cache.invalidate(1)
         await transport.failMedia(true)
         player.recoverServerRoute()
         for _ in 0..<250 where !player.playbackFailed { try await Task.sleep(for: .milliseconds(20)) }
@@ -1548,6 +1836,7 @@ final class PlaybackTransitionTests: XCTestCase {
     @MainActor func testConnectionReturnRetriesExhaustedRecoveryButPausePreventsRestart() async throws {
         let (player, transport) = try await fixture()
         defer { player.stop() }
+        player.cache.invalidate(1)
         await transport.failMedia(true)
         player.recoverServerRoute()
         for _ in 0..<500 where !player.playbackFailed { try await Task.sleep(for: .milliseconds(10)) }
@@ -1625,6 +1914,8 @@ final class PlaybackTransitionTests: XCTestCase {
     @MainActor func testLateRecoveryResponseCannotReclaimAnotherDeviceOutput() async throws {
         let (player, transport) = try await fixture()
         defer { player.stop() }
+        player.cache.invalidate(1)
+        XCTAssertNil(player.cache.completedMedia(1), "This regression needs an actual server recovery await")
         await transport.delayMedia()
         player.recoverServerRoute()
         for _ in 0..<100 { if await transport.mediaWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
@@ -1643,6 +1934,8 @@ final class PlaybackTransitionTests: XCTestCase {
     @MainActor func testHungMediaRequestHitsDeadlineAndLateReplyCannotRestartPlayback() async throws {
         let (player, transport) = try await fixture()
         defer { player.stop() }
+        player.cache.invalidate(1)
+        XCTAssertNil(player.cache.completedMedia(1), "A healthy local file would correctly avoid the hung server request")
         await transport.delayMedia()
         player.recoverServerRoute()
         for _ in 0..<340 where !player.playbackFailed { try await Task.sleep(for: .milliseconds(100)) }
@@ -2229,6 +2522,10 @@ actor CallResumeTransitionTransport: HTTPTransport {
     func replaceSameTrackPlay() { revision += 1; playOverride = (playOverride ?? current) + 100 }
     private var holdsCurrentManifest = false
     private(set) var currentManifestWaiting = false
+    private var manifestDenied = false
+    private var manifestFailure: APIError?
+    func setManifestFailure(_ value: APIError?) { manifestFailure = value }
+    func setManifestDenied(_ value: Bool) { manifestDenied = value }
     func holdCurrentManifest() { holdsCurrentManifest = true }
     func releaseCurrentManifest() { holdsCurrentManifest = false }
     func setPosition(_ seconds: Double) { positionSeconds = seconds }
@@ -2468,6 +2765,10 @@ actor CallResumeTransitionTransport: HTTPTransport {
                 defer { futureManifestWaiting = false }
                 while holdsFutureManifest { try await Task.sleep(for: .milliseconds(10)) }
             }
+            if manifestDenied {
+                return HTTPResult(status: 403, data: Data(#"{"error":{"code":"account_disabled","message":"Account unavailable."}}"#.utf8))
+            }
+            if let manifestFailure { throw manifestFailure }
             var prepareRequested = false
             if current == 2, !currentOnly, requestedFailuresRemaining > 0, let preparing = requestedManifestFailure {
                 requestedFailuresRemaining -= 1; requestedManifestFaults += 1
