@@ -61,6 +61,6 @@ struct PlayerOptionButton: View {
             }.frame(maxWidth: .infinity, minHeight: 56)
                 .contentShape(RoundedRectangle(cornerRadius: 14))
         }.buttonStyle(.plain).foregroundStyle(active ? Color.green : Color.primary)
-            .accessibilityElement(children: .ignore).accessibilityLabel(title).accessibilityValue(value)
+            .accessibilityLabel(title).accessibilityValue(value)
     }
 }
