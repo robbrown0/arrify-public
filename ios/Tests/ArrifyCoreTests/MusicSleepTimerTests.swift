@@ -8,7 +8,8 @@ final class MusicSleepTimerTests: XCTestCase {
             "position_seconds": 0, "server_time": 1, "queue_revision": 1, "owner_device_id": owner,
             "owner_epoch": epoch, "intent": 1, "playing": playing, "observed": "playing",
             "seek_target_seconds": 0, "seek_intent": 1, "play_id": play])
-        return try APIClient.decoder().decode(PlaybackState.self, from: data)
+        let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try decoder.decode(PlaybackState.self, from: data)
     }
     func testDeadlineIncludesPausedTimeAndContinuesAcrossSongs() throws {
         var timer = MusicSleepTimer()
