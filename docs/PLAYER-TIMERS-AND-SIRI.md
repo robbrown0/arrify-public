@@ -15,6 +15,8 @@ App Shortcuts:
 
 These are app-specific phrases containing Arrify. Existing system Now Playing commands remain registered independently. This implementation does not change a user's preferred media service or implement named catalog search through Siri.
 
+The app explicitly declares English as its development and supported language. Native qualification, archive and exported-payload checks require all seven shortcut definitions, app-specific phrases and nonempty compiled Siri language assets. A successful app build with only empty SSU training YAML is rejected.
+
 References:
 
 - [Audible timer guidance](https://help.audible.ca/s/article/use-timer?language=en_CA): player timer control and preset selection.

@@ -260,6 +260,12 @@ jobs:
           if [ "$UI_SHARD" != "all" ]; then
             python3 ios/tools/ui_test_shards.py --shard "$UI_SHARD" --audit-log build/ui-test.log
           fi
+      - name: Verify packaged Siri shortcuts and voice assets
+        run: |
+          python3 ios/tools/verify_siri_metadata.py build/simulator/Build/Products/Debug-iphonesimulator/Arrify.app
+          if [ -d build/device/Build/Products/Release-iphoneos/Arrify.app ]; then
+            python3 ios/tools/verify_siri_metadata.py build/device/Build/Products/Release-iphoneos/Arrify.app
+          fi
       - name: Export test screenshots
         if: always() && matrix.suite != 'app'
         env:
