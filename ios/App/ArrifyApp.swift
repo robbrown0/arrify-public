@@ -168,7 +168,7 @@ import AVKit
     private func executeSiri(_ request: SiriPlaybackRequest, delivery: UUID) async throws {
         let authentication = authenticationGeneration
         if restoring || !signedIn { await restore() }
-        func current() -> Bool {
+        @MainActor func current() -> Bool {
             authentication == authenticationGeneration && delivery == siriGeneration && !Task.isCancelled
         }
         guard current() else { throw CancellationError() }
@@ -181,8 +181,10 @@ import AVKit
                     throw SiriPlaybackError.chooseMedia
                 }
             case .transport(let action):
-                if books.active {
-                    guard !books.conflict, !books.preparing else { throw SiriPlaybackError.reviewBook }
+                if books.active || books.preparing {
+                    if action != .pause {
+                        guard !books.conflict, !books.preparing else { throw SiriPlaybackError.reviewBook }
+                    }
                     switch action {
                     case .pause: books.pause()
                     case .forward: books.seek(books.position + Double(books.preferences.forwardSeconds))

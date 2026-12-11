@@ -16,6 +16,8 @@ extension PlaybackTransitionTests {
         XCTAssertFalse(player.sleepTimer.isActive)
         try await model.performSiri(.transport(.pause))
         XCTAssertEqual(player.player.rate, 0)
+        try await model.performSiri(.resumeMusic)
+        XCTAssertTrue(player.isPlaying, "The shortcut's own playback intent must not cancel itself")
     }
     @MainActor func testSiriTransportAndTimerCannotTakeOverAnotherDevice() async throws {
         let (player, transport) = try await fixture(cachedNext: true, monitorNetwork: false)
