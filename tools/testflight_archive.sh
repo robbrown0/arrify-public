@@ -59,6 +59,7 @@ PYARCHIVEVERSION
 python3 ios/tools/release_diagnostics.py --archive build/Arrify.xcarchive \
   --qualification build/qualified-source.json --output build/private-release-diagnostics
 bash ios/tools/prepare_entitlements.sh build/Arrify.xcarchive/Products/Applications/Arrify.app ios/App/Arrify.entitlements
+python3 ios/tools/verify_siri_metadata.py build/Arrify.xcarchive/Products/Applications/Arrify.app
 xcodebuild -exportArchive -archivePath build/Arrify.xcarchive \
   -exportPath build/TestFlight -exportOptionsPlist "$SIGNING_DIR/ExportOptions.plist" \
   -allowProvisioningUpdates -authenticationKeyPath "$SIGNING_DIR/AuthKey.p8" \
@@ -72,6 +73,7 @@ VERIFY_DIR="$SIGNING_DIR/verify"
 mkdir "$VERIFY_DIR"
 unzip -q "$IPA_PATH" -d "$VERIFY_DIR"
 codesign --verify --deep --strict "$VERIFY_DIR/Payload/Arrify.app"
+python3 ios/tools/verify_siri_metadata.py "$VERIFY_DIR/Payload/Arrify.app"
 # The optional prefix must be attached; a separate argument is a code path.
 codesign --display --extract-certificates="$SIGNING_DIR/distribution-cert-" "$VERIFY_DIR/Payload/Arrify.app"
 codesign --display --entitlements - --xml "$VERIFY_DIR/Payload/Arrify.app" 2>/dev/null > "$SIGNING_DIR/app-entitlements.plist"

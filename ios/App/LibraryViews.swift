@@ -864,15 +864,17 @@ struct SongActionsMenu: View, Equatable {
     // Playback ticks must not rebuild an open menu. Local presentation state
     // and observed favorites still invalidate this view normally.
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.track == rhs.track && lhs.model === rhs.model
+        lhs.track == rhs.track && lhs.model === rhs.model && lhs.includesSleepTimer == rhs.includesSleepTimer
     }
     let track: Track
     let model: AppModel
+    var includesSleepTimer = false
     private var favorites: FavoritesStore { model.favorites }
     @State private var playlistTrack: Track?
     @State private var showQueue = false
     @State private var destination: LibraryEntry?
     @State private var originalAlbumTrack: Track?
+    @State private var showSleepTimer = false
     var body: some View {
         StableSongMenu(label: "More options for \(track.title)") {
             // Evaluated once when the menu opens. Playback/metadata updates may
@@ -901,10 +903,24 @@ struct SongActionsMenu: View, Equatable {
                 actions.append(action("Go to album", "square.stack") { destination = LibraryEntry(id: id, kind: "albums", name: selected.album) })
             }
             actions.append(action("Browse original album", "square.stack") { originalAlbumTrack = selected })
+            if includesSleepTimer {
+                let playback = model.playback
+                let timer = playback.sleepTimer
+                let title = timer.isActive ? "Sleep timer · \(timer.remaining())" : "Sleep timer"
+                let timerAction = action(title, "moon.zzz") { showSleepTimer = true }
+                if !playback.canSetSleepTimer { timerAction.attributes = .disabled }
+                actions.append(timerAction)
+            }
             return actions
         }.frame(width: 44, height: 44)
         .sheet(item: $playlistTrack) { selected in AddToPlaylistView(model: model, track: selected) }
         .sheet(isPresented: $showQueue) { UpNextView(playback: model.playback) }
+        .sheet(isPresented: $showSleepTimer) {
+            PlaybackOptionsSheet(title: "Sleep timer", selected: model.playback.sleepTimer.selection,
+                                 options: PlaybackOption.sleepOptions(end: "End of song")) { value in
+                model.playback.setSleepTimer(value == "off" ? .off : value == "end" ? .endOfSong : .minutes(Int(value) ?? 0))
+            }
+        }
         .musicBrowserPresentation(item: $destination) { entry in
             NavigationStack { DetailScreen(model: model, entry: entry).toolbar { Button("Done") { destination = nil } } }
         }

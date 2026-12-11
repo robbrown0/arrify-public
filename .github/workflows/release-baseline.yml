@@ -21,6 +21,8 @@ jobs:
       - run: node --test tests/*.test.cjs
       - name: Verify complete native UI test partition and runtime audit
         run: python3 -m unittest discover -s ios/tools -p test_ui_test_shards.py -v
+      - name: Verify packaged Siri metadata guard
+        run: python3 -m unittest discover -s ios/tools -p test_siri_metadata.py -v
       - name: Verify private release retention and symbolication boundaries
         run: python3 -m unittest discover -s ios/tools -p test_release_diagnostics.py -v
       - name: Verify release version and preserved distribution guards

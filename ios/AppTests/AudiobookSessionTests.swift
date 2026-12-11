@@ -285,6 +285,48 @@ final class AudiobookSessionTests: XCTestCase {
         XCTAssertEqual(audio.activationAttempts, 0, "A canceled shortcut must never activate late playback")
     }
 
+    @MainActor func testSiriBookTimerSpeedAndPauseUseExistingLocalBook() async throws {
+        let (books, music, _, file) = try await lifecycleBook(audio: BookSessionAudio())
+        let model = AppModel(api: music.api, playback: music, books: books, quickActions: HomeScreenQuickActionInbox())
+        model.signedIn = true; model.restoring = false
+        defer { books.clear(); music.stop(); try? FileManager.default.removeItem(at: file) }
+        try await model.performSiri(.sleep(.threeHours))
+        XCTAssertEqual(books.sleepChoice, "180")
+        XCTAssertTrue(books.sleepTimerRemaining().hasPrefix("2:59:") || books.sleepTimerRemaining() == "3:00:00")
+        try await model.performSiri(.sleep(.end))
+        XCTAssertEqual(books.sleepChoice, "chapter")
+        try await model.performSiri(.cancelSleep)
+        XCTAssertEqual(books.sleepChoice, "off")
+        try await model.performSiri(.speed(.oneAndHalf))
+        XCTAssertEqual(books.preferences.speed, 1.5)
+        try await model.performSiri(.transport(.pause))
+        XCTAssertFalse(books.showsPauseControl)
+        XCTAssertFalse(music.sleepTimer.isActive)
+    }
+
+    @MainActor func testNewSiriIntentCancelsBookResumeWaitingForOwnership() async throws {
+        let transport = BookSessionTransport()
+        let api = APIClient(transport: transport, store: UITestStore())
+        try await api.login(endpoint: "https://fixture.invalid", username: "fixture", password: "fixture", deviceName: "Test")
+        let music = PlaybackCoordinator(api: api, audioSession: UITestAudioSession())
+        await transport.owner(music.deviceId); await transport.exposeContinueBook()
+        let file = try UITestAudiobookAudio.make(), audio = BookSessionAudio()
+        let books = AudiobookStore(api: api, music: music, audioSession: audio, localMedia: { _, _ in file })
+        let model = AppModel(api: api, playback: music, books: books, quickActions: HomeScreenQuickActionInbox())
+        model.signedIn = true; model.restoring = false
+        defer { books.clear(); music.stop(); try? FileManager.default.removeItem(at: file) }
+        await transport.holdBeginResponse()
+        let resume = Task { try await model.performSiri(.resumeAudiobook) }
+        for _ in 0..<200 { if await transport.beginWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+        let waiting = await transport.beginWaiting; XCTAssertTrue(waiting)
+        try await model.performSiri(.cancelSleep)
+        await transport.releaseBeginResponse()
+        do { try await resume.value; XCTFail("The superseded voice request must not succeed") } catch {}
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertFalse(books.playing)
+        XCTAssertEqual(audio.activationAttempts, 0, "A late ownership response cannot play after a newer Siri action")
+    }
+
     @MainActor private func lifecycleBook(audio: any PlaybackAudioSession) async throws -> (AudiobookStore, PlaybackCoordinator, BookSessionTransport, URL) {
         let transport = BookSessionTransport()
         let api = APIClient(transport: transport, store: UITestStore())
