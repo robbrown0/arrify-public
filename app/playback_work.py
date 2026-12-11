@@ -41,10 +41,10 @@ class PlaybackWork:
     @classmethod
     def server_capacity(cls):
         #48 workers: supporting work<=32 leaves8 media and8 control workers.
-        # One account gets12 supporting credits, reserving4 of its16 for media.
+        # One account gets24 supporting credits, reserving8 of its32 for media.
         # Existing SSE limits remain8 globally/4 per account.
-        return cls(media_limit=40, background_limit=20, account_limit=10, account_media_limit=16,
-                   metadata_limit=12, account_metadata_limit=8, account_support_limit=12)
+        return cls(media_limit=40, background_limit=20, account_limit=20, account_media_limit=32,
+                   metadata_limit=12, account_metadata_limit=8, account_support_limit=24)
 
     def health(self):
         with self.lock:

@@ -14,56 +14,87 @@ class ExpandedServerCapacityTests(unittest.TestCase):
             entered.set()
             if not release.wait(10): raise AssertionError('Capacity test was not released')
 
-    def test_ten_background_requests_keep_metadata_and_four_media_slots_available(self):
+    def test_twenty_background_requests_keep_four_metadata_and_eight_media_slots_available(self):
         work = PlaybackWork.server_capacity()
         release = threading.Event()
-        specs = [('background', 1)] * 10 + [('metadata', 1)] * 2 + [('media', 1)] * 4
+        specs = [('background', 1)] * 20 + [('metadata', 1)] * 4 + [('media', 1)] * 8
         gates = [threading.Event() for _ in specs]
-        with ThreadPoolExecutor(16) as pool:
+        with ThreadPoolExecutor(len(specs)) as pool:
             jobs = []
             try:
                 for i, (kind, account) in enumerate(specs):
                     jobs.append(pool.submit(self.hold, work, kind, account, gates[i], release))
                     self.assertTrue(gates[i].wait(3))
-                    if i == 9:
+                    if i == 19:
                         with self.assertRaises(PlaybackWorkBusy) as caught:
-                            with work.admit('background', 1): self.fail('Eleventh background request admitted')
+                            with work.admit('background', 1): self.fail('Global background cap exceeded')
                         self.assertEqual((caught.exception.reason, caught.exception.active, caught.exception.limit),
-                                         ('account_background', 10, 10))
-                self.assertEqual(work.accounts[1], 16)
-                self.assertEqual(work.background_accounts[1], 10)
-                self.assertEqual(work.metadata_accounts[1], 2)
-                with work.admit('background', 2): self.assertEqual(work.background_accounts[2], 1)
+                                         ('global_background', 20, 20))
+                    if i == 23:
+                        with self.assertRaises(PlaybackWorkBusy) as caught:
+                            with work.admit('metadata', 1): self.fail('Supporting work consumed media reserve')
+                        self.assertEqual((caught.exception.reason, caught.exception.active, caught.exception.limit),
+                                         ('account_supporting', 24, 24))
+                self.assertEqual(work.accounts[1], 32)
+                self.assertEqual(work.background_accounts[1], 20)
+                self.assertEqual(work.metadata_accounts[1], 4)
+                with self.assertRaises(PlaybackWorkBusy) as caught:
+                    with work.admit('media', 1): self.fail('Account total exceeded')
+                self.assertEqual((caught.exception.reason, caught.exception.active, caught.exception.limit),
+                                 ('account_classified', 32, 32))
+                with work.admit('metadata', 2): self.assertEqual(work.metadata_accounts[2], 1)
+                with work.admit('media', 2): self.assertEqual(work.accounts[2], 1)
                 self.assertFalse(release.is_set())
             finally:
                 release.set()
                 for job in jobs: job.result(3)
         self.assertEqual(work.health()['active'], {'classified': 0, 'background': 0, 'metadata': 0})
+        self.assertEqual((work.accounts, work.background_accounts, work.metadata_accounts), ({}, {}, {}))
 
-    def test_two_devices_can_hold_eight_metadata_reads_and_four_bulk_reads_with_media_reserved(self):
-        work=PlaybackWork.server_capacity()
-        release=threading.Event()
-        gates=[threading.Event() for _ in range(20)]
-        with ThreadPoolExecutor(20) as pool:
-            jobs=[pool.submit(self.hold,work,'metadata' if i<8 else 'background',1,gates[i],release)
-                  for i in range(12)]
+    def test_mixed_account_burst_preserves_metadata_cap_and_other_accounts_media_capacity(self):
+        work = PlaybackWork.server_capacity()
+        release = threading.Event()
+        specs = [('background', 1)] * 16 + [('metadata', 1)] * 8 + [('media', 1)] * 8 + [('metadata', 2)] * 4
+        gates = [threading.Event() for _ in specs]
+        with ThreadPoolExecutor(len(specs)) as pool:
+            jobs = []
             try:
-                for gate in gates[:12]:self.assertTrue(gate.wait(3))
-                self.assertEqual(work.health()['active'],{'classified':12,'background':4,'metadata':8})
-                with self.assertRaises(PlaybackWorkBusy):
-                    with work.admit('metadata',1):self.fail('Supporting work consumed media reserve')
-                self.assertEqual(work.health()['rejections'],{'account_supporting':1})
-                jobs.extend(pool.submit(self.hold,work,'media',1,gates[i],release) for i in range(12,16))
-                for gate in gates[12:16]:self.assertTrue(gate.wait(3))
-                jobs.extend(pool.submit(self.hold,work,'metadata',2,gates[i],release) for i in range(16,20))
-                for gate in gates[16:20]:self.assertTrue(gate.wait(3))
-                self.assertEqual(work.health()['active'],{'classified':20,'background':4,'metadata':12})
-                self.assertNotIn('accounts',work.health())
+                for i, (kind, account) in enumerate(specs):
+                    jobs.append(pool.submit(self.hold, work, kind, account, gates[i], release))
+                    self.assertTrue(gates[i].wait(3))
+                    if i == 23:
+                        for extra_kind in ('metadata', 'background'):
+                            with self.assertRaises(PlaybackWorkBusy) as caught:
+                                with work.admit(extra_kind, 1): self.fail('Supporting reserve exceeded')
+                            self.assertEqual(caught.exception.reason, 'account_supporting')
+                self.assertEqual(work.health()['active'], {'classified': 36, 'background': 16, 'metadata': 12})
+                with work.admit('media', 2): self.assertEqual(work.accounts[2], 5)
+                self.assertNotIn('accounts', work.health())
                 self.assertFalse(release.is_set())
             finally:
                 release.set()
-                for job in jobs:job.result(3)
-        self.assertEqual(work.health()['active'],{'classified':0,'background':0,'metadata':0})
+                for job in jobs: job.result(3)
+        self.assertEqual(work.health()['active'], {'classified': 0, 'background': 0, 'metadata': 0})
+        self.assertEqual((work.accounts, work.background_accounts, work.metadata_accounts), ({}, {}, {}))
+
+    def test_metadata_per_account_cap_stays_eight_with_more_background_headroom(self):
+        work = PlaybackWork.server_capacity()
+        release = threading.Event()
+        gates = [threading.Event() for _ in range(8)]
+        with ThreadPoolExecutor(8) as pool:
+            jobs = [pool.submit(self.hold, work, 'metadata', 1, gate, release) for gate in gates]
+            try:
+                for gate in gates: self.assertTrue(gate.wait(3))
+                with self.assertRaises(PlaybackWorkBusy) as caught:
+                    with work.admit('metadata', 1): self.fail('Ninth metadata read admitted')
+                self.assertEqual((caught.exception.reason, caught.exception.active, caught.exception.limit),
+                                 ('account_metadata', 8, 8))
+                with work.admit('background', 1): self.assertEqual(work.accounts[1], 9)
+                with work.admit('metadata', 2): self.assertEqual(work.metadata_accounts[2], 1)
+            finally:
+                release.set()
+                for job in jobs: job.result(3)
+        self.assertEqual(work.health()['active'], {'classified': 0, 'background': 0, 'metadata': 0})
 
     def test_full_mixed_budget_preserves_eight_media_and_eight_control_workers(self):
         work=PlaybackWork.server_capacity()
