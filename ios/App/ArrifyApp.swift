@@ -192,7 +192,7 @@ import AVKit
                     case .nextSong, .previousSong: throw SiriPlaybackError.musicOnly
                     }
                 } else {
-                    guard playback.ownsOutput, playback.track != nil else { throw SiriPlaybackError.localPlayback }
+                    guard playback.ownsOutput, playback.state?.currentTrackId != nil else { throw SiriPlaybackError.localPlayback }
                     guard action != .forward && action != .back else { throw SiriPlaybackError.bookOnly }
                     let before = playback.state?.playId
                     await playback.send(action == .pause ? "pause" : action == .nextSong ? "next" : "previous")

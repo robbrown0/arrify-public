@@ -94,7 +94,7 @@ struct SetArrifyNarrationSpeedIntent: AudioPlaybackIntent {
         try await AppRuntime.model.performSiri(.speed(speed)); return .result()
     }
 }
-struct BookmarkArrifyAudiobookIntent: AudioPlaybackIntent {
+struct BookmarkArrifyAudiobookIntent: AppIntent {
     static let title: LocalizedStringResource = "Bookmark audiobook"
     @MainActor func perform() async throws -> some IntentResult {
         try await AppRuntime.model.performSiri(.bookmark); return .result()
@@ -112,7 +112,7 @@ struct ArrifyShortcuts: AppShortcutsProvider {
                     phrases: ["\(\.$action) in \(.applicationName)"],
                     shortTitle: "Playback controls", systemImageName: "playpause")
         AppShortcut(intent: SetArrifySleepTimerIntent(),
-                    phrases: ["Set a \(\.$duration) sleep timer in \(.applicationName)"],
+                    phrases: ["Set a \(\.$duration) sleep timer in \(.applicationName)", "Set sleep timer to \(\.$duration) in \(.applicationName)"],
                     shortTitle: "Set sleep timer", systemImageName: "moon.zzz")
         AppShortcut(intent: CancelArrifySleepTimerIntent(),
                     phrases: ["Cancel the sleep timer in \(.applicationName)"],
