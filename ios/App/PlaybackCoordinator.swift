@@ -287,6 +287,37 @@ struct PlaybackNetworkSnapshot: Sendable {
     private var connectionFailures = 0
     var profile = "original"
     private(set) var cacheStatusItems: [BufferEntry] = []
+    private(set) var sleepTimer = MusicSleepTimer()
+    var canSetSleepTimer: Bool {
+        ownsOutput && !externalOutput && permission.enabled && !permission.authorizationRevoked && state?.currentTrackId != nil
+    }
+    func setSleepTimer(_ choice: MusicSleepTimer.Choice, now: Date = Date()) {
+        guard choice == .off || canSetSleepTimer else { return }
+        sleepTimer.set(choice, state: state, localDevice: deviceId, now: now)
+    }
+    /// Pause synchronously, before the optional server acknowledgement. The
+    /// existing automatic-pause fence rejects late work after a newer intent,
+    /// ownership change, audiobook handoff, or sign-out.
+    @discardableResult func checkSleepTimer(now: Date = Date(), songEnded: Bool = false) -> Bool {
+        guard sleepTimer.isActive else { return false }
+        guard canSetSleepTimer else { sleepTimer.cancel(); return false }
+        sleepTimer.validate(state: state, localDevice: deviceId)
+        guard sleepTimer.hasExpired(now: now, songEnded: songEnded), let state else { return false }
+        sleepTimer.cancel()
+        startAdmission = UUID()
+        if !pendingLocalStarts.isEmpty { routeCancelledStartIntent = explicitPlaybackIntent }
+        pendingLocalStarts.removeAll()
+        cancelRecovery(); cancelPreparation(); prepareTask = nil
+        player.pause(); player.currentItem?.cancelPendingSeeks(); permission.userPause()
+        busy = false; preparationSeeking = false
+        finishNavigation(); endPlaybackPriority(); controlRevision += 1
+        if songEnded { completedKey = loadedKey }
+        publishNowPlaying(); persistMusicCheckpoint(force: true)
+        let context = RouteLossPause(session: sessionGeneration, controlRevision: controlRevision,
+                                     userIntent: explicitPlaybackIntent, state: state)
+        Task { [weak self] in await self?.send("pause", automatic: true, routeLoss: context) }
+        return true
+    }
     @ObservationIgnored private var cacheStatusRefreshPending = false
     private func requestCacheStatusRefresh() {
         guard !cacheStatusRefreshPending else { return }
@@ -506,6 +537,7 @@ struct PlaybackNetworkSnapshot: Sendable {
             if let item = owner.player.currentItem {
                 PlaybackDiagnostics.event("item-ended position=\(item.currentTime().seconds) duration=\(item.duration.seconds) recovering=\(owner.recovering)")
             }
+            if owner.checkSleepTimer(songEnded: true) { return }
             owner.cancelRecovery()
             owner.controlRevision += 1
             owner.completedKey = owner.loadedKey
@@ -595,6 +627,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         // A remote controller, dormant music coordinator or restored session must
         // not claim audio focus in response to another player's lifecycle events.
         guard ownsOutput, !externalOutput, permission.enabled else { return }
+        if checkSleepTimer() { return }
         switch event {
         case .active:
             PlaybackDiagnostics.event("audio-session-active kind=music")
@@ -641,6 +674,7 @@ struct PlaybackNetworkSnapshot: Sendable {
     }
     func foregrounded() async {
         PlaybackDiagnostics.event("foreground-reconcile")
+        checkSleepTimer()
         // Router freshness/identity checks remain intact; unlock isn't a network change.
         await reconcile()
     }
@@ -700,6 +734,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 1, preferredTimescale: 600), queue: .main) { @Sendable [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
+                if self.checkSleepTimer() { return }
                 guard self.updatePlaybackTimeline() else { return }
                 PlaybackDiagnostics.record("playback-tick position=\(self.position) duration=\(self.duration)")
                 self.persistMusicCheckpoint()
@@ -747,6 +782,7 @@ struct PlaybackNetworkSnapshot: Sendable {
     }
     /// Wall-clock observation still runs when AVPlayer's media-time observer stops.
     func checkPlaybackProgress(now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        if checkSleepTimer() { return }
         refreshCacheStatus()
         synchronizeCachedControl()
         if now >= cachedSyncAfter, !cachedTransitions.isEmpty || cachedReconcileRequired {
@@ -828,6 +864,7 @@ struct PlaybackNetworkSnapshot: Sendable {
     var externalControl: ((String, Double?) -> Bool)?
     private var externalOutput = false
     func suspendForAudiobook() {
+        sleepTimer.cancel()
         retireCachedControl()
         // Cancellation before negotiation sends no music mutation; a request
         // already submitted keeps its immutable receipt for later reconciliation.
@@ -962,6 +999,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         }
     }
     func stop() {
+        sleepTimer.cancel()
         startAdmission = UUID()
         cacheAuthority = nil
         restoredCacheEligibility = false; lastCacheCheckpoint = -Double.infinity
@@ -1679,6 +1717,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         let previousEpoch = state?.ownerEpoch
         let previousIdentity = state.map(PlaybackIdentity.init)
         state = PlaybackState.merging(update, into: state)
+        sleepTimer.validate(state: state, localDevice: deviceId)
         if !ownsOutput { restoredCacheEligibility = false }
         if !ownsOutput || state?.currentTrackId == nil ||
             (previousIdentity != nil && state.map(PlaybackIdentity.init) != previousIdentity) {
@@ -3211,6 +3250,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         return manifest.queueRevision >= confirmed && manifest.queueRevision <= expected.queueRevision
     }
     private func playIfAllowed() {
+        if checkSleepTimer() { return }
         guard !externalOutput else { return }
         guard loadedKey != completedKey, !busy, !preparationSeeking, !recovering, !playbackFailed,
               seekCheckpoint?.key != loadedKey || seekCheckpoint?.completed == true else { return }

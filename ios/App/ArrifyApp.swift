@@ -24,6 +24,8 @@ import AVKit
     private var restoreTask: Task<Bool,Never>?
     private var restored = false
     private var authenticationGeneration=UUID()
+    private var siriGeneration = UUID()
+    private var siriTask: Task<Void, Error>?
     private var signingOut=false
     init(api suppliedAPI: APIClient? = nil, playback suppliedPlayback: PlaybackCoordinator? = nil,
          books suppliedBooks: AudiobookStore? = nil, quickActions: HomeScreenQuickActionInbox = .shared,
@@ -74,8 +76,8 @@ import AVKit
         playback.onPlaybackPriority = { [weak books] token, enabled in
             books?.downloads.setExplicitPlaybackPriority(token, enabled: enabled)
         }
-        playback.onUserPlaybackIntent = { [weak homeQuickActions] in homeQuickActions?.userPlaybackIntent() }
-        books.onUserPlaybackIntent = { [weak homeQuickActions] in homeQuickActions?.userPlaybackIntent() }
+        playback.onUserPlaybackIntent = { [weak self] in self?.userPlaybackIntent() }
+        books.onUserPlaybackIntent = { [weak self] in self?.userPlaybackIntent() }
         books.onInstalledBook = { [weak self] id in self?.recordInstalledBook(id) }
         homeQuickActions.bind(authentication: authenticationGeneration, executor: { [weak self] action, ticket in
             await self?.performHomeQuickAction(action, authentication: ticket) ?? false
@@ -118,13 +120,17 @@ import AVKit
             await history.installedBook(id, scope: scope)
         }
     }
-    private func performHomeQuickAction(_ action: HomeScreenQuickAction, authentication ticket: UUID) async -> Bool {
+    private func userPlaybackIntent() {
+        homeQuickActions.userPlaybackIntent()
+        if SiriPlaybackContext.delivery == nil { siriGeneration = UUID(); siriTask?.cancel() }
+    }
+    private func performHomeQuickAction(_ action: HomeScreenQuickAction, authentication ticket: UUID, reportsFailure: Bool = true) async -> Bool {
         guard ticket == authenticationGeneration, signedIn, !restoring, !Task.isCancelled else { return false }
         let succeeded: Bool
         switch action {
         case .music:
             succeeded = await playback.resumeMusicFromQuickAction()
-            if !succeeded, ticket == authenticationGeneration, !Task.isCancelled {
+            if reportsFailure, !succeeded, ticket == authenticationGeneration, !Task.isCancelled {
                 quickActionMessage = playback.message ?? "Choose some music to start your listening queue."
             }
         case .audiobook:
@@ -134,7 +140,7 @@ import AVKit
                 guard ticket == authenticationGeneration, signedIn, !Task.isCancelled else { return false }
                 return await books.resumeLastFromQuickAction(lastBookID: last)
             }
-            if !succeeded, ticket == authenticationGeneration, !Task.isCancelled {
+            if reportsFailure, !succeeded, ticket == authenticationGeneration, !Task.isCancelled {
                 quickActionMessage = books.message ?? "Choose an audiobook to start listening."
             }
         }
@@ -145,6 +151,73 @@ import AVKit
             await self.books.restore()
         }
         return succeeded
+    }
+    /// Siri shares the same authenticated model used by phone and CarPlay.
+    /// Never resolve a private catalog through an extension or take over a
+    /// different device in response to a generic transport/timer command.
+    func performSiri(_ request: SiriPlaybackRequest) async throws {
+        siriTask?.cancel()
+        let delivery = UUID()
+        siriGeneration = delivery
+        homeQuickActions.userPlaybackIntent()
+        let task = Task { try await self.executeSiri(request, delivery: delivery) }
+        siriTask = task
+        defer { if siriGeneration == delivery { siriTask = nil } }
+        try await withTaskCancellationHandler(operation: { try await task.value }, onCancel: { task.cancel() })
+    }
+    private func executeSiri(_ request: SiriPlaybackRequest, delivery: UUID) async throws {
+        let authentication = authenticationGeneration
+        if restoring || !signedIn { await restore() }
+        func current() -> Bool {
+            authentication == authenticationGeneration && delivery == siriGeneration && !Task.isCancelled
+        }
+        guard current() else { throw CancellationError() }
+        guard signedIn, !restoring else { throw SiriPlaybackError.signIn }
+        try await SiriPlaybackContext.$delivery.withValue(delivery) {
+            switch request {
+            case .resumeMusic, .resumeAudiobook:
+                let action: HomeScreenQuickAction = request == .resumeMusic ? .music : .audiobook
+                guard await performHomeQuickAction(action, authentication: authentication, reportsFailure: false) else {
+                    throw SiriPlaybackError.chooseMedia
+                }
+            case .transport(let action):
+                if books.active {
+                    guard !books.conflict, !books.preparing else { throw SiriPlaybackError.reviewBook }
+                    switch action {
+                    case .pause: books.pause()
+                    case .forward: books.seek(books.position + Double(books.preferences.forwardSeconds))
+                    case .back: books.seek(books.position - Double(books.preferences.backSeconds))
+                    case .nextSong, .previousSong: throw SiriPlaybackError.musicOnly
+                    }
+                } else {
+                    guard playback.ownsOutput, playback.track != nil else { throw SiriPlaybackError.localPlayback }
+                    guard action != .forward && action != .back else { throw SiriPlaybackError.bookOnly }
+                    let before = playback.state?.playId
+                    await playback.send(action == .pause ? "pause" : action == .nextSong ? "next" : "previous")
+                    guard current() else { throw CancellationError() }
+                    if action != .pause, before == playback.state?.playId { throw SiriPlaybackError.playbackUnavailable }
+                }
+            case .sleep(let duration):
+                if books.active {
+                    guard !books.conflict else { throw SiriPlaybackError.reviewBook }
+                    books.setSleep(duration == .end ? "chapter" : duration.rawValue)
+                } else {
+                    guard playback.canSetSleepTimer else { throw SiriPlaybackError.localPlayback }
+                    playback.setSleepTimer(duration == .end ? .endOfSong : .minutes(duration.minutes))
+                }
+            case .cancelSleep:
+                if books.active { books.setSleep("off") }
+                else { playback.setSleepTimer(.off) }
+            case .speed(let speed):
+                guard books.active, !books.conflict else { throw SiriPlaybackError.bookOnly }
+                var preferences = books.preferences; preferences.speed = speed.value
+                await books.updatePreferences(preferences)
+            case .bookmark:
+                guard books.active, !books.conflict, !books.preparing else { throw SiriPlaybackError.bookOnly }
+                guard await books.addBookmark() else { throw SiriPlaybackError.bookmarkUnavailable }
+            }
+            guard current(), signedIn else { throw CancellationError() }
+        }
     }
     func refreshHome() async {
         async let home: Void = library.refresh()

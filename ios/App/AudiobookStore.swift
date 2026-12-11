@@ -1470,6 +1470,11 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
         if choice == "chapter" { sleepChapter = chapter?.end }
         else if let minutes = Double(choice), minutes > 0 { sleepDeadline = Date().addingTimeInterval(minutes*60) }
     }
+    func sleepTimerRemaining(at now: Date = Date()) -> String {
+        guard let sleepDeadline else { return sleepChoice == "chapter" ? "Chapter end" : "Off" }
+        let seconds = Int(max(0, sleepDeadline.timeIntervalSince(now)).rounded(.up))
+        return MusicSleepTimer.clock(seconds)
+    }
     func updatePreferences(_ value: AudiobookPreferences) async {
         preferences = value; preferencesPending = true; savePreferences()
         player.rate = playing ? Float(value.speed) : 0; systemControls(); publish()
@@ -1491,16 +1496,17 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
     private func savePreferences() {
         if let preferencesFile, let data = try? JSONEncoder().encode(SavedPreferences(value:preferences, pending:preferencesPending)) { try? data.write(to:preferencesFile, options:[.atomic,.completeFileProtectionUntilFirstUserAuthentication]) }
     }
-    func addBookmark() async {
-        guard let book else { return }
+    @discardableResult func addBookmark() async -> Bool {
+        guard let book else { return false }
         let account = accountGeneration
         do {
             try await api.audiobookBookmark(book.id, position:position, title:chapter?.title ?? "Bookmark")
-            guard account == accountGeneration, self.book?.id == book.id else { return }
+            guard account == accountGeneration, self.book?.id == book.id else { return false }
             let value = try await api.audiobook(book.id)
-            guard account == accountGeneration, self.book?.id == book.id else { return }
+            guard account == accountGeneration, self.book?.id == book.id else { return false }
             bookmarks = value.bookmarks ?? []; message = "Bookmark saved."
-        } catch { if account == accountGeneration { message = "Connect to save this bookmark." } }
+            return true
+        } catch { if account == accountGeneration { message = "Connect to save this bookmark." }; return false }
     }
     func refreshQueue() async {
         let account = accountGeneration

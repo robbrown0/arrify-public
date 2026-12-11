@@ -105,7 +105,7 @@ struct NowPlayingView: View {
                                 .labelStyle(.iconOnly).frame(width: 44, height: 44)
                             Text(playback.contextName).font(.subheadline.weight(.semibold)).lineLimit(1).frame(maxWidth: .infinity)
                             if let track = playback.track {
-                                SongActionsMenu(track: track, model: model).equatable()
+                                SongActionsMenu(track: track, model: model, includesSleepTimer: true).equatable()
                             }
                         }
                         if landscape {
@@ -157,6 +157,13 @@ struct NowPlayingView: View {
             if let track = playback.track { FavoriteButton(favorites: favorites, track: track) }
             }
             FavoritesRefreshStatus(favorites: favorites)
+            if playback.sleepTimer.isActive {
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    Label("Sleep timer · \(playback.sleepTimer.remaining(at: context.date))", systemImage: "moon.zzz")
+                        .font(.caption).foregroundStyle(.green).monospacedDigit()
+                        .accessibilityIdentifier("musicSleepTimerStatus")
+                }
+            }
             if let message = RemoteControlPolicy.supplementaryMessage(playback.message, needsTakeover: playback.needsTakeover) {
                 HStack { Text(message).font(.caption); Button("Retry") { playback.retry() } }
             }

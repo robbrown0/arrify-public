@@ -364,6 +364,8 @@ struct AudiobookPlayer: View {
     @State private var seeking: Double?
     @State private var showingDetails = false
     @State private var reviewingPlace = false
+    @State private var showingSleepTimer = false
+    @State private var showingSpeed = false
     var body: some View {
         NavigationStack {
             ScrollView {
@@ -396,13 +398,14 @@ struct AudiobookPlayer: View {
                             Button { model.books.seek(model.books.position+Double(model.books.preferences.forwardSeconds)) } label: { VStack { Image(systemName:"goforward").font(.title); Text("\(model.books.preferences.forwardSeconds)").font(.caption) }.frame(width:60, height:60) }.accessibilityLabel("Skip forward \(model.books.preferences.forwardSeconds) seconds")
                         }
                         HStack {
-                            Picker("Speed", selection:Binding(get:{ model.books.preferences.speed }, set:{ speed in var value = model.books.preferences; value.speed = speed; Task { await model.books.updatePreferences(value) } })) {
-                                ForEach([0.5,0.75,1,1.1,1.25,1.5,1.75,2,2.5,3], id:\.self) { speed in Text(String(format:"%g×",speed)).tag(speed) }
-                            }.accessibilityIdentifier("audiobookSpeed")
-                            Spacer()
-                            Picker("Sleep timer", selection:Binding(get:{ model.books.sleepChoice }, set:{ model.books.setSleep($0) })) {
-                                Text("Off").tag("off"); Text("15 minutes").tag("15"); Text("30 minutes").tag("30"); Text("45 minutes").tag("45"); Text("60 minutes").tag("60"); Text("End of chapter").tag("chapter")
-                            }.accessibilityIdentifier("audiobookSleep")
+                            PlayerOptionButton(title: "Speed", value: String(format:"%g×", model.books.preferences.speed),
+                                               symbol: "speedometer", active: false) { showingSpeed = true }
+                                .accessibilityIdentifier("audiobookSpeed")
+                            TimelineView(.periodic(from: .now, by: 1)) { context in
+                                PlayerOptionButton(title: "Sleep timer", value: model.books.sleepTimerRemaining(at: context.date),
+                                                   symbol: "moon.zzz", active: model.books.sleepChoice != "off") { showingSleepTimer = true }
+                                    .accessibilityIdentifier("audiobookSleep")
+                            }
                             AirPlayPicker(enabled:true).frame(width:44, height:44)
                         }.frame(minHeight:44)
                         if model.books.conflict {
@@ -436,6 +439,20 @@ struct AudiobookPlayer: View {
                 }
         }.onChange(of:tab) { if tab == "Up Next" { Task { await model.books.refreshQueue() } } }
             .sheet(isPresented:$reviewingPlace) { AudiobookPlaceReview(books:model.books) }
+            .sheet(isPresented: $showingSleepTimer) {
+                PlaybackOptionsSheet(title: "Sleep timer", selected: model.books.sleepChoice == "chapter" ? "end" : model.books.sleepChoice,
+                                     options: PlaybackOption.sleepOptions(end: "End of chapter")) { value in
+                    model.books.setSleep(value == "end" ? "chapter" : value)
+                }
+            }
+            .sheet(isPresented: $showingSpeed) {
+                PlaybackOptionsSheet(title: "Narration speed", selected: String(model.books.preferences.speed),
+                                     options: PlaybackOption.speeds) { value in
+                    guard let speed = Double(value) else { return }
+                    var preferences = model.books.preferences; preferences.speed = speed
+                    Task { await model.books.updatePreferences(preferences) }
+                }
+            }
     }
     @ViewBuilder private func panel(_ book: Audiobook) -> some View {
         switch tab {

@@ -285,6 +285,25 @@ final class AudiobookSessionTests: XCTestCase {
         XCTAssertEqual(audio.activationAttempts, 0, "A canceled shortcut must never activate late playback")
     }
 
+    @MainActor func testSiriBookTimerSpeedAndPauseUseExistingLocalBook() async throws {
+        let (books, music, _, file) = try await lifecycleBook(audio: BookSessionAudio())
+        let model = AppModel(api: music.api, playback: music, books: books, quickActions: HomeScreenQuickActionInbox())
+        model.signedIn = true; model.restoring = false
+        defer { books.clear(); music.stop(); try? FileManager.default.removeItem(at: file) }
+        try await model.performSiri(.sleep(.threeHours))
+        XCTAssertEqual(books.sleepChoice, "180")
+        XCTAssertTrue(books.sleepTimerRemaining().hasPrefix("2:59:") || books.sleepTimerRemaining() == "3:00:00")
+        try await model.performSiri(.sleep(.end))
+        XCTAssertEqual(books.sleepChoice, "chapter")
+        try await model.performSiri(.cancelSleep)
+        XCTAssertEqual(books.sleepChoice, "off")
+        try await model.performSiri(.speed(.oneAndHalf))
+        XCTAssertEqual(books.preferences.speed, 1.5)
+        try await model.performSiri(.transport(.pause))
+        XCTAssertFalse(books.showsPauseControl)
+        XCTAssertFalse(music.sleepTimer.isActive)
+    }
+
     @MainActor private func lifecycleBook(audio: any PlaybackAudioSession) async throws -> (AudiobookStore, PlaybackCoordinator, BookSessionTransport, URL) {
         let transport = BookSessionTransport()
         let api = APIClient(transport: transport, store: UITestStore())
