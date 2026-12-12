@@ -1209,7 +1209,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         await send("play", ids: ids.isEmpty ? [track.id] : ids, selection: token)
     }
     func play(source: LibrarySource, trackId: Int? = nil, shuffle: Bool = false) async {
-        if let saved = musicDownloads?.collection(for: source), musicDownloads?.complete(saved) == true {
+        if !hasOtherOutput, let saved = musicDownloads?.collection(for: source), musicDownloads?.complete(saved) == true {
             let key = trackId.flatMap { id in saved.songs.first(where: { $0.id == id })?.key }
             if trackId == nil || key != nil { await playDownloaded(saved, startingKey: key, shuffled: shuffle); return }
         }

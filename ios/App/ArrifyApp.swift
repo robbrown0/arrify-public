@@ -29,7 +29,7 @@ import AVKit
     private var siriTask: Task<Void, Error>?
     private var signingOut=false
     init(api suppliedAPI: APIClient? = nil, playback suppliedPlayback: PlaybackCoordinator? = nil,
-         books suppliedBooks: AudiobookStore? = nil, quickActions: HomeScreenQuickActionInbox = .shared,
+         books suppliedBooks: AudiobookStore? = nil, musicDownloads suppliedDownloads: MusicDownloads? = nil, quickActions: HomeScreenQuickActionInbox = .shared,
          resumeHistory: HomeScreenResumeHistory = HomeScreenResumeHistory()) {
         homeQuickActions = quickActions; self.resumeHistory = resumeHistory
         if let suppliedAPI { api = suppliedAPI }
@@ -43,6 +43,8 @@ import AVKit
         api = APIClient(transport: SessionTransport(diagnostic: { PlaybackDiagnostics.writer.record($0) }, multipathEnabled: { NetworkResilienceSettings.current.multipath && !ProcessInfo.processInfo.isLowPowerModeEnabled }), store: KeychainStore())
         #endif
         }
+        if let suppliedDownloads { musicDownloads = suppliedDownloads }
+        else {
         #if DEBUG
         if ProcessInfo.processInfo.environment["ARRIFY_UI_TESTING"] == "1" {
             musicDownloads = MusicDownloads(api: api, configuration: { _ in URLSessionConfiguration.ephemeral })
@@ -50,6 +52,7 @@ import AVKit
         #else
         musicDownloads = MusicDownloads(api: api)
         #endif
+        }
         if let suppliedPlayback { playback = suppliedPlayback }
         else {
         #if DEBUG
@@ -186,6 +189,29 @@ import AVKit
         guard signedIn, !restoring else { throw SiriPlaybackError.signIn }
         try await SiriPlaybackContext.$delivery.withValue(delivery) {
             switch request {
+            case .playNamed(let selected):
+                guard let scope = await api.musicCacheScope(), selected.scope == SiriContentResolver.digest(scope) else { throw SiriPlaybackError.signIn }
+                let resolver = try await SiriContentResolver(api: api, downloadsRoot: musicDownloads.baseDirectory)
+                guard let content = try await resolver.resolve(selected.id) else { throw SiriPlaybackError.chooseMedia }
+                guard current() else { throw CancellationError() }
+                if content.kind == .audiobook {
+                    guard !books.needsPlaceReview(content.contentId) else { throw SiriPlaybackError.reviewBook }
+                    guard await books.resumeLastFromQuickAction(lastBookID: content.contentId) else {
+                        if books.needsPlaceReview(content.contentId) { throw SiriPlaybackError.reviewBook }
+                        throw SiriPlaybackError.playbackUnavailable
+                    }
+                } else {
+                    guard !playback.hasOtherOutput else { throw SiriPlaybackError.localPlayback }
+                    await musicDownloads.configure()
+                    guard current() else { throw CancellationError() }
+                    if content.kind == .song, let id = Int(content.contentId) {
+                        if let collection = musicDownloads.sortedCollections.first(where: { $0.songs.contains { $0.id == id && musicDownloads.isReady($0) } }),
+                           let song = collection.songs.first(where: { $0.id == id }) {
+                            await playback.playDownloaded(collection, startingKey: song.key)
+                        } else { await playback.send("play", ids: [id]) }
+                    } else if let source = content.source { await playback.play(source: source) }
+                    guard current(), playback.showsPauseControl || playback.busy else { throw SiriPlaybackError.playbackUnavailable }
+                }
             case .resumeMusic, .resumeAudiobook:
                 let action: HomeScreenQuickAction = request == .resumeMusic ? .music : .audiobook
                 guard await performHomeQuickAction(action, authentication: authentication, reportsFailure: false) else {
@@ -203,12 +229,13 @@ import AVKit
                     case .nextSong, .previousSong: throw SiriPlaybackError.musicOnly
                     }
                 } else {
-                    guard playback.ownsOutput, playback.state?.currentTrackId != nil else { throw SiriPlaybackError.localPlayback }
+                    guard playback.controlsLocalOutput, playback.currentTrackID != nil else { throw SiriPlaybackError.localPlayback }
                     guard action != .forward && action != .back else { throw SiriPlaybackError.bookOnly }
-                    let before = playback.state?.playId
+                    let before = playback.downloadedQueue?.occurrence.uuidString ?? String(playback.state?.playId ?? -1)
                     await playback.send(action == .pause ? "pause" : action == .nextSong ? "next" : "previous")
                     guard current() else { throw CancellationError() }
-                    if action != .pause, before == playback.state?.playId { throw SiriPlaybackError.playbackUnavailable }
+                    let after = playback.downloadedQueue?.occurrence.uuidString ?? String(playback.state?.playId ?? -1)
+                    if action != .pause, before == after { throw SiriPlaybackError.playbackUnavailable }
                 }
             case .sleep(let duration):
                 if books.active {

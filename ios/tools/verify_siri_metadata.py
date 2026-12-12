@@ -9,6 +9,7 @@ EXPECTED = frozenset({
     "ResumeMusicIntent", "ResumeAudiobookIntent", "ControlArrifyPlaybackIntent",
     "SetArrifySleepTimerIntent", "CancelArrifySleepTimerIntent",
     "SetArrifyNarrationSpeedIntent", "BookmarkArrifyAudiobookIntent",
+    "PlayNamedContentIntent",
 })
 
 
@@ -25,7 +26,7 @@ def verify(app: Path) -> dict:
     if (len(shortcuts) != len(EXPECTED)
             or {item.get("actionIdentifier") for item in shortcuts} != EXPECTED
             or not EXPECTED <= metadata.get("actions", {}).keys()):
-        raise ValueError("The packaged app does not contain all seven expected shortcuts")
+        raise ValueError("The packaged app does not contain all eight expected shortcuts")
     for shortcut in shortcuts:
         phrases = shortcut.get("phraseTemplates", [])
         if not phrases or any("${applicationName}" not in phrase.get("key", "") for phrase in phrases):

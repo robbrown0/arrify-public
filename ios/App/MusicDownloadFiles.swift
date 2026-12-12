@@ -66,15 +66,16 @@ actor MusicDownloadFiles {
         return root.appending(path: "collections/" + id + ".json")
     }
     private func receiptFile(_ song: DownloadedSong) -> URL { root.appending(path: "receipts/" + song.key + ".json") }
-    func load() throws -> Loaded {
-        try authority.perform {
+    func load(prepare: Bool = true) throws -> Loaded {
+        if prepare { try authority.perform {
             for part in ["", "files", "collections", "receipts", "staging"] {
                 try FileManager.default.createDirectory(at: root.appending(path: part), withIntermediateDirectories: true,
                     attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
             }
             var directory = root; var values = URLResourceValues(); values.isExcludedFromBackup = true
             try directory.setResourceValues(values)
-        }
+        } }
+        guard FileManager.default.fileExists(atPath: root.appending(path: "collections").path) else { return Loaded(collections: [], receipts: [:]) }
         let decoder = JSONDecoder()
         let entries = try FileManager.default.contentsOfDirectory(at: root.appending(path: "collections"), includingPropertiesForKeys: [.fileSizeKey])
         var collections: [MusicDownloadCollection] = []

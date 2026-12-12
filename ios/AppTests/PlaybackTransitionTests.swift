@@ -8,7 +8,7 @@ import CryptoKit
 @testable import Arrify
 
 final class PlaybackTransitionTests: XCTestCase {
-    @MainActor private func permanentDownloads(_ playback: PlaybackCoordinator) async throws -> (MusicDownloads, MusicDownloadCollection, URL) {
+    @MainActor func permanentDownloads(_ playback: PlaybackCoordinator) async throws -> (MusicDownloads, MusicDownloadCollection, URL) {
         let base = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         let scopeValue = await playback.api.musicCacheScope(), scope = try XCTUnwrap(scopeValue)
         let digest = SHA256.hash(data: Data(scope.utf8)).map { String(format: "%02x", $0) }.joined()

@@ -63,6 +63,7 @@ import ArrifyCore
         self.api = api; self.base = root; self.configuration = configuration
     }
     var sortedCollections: [MusicDownloadCollection] { collections.values.sorted { $0.savedAt > $1.savedAt } }
+    var baseDirectory: URL { base }
     var storedBytes: Int64 { receipts.values.reduce(0) { $0 + $1.sizeBytes } }
     var transferring: Bool { !active.isEmpty || !preparing.isEmpty || !finishing.isEmpty }
     func collection(for source: LibrarySource) -> MusicDownloadCollection? { collections[Self.key(source)] }

@@ -4,6 +4,28 @@ import ArrifyCore
 @testable import Arrify
 
 extension PlaybackTransitionTests {
+    @MainActor func testNamedDownloadedSongAndGenericSiriNextWorkWithNetworkingBlocked() async throws {
+        let (player, transport) = try await fixture(cachedNext: true, monitorNetwork: false)
+        let (downloads, _, root) = try await permanentDownloads(player)
+        let model = AppModel(api: player.api, playback: player, musicDownloads: downloads, quickActions: HomeScreenQuickActionInbox())
+        model.signedIn = true; model.restoring = false
+        defer { model.books.clear(); player.stop(); downloads.clear(); try? FileManager.default.removeItem(at: root) }
+        let resolver = try await SiriContentResolver(api: player.api, downloadsRoot: root)
+        await transport.setNetworkUnavailable(true)
+        let original = player.player.currentItem
+        let found = try await resolver.matching("song Saved song 1")
+        let named = try XCTUnwrap(found.first)
+        XCTAssertTrue(player.player.currentItem === original, "Name lookup cannot change playback")
+        try await model.performSiri(.playNamed(named))
+        XCTAssertEqual(player.currentTrackID, 1)
+        try await model.performSiri(.transport(.nextSong))
+        XCTAssertEqual(player.currentTrackID, 2)
+        XCTAssertNotNil(player.downloadedQueue)
+        let otherAccount = try XCTUnwrap(SiriContentReference(scope: String(repeating: "b", count: 64), kind: .song, contentId: "3", title: "Other account"))
+        do { try await model.performSiri(.playNamed(otherAccount)); XCTFail("A stored shortcut cannot cross accounts") }
+        catch { XCTAssertTrue(error is SiriPlaybackError) }
+        XCTAssertEqual(player.currentTrackID, 2)
+    }
     @MainActor func testSiriSleepTimerAndPauseUseOwnedCachedPlaybackWithoutNetwork() async throws {
         let (player, transport) = try await fixture(cachedNext: true, monitorNetwork: false)
         let model = AppModel(api: player.api, playback: player, quickActions: HomeScreenQuickActionInbox())
@@ -54,6 +76,6 @@ final class SiriPlaybackRegistrationTests: XCTestCase {
         XCTAssertEqual(SiriSleepDuration.allCases.filter { $0 != .end }.map(\.minutes), [30, 60, 90, 120, 150, 180])
         XCTAssertEqual(SiriNarrationSpeed.oneAndHalf.value, 1.5)
         XCTAssertTrue(SiriNarrationSpeed.allCases.allSatisfy { (0.5...3).contains($0.value) })
-        XCTAssertEqual(ArrifyShortcuts.appShortcuts.count, 7)
+        XCTAssertEqual(ArrifyShortcuts.appShortcuts.count, 8)
     }
 }
