@@ -377,6 +377,7 @@ import AVKit
     }
     func finishAccountDeletion() async {
         await playback.remoteActivity.stop()
+        playback.sound.eraseAccountFiles()
         playback.stop()
         await musicDownloads.eraseAccountFiles()
         await artwork.clearPersistentCache()

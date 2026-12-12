@@ -49,3 +49,10 @@ class NativeSoundTests(unittest.TestCase):
         status,body,_=self.raw('/api/v1/native/sound',Authorization='Bearer '+self.pair['access_token'])
         self.assertEqual(status,200);self.assertEqual(json.loads(body)['leveling'],'album')
         self.assertEqual(sound.preferences(self.uid+1)['leveling'],'off')
+        sound.db.close()
+
+    def test_source_outage_is_a_metadata_conflict_without_changing_playback(self):
+        before=self.s.listening.load(self.uid)
+        with patch.object(self.lib.music,'_track_file',side_effect=OSError('unavailable')):
+            self.assertEqual(self.level()[0],409)
+        self.assertEqual(self.s.listening.load(self.uid),before)

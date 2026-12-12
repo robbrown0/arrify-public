@@ -64,6 +64,12 @@ import ArrifyCore
         records.removeAll(); gains.removeAll(); scope = nil; cacheURL = nil; analyzing = false
         preferences = NativeSoundPreferences(); pending = false; version = 0
     }
+    func eraseAccountFiles() {
+        let file = cacheURL, selected = scope
+        stop()
+        if let selected { defaults.removeObject(forKey: "arrify.native.sound." + selected) }
+        if let file { try? FileManager.default.removeItem(at: file) }
+    }
     func set(_ value: NativeSoundPreferences) {
         guard value.valid, scope != nil, value != preferences else { return }
         preferences = value; version += 1; pending = true; persist()
