@@ -93,18 +93,44 @@ public actor PerformanceDiagnosticArchive {
     public static let maximumRecords = 256
     private let directory: URL
     private let now: @Sendable () -> Double
+    private let flushInterval: Duration
+    private let didPersist: @Sendable (Int) -> Void
     private var lastWriteFailed = false
-    public init(directory: URL, now: @escaping @Sendable () -> Double = { Date().timeIntervalSince1970 }) {
-        self.directory = directory; self.now = now
+    private var pending: [PerformanceDiagnosticRecord] = []
+    private var flushTask: Task<Void, Never>?
+    private var flushGeneration = 0
+    public init(directory: URL, now: @escaping @Sendable () -> Double = { Date().timeIntervalSince1970 },
+                flushInterval: Duration = .seconds(1), didPersist: @escaping @Sendable (Int) -> Void = { _ in }) {
+        self.directory = directory; self.now = now; self.flushInterval = flushInterval; self.didPersist = didPersist
     }
     private var file: URL { directory.appendingPathComponent("performance.json") }
     public func append(_ record: PerformanceDiagnosticRecord) {
         guard let safe = record.sanitized(now: now()) else { return }
+        pending.append(safe)
+        // Preserve every state transition, but amortize the full bounded JSON
+        // replacement across a short burst. Exceptional reports flush at once.
+        if safe.kind != .stateTransition || pending.count >= 32 { flush(); return }
+        guard flushTask == nil else { return }
+        let generation = flushGeneration, interval = flushInterval
+        flushTask = Task { [weak self] in
+            do { try await Task.sleep(for: interval) } catch { return }
+            await self?.flushScheduled(generation)
+        }
+    }
+    private func flushScheduled(_ generation: Int) {
+        guard generation == flushGeneration else { return }
+        flush()
+    }
+    /// Export and lifecycle barriers can make a pending burst durable now.
+    public func flush() {
+        flushTask?.cancel(); flushTask = nil; flushGeneration &+= 1
+        guard !pending.isEmpty else { return }
+        let batch = pending; pending.removeAll(keepingCapacity: true)
         lastWriteFailed = false // A new event may retry a previously unavailable store.
-        let collection = collect()
+        let collection = readCollection(pruneOnDisk: false)
         guard collection.readable,
               var records = try? JSONDecoder().decode([PerformanceDiagnosticRecord].self, from: collection.data) else { return }
-        records.append(safe)
+        records.append(contentsOf: batch)
         func discardOldest() {
             // Frequent foreground transitions must not immediately evict crash evidence.
             let index = records.firstIndex { $0.kind == .stateTransition || $0.kind == .dailyMetrics } ?? 0
@@ -127,11 +153,16 @@ public actor PerformanceDiagnosticArchive {
             try data.write(to: file, options: .atomic)
             #endif
             lastWriteFailed = false
+            didPersist(data.count)
         } catch { lastWriteFailed = true /* Diagnostics cannot interrupt playback. */ }
     }
     /// Unlike the legacy best-effort export, this preserves collection failures
     /// for the user-initiated report and never overwrites unreadable evidence.
     public func collect() -> DiagnosticCollection {
+        flush()
+        return readCollection(pruneOnDisk: true)
+    }
+    private func readCollection(pruneOnDisk: Bool) -> DiagnosticCollection {
         guard !lastWriteFailed else { return .init(data: Data(), count: 0, status: .unavailable) }
         do {
             let values = try file.resourceValues(forKeys: [.fileSizeKey])
@@ -144,7 +175,7 @@ public actor PerformanceDiagnosticArchive {
             }
             let safe = records.suffix(Self.maximumRecords).compactMap { $0.sanitized(now: now()) }
             let output = try JSONEncoder().encode(safe)
-            if safe.count != records.count {
+            if pruneOnDisk && safe.count != records.count {
                 // User collection must enforce retention on disk too. Only prune
                 // a successfully decoded archive; never replace unreadable input.
                 persist(output)
@@ -162,10 +193,12 @@ public actor PerformanceDiagnosticArchive {
         guard collection.readable else { return Data("[]".utf8) }
         // Legacy data-only callers cannot express status. User exports use collect().
         // Never prune unreadable evidence by replacing it with an empty array.
-        persist(collection.data)
         return collection.data
     }
-    public func clear() { try? FileManager.default.removeItem(at: directory); lastWriteFailed = false }
+    public func clear() {
+        flushTask?.cancel(); flushTask = nil; flushGeneration &+= 1; pending.removeAll()
+        try? FileManager.default.removeItem(at: directory); lastWriteFailed = false
+    }
 }
 
 /// Extract only symbolication identifiers from legacy MetricKit stack JSON.
