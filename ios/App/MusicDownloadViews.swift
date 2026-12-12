@@ -107,7 +107,7 @@ struct MusicDownloadDetail: View {
                         Button {
                             Task { await model.playback.playDownloaded(collection) }
                         } label: {
-                            Label(model.musicDownloads.complete(collection) ? "Play" : "Play downloaded songs", systemImage: "play.fill")
+                            Label(model.musicDownloads.savedPlayback?.queue.collectionId == collection.id ? "Resume" : model.musicDownloads.complete(collection) ? "Play" : "Play downloaded songs", systemImage: "play.fill")
                                 .frame(maxWidth: .infinity, minHeight: 40)
                         }.buttonStyle(.borderedProminent).tint(.green).foregroundStyle(.black)
                             .disabled(model.musicDownloads.readyCount(collection) == 0)

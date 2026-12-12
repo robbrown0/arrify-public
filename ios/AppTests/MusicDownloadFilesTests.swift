@@ -74,4 +74,27 @@ import ArrifyCore
         catch MusicDownloadStorageError.fileInUse {}
         XCTAssertEqual(try Data(contentsOf: files.file(song)), Data("truncated".utf8))
     }
+    func testDownloadedQueueCheckpointKeepsSmallCursorAndRestoresPaused() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let files = MusicDownloadFiles(root: root, authority: MusicDownloadAuthority()); _ = try await files.load()
+        let song = try song(), collection = collection("a", song: song)
+        var queue = try DownloadedMusicQueue(collection: collection, readySongs: [song]); queue.setPlaying(true)
+        try await files.rememberPlayback(try XCTUnwrap(DownloadedMusicCheckpoint(queue: queue, position: 42)), version: 1)
+        let queuePath = root.appending(path: "playback-queue.json")
+        let first = try queuePath.resourceValues(forKeys: [.contentModificationDateKey])
+        for position in 43...45 {
+            try await files.rememberPlayback(try XCTUnwrap(DownloadedMusicCheckpoint(queue: queue, position: Double(position))), version: 1)
+        }
+        XCTAssertEqual(try queuePath.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate, first.contentModificationDate)
+        XCTAssertLessThan(try Data(contentsOf: root.appending(path: "playback-cursor.json")).count, 2048)
+        let restored = try await MusicDownloadFiles(root: root, authority: MusicDownloadAuthority()).savedPlayback()
+        XCTAssertEqual(restored?.position, 45); XCTAssertFalse(restored?.queue.playing ?? true)
+        XCTAssertEqual(restored?.queue.id, queue.id)
+        // A crash between the two atomic publications must not bind an old
+        // cursor to an unrelated queue file.
+        try Data("{}".utf8).write(to: queuePath)
+        let corrupt = try await files.savedPlayback()
+        XCTAssertNil(corrupt)
+    }
 }

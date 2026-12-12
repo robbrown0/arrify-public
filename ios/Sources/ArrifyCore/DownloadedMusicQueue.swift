@@ -7,7 +7,7 @@ public struct DownloadedMusicQueue: Codable, Sendable {
     public let collectionId: String
     public let source: LibrarySource
     public let item: LibraryEntry
-    private let canonical: [DownloadedSong]
+    private var canonical: [DownloadedSong]
     public private(set) var songs: [DownloadedSong]
     public private(set) var index: Int
     public private(set) var occurrence: UUID
@@ -29,6 +29,30 @@ public struct DownloadedMusicQueue: Codable, Sendable {
         if shuffled { setShuffle(true) }
     }
     public mutating func setPlaying(_ value: Bool) { playing = value && current != nil }
+    @discardableResult public mutating func adoptServerQueue(_ selection: [DownloadedSong], occurrence: UUID,
+                                                            playing: Bool, shuffle: Bool, repeatMode: String) -> Bool {
+        guard !selection.isEmpty, selection.count <= 10000, selection.allSatisfy(\.valid),
+              Set(selection.map(\.id)).count == selection.count, ["off", "one", "all"].contains(repeatMode) else { return false }
+        let keys = Set(selection.map(\.key))
+        let history = Array(songs.prefix(index).filter { !keys.contains($0.key) }.suffix(10000 - selection.count))
+        songs = history + selection; index = history.count
+        let retained = Set(songs.map(\.key))
+        var order = canonical.filter { retained.contains($0.key) }
+        let originalKeys = Set(order.map(\.key))
+        order += songs.filter { !originalKeys.contains($0.key) }
+        canonical = order
+        self.occurrence = occurrence; self.playing = playing; self.shuffle = shuffle; self.repeatMode = repeatMode
+        return true
+    }
+    public var valid: Bool {
+        guard collectionId.count == 64, collectionId.allSatisfy({ "0123456789abcdef".contains($0) }),
+              !canonical.isEmpty, canonical.count <= 10000, canonical.allSatisfy(\.valid),
+              Set(canonical.map(\.key)).count == canonical.count,
+              !songs.isEmpty, songs.count <= canonical.count, songs.indices.contains(index),
+              Set(songs.map(\.key)).count == songs.count, ["off", "one", "all"].contains(repeatMode) else { return false }
+        let saved = Dictionary(uniqueKeysWithValues: canonical.map { ($0.key, $0) })
+        return songs.allSatisfy { saved[$0.key] == $0 }
+    }
     @discardableResult public mutating func advance(automatic: Bool = false) -> Bool {
         guard current != nil else { playing = false; return false }
         if automatic && repeatMode == "one" { occurrence = UUID(); playing = true; return true }

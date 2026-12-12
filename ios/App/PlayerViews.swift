@@ -157,6 +157,7 @@ struct NowPlayingView: View {
             if let track = playback.track { FavoriteButton(favorites: favorites, track: track) }
             }
             FavoritesRefreshStatus(favorites: favorites)
+            if playback.downloadedSyncConflict { DownloadedPlaybackConflictView(playback: playback) }
             if playback.sleepTimer.isActive {
                 TimelineView(.periodic(from: .now, by: 1)) { context in
                     Label("Sleep timer · \(playback.sleepTimer.remaining(at: context.date))", systemImage: "moon.zzz")

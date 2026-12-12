@@ -45,6 +45,12 @@ struct MusicDownloadedFile: Codable, Sendable {
 /// Each completion writes a small receipt; byte progress never rewrites the
 /// collection snapshot or an index of all downloaded songs.
 actor MusicDownloadFiles {
+    private struct PlaybackCursor: Codable {
+        let queueDigest: String
+        let position: Double
+    }
+    private var checkpointIdentity: String?
+    private var checkpointDigest: String?
     struct Loaded: Sendable {
         let collections: [MusicDownloadCollection]
         let receipts: [String: MusicDownloadedFile]
@@ -103,6 +109,29 @@ actor MusicDownloadFiles {
     func removeCollection(_ id: String) throws {
         let path = try collectionFile(id)
         try authority.perform { if FileManager.default.fileExists(atPath: path.path) { try FileManager.default.removeItem(at: path) } }
+    }
+    func savedPlayback() throws -> DownloadedMusicCheckpoint? {
+        let queueFile = root.appending(path: "playback-queue.json"), cursorFile = root.appending(path: "playback-cursor.json")
+        guard let size = try? queueFile.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 32 * 1024 * 1024,
+              let cursorSize = try? cursorFile.resourceValues(forKeys: [.fileSizeKey]).fileSize, cursorSize <= 2048,
+              let bytes = try? Data(contentsOf: queueFile), let cursorBytes = try? Data(contentsOf: cursorFile),
+              let queue = try? JSONDecoder().decode(DownloadedMusicQueue.self, from: bytes),
+              let cursor = try? JSONDecoder().decode(PlaybackCursor.self, from: cursorBytes),
+              cursor.queueDigest == SHA256.hash(data: bytes).map({ String(format: "%02x", $0) }).joined() else { return nil }
+        return try authority.perform { DownloadedMusicCheckpoint(queue: queue, position: cursor.position) }
+    }
+    func rememberPlayback(_ checkpoint: DownloadedMusicCheckpoint, version: Int) throws {
+        let identity = checkpoint.queue.id.uuidString + ":" + String(version)
+        if checkpointIdentity != identity || checkpointDigest == nil {
+            let bytes = try JSONEncoder().encode(checkpoint.queue)
+            guard bytes.count <= 32 * 1024 * 1024 else { throw APIError.invalidResponse }
+            let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+            try authority.perform { try bytes.write(to: root.appending(path: "playback-queue.json"), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]) }
+            checkpointIdentity = identity; checkpointDigest = digest
+        }
+        let cursor = PlaybackCursor(queueDigest: checkpointDigest!, position: checkpoint.position)
+        let bytes = try JSONEncoder().encode(cursor)
+        try authority.perform { try bytes.write(to: root.appending(path: "playback-cursor.json"), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]) }
     }
     func publish(_ staging: URL, song: DownloadedSong) throws -> MusicDownloadedFile {
         guard song.valid, staging.deletingLastPathComponent().standardizedFileURL == root.appending(path: "staging").standardizedFileURL,

@@ -79,6 +79,31 @@ class DownloadedPlaybackTests(unittest.TestCase):
         too_many=self.request();too_many['ids']=request['ids']+[2**51+10000]
         self.assertEqual(self.post(too_many)[0],400)
 
+    def test_remote_next_publishes_new_occurrence_without_duplicate_resume_history(self):
+        request=self.request();status,first=self.post(request);self.assertEqual(status,200)
+        d=first
+        remote=self.s.listening.command(self.uid,{'action':'next','device_id':'a'*32,
+            'expected_revision':d['queue_revision'],'expected_current':3,'expected_next':2,'transition_id':'remote-next'})
+        status,body,_=self.raw('/api/v1/native/music-downloads/playback',Authorization='Bearer '+self.pair['access_token'])
+        snapshot=json.loads(body);self.assertEqual(status,200)
+        self.assertEqual(snapshot['queue_id'],request['queue_id'])
+        self.assertNotEqual(snapshot['occurrence_id'],request['occurrence_id'])
+        self.assertEqual(snapshot['playback']['current_track_id'],2)
+        self.assertEqual(snapshot['playback']['upcoming_track_ids'],[1])
+        updated=self.request();updated.update(queue_id=request['queue_id'],occurrence_id=snapshot['occurrence_id'],ids=[2,1],playing=False)
+        status,paused=self.post(updated);self.assertEqual(status,200)
+        self.assertEqual(paused['play_id'],remote['listening']['play_id'])
+
+    def test_interruption_observation_preserves_intent_without_premature_history(self):
+        request=self.request();request['observed']='interrupted'
+        history=lambda:self.a.db.execute('SELECT count(*) FROM history WHERE user_id=?',(self.uid,)).fetchone()[0]
+        before=history();status,result=self.post(request);self.assertEqual(status,200)
+        self.assertTrue(result['playing']);self.assertEqual(result['observed'],'interrupted');self.assertEqual(history(),before)
+        self.s.listening.command(self.uid,{'action':'heartbeat','device_id':'c'*32,'owner_epoch':result['owner_epoch'],
+            'intent':result['intent'],'expected_current':3,'position':43,'duration':180,'observed':'playing'})
+        self.assertEqual(history(),before+1)
+        self.assertEqual(self.post(request)[0],200);self.assertEqual(history(),before+1)
+
     def test_state_changes_during_track_validation_roll_back_everything(self):
         request=self.request();original=self.lib.track;once=[False]
         def changed(tid):

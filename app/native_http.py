@@ -91,14 +91,15 @@ def dispatch(handler, path, data=None):
             if work:work.bind(user['id'])
             if getattr(handler, 'headers', {}).get('X-Arrify-Foreground') == '1':
                 service.activity(token)
-            if path == PREFIX + 'music-downloads/playback' and data is not None:
+            if path == PREFIX + 'music-downloads/playback':
                 try:a.rate_limit(('native-downloaded-playback',user['id']),180,60)
                 except ValueError:raise NativeError(429,'rate_limited','Retry shortly.') from None
-                from .native_downloaded_playback import reconcile
+                from .native_downloaded_playback import reconcile,observe
                 def authorize_downloaded_playback():
                     try:a.identity(token,'native')
                     except PermissionError:raise NativeError(401,'unauthenticated','Sign in again.') from None
-                result=reconcile(handler.server.listening,handler.server.library,user['id'],data,authorize_downloaded_playback)
+                result=(observe(handler.server.listening,user['id']) if data is None else
+                        reconcile(handler.server.listening,handler.server.library,user['id'],data,authorize_downloaded_playback))
             elif path == PREFIX + 'music-downloads/manifest' and data is not None:
                 try:a.rate_limit(('native-music-downloads',user['id']),120,60)
                 except ValueError:raise NativeError(429,'rate_limited','Retry shortly.') from None

@@ -2,11 +2,78 @@ import XCTest
 import UIKit
 import ArrifyCore
 import Network
+import CryptoKit
 @preconcurrency import AVFoundation
 @preconcurrency import MediaPlayer
 @testable import Arrify
 
 final class PlaybackTransitionTests: XCTestCase {
+    @MainActor private func permanentDownloads(_ playback: PlaybackCoordinator) async throws -> (MusicDownloads, MusicDownloadCollection, URL) {
+        let base = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        let scopeValue = await playback.api.musicCacheScope(), scope = try XCTUnwrap(scopeValue)
+        let digest = SHA256.hash(data: Data(scope.utf8)).map { String(format: "%02x", $0) }.joined()
+        let root = base.appending(path: digest), files = MusicDownloadFiles(root: root, authority: MusicDownloadAuthority())
+        _ = try await files.load()
+        let bytes = UITestAudiobookAudio.data(seconds: 180)
+        let songs = try (1...4).map { id in
+            let track = try JSONDecoder().decode(Track.self, from: JSONSerialization.data(withJSONObject:
+                ["id": id, "title": "Saved song \(id)", "artist": "Artist", "album": "Offline album"] as [String: Any]))
+            return DownloadedSong(track: track, sourceRevision: String(repeating: "a", count: 64),
+                                  sizeBytes: Int64(bytes.count), mimeType: "audio/wav", durationSeconds: 180)
+        }
+        let source = LibrarySource(kind: "albums", id: "offline-fixture")
+        let collection = MusicDownloadCollection(id: MusicDownloads.key(source), source: source,
+            item: LibraryEntry(id: source.id, kind: "albums", name: "Offline album", trackCount: 4), revision: "fixture", songs: songs)
+        try await files.save(collection)
+        for song in songs {
+            let temporary = root.appending(path: "staging/" + UUID().uuidString + ".tmp")
+            try bytes.write(to: temporary); _ = try await files.publish(temporary, song: song)
+        }
+        let downloads = MusicDownloads(api: playback.api, root: base, configuration: { _ in .ephemeral })
+        await downloads.configure(); playback.musicDownloads = downloads
+        return (downloads, collection, base)
+    }
+
+    @MainActor func testPermanentDownloadsPlayAndSkipMoreThanTwiceWithAllNetworkingBlocked() async throws {
+        let (player, transport) = try await fixture()
+        let (downloads, collection, root) = try await permanentDownloads(player)
+        defer { player.stop(); downloads.clear(); try? FileManager.default.removeItem(at: root) }
+        await transport.setNetworkUnavailable(true)
+        await player.playDownloaded(collection)
+        for id in 1...4 {
+            if id > 1 { await player.send("next") }
+            for _ in 0..<200 where !player.isPlaying { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertEqual(player.currentTrackID, id)
+            XCTAssertTrue(player.isPlaying)
+            XCTAssertFalse(player.playbackFailed)
+            XCTAssertEqual((player.player.currentItem?.asset as? AVURLAsset)?.url, downloads.file(collection.songs[id - 1]))
+        }
+        let sent = await transport.nextRequests
+        XCTAssertEqual(sent, 0, "Offline downloaded skips are local queue operations")
+    }
+
+    @MainActor func testPermanentDownloadInterruptionAndUserPauseCannotBeOverriddenByResumeAdvice() async throws {
+        let (player, transport) = try await fixture(audioLifecycle: .legacy)
+        let (downloads, collection, root) = try await permanentDownloads(player)
+        defer { player.stop(); downloads.clear(); try? FileManager.default.removeItem(at: root) }
+        await transport.setNetworkUnavailable(true)
+        await player.playDownloaded(collection)
+        let item = try XCTUnwrap(player.player.currentItem)
+        NotificationCenter.default.post(name: AVAudioSession.interruptionNotification, object: nil,
+            userInfo: [AVAudioSessionInterruptionTypeKey: AVAudioSession.InterruptionType.began.rawValue])
+        for _ in 0..<100 where player.showsPauseControl { await Task.yield() }
+        await player.send("pause")
+        NotificationCenter.default.post(name: AVAudioSession.interruptionNotification, object: nil,
+            userInfo: [AVAudioSessionInterruptionTypeKey: AVAudioSession.InterruptionType.ended.rawValue,
+                       AVAudioSessionInterruptionOptionKey: AVAudioSession.InterruptionOptions.shouldResume.rawValue])
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertTrue(player.player.currentItem === item)
+        XCTAssertEqual(player.player.rate, 0); XCTAssertFalse(player.showsPauseControl)
+        await player.send("resume")
+        for _ in 0..<200 where !player.isPlaying { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(player.isPlaying)
+        XCTAssertEqual(player.currentTrackID, 1)
+    }
     @MainActor func testOnlyLatestQueuedTrackSelectionIsSent() async throws {
         let (player, transport) = try await fixture(cachedNext: true, windowSize: 3)
         defer { player.stop(); Task { await transport.releasePoll(); await transport.releaseStateRequests(); await transport.releaseCommittedSelection() } }

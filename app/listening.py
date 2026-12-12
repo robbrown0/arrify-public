@@ -4,6 +4,7 @@ import json
 import math
 import re
 import time
+import uuid
 from .library import PlaybackConflict
 
 class Listening:
@@ -163,6 +164,11 @@ class Listening:
                 d['revision']+=1
                 if action in ('play','next','previous','queue_jump'):
                     d.update(action='play',playing=bool(s['current']),duration=0,quality='',seek_target=s['position']);d['seek_intent']+=1;d['intent']+=1;d['play_id']+=1
+                    binding=s.get('_downloaded_playback_binding')
+                    if binding and (s.get('playback_context') or {}).get('kind')=='downloads':
+                        binding['occurrence']=str(uuid.uuid4())
+                    elif binding:
+                        s.pop('_downloaded_playback_binding',None)
             self.p.save(uid,s);return self.public(s)
 
     def logout(self,uid,data,digest):

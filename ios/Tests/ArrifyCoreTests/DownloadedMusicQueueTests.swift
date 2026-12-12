@@ -60,4 +60,33 @@ final class DownloadedMusicQueueTests: XCTestCase {
         timer.setLocal(.minutes(60), session: queue.id, occurrence: queue.occurrence, now: now)
         timer.validateLocal(session: UUID(), occurrence: queue.occurrence); XCTAssertFalse(timer.isActive)
     }
+    func testResumeCheckpointRejectsMalformedQueuesAndAlwaysRestoresPaused() throws {
+        let saved = try collection(); var queue = try DownloadedMusicQueue(collection: saved, readySongs: saved.songs)
+        queue.advance(); queue.setPlaying(true)
+        let checkpoint = try XCTUnwrap(DownloadedMusicCheckpoint(queue: queue, position: 42))
+        XCTAssertFalse(checkpoint.queue.playing); XCTAssertEqual(checkpoint.queue.current?.id, 2)
+        XCTAssertEqual(checkpoint.queue.occurrence, queue.occurrence)
+        XCTAssertNil(DownloadedMusicCheckpoint(queue: queue, position: .infinity))
+        let bytes = try JSONEncoder().encode(queue)
+        var malformed = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+        malformed["index"] = 10001
+        let decoded = try JSONDecoder().decode(DownloadedMusicQueue.self, from: JSONSerialization.data(withJSONObject: malformed))
+        XCTAssertNil(DownloadedMusicCheckpoint(queue: decoded, position: 0))
+        let songs = try XCTUnwrap(malformed["songs"] as? [[String: Any]])
+        malformed["index"] = 0; malformed["songs"] = [songs[0], songs[0]]
+        let duplicate = try JSONDecoder().decode(DownloadedMusicQueue.self, from: JSONSerialization.data(withJSONObject: malformed))
+        XCTAssertNil(DownloadedMusicCheckpoint(queue: duplicate, position: 0))
+    }
+    func testRemoteOccurrenceCanBeAdoptedWithoutInventingAServerRevision() throws {
+        let saved = try collection(); var queue = try DownloadedMusicQueue(collection: saved, readySongs: saved.songs)
+        let occurrence = UUID()
+        XCTAssertTrue(queue.adoptServerQueue(Array(saved.songs.dropFirst()), occurrence: occurrence,
+                                            playing: false, shuffle: false, repeatMode: "off"))
+        XCTAssertEqual(queue.current?.id, 2); XCTAssertEqual(queue.occurrence, occurrence)
+        XCTAssertFalse(queue.playing); XCTAssertTrue(queue.valid)
+        queue.setPlaying(true); XCTAssertTrue(queue.advance()); XCTAssertEqual(queue.current?.id, 3)
+        XCTAssertNotEqual(queue.occurrence, occurrence)
+        XCTAssertFalse(queue.adoptServerQueue([saved.songs[0], saved.songs[0]], occurrence: UUID(),
+                                             playing: true, shuffle: false, repeatMode: "off"))
+    }
 }

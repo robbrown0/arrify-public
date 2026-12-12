@@ -16,6 +16,9 @@ import ArrifyCore
     private var scheduler: Task<Void, Never>?
     private var scheduling = UUID()
     private var retryTask: Task<Void, Never>?
+    private var playbackCheckpointTask: Task<Void, Never>?
+    private var playbackCheckpointIdentity: String?
+    private(set) var savedPlayback: DownloadedMusicCheckpoint?
     private var pending: [DownloadedSong] = []
     private var pendingIndex = 0
     private var active: [String: (song: DownloadedSong, task: URLSessionDownloadTask)] = [:]
@@ -76,6 +79,14 @@ import ArrifyCore
         return song
     }
     func url(for song: DownloadedSong) -> URL? { disk?.file(song) }
+    func savedSongs(_ ids: [Int], preferring existing: [DownloadedSong]) -> [DownloadedSong]? {
+        guard !ids.isEmpty, ids.count <= 10000, Set(ids).count == ids.count else { return nil }
+        let wanted = Set(ids)
+        var byID = Dictionary(existing.filter { isReady($0) }.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        for song in knownSongs.values where wanted.contains(song.id) && byID[song.id] == nil && isReady(song) { byID[song.id] = song }
+        let result = ids.compactMap { byID[$0] }
+        return result.count == ids.count ? result : nil
+    }
     func file(_ song: DownloadedSong) -> URL? {
         guard let disk, let receipt = receipts[song.key] else { return nil }
         let file = disk.file(song)
@@ -95,7 +106,11 @@ import ArrifyCore
     }
     func configure() async {
         guard let current = await api.musicCacheScope() else { clear(); return }
-        if scope == current { return }
+        if scope == current {
+            let ticket = epoch
+            while loading && epoch == ticket && !Task.isCancelled { try? await Task.sleep(for: .milliseconds(10)) }
+            return
+        }
         clear(); scope = current; loading = true
         let ticket = epoch
         defer { if epoch == ticket { loading = false } }
@@ -107,6 +122,8 @@ import ArrifyCore
             let loaded = try await disk.load()
             guard epoch == ticket, current == (await api.musicCacheScope()) else { authority.invalidate(); return }
             collections = Dictionary(uniqueKeysWithValues: loaded.collections.map { ($0.id, $0) }); receipts = loaded.receipts
+            savedPlayback = try await disk.savedPlayback()
+            guard epoch == ticket else { return }
             rebuildPending()
             let addresses = await api.connectionAddresses()
             guard epoch == ticket else { return }
@@ -146,6 +163,7 @@ import ArrifyCore
     /// Keeps completed files in their account directory; another account never
     /// receives their collection metadata or active background session.
     func clear() {
+        playbackCheckpointTask?.cancel(); playbackCheckpointTask = nil; playbackCheckpointIdentity = nil; savedPlayback = nil
         epoch = UUID(); authority?.invalidate(); delegate?.invalidate()
         scheduling = UUID(); scheduler?.cancel(); scheduler = nil; retryTask?.cancel(); retryTask = nil
         session?.invalidateAndCancel(); session = nil; delegate = nil; authority = nil; disk = nil; scope = nil
@@ -154,6 +172,20 @@ import ArrifyCore
         failures.removeAll(); retryAfter.removeAll(); errors.removeAll(); protectedKeys.removeAll(); explicitPriorities.removeAll()
         knownSongs.removeAll(); desiredKeys.removeAll(); policyCanceled.removeAll(); needsPrune = false; deferNonessential = false
         loading = false
+    }
+    func rememberPlayback(_ queue: DownloadedMusicQueue, position: Double, version: Int) {
+        guard let disk else { return }
+        let identity = queue.id.uuidString + ":" + String(version)
+        let candidate = identity == playbackCheckpointIdentity ? savedPlayback?.movingCursor(to: position) : DownloadedMusicCheckpoint(queue: queue, position: position)
+        guard let checkpoint = candidate else { return }
+        let previous = playbackCheckpointTask, ticket = epoch
+        savedPlayback = checkpoint; playbackCheckpointIdentity = identity
+        playbackCheckpointTask = Task { [weak self] in
+            await previous?.value
+            guard let self, self.epoch == ticket, !Task.isCancelled else { return }
+            do { try await disk.rememberPlayback(checkpoint, version: version) }
+            catch { /* A cursor write cannot interrupt the verified local file. */ }
+        }
     }
     func eraseAccountFiles() async {
         guard let disk else { return }

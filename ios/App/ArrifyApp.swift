@@ -604,6 +604,7 @@ private struct PhonePlaybackFooter: View {
             if model.books.active { AudiobookMiniPlayer(model:model) }
             else {
             // Keep status beside playback controls and out of search fields.
+            if model.playback.downloadedSyncConflict { DownloadedPlaybackConflictView(playback: model.playback) }
             if model.playback.offersTakeover {
                 PlaybackTakeoverBanner(playback: model.playback)
             }

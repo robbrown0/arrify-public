@@ -540,6 +540,11 @@ public actor APIClient {
         guard request.validates(result) else { throw APIError.invalidResponse }
         return result
     }
+    public func downloadedPlaybackState() async throws -> DownloadedPlaybackSnapshot {
+        let result: DownloadedPlaybackSnapshot = try await call("/api/v1/native/music-downloads/playback")
+        guard result.valid else { throw APIError.invalidResponse }
+        return result
+    }
     public func requestAccountEmail(endpoint text: String, identifier: String, purpose: String) async throws -> AccountRegistration {
         struct Input: Encodable { let identifier: String; let purpose: String }
         let request = try Self.request(endpoint: Endpoint(text), path: "/api/v1/native/account/email", method: "POST", body: Self.encoder().encode(Input(identifier: identifier, purpose: purpose)))

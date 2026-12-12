@@ -13,9 +13,18 @@ def fence(state):
     return [d['owner'],d['epoch'],d['revision'],state['current'],d['intent'],d['play_id'],bool(d['playing'])]
 
 
+def observe(listening,uid):
+    """One authenticated snapshot, including the full bounded queue of IDs."""
+    with listening.a.lock:
+        state=listening.load(uid);value=snapshot(listening.public(state))
+        value['upcoming_track_ids']=list(state['upcoming'])
+        binding=state.get('_downloaded_playback_binding',{})
+        return {'playback':value,'queue_id':binding.get('queue'),'occurrence_id':binding.get('occurrence')}
+
+
 def reconcile(listening,library,uid,data,authorize):
     allowed={'operation_id','device_id','device_name','expected','ids','position_seconds','duration_seconds',
-             'playing','output','collection_id','name','queue_id','occurrence_id'}
+             'playing','observed','output','collection_id','name','queue_id','occurrence_id'}
     if not isinstance(data,dict) or set(data)-allowed:
         raise NativeError(400,'invalid_request','Invalid downloaded playback request.')
     operation=data.get('operation_id');ids=data.get('ids');expected=data.get('expected')
@@ -45,6 +54,9 @@ def reconcile(listening,library,uid,data,authorize):
         if isinstance(value,bool) or not isinstance(value,(int,float)) or not math.isfinite(value) or not 0<=value<=86400:
             raise NativeError(400,'invalid_request','Invalid playback position.')
     device=listening.device(data)
+    observed=data.get('observed','playing' if data['playing'] else 'paused')
+    if observed not in ('playing','paused','buffering','interrupted','recovering','failed','needs-gesture'):
+        raise NativeError(400,'invalid_request','Invalid playback observation.')
     encoded=json.dumps(data,sort_keys=True,separators=(',',':'),ensure_ascii=True).encode()
     if len(encoded)>256*1024:raise NativeError(400,'invalid_request','Downloaded playback request is too large.')
     fingerprint=hashlib.sha256(encoded).hexdigest()
@@ -96,7 +108,7 @@ def reconcile(listening,library,uid,data,authorize):
         state=listening.load(uid);d=state['listening']
         listening._command(uid,{**common,'action':'heartbeat','owner_epoch':d['epoch'],'intent':d['intent'],
             'expected_current':ids[0],'position':data.get('position_seconds',0),'duration':data.get('duration_seconds',0),
-            'observed':'playing' if data['playing'] else 'paused','profile':'original','quality':'Original','output':data.get('output','')})
+            'observed':observed,'profile':'original','quality':'Original','output':data.get('output','')})
         state=listening.load(uid)
         state['_downloaded_playback_binding']={'queue':data['queue_id'],'occurrence':data['occurrence_id']}
         state['_downloaded_playback_receipt']={'id':operation,'fingerprint':fingerprint,'after':fence(state)}

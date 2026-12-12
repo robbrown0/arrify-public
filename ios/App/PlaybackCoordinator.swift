@@ -91,7 +91,13 @@ struct PlaybackNetworkSnapshot: Sendable {
         permission.userPause()
     }
     private func persistMusicCheckpoint(force: Bool = false) {
-        guard downloadedQueue == nil else { return }
+        if let queue = downloadedQueue {
+            let now = ProcessInfo.processInfo.systemUptime
+            guard !permission.authorizationRevoked, force || now - lastCacheCheckpoint >= 5 else { return }
+            lastCacheCheckpoint = now
+            musicDownloads?.rememberPlayback(queue, position: max(0, position), version: downloadedVersion)
+            return
+        }
         guard !permission.reconciling, !cachedReconcileRequired else { invalidateMusicCheckpoint(); return }
         guard ownsOutput, !permission.authorizationRevoked, !externalOutput,
               !commandMutationInFlight, cachedMutationDependency == nil,
@@ -1753,7 +1759,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         }
     }
     func retry() {
-        if downloadedQueue != nil { Task { await loadDownloadedCurrent(position: position, explicit: true) }; return }
+        if downloadedQueue != nil { Task { await downloadedControl("resume") }; return }
         guard !recovering else { return }
         onUserPlaybackIntent?()
         explicitPlaybackIntent = UUID(); routeCancelledStartIntent = nil
@@ -3181,8 +3187,19 @@ struct PlaybackNetworkSnapshot: Sendable {
         guard let authentication = try? await api.sessionScope() else { return }
         await downloads.configure()
         guard authentication == (try? await api.sessionScope()), !Task.isCancelled else { return }
+        persistMusicCheckpoint(force: true)
         let ready = collection.songs.filter { downloads.isReady($0) }
-        guard let queue = try? DownloadedMusicQueue(collection: collection, readySongs: ready, startingKey: startingKey, shuffled: shuffled),
+        let readyByKey = Dictionary(ready.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
+        var queue: DownloadedMusicQueue
+        var initialPosition = 0.0
+        if startingKey == nil, !shuffled, let checkpoint = downloads.savedPlayback,
+           checkpoint.queue.collectionId == collection.id,
+           checkpoint.queue.songs.allSatisfy({ readyByKey[$0.key] == $0 }) {
+            queue = checkpoint.queue; queue.setPlaying(true); initialPosition = checkpoint.position
+        } else if let fresh = try? DownloadedMusicQueue(collection: collection, readySongs: ready, startingKey: startingKey, shuffled: shuffled) {
+            queue = fresh
+        } else { message = "Download this song before playing it on this device."; return }
+        guard
               let current = queue.current, downloads.file(current) != nil else {
             message = "Download this song before playing it on this device."; return
         }
@@ -3203,12 +3220,14 @@ struct PlaybackNetworkSnapshot: Sendable {
         permission = PlaybackPermission(); downloadedInstalled[current.key] = current
         downloads.protect(queue.songs + Array(downloadedInstalled.values))
         Task { await remoteActivity.stop() }
-        await loadDownloadedCurrent(position: 0, explicit: true)
+        await loadDownloadedCurrent(position: initialPosition, explicit: true)
     }
-    private func leaveDownloadedPlayback(retainInstalled: Bool = false) {
+    private func leaveDownloadedPlayback(retainInstalled: Bool = false, cancelSynchronization: Bool = true) {
         guard downloadedQueue != nil || downloadedLoadTask != nil else { return }
+        persistMusicCheckpoint(force: true)
         downloadedLoadGeneration = UUID(); downloadedLoadTask?.cancel(); downloadedLoadTask = nil
-        downloadedSyncTask?.cancel(); downloadedSyncTask = nil; downloadedPending = nil; downloadedBase = nil
+        if cancelSynchronization { downloadedSyncTask?.cancel() }
+        downloadedSyncTask = nil; downloadedPending = nil; downloadedBase = nil
         downloadedQueue = nil; downloadedBoundVersion = -1; downloadedSyncConflict = false; sleepTimer.cancel()
         if !retainInstalled { player.pause(); player.removeAllItems(); downloadedInstalled = [:] }
         protectInstalledCache()
@@ -3267,6 +3286,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         }
         downloadedLoadTask = task
         await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+        if !Task.isCancelled { persistMusicCheckpoint(force: true) }
     }
     private func pauseDownloadedMusic(synchronize: Bool = true) {
         guard downloadedQueue != nil else { return }
@@ -3274,11 +3294,12 @@ struct PlaybackNetworkSnapshot: Sendable {
         player.pause(); player.currentItem?.cancelPendingSeeks(); permission.userPause()
         downloadedQueue?.setPlaying(false); downloadedVersion += 1; controlRevision += 1; busy = false
         endPlaybackPriority(); publishNowPlaying()
+        persistMusicCheckpoint(force: true)
         if synchronize { Task { await reconcileDownloadedMusic(report: true) } }
     }
     private func failDownloadedItem() {
         guard downloadedQueue != nil else { return }
-        player.pause(); permission.userPause(); downloadedQueue?.setPlaying(false)
+        player.pause(); permission.userPause(); downloadedQueue?.setPlaying(false); downloadedVersion += 1
         busy = false; playbackFailed = true; endPlaybackPriority()
         message = "This downloaded song couldn’t play. Try it again or choose another downloaded song."
         publishNowPlaying()
@@ -3299,19 +3320,34 @@ struct PlaybackNetworkSnapshot: Sendable {
         guard downloadedQueue != nil else { return }
         if !automatic { onUserPlaybackIntent?(); explicitPlaybackIntent = UUID(); controlRevision += 1 }
         if action == "pause" { pauseDownloadedMusic(); return }
-        guard !permission.authorizationRevoked else { return }
+        if permission.authorizationRevoked {
+            guard ["resume", "takeover"].contains(action) else { return }
+            let session = sessionGeneration, revision = controlRevision, authorization = authorizationRevision, queueID = downloadedQueue?.id
+            do {
+                _ = try await api.state()
+                guard sessionGeneration == session, controlRevision == revision, authorizationRevision == authorization,
+                      downloadedQueue?.id == queueID, !Task.isCancelled else { return }
+                permission.confirmAuthorization()
+            } catch {
+                _ = handlePlaybackAccessFailure(error)
+                return
+            }
+        }
         if externalOutput { onExplicitMusic?(); externalOutput = false }
         switch action {
         case "resume", "takeover":
             downloadedQueue?.setPlaying(true); downloadedVersion += 1
-            if completedKey == loadedKey { _ = downloadedQueue?.advance(); position = 0 }
+            if completedKey == loadedKey {
+                if downloadedQueue?.advance() != true, let key = downloadedQueue?.current?.key { _ = downloadedQueue?.jump(to: key) }
+                position = 0
+            }
             await loadDownloadedCurrent(position: position, explicit: true)
         case "next":
             if downloadedQueue?.advance(automatic: automatic) == true {
                 downloadedVersion += 1; await loadDownloadedCurrent(position: 0, explicit: !automatic)
             } else { pauseDownloadedMusic() }
         case "previous":
-            if position > 3 { await loadDownloadedCurrent(position: 0, explicit: !automatic) }
+            if position > 3 { downloadedVersion += 1; await loadDownloadedCurrent(position: 0, explicit: !automatic) }
             else { downloadedQueue?.previous(); downloadedVersion += 1; await loadDownloadedCurrent(position: 0, explicit: !automatic) }
         case "seek":
             guard let seek, seek.isFinite else { return }
@@ -3342,14 +3378,88 @@ struct PlaybackNetworkSnapshot: Sendable {
         publishNowPlaying(); await reconcileDownloadedMusic(report: true)
     }
     func keepDownloadedPlaybackHere() async {
-        guard let id = downloadedQueue?.id else { return }
+        guard let id = downloadedQueue?.id, downloadedSyncTask == nil else { return }
+        let session = sessionGeneration, revision = controlRevision, authorization = authorizationRevision
         do {
             let fresh = try await api.state()
-            guard downloadedQueue?.id == id else { return }
+            guard downloadedQueue?.id == id, sessionGeneration == session, controlRevision == revision,
+                  authorizationRevision == authorization, !Task.isCancelled else { return }
             state = fresh; downloadedBase = fresh; downloadedPending = nil; downloadedSyncConflict = false
             downloadedBoundVersion = -1; downloadedSyncAfter = 0
             await reconcileDownloadedMusic(report: true)
-        } catch { /* Local files continue; a later explicit choice can retry. */ }
+        } catch {
+            if handlePlaybackAccessFailure(error) { return }
+            if case APIError.signInRequired = error { revokePlaybackAuthorization() }
+        }
+    }
+    func followDownloadedPlaybackElsewhere() async {
+        guard let queueID = downloadedQueue?.id else { return }
+        let session = sessionGeneration, revision = controlRevision
+        do {
+            let fresh = try await api.state()
+            guard downloadedQueue?.id == queueID, sessionGeneration == session, controlRevision == revision, !Task.isCancelled else { return }
+            leaveDownloadedPlayback(retainInstalled: true)
+            await apply(fresh)
+        } catch {
+            if case APIError.signInRequired = error { revokePlaybackAuthorization(); return }
+            if !handlePlaybackAccessFailure(error), downloadedQueue?.id == queueID {
+                message = "Can’t reach the other device. Downloaded music is still available here."
+            }
+        }
+    }
+    private func adoptDownloadedServerChange(base: PlaybackState, version: Int) async throws {
+        guard let before = downloadedQueue else { return }
+        let session = sessionGeneration
+        let snapshot = try await api.downloadedPlaybackState(), fresh = snapshot.playback
+        guard downloadedQueue?.id == before.id, sessionGeneration == session, !Task.isCancelled else { return }
+        guard downloadedVersion == version, downloadedBoundVersion == version, downloadedPending == nil else {
+            downloadedBase = nil; downloadedBoundVersion = -1; downloadedSyncConflict = true; return
+        }
+        guard fresh.serverTime >= base.serverTime, fresh.queueRevision >= base.queueRevision else { return }
+        if downloadedStateMatches(fresh, base), fresh.upcomingTrackIds == base.upcomingTrackIds,
+           snapshot.queueId == before.id, snapshot.occurrenceId == before.occurrence {
+            downloadedBase = fresh; state = fresh; return
+        }
+        if fresh.ownerDeviceId != deviceId || fresh.ownerEpoch != base.ownerEpoch ||
+            fresh.context?.kind != "downloads" || fresh.context?.id != before.collectionId || snapshot.queueId != before.id {
+            // A fully synchronized local output follows a newer authenticated
+            // controller selection/takeover. Offline unsent intent never enters
+            // this path; it requires the explicit choice above instead.
+            leaveDownloadedPlayback(retainInstalled: true, cancelSynchronization: false)
+            await apply(fresh); return
+        }
+        guard let id = fresh.currentTrackId, let occurrence = snapshot.occurrenceId,
+              let selection = musicDownloads?.savedSongs([id] + (fresh.upcomingTrackIds ?? []), preferring: before.songs) else {
+            leaveDownloadedPlayback(retainInstalled: true, cancelSynchronization: false)
+            await apply(fresh); return
+        }
+        var local = before
+        guard local.adoptServerQueue(selection, occurrence: occurrence, playing: fresh.playing,
+                                    shuffle: fresh.shuffle ?? false, repeatMode: fresh.repeatMode ?? "off") else { return }
+        let newOccurrence = before.occurrence != occurrence
+        let seek = fresh.seekIntent != base.seekIntent
+        downloadedQueue = local; downloadedVersion += 1; downloadedBoundVersion = downloadedVersion
+        downloadedBase = fresh; state = fresh; downloadedSyncConflict = false
+        sleepTimer.validateLocal(session: local.id, occurrence: local.occurrence)
+        if !fresh.playing {
+            downloadedLoadGeneration = UUID(); downloadedLoadTask?.cancel(); downloadedLoadTask = nil
+            player.pause(); permission.userPause(); busy = false; endPlaybackPriority()
+        } else if !base.playing, fresh.intent > base.intent, permission.enabled, !permission.interrupted {
+            permission.userPlay()
+        }
+        if newOccurrence || seek { await loadDownloadedCurrent(position: max(0, fresh.seekTargetSeconds), explicit: false) }
+        else { playIfAllowed() }
+        protectInstalledCache(); publishNowPlaying(); persistMusicCheckpoint(force: true)
+    }
+    private func downloadedStateMatches(_ update: PlaybackState, _ base: PlaybackState) -> Bool {
+        update.ownerDeviceId == base.ownerDeviceId && update.ownerEpoch == base.ownerEpoch &&
+        update.currentTrackId == base.currentTrackId && update.queueRevision == base.queueRevision &&
+        update.intent == base.intent && update.playId == base.playId && update.seekIntent == base.seekIntent &&
+        update.playing == base.playing
+    }
+    private var downloadedObservation: String {
+        permission.interrupted ? "interrupted" : playbackFailed ? "failed" :
+        (isPlaying && progressVerifiedKey == loadedKey ? "playing" : showsPauseControl ? "buffering" : "paused")
     }
     private func reconcileDownloadedMusic(report: Bool) async {
         guard let queue = downloadedQueue, !externalOutput, downloadedSyncTask == nil,
@@ -3370,7 +3480,8 @@ struct PlaybackNetworkSnapshot: Sendable {
                 if self.downloadedPending == nil, let base = self.downloadedBase, self.downloadedBoundVersion != self.downloadedVersion {
                     let request = try DownloadedPlaybackRequest(deviceId: self.deviceId, deviceName: UIDevice.current.model, expected: base,
                         queue: local, position: min(86400, max(0, self.position)), duration: min(86400, max(0, self.duration)),
-                        playing: local.playing && self.isPlaying, output: self.audioSession.outputName)
+                        playing: local.playing && (!self.permission.needsUserResume || self.permission.interrupted),
+                        output: self.audioSession.outputName, observed: self.downloadedObservation)
                     self.downloadedPending = (request, self.downloadedVersion)
                 }
                 if let pending = self.downloadedPending {
@@ -3379,17 +3490,29 @@ struct PlaybackNetworkSnapshot: Sendable {
                     self.downloadedBase = accepted; self.state = accepted; self.downloadedPending = nil
                     self.downloadedBoundVersion = pending.version; self.downloadedSyncConflict = false
                     self.downloadedSyncAfter = 0; followup = self.downloadedVersion != pending.version
-                } else if let base = self.downloadedBase, self.downloadedBoundVersion >= 0, report {
+                } else if let base = self.downloadedBase, self.downloadedBoundVersion >= 0 {
+                    let version = self.downloadedVersion
+                    if !report {
+                        let changed = try await self.api.state()
+                        guard current() else { return }
+                        if self.downloadedStateMatches(changed, base) {
+                            self.downloadedBase = PlaybackState.merging(changed, into: base); self.state = self.downloadedBase
+                            return
+                        }
+                        try await self.adoptDownloadedServerChange(base: base, version: version)
+                        return
+                    }
                     var heartbeat = PlaybackCommand(action: "heartbeat", deviceId: self.deviceId)
                     heartbeat.ownerEpoch = base.ownerEpoch; heartbeat.intent = base.intent; heartbeat.expectedCurrent = base.currentTrackId
                     heartbeat.position = min(86400, max(0, self.position)); heartbeat.duration = min(86400, max(0, self.duration))
-                    heartbeat.observed = local.playing && self.isPlaying ? "playing" : "paused"
-                    heartbeat.reportSeq = self.heartbeatSequence.next(); heartbeat.profile = "original"; heartbeat.output = self.audioSession.outputName
+                    heartbeat.observed = self.downloadedObservation
+                    heartbeat.reportSeq = self.heartbeatSequence.next()
+                    UserDefaults.standard.set(heartbeat.reportSeq!, forKey: "arrify.native.heartbeat-sequence")
+                    heartbeat.profile = "original"; heartbeat.output = self.audioSession.outputName
                     let update = try await self.api.command(heartbeat)
                     guard current() else { return }
-                    guard update.ownerDeviceId == self.deviceId, update.ownerEpoch == base.ownerEpoch,
-                          update.intent == base.intent, update.currentTrackId == local.current?.id, update.queueRevision == base.queueRevision else {
-                        self.downloadedBase = nil; self.downloadedBoundVersion = -1; self.downloadedSyncConflict = true; self.state = update; return
+                    guard self.downloadedStateMatches(update, base) else {
+                        try await self.adoptDownloadedServerChange(base: base, version: version); return
                     }
                     self.downloadedBase = PlaybackState.merging(update, into: base); self.state = self.downloadedBase
                 } else {
@@ -3406,9 +3529,16 @@ struct PlaybackNetworkSnapshot: Sendable {
                 if self.handlePlaybackAccessFailure(error) { return }
                 if case APIError.signInRequired = error { self.revokePlaybackAuthorization(); return }
                 if case APIError.rejected(let status, _, _) = error, status == 409 {
+                    if let base = self.downloadedBase, self.downloadedPending == nil,
+                       self.downloadedBoundVersion == self.downloadedVersion {
+                        do { try await self.adoptDownloadedServerChange(base: base, version: self.downloadedVersion); return }
+                        catch { if self.handlePlaybackAccessFailure(error) { return } }
+                    }
                     self.downloadedBase = nil; self.downloadedPending = nil; self.downloadedBoundVersion = -1; self.downloadedSyncConflict = true
                 }
-                self.downloadedSyncAfter = ProcessInfo.processInfo.systemUptime + 3
+                let unsupported: Bool
+                if case APIError.rejected(let status, _, _) = error { unsupported = [404, 405].contains(status) } else { unsupported = false }
+                self.downloadedSyncAfter = ProcessInfo.processInfo.systemUptime + (unsupported ? 60 : 3)
                 let connection = await self.api.connection()
                 if current() { self.serverConnection = connection }
             }

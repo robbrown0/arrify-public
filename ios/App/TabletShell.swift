@@ -88,6 +88,9 @@ struct TabletShell: View {
                 // Keep navigation/scroll content from intercepting taps in the sidebar.
                 .contentShape(.interaction, Rectangle())
             }
+            if !model.books.active && model.playback.downloadedSyncConflict {
+                DownloadedPlaybackConflictView(playback: model.playback).padding(.horizontal, 16).padding(.top, 8)
+            }
             if !model.books.active && model.playback.offersTakeover {
                 PlaybackTakeoverBanner(playback: model.playback)
                     .padding(.horizontal, 16).padding(.top, 8)
