@@ -125,7 +125,10 @@ public actor PerformanceDiagnosticArchive {
     public func flush() {
         flushTask?.cancel(); flushTask = nil; flushGeneration &+= 1
         guard !pending.isEmpty else { return }
-        let batch = pending; pending.removeAll(keepingCapacity: true)
+        let time = now()
+        let batch = pending.compactMap { $0.sanitized(now: time) }
+        pending.removeAll(keepingCapacity: true)
+        guard !batch.isEmpty else { return }
         lastWriteFailed = false // A new event may retry a previously unavailable store.
         let collection = readCollection(pruneOnDisk: false)
         guard collection.readable,

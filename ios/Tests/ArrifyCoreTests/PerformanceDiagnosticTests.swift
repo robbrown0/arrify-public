@@ -56,6 +56,19 @@ final class PerformanceDiagnosticTests: XCTestCase, @unchecked Sendable {
         let reopened = await PerformanceDiagnosticArchive(directory: directory, now: { now }).collect()
         XCTAssertEqual(reopened.count, 1)
     }
+    func testDelayedStateFlushDoesNotPersistExpiredPendingRecords() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let time = PerformanceTestClock(now), writes = PerformanceWriteCount()
+        let archive = PerformanceDiagnosticArchive(directory: directory, now: { time.value }, flushInterval: .seconds(60),
+            didPersist: { writes.record($0) })
+        await archive.append(.init(kind: .stateTransition, start: now, end: now, receivedAt: now))
+        time.advance(7 * 86400 + 1)
+        await archive.flush()
+        XCTAssertEqual(writes.count, 0)
+        let result = await archive.collect(); XCTAssertEqual(result.status, .empty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
+    }
     func testCachedControlAndAuthenticationCooldownEvidenceRemainSanitized() {
         for event in ["cached-resume local playing=true cached=true op=4",
                       "auth-refresh-cancelled", "auth-refresh-deferred-network",
@@ -346,4 +359,12 @@ private final class PerformanceWriteCount: @unchecked Sendable {
     private var value = 0
     var count: Int { lock.withLock { value } }
     func record(_ bytes: Int) { lock.withLock { value += 1 } }
+}
+
+private final class PerformanceTestClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var time: Double
+    init(_ value: Double) { time = value }
+    var value: Double { lock.withLock { time } }
+    func advance(_ seconds: Double) { lock.withLock { time += seconds } }
 }
