@@ -25,6 +25,16 @@ class Sound:
         self.db.row_factory=sqlite3.Row
         self.db.execute('PRAGMA journal_mode=WAL')
         self.db.execute('CREATE TABLE IF NOT EXISTS measurements(track_id INTEGER,modified_ns INTEGER,size INTEGER,lufs REAL,peak REAL,duration REAL,failed INTEGER,analyzed INTEGER,PRIMARY KEY(track_id,modified_ns,size))')
+        # Old fixed analysis deadlines could cache a large valid recording as
+        # failed for an hour. Retry those once under progress supervision while
+        # preserving successful measurements and user preferences.
+        if self.db.execute('PRAGMA user_version').fetchone()[0]<1:
+            self.db.execute('BEGIN IMMEDIATE')
+            try:
+                self.db.execute('DELETE FROM measurements WHERE failed=1')
+                self.db.execute('PRAGMA user_version=1');self.db.execute('COMMIT')
+            except BaseException:
+                self.db.execute('ROLLBACK');raise
         with accounts.lock:
             accounts.db.execute("CREATE TABLE IF NOT EXISTS sound_preferences(user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,leveling TEXT NOT NULL DEFAULT 'off',gapless INTEGER NOT NULL DEFAULT 0)")
         self.jobs=queue.Queue(maxsize=128)
