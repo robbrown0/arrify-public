@@ -35,7 +35,17 @@ final class DiagnosticWriter: @unchecked Sendable {
     private var generation = 0
     private var lastPrune = Date.distantPast
     private var lastWriteFailed = false
-    init(directory: URL, limit: Int = 128 * 1024) { self.directory = directory; self.limit = limit }
+    private let flushInterval: DispatchTimeInterval
+    private let writeData: @Sendable (FileHandle, Data) throws -> Void
+    private var pendingLines: [Data] = []
+    private var pendingBytes = 0
+    private var flushGeneration = 0
+    private var flushScheduled = false
+    private var directoryReady = false
+    init(directory: URL, limit: Int = 128 * 1024, flushInterval: DispatchTimeInterval = .seconds(1),
+         writeData: @escaping @Sendable (FileHandle, Data) throws -> Void = { try $0.write(contentsOf: $1) }) {
+        self.directory = directory; self.limit = limit; self.flushInterval = flushInterval; self.writeData = writeData
+    }
     func record(_ event: String) {
         // A runaway layout must not create an unbounded diagnostic work queue.
         let accepted = pendingLock.withLock {
@@ -72,26 +82,60 @@ final class DiagnosticWriter: @unchecked Sendable {
     }
     private func append(_ event: String, timestamp: Double = Date().timeIntervalSince1970) {
         guard let event = PlaybackDiagnosticSanitizer.event(event) else { return }
+        let bytes = Data((String(format: "%.3f", timestamp) + " " + event.prefix(512) + "\n").utf8)
+        pendingLines.append(bytes); pendingBytes += bytes.count
+        // Routine request telemetry arrives in bursts. Other breadcrumbs,
+        // including commands, failures and backgrounding, are durable at once.
+        let routine = event.hasPrefix("network-metrics ") ||
+            (event.hasPrefix("server-route-result ") && event.contains("connected=true") && event.contains("degraded=false"))
+        if !routine || pendingLines.count >= 32 || pendingBytes >= 16 * 1024 { flush(); return }
+        guard !flushScheduled else { return }
+        flushScheduled = true
+        let generation = flushGeneration
+        queue.asyncAfter(deadline: .now() + flushInterval) { [weak self] in
+            guard let self, generation == self.flushGeneration else { return }
+            self.flush()
+        }
+    }
+    private func flush() {
+        flushGeneration &+= 1; flushScheduled = false
+        guard !pendingLines.isEmpty else { return }
+        let lines = pendingLines; pendingLines.removeAll(keepingCapacity: true); pendingBytes = 0
         prune()
         do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            var excluded = directory
-            var values = URLResourceValues(); values.isExcludedFromBackup = true
-            try excluded.setResourceValues(values)
+            if !directoryReady {
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                var excluded = directory
+                var values = URLResourceValues(); values.isExcludedFromBackup = true
+                try excluded.setResourceValues(values)
+                directoryReady = true
+            }
             let current = directory.appendingPathComponent("current.txt")
             let previous = directory.appendingPathComponent("previous.txt")
-            let bytes = Data((String(format: "%.3f", timestamp) + " " + event.prefix(512) + "\n").utf8)
-            let size = (try? current.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-            if size + bytes.count > limit {
-                try? FileManager.default.removeItem(at: previous)
-                if FileManager.default.fileExists(atPath: current.path) { try FileManager.default.moveItem(at: current, to: previous) }
+            var size = (try? current.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            var chunk = Data()
+            func writeChunk() throws {
+                guard !chunk.isEmpty else { return }
+                if !FileManager.default.fileExists(atPath: current.path) {
+                    try Data().write(to: current, options: .completeFileProtectionUntilFirstUserAuthentication)
+                }
+                let file = try FileHandle(forWritingTo: current)
+                defer { try? file.close() }
+                try file.seekToEnd(); try writeData(file, chunk)
+                chunk.removeAll(keepingCapacity: true)
             }
-            if !FileManager.default.fileExists(atPath: current.path) { try Data().write(to: current, options: .completeFileProtectionUntilFirstUserAuthentication) }
-            let file = try FileHandle(forWritingTo: current)
-            defer { try? file.close() }
-            try file.seekToEnd(); try file.write(contentsOf: bytes)
+            for line in lines {
+                if size + line.count > limit {
+                    try writeChunk()
+                    try? FileManager.default.removeItem(at: previous)
+                    if FileManager.default.fileExists(atPath: current.path) { try FileManager.default.moveItem(at: current, to: previous) }
+                    size = 0
+                }
+                chunk.append(line); size += line.count
+            }
+            try writeChunk()
             lastWriteFailed = false
-        } catch { lastWriteFailed = true /* Diagnostics must never interrupt playback. */ }
+        } catch { directoryReady = false; lastWriteFailed = true /* Diagnostics must never interrupt playback. */ }
     }
     func monitor(enabled: Bool) {
         queue.async {
@@ -125,6 +169,7 @@ final class DiagnosticWriter: @unchecked Sendable {
         try await withCheckedThrowingContinuation { continuation in
             queue.async {
                 do {
+                    self.flush()
                     // Collect before pruning/writing: an unreadable source must not
                     // become a successful empty report or replace the last snapshot.
                     guard !self.lastWriteFailed else { throw DiagnosticCollectionFailure.playbackUnavailable }
@@ -200,7 +245,13 @@ final class DiagnosticWriter: @unchecked Sendable {
     }
     func clear() async {
         await withCheckedContinuation { continuation in
-            queue.async { try? FileManager.default.removeItem(at: self.directory); self.lastWriteFailed = false; continuation.resume() }
+            queue.async {
+                self.flushGeneration &+= 1; self.flushScheduled = false
+                self.pendingLines.removeAll(); self.pendingBytes = 0
+                try? FileManager.default.removeItem(at: self.directory)
+                self.directoryReady = false; self.lastWriteFailed = false
+                continuation.resume()
+            }
         }
     }
 }

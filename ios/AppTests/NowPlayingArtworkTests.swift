@@ -1072,6 +1072,94 @@ private actor CancelledNavigationTransport: HTTPTransport {
 }
 
 final class PlaybackDiagnosticsTests: XCTestCase {
+    func testTelemetryBurstUsesOneAppendAndExportsKeepEveryEvent() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let writes = DiskWriteTestCounter()
+        let writer = DiagnosticWriter(directory: directory, flushInterval: .seconds(60), writeData: { try writes.append($0, $1) })
+        for index in 0..<20 { writer.record("network-metrics source=api request=\(index) ms=5") }
+        let first = try await writer.export(), data = try Data(contentsOf: first)
+        XCTAssertEqual(writes.count, 1, "Twenty telemetry records should share one physical append")
+        let text = String(decoding: data, as: UTF8.self)
+        XCTAssertTrue(text.contains("playback-events=20"))
+        for index in 0..<20 { XCTAssertTrue(text.contains("request=\(index) ms=5")) }
+        _ = try await writer.export()
+        XCTAssertEqual(writes.count, 1)
+        XCTAssertEqual(try Data(contentsOf: first), data, "Existing shared bytes remain immutable")
+        await writer.clear()
+    }
+    func testCommandFlushesPendingTelemetryImmediatelyAndClearCancelsBuffer() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let writes = DiskWriteTestCounter()
+        let writer = DiagnosticWriter(directory: directory, flushInterval: .seconds(60), writeData: { try writes.append($0, $1) })
+        writer.record("network-metrics source=api request=1 ms=5")
+        writer.record("command-finish ms=7")
+        for _ in 0..<300 {
+            if writes.count > 0 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(writes.count, 1)
+        let saved = try String(contentsOf: directory.appendingPathComponent("current.txt"), encoding: .utf8)
+        XCTAssertTrue(saved.contains("network-metrics")); XCTAssertTrue(saved.contains("command-finish"))
+        writer.record("network-metrics source=api request=2 ms=5")
+        writer.record("server-route-result stage=probe request=3 connected=false degraded=false local=true")
+        for _ in 0..<300 {
+            if writes.count > 1 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(writes.count, 2, "An unhealthy route flushes without waiting for the telemetry timer")
+        writer.record("network-metrics source=api request=4 ms=5")
+        await writer.clear()
+        let cleared = try await writer.export()
+        XCTAssertTrue(try String(contentsOf: cleared, encoding: .utf8).contains("playback-events=0"))
+        XCTAssertEqual(writes.count, 2)
+        await writer.clear()
+    }
+    func testTelemetryBatchRotationKeepsCompleteBoundedLinesAcrossRecreation() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let writes = DiskWriteTestCounter()
+        let writer = DiagnosticWriter(directory: directory, limit: 1024, flushInterval: .seconds(60),
+            writeData: { try writes.append($0, $1) })
+        for index in 0..<30 {
+            writer.record("network-metrics source=api request=\(index) ms=5 dns-ms=0 connect-ms=0 tls-ms=0 response-ms=5 transfer-ms=0 transferred=100 reused=true transport=h3 policy=none multipath=true cellular=false expensive=false constrained=false")
+        }
+        let exported = try await writer.export()
+        let text = try String(contentsOf: exported, encoding: .utf8)
+        XCTAssertTrue(text.contains("request=29 ms=5"))
+        XCTAssertLessThan(writes.count, 30)
+        for name in ["previous.txt", "current.txt"] {
+            let data = try Data(contentsOf: directory.appendingPathComponent(name))
+            XCTAssertLessThanOrEqual(data.count, 1024)
+            let lines = try XCTUnwrap(String(data: data, encoding: .utf8)).split(separator: "\n")
+            XCTAssertFalse(lines.isEmpty)
+            for line in lines { XCTAssertEqual(PlaybackDiagnosticSanitizer.exportedLine(line), String(line) + "\n") }
+        }
+        let recovered = try await DiagnosticWriter(directory: directory, limit: 1024).export()
+        func events(_ text: String) -> [Substring] { text.split(separator: "\n").filter { $0.first?.isNumber == true } }
+        XCTAssertEqual(events(try String(contentsOf: recovered, encoding: .utf8)), events(text))
+        await writer.clear()
+    }
+    func testTelemetryFlushDeadlineAndFailedAppendRecovery() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let writes = DiskWriteTestCounter()
+        let writer = DiagnosticWriter(directory: directory, flushInterval: .milliseconds(10), writeData: { try writes.append($0, $1) })
+        writer.record("network-metrics source=api request=1 ms=5")
+        for _ in 0..<300 {
+            if writes.count > 0 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(writes.count, 1, "A quiet burst must become durable without exporting")
+        writes.fail = true; writer.record("command-finish ms=10")
+        do { _ = try await writer.export(); XCTFail("A failed append cannot report successful collection") }
+        catch { XCTAssertEqual(error as? DiagnosticCollectionFailure, .playbackUnavailable) }
+        writes.fail = false; writer.record("command-finish ms=11")
+        let recovered = try await writer.export()
+        XCTAssertTrue(try String(contentsOf: recovered, encoding: .utf8).contains("command-finish ms=11"))
+        await writer.clear()
+    }
     func testLogSurvivesWriterRecreationAndRotates() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let writer = DiagnosticWriter(directory: directory, limit: 1024)
@@ -1261,6 +1349,22 @@ final class PlaybackDiagnosticsTests: XCTestCase {
         _ = try await writer.export()
         await writer.clear()
         try FileManager.default.removeItem(at: directory)
+    }
+}
+
+final class DiskWriteTestCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var writes = 0
+    private var failure = false
+    var count: Int { lock.withLock { writes } }
+    var fail: Bool {
+        get { lock.withLock { failure } }
+        set { lock.withLock { failure = newValue } }
+    }
+    func record() { lock.withLock { writes += 1 } }
+    func append(_ file: FileHandle, _ bytes: Data) throws {
+        if fail { throw CocoaError(.fileWriteUnknown) }
+        try file.write(contentsOf: bytes); record()
     }
 }
 

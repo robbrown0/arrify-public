@@ -18,9 +18,14 @@ import StateReporting
     }
     static func update(_ next: DiagnosticContext) {
         start()
-        guard next != context else { return }; context = next
+        guard next != context else { return }
+        let enteringBackground = next.visibility == .background && context?.visibility != .background
+        context = next
         let now = Date().timeIntervalSince1970
-        Task { await archive.append(.init(kind: .stateTransition, start: now, end: now, states: next.labels)) }
+        Task {
+            await archive.append(.init(kind: .stateTransition, start: now, end: now, states: next.labels))
+            if enteringBackground { await archive.flush() }
+        }
         if #available(iOS 27.0, *), let modern = collector as? ModernPerformanceCollector { modern.update(next) }
     }
     static func memoryWarning() {

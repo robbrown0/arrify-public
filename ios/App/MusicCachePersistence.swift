@@ -19,6 +19,17 @@ struct MusicCacheSnapshot: Codable, Sendable {
         let before: [String: PlaybackState]
         let submitted: Set<String>
         let reconcileRequired: Bool
+        private enum CodingKeys: String, CodingKey {
+            case state, position, duration, transitions, expected, before, submitted, reconcileRequired
+        }
+        func encode(to encoder: any Encoder) throws {
+            var values = encoder.container(keyedBy: CodingKeys.self)
+            try values.encode(state, forKey: .state); try values.encode(position, forKey: .position)
+            try values.encode(duration, forKey: .duration); try values.encode(transitions, forKey: .transitions)
+            try values.encode(expected, forKey: .expected); try values.encode(before, forKey: .before)
+            try values.encode(submitted.sorted(), forKey: .submitted)
+            try values.encode(reconcileRequired, forKey: .reconcileRequired)
+        }
     }
     var version = 1
     var denied = false
@@ -46,6 +57,9 @@ final class MusicCachePersistence: @unchecked Sendable {
     private var batch: Batch?
     private var barrier = UUID()
     private var readyDirectories = Set<URL>()
+    // Accessed only on the serial disk queue. A barrier change always forces a
+    // fresh commit, even if the replacement snapshot has identical bytes.
+    private var committed: (directory: URL, barrier: UUID, bytes: Data)?
     static let maximumBytes = 2 * 1024 * 1024
     init(root: URL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("ArrifyMusicCache-v1", isDirectory: true),
@@ -63,6 +77,7 @@ final class MusicCachePersistence: @unchecked Sendable {
         unmarkReady(directory)
         return await withCheckedContinuation { continuation in
             queue.async {
+                self.committed = nil
                 do {
                     var directory = directory
                     for component in [self.root, directory] {
@@ -209,10 +224,15 @@ final class MusicCachePersistence: @unchecked Sendable {
             }
             batch.pending = nil; lock.unlock()
             do {
-                let data = try JSONEncoder().encode(next)
+                let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
+                let data = try encoder.encode(next)
                 guard data.count <= Self.maximumBytes else { continue }
+                let index = batch.directory.appendingPathComponent("index.json")
+                if let committed, committed.directory == batch.directory, committed.barrier == batch.barrier,
+                   committed.bytes == data, FileManager.default.fileExists(atPath: index.path) { continue }
                 beforeCommit()
-                try data.write(to: batch.directory.appendingPathComponent("index.json"), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+                try data.write(to: index, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+                committed = (batch.directory, batch.barrier, data)
                 lock.lock()
                 if batch.barrier == barrier, next.playback != nil {
                     try? FileManager.default.removeItem(at: batch.directory.appendingPathComponent("resume-invalid"))
