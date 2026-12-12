@@ -682,6 +682,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         }
     }
     func handleAudioSessionLifecycle(_ event: AudioSessionLifecycleEvent) {
+        adoptSoundTransitionIfNeeded()
         // A remote controller, dormant music coordinator or restored session must
         // not claim audio focus in response to another player's lifecycle events.
         guard controlsLocalOutput, !externalOutput, permission.enabled else { return }
@@ -737,6 +738,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         await reconcile()
     }
     @discardableResult func handleRouteChange(reason: UInt?, previousWasAirPlay: Bool) -> Task<Void, Never>? {
+        adoptSoundTransitionIfNeeded()
         let remainsAirPlay = audioSession.usesAirPlay
         PlaybackDiagnostics.event("route-change reason=\(reason ?? 0) previous-airplay=\(previousWasAirPlay) current-airplay=\(remainsAirPlay)")
         let canPauseOwner = controlsLocalOutput && permission.enabled
@@ -1861,6 +1863,7 @@ struct PlaybackNetworkSnapshot: Sendable {
     /// If a heartbeat returns full state, it may carry only the normal three
     /// successors; current servers generally return compact heartbeat replies.
     private func mergeState(_ update: PlaybackState) {
+        adoptSoundTransitionIfNeeded()
         let previousEpoch = state?.ownerEpoch
         let previousIdentity = state.map(PlaybackIdentity.init)
         state = PlaybackState.merging(update, into: state)
@@ -3228,6 +3231,8 @@ struct PlaybackNetworkSnapshot: Sendable {
     private func protectInstalledCache() {
         let installed = player.items() + (soundStage?.standby?.items() ?? []) + (soundTail?.items() ?? [])
         sound.retain(items: installed)
+        let identities = Set(installed.map(ObjectIdentifier.init))
+        queuedTracks = queuedTracks.filter { identities.contains($0.key) }
         cache.protect(Set(installed.compactMap { ($0.asset as? AVURLAsset)?.url }.filter(\.isFileURL)))
         let urls = Set(installed.compactMap { ($0.asset as? AVURLAsset)?.url })
         downloadedInstalled = downloadedInstalled.filter { _, song in musicDownloads?.url(for: song).map(urls.contains) == true }
@@ -3360,11 +3365,17 @@ struct PlaybackNetworkSnapshot: Sendable {
                 guard self.soundStageMatches(stage), !Task.isCancelled, next.status != .failed else {
                     if self.soundStage === stage { self.cancelSoundTransition() }; return
                 }
-                if next.status == .readyToPlay { break }
+                if next.status == .readyToPlay, stage.standby == nil || stage.standby?.status == .readyToPlay { break }
                 do { try await Task.sleep(for: .milliseconds(10)) } catch { return }
             }
             guard next.status == .readyToPlay, self.soundStageMatches(stage), !Task.isCancelled else {
                 if self.soundStage === stage { self.cancelSoundTransition() }; return
+            }
+            if let standby = stage.standby {
+                guard standby.status == .readyToPlay, await standby.preroll(atRate: 1),
+                      self.soundStageMatches(stage), !Task.isCancelled else {
+                    if self.soundStage === stage { self.cancelSoundTransition() }; return
+                }
             }
             let marker = SoundTransitionStorage.Marker(id: stage.id, current: self.currentTrackID ?? 0, next: media.trackId,
                 source: media.sourceRevision, localQueue: stage.localID, occurrence: stage.localOccurrence,
