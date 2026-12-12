@@ -511,6 +511,30 @@ public actor APIClient {
         }
         return try await call("/api/v1/native/playlists", method: "POST", body: body)
     }
+    public func musicDownloads(source: LibrarySource, offset: Int = 0, revision: String? = nil) async throws -> MusicDownloadPage {
+        let result = try await musicDownloadPage(source: source, ids: nil, offset: offset, revision: revision)
+        guard result.item.source == source else { throw APIError.invalidResponse }
+        return result
+    }
+    public func musicDownloads(ids: [Int]) async throws -> MusicDownloadPage {
+        let result = try await musicDownloadPage(source: nil, ids: ids, offset: 0, revision: nil)
+        var seen: Set<Int> = []
+        let requested = ids.filter { seen.insert($0).inserted }
+        guard result.items.map(\.trackId) == requested else { throw APIError.invalidResponse }
+        return result
+    }
+    private func musicDownloadPage(source: LibrarySource?, ids: [Int]?, offset: Int, revision: String?) async throws -> MusicDownloadPage {
+        struct Input: Encodable { let source: LibrarySource?; let ids: [Int]?; let offset: Int; let revision: String? }
+        let response = try await authorizedResponse("/api/v1/native/music-downloads/manifest", method: "POST",
+            body: Self.encoder().encode(Input(source: source, ids: ids, offset: offset, revision: revision)), supporting: true)
+        let result = try Self.decode(response, as: MusicDownloadPage.self)
+        try result.validate(offset: offset)
+        return result
+    }
+    public func musicDownloadURL(_ asset: MusicDownloadAsset) async throws -> URL {
+        guard credential != nil else { throw APIError.signInRequired }
+        return try await router.selected().musicDownloadURL(asset.url, trackId: asset.trackId)
+    }
     public func requestAccountEmail(endpoint text: String, identifier: String, purpose: String) async throws -> AccountRegistration {
         struct Input: Encodable { let identifier: String; let purpose: String }
         let request = try Self.request(endpoint: Endpoint(text), path: "/api/v1/native/account/email", method: "POST", body: Self.encoder().encode(Input(identifier: identifier, purpose: purpose)))
