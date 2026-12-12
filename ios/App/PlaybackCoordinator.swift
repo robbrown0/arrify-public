@@ -843,7 +843,13 @@ struct PlaybackNetworkSnapshot: Sendable {
                     if downloadedRecoveryUsed { failDownloadedItem() }
                     else {
                         downloadedRecoveryUsed = true
-                        Task { await loadDownloadedCurrent(position: position, explicit: false, forceReplacement: true) }
+                        let session = sessionGeneration, revision = controlRevision, queueID = downloadedQueue?.id
+                        let occurrence = downloadedQueue?.occurrence, target = position
+                        Task {
+                            guard sessionGeneration == session, controlRevision == revision, downloadedQueue?.id == queueID,
+                                  downloadedQueue?.occurrence == occurrence, !Task.isCancelled else { return }
+                            await loadDownloadedCurrent(position: target, explicit: false, forceReplacement: true)
+                        }
                     }
                 }
             }
@@ -1777,7 +1783,14 @@ struct PlaybackNetworkSnapshot: Sendable {
         }
     }
     func retry() {
-        if downloadedQueue != nil { Task { await downloadedControl("resume") }; return }
+        if downloadedQueue != nil {
+            let session = sessionGeneration, revision = controlRevision, queueID = downloadedQueue?.id
+            Task {
+                guard sessionGeneration == session, controlRevision == revision, downloadedQueue?.id == queueID, !Task.isCancelled else { return }
+                await downloadedControl("resume")
+            }
+            return
+        }
         guard !recovering else { return }
         onUserPlaybackIntent?()
         explicitPlaybackIntent = UUID(); routeCancelledStartIntent = nil
@@ -3202,9 +3215,14 @@ struct PlaybackNetworkSnapshot: Sendable {
 
     func playDownloaded(_ collection: MusicDownloadCollection, startingKey: String? = nil, shuffled: Bool = false) async {
         guard let downloads = musicDownloads, !permission.authorizationRevoked else { return }
+        onUserPlaybackIntent?(); onExplicitMusic?(); externalOutput = false
+        explicitPlaybackIntent = UUID(); startAdmission = UUID(); controlRevision += 1
+        selectionToken = UUID(); pendingLocalStarts.removeAll()
+        let requestedSession = sessionGeneration, requestedRevision = controlRevision, requestedIntent = explicitPlaybackIntent
         guard let authentication = try? await api.sessionScope() else { return }
         await downloads.configure()
-        guard authentication == (try? await api.sessionScope()), !Task.isCancelled else { return }
+        guard authentication == (try? await api.sessionScope()), sessionGeneration == requestedSession,
+              controlRevision == requestedRevision, explicitPlaybackIntent == requestedIntent, !Task.isCancelled else { return }
         persistMusicCheckpoint(force: true)
         let ready = collection.songs.filter { downloads.isReady($0) }
         let readyByKey = Dictionary(ready.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
@@ -3223,9 +3241,6 @@ struct PlaybackNetworkSnapshot: Sendable {
         }
         let witnessed = !commandInFlight && !reconciling && cachedTransitions.isEmpty && cachedSyncTask == nil &&
             downloadedSyncTask == nil && !cachedReconcileRequired && !restoredCacheEligibility ? state : nil
-        onUserPlaybackIntent?(); onExplicitMusic?(); externalOutput = false
-        explicitPlaybackIntent = UUID(); startAdmission = UUID(); controlRevision += 1
-        selectionToken = UUID(); pendingLocalStarts.removeAll()
         cancelRecovery(); cancelPreparation(); prepareTask = nil; activationTask?.cancel(); activationTask = nil
         resumeCheckpoint = nil; seekCheckpoint = nil; pendingSeekRecovery = false; preparationSeeking = false
         downloadedLoadTask?.cancel(); downloadedSyncTask?.cancel(); downloadedSyncTask = nil
@@ -3333,7 +3348,12 @@ struct PlaybackNetworkSnapshot: Sendable {
             pauseDownloadedMusic(); return
         }
         downloadedVersion += 1
-        Task { await loadDownloadedCurrent(position: 0, explicit: false) }
+        let session = sessionGeneration, revision = controlRevision, queueID = downloadedQueue?.id, occurrence = downloadedQueue?.occurrence
+        Task {
+            guard sessionGeneration == session, controlRevision == revision, downloadedQueue?.id == queueID,
+                  downloadedQueue?.occurrence == occurrence, !Task.isCancelled else { return }
+            await loadDownloadedCurrent(position: 0, explicit: false)
+        }
     }
     private func downloadedControl(_ action: String, seek: Double? = nil, automatic: Bool = false,
                                    shuffle: Bool? = nil, mode: String? = nil, index: Int? = nil, from: Int? = nil, to: Int? = nil) async {
