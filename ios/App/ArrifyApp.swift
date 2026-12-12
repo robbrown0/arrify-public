@@ -675,6 +675,7 @@ struct SettingsView: View {
                         Text("Original").tag("original"); Text("AAC").tag("aac"); Text("MP3").tag("mp3")
                     }
                     Text("Applies to the next song.").font(.footnote).foregroundStyle(.secondary)
+                    NavigationLink("Sound") { NativeSoundSettingsView(sound: model.playback.sound) }
                     NavigationLink("Playback diagnostics") { PlaybackDiagnosticsView() }
                     #if DEBUG
                     NavigationLink("Audio output diagnostics") { AudioRouteDiagnosticsView(playback: model.playback) }

@@ -26,7 +26,7 @@ def dispatch(handler, path, data=None):
         if path == PREFIX + 'capabilities' and data is None:
             result = service.capabilities()
             if getattr(handler.server, 'native_media', None):
-                result['features'] += ['native_media_manifest_v1', 'native_catalog_v1', 'native_playback_v1', 'native_library_v1', 'native_queue_v1', 'native_favorites_v1', 'native_live_activity_v1', 'cached_playback_v1', 'native_playlist_edit_v1', 'native_music_downloads_v1', 'native_downloaded_playback_v1']
+                result['features'] += ['native_media_manifest_v1', 'native_catalog_v1', 'native_playback_v1', 'native_library_v1', 'native_queue_v1', 'native_favorites_v1', 'native_live_activity_v1', 'cached_playback_v1', 'native_playlist_edit_v1', 'native_music_downloads_v1', 'native_downloaded_playback_v1', 'native_sound_v1']
                 result['media_profiles'] = ['original', 'aac', 'mp3']
                 result['media_leveling_modes'] = ['off']
                 result['native_prefetch_tracks'] = 3
@@ -79,7 +79,7 @@ def dispatch(handler, path, data=None):
                     raise NativeError(401, 'invalid_credentials', 'Invalid credentials.') from None
         elif path == PREFIX + 'remote-media/extension' and data is not None:
             result = handler.server.live_activities.remote_media.dispatch(handler.headers.get('X-Arrify-Control-Grant', ''), data)
-        elif path in (PREFIX + 'sessions', PREFIX + 'sessions/revoke', PREFIX + 'playback/manifest', PREFIX + 'catalog', PREFIX + 'playback', PREFIX + 'playback/queue', PREFIX + 'library', PREFIX + 'library/detail', PREFIX + 'favorites', PREFIX + 'live-activity', PREFIX + 'remote-media', PREFIX + 'remote-media/discovery', PREFIX + 'local-presence', PREFIX + 'playlists', PREFIX + 'music-downloads/manifest', PREFIX + 'music-downloads/playback'):
+        elif path in (PREFIX + 'sessions', PREFIX + 'sessions/revoke', PREFIX + 'playback/manifest', PREFIX + 'catalog', PREFIX + 'playback', PREFIX + 'playback/queue', PREFIX + 'library', PREFIX + 'library/detail', PREFIX + 'favorites', PREFIX + 'live-activity', PREFIX + 'remote-media', PREFIX + 'remote-media/discovery', PREFIX + 'local-presence', PREFIX + 'playlists', PREFIX + 'music-downloads/manifest', PREFIX + 'music-downloads/playback', PREFIX + 'sound', PREFIX + 'sound/leveling'):
             token, kind = handler.token()
             if kind != 'native':
                 raise NativeError(401, 'unauthenticated', 'A bearer token is required.')
@@ -91,7 +91,20 @@ def dispatch(handler, path, data=None):
             if work:work.bind(user['id'])
             if getattr(handler, 'headers', {}).get('X-Arrify-Foreground') == '1':
                 service.activity(token)
-            if path == PREFIX + 'music-downloads/playback':
+            if path == PREFIX + 'sound':
+                if data is not None:
+                    if not isinstance(data,dict) or set(data)!={'leveling','gapless'}:raise NativeError(400,'invalid_request','Choose sound preferences.')
+                    try:a.rate_limit(('sound-settings',user['id']),30,900)
+                    except ValueError:
+                        headers['Retry-After']='900';raise NativeError(429,'rate_limited','Retry shortly.') from None
+                result=handler.server.sound.preferences(user['id'],data)
+            elif path == PREFIX + 'sound/leveling' and data is None:
+                try:a.rate_limit(('sound-analysis',user['id']),180,900)
+                except ValueError:
+                    headers['Retry-After']='900';raise NativeError(429,'rate_limited','Retry shortly.') from None
+                from .native_sound import leveling
+                result=leveling(handler.server,user['id'],token,handler.path)
+            elif path == PREFIX + 'music-downloads/playback':
                 try:a.rate_limit(('native-downloaded-playback',user['id']),180,60)
                 except ValueError:raise NativeError(429,'rate_limited','Retry shortly.') from None
                 from .native_downloaded_playback import reconcile,observe

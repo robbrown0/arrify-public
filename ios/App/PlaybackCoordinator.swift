@@ -116,7 +116,8 @@ struct PlaybackNetworkSnapshot: Sendable {
         cache.rememberPlayback(value)
     }
     func checkpointMusicForBackground() { persistMusicCheckpoint(force: true) }
-    private let makePlayerItem: (URL) -> AVPlayerItem
+    private let itemFactory: (URL) -> AVPlayerItem
+    let sound: NativeSoundController
     // Observe the presented control without retaining it between presentations.
     @ObservationIgnored weak var expandedVolumeView: MPVolumeView?
     private var aheadTask: Task<Void, Never>?
@@ -519,10 +520,11 @@ struct PlaybackNetworkSnapshot: Sendable {
                 Task { @MainActor in complete(result) }
             }
         }
-        self.makePlayerItem = makePlayerItem
+        self.itemFactory = makePlayerItem
         self.updateLocalPresence = updateLocalPresence
         self.backgroundTasks = backgroundTasks
         self.api = api
+        self.sound = NativeSoundController(api: api)
         self.artworkStore = ArtworkStore(api: api)
         let resilience = NetworkResilience()
         self.resilience = resilience
@@ -552,6 +554,11 @@ struct PlaybackNetworkSnapshot: Sendable {
                 guard let self else { return }
                 self.checkPlaybackProgress()
             }
+        }
+        sound.onChange = { [weak self] in self?.refreshSoundProcessing() }
+        sound.onAccessFailure = { [weak self] error in
+            guard let self else { return }
+            if !self.handlePlaybackAccessFailure(error), case APIError.signInRequired = error { self.revokePlaybackAuthorization() }
         }
         observe(AVPlayerItem.failedToPlayToEndTimeNotification) { owner, note in
             if note.itemId == owner.player.currentItem.map(ObjectIdentifier.init) {
@@ -961,6 +968,7 @@ struct PlaybackNetworkSnapshot: Sendable {
     @ObservationIgnored private var receivedNetworkPath = false
     func start() {
         guard pollTask == nil else { return }
+        Task { [weak self] in await self?.sound.configure() }
         resilience.readyCachedPrefix = { [weak self] in
             guard let self, self.ownsOutput else { return 0 }
             return self.cache.readyPrefixCount(state: self.state)
@@ -1072,6 +1080,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         }
     }
     func stop() {
+        sound.stop()
         leaveDownloadedPlayback()
         sleepTimer.cancel()
         startAdmission = UUID()
@@ -3200,10 +3209,29 @@ struct PlaybackNetworkSnapshot: Sendable {
     }
 
     private func protectInstalledCache() {
+        sound.retain(items: player.items())
         cache.protect(Set(player.items().compactMap { ($0.asset as? AVURLAsset)?.url }.filter(\.isFileURL)))
         let urls = Set(player.items().compactMap { ($0.asset as? AVURLAsset)?.url })
         downloadedInstalled = downloadedInstalled.filter { _, song in musicDownloads?.url(for: song).map(urls.contains) == true }
         musicDownloads?.protect((downloadedQueue?.songs ?? []) + Array(downloadedInstalled.values))
+    }
+    private func soundMedia(_ url: URL) -> MediaItem? {
+        if let song = downloadedQueue?.current, musicDownloads?.file(song) == url { return song.media }
+        return mediaWindow.values.first { media in
+            cache.file(for: media) == url || musicDownloads?.song(for: media).flatMap({ musicDownloads?.file($0) }) == url ||
+            (!url.isFileURL && url.path == "/api/v1/stream/\(media.trackId)")
+        }
+    }
+    private func makePlayerItem(_ url: URL) -> AVPlayerItem {
+        let item = itemFactory(url)
+        if sound.preferences.needsAudioTap { sound.prepare(item, media: sound.preferences.normalization == .off ? nil : soundMedia(url)) }
+        return item
+    }
+    private func refreshSoundProcessing() {
+        for item in player.items() {
+            let url = (item.asset as? AVURLAsset)?.url
+            sound.prepare(item, media: sound.preferences.normalization == .off ? nil : url.flatMap { soundMedia($0) })
+        }
     }
     private func fileForPlayback(_ media: MediaItem) -> URL? {
         if let file = cache.file(for: media) { return file }

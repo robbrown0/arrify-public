@@ -545,6 +545,17 @@ public actor APIClient {
         guard result.valid else { throw APIError.invalidResponse }
         return result
     }
+    public func soundPreferences() async throws -> ServerSoundPreferences { try await call("/api/v1/native/sound") }
+    public func setSoundPreferences(_ value: ServerSoundPreferences) async throws -> ServerSoundPreferences {
+        try await call("/api/v1/native/sound", method: "POST", body: Self.encoder().encode(value))
+    }
+    public func loudness(track: Int, source: String, mode: NativeSoundPreferences.Normalization) async throws -> SourceLoudness {
+        var path = URLComponents(); path.path = "/api/v1/native/sound/leveling"
+        path.queryItems = [.init(name: "track_id", value: String(track)), .init(name: "source_revision", value: source), .init(name: "mode", value: mode.rawValue)]
+        let value: SourceLoudness = try await call(path.string!, supporting: true)
+        guard value.valid(track: track, source: source, mode: mode) else { throw APIError.invalidResponse }
+        return value
+    }
     public func requestAccountEmail(endpoint text: String, identifier: String, purpose: String) async throws -> AccountRegistration {
         struct Input: Encodable { let identifier: String; let purpose: String }
         let request = try Self.request(endpoint: Endpoint(text), path: "/api/v1/native/account/email", method: "POST", body: Self.encoder().encode(Input(identifier: identifier, purpose: purpose)))
