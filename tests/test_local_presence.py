@@ -64,7 +64,7 @@ class LocalPresenceTests(unittest.TestCase):
         log = ControlDenialLog(emit=lambda fmt, *args: lines.append(fmt % args))
         handler = SimpleNamespace(
             server=SimpleNamespace(accounts=self.a, live_activities=SimpleNamespace(local_presence=self.p),
-                                   listening=SimpleNamespace(state=lambda uid: {'listening': self.status})),
+                                   listening=SimpleNamespace(state=lambda uid, metadata=True: {'listening': self.status})),
             headers={}, token=lambda: (self.remote['access_token'], 'native'),
             json=lambda body, status=200, extra=None: responses.append((body, status, extra)))
         body = dict(action='challenge', owner_device_id='device', owner_epoch=3, purpose='status')

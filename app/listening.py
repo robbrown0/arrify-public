@@ -31,17 +31,17 @@ class Listening:
         d=self.session(s);age=self.now()-d['seen'];pos=s.get('position',0)
         if d['playing'] and d['observed']=='playing' and d['ack']==d['intent'] and 0<=age<=15:pos+=age
         return min(pos,d['duration']) if d['duration']>0 else pos
-    def public(self,s,compact=False):
-        result={'_partial':True,'current':s['current'],'position':s['position']} if compact else self.p.public(s);d=dict(self.session(s));d.update(online=bool(d['owner'] and self.now()-d['seen']<20),pending=d['ack']<d['intent'])
+    def public(self,s,compact=False,*,metadata=True):
+        result={'_partial':True,'current':s['current'],'position':s['position']} if compact else self.p.public(s,metadata=metadata);d=dict(self.session(s));d.update(online=bool(d['owner'] and self.now()-d['seen']<20),pending=d['ack']<d['intent'])
         result.update(listening=d,server_time=self.now())
         return result
-    def state(self,uid,revision=None):
+    def state(self,uid,revision=None,*,metadata=True):
         with self.a.lock:
             s=self.load(uid);d=self.session(s)
             before=list(s['upcoming']);self.p.preview(s)
             if before!=s['upcoming']:
                 d['revision']+=1;self.p.save(uid,s)
-            return self.public(s,compact=revision is not None and str(revision)==str(s['listening']['revision']))
+            return self.public(s,compact=revision is not None and str(revision)==str(s['listening']['revision']),metadata=metadata)
     def stream_allowed(self,uid,device,epoch):
         with self.a.lock:
             d=self.session(self.p.load(uid))
@@ -63,11 +63,11 @@ class Listening:
             self.p.save(uid,s);result=dict(d)
         if self.events:self.events.publish(uid)
         return result
-    def command(self,uid,data):
-        with self.a.transaction():result=self._command(uid,data)
+    def command(self,uid,data,*,metadata=True):
+        with self.a.transaction():result=self._command(uid,data,metadata=metadata)
         if self.events:self.events.publish(uid)
         return result
-    def _command(self,uid,data,*,cached_selection=None):
+    def _command(self,uid,data,*,cached_selection=None,metadata=True):
         device=self.device(data);action=data.get('action')
         with self.a.transaction():
             s=self.load(uid);d=self.session(s)
@@ -107,7 +107,7 @@ class Listening:
                 if int(data.get('expected_revision',-1))!=d['revision']:raise PlaybackConflict('The listening session changed during reload.')
                 # Resume from the last confirmed cursor, never projected elapsed reload time.
                 d.update(epoch=d['epoch']+1,revision=d['revision']+1,intent=d['intent']+1,action='resume' if d['playing'] else 'pause',observed='buffering' if d['playing'] else 'paused',seen=self.now(),seek_intent=d['seek_intent']+1,seek_target=s['position'])
-                self.p.save(uid,s);return self.public(s)
+                self.p.save(uid,s);return self.public(s,metadata=metadata)
             # An explicit selection may recover a disconnected output in the same
             # transaction. Recheck its heartbeat here so a live device keeps control.
             recover_offline=(action=='play' and not data.get('automatic') and data.get('takeover_if_offline') is True
@@ -127,7 +127,7 @@ class Listening:
                 if action=='takeover':action='resume'
             if data.get('automatic'):
                 if d['owner']!=device or d['epoch']!=int(data.get('owner_epoch',-1)):raise PlaybackConflict('Playback moved to another device.')
-            if action=='next' and data.get('transition_id') and data['transition_id']==s.get('last_transition'):return self.public(s)
+            if action=='next' and data.get('transition_id') and data['transition_id']==s.get('last_transition'):return self.public(s,metadata=metadata)
             if int(data.get('expected_revision',-1))!=d['revision']:raise PlaybackConflict('The listening session changed. Read its latest state before sending another command.')
             if action in ('play','resume','takeover','next','previous') and not data.get('automatic') and getattr(self.p,'parties',None):
                 self.p.parties.apple_playback.stop(uid)
@@ -150,14 +150,14 @@ class Listening:
                 # Existing channel rotation, history and transition-id rules remain authoritative.
                 s['listening']=d;self.p.save(uid,s)
                 if cached_selection is None:
-                    result=self.p.command(uid,{**data,'action':action},record_history=False)
+                    result=self.p.command(uid,{**data,'action':action},record_history=False,metadata=metadata)
                 else:
-                    result=self.p.command(uid,{**data,'action':action},record_history=False,cached_selection=cached_selection)
+                    result=self.p.command(uid,{**data,'action':action},record_history=False,cached_selection=cached_selection,metadata=metadata)
                 s=self.p.load(uid);d=self.session(s)
                 d['revision']+=1
                 if action in ('play','next','previous','queue_jump'):
                     d.update(action='play',playing=bool(s['current']),duration=0,quality='',seek_target=s['position']);d['seek_intent']+=1;d['intent']+=1;d['play_id']+=1
-            self.p.save(uid,s);return self.public(s)
+            self.p.save(uid,s);return self.public(s,metadata=metadata)
 
     def logout(self,uid,data,digest):
         changed=False

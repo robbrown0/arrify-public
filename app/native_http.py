@@ -94,7 +94,7 @@ def dispatch(handler, path, data=None):
                 try:a.rate_limit(('native-presence', user['id']), 120, 60)
                 except ValueError:raise NativeError(429, 'rate_limited', 'Retry shortly.') from None
                 with a.lock:
-                    result = handler.server.live_activities.local_presence.dispatch(user['id'], token, data, handler.server.listening.state(user['id'])['listening'])
+                    result = handler.server.live_activities.local_presence.dispatch(user['id'], token, data, handler.server.listening.state(user['id'], metadata=False)['listening'])
             elif path == PREFIX + 'live-activity':
                 try:a.rate_limit(('native-live-activity', user['id']), 30, 60)
                 except ValueError:raise NativeError(429, 'rate_limited', 'Retry shortly.') from None
@@ -142,8 +142,8 @@ def dispatch(handler, path, data=None):
                     if expanded:
                         data = native_library.expand_playback(handler.server.library, a, user['id'], data)
                     with a.lock:
-                        before = snapshot(handler.server.listening.state(user['id'])) if data is not None else {}
-                        result = snapshot(handler.server.listening.command(user['id'], data)) if expanded else playback(handler.server.listening, user['id'], data)
+                        before = snapshot(handler.server.listening.state(user['id'], metadata=False)) if data is not None else {}
+                        result = snapshot(handler.server.listening.command(user['id'], data, metadata=False)) if expanded else playback(handler.server.listening, user['id'], data)
                         live = getattr(handler.server, 'live_activities', None)
                         if live and data is not None:
                             live.local_presence.acquired(user['id'], token, before, result, data)

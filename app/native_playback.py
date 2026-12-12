@@ -25,7 +25,7 @@ def snapshot(result: dict) -> dict:
 
 def playback(listening, uid: int, data: dict | None) -> dict:
     if data is None:
-        return snapshot(listening.state(uid))
+        return snapshot(listening.state(uid, metadata=False))
     if data.get('action') not in ('play', 'pause', 'resume', 'seek', 'next', 'previous', 'heartbeat', 'takeover', 'reattach', 'shuffle', 'repeat', 'queue_jump', 'queue_edit', 'queue', 'remove', 'reorder'):
         raise NativeError(400, 'invalid_request', 'Unsupported native playback action.')
     if data.get('action') == 'play':
@@ -35,7 +35,7 @@ def playback(listening, uid: int, data: dict | None) -> dict:
     if data.get('action') == 'next' and (not isinstance(data.get('transition_id'), str) or not 1 <= len(data['transition_id']) <= 128):
         raise NativeError(400, 'invalid_request', 'Provide a unique transition ID.')
     try:
-        return snapshot(listening.command(uid, data))
+        return snapshot(listening.command(uid, data, metadata=False))
     except PlaybackConflict as exc:
         raise NativeError(409, 'playback_changed', str(exc)) from None
     except (ValueError, TypeError, KeyError) as exc:
@@ -111,7 +111,7 @@ def cached_playback(listening, library, uid, data, *, authorize=None):
         return state, None
 
     def result(state, receipt):
-        value = snapshot(listening.public(state))
+        value = snapshot(listening.public(state, metadata=False))
         value['cached_playback_receipt'] = {key: receipt[key] for key in
             ('id', 'prefix_ids', 'owner_epoch', 'queue_revision', 'current_track_id', 'intent', 'play_id')}
         return value
@@ -133,7 +133,7 @@ def cached_playback(listening, library, uid, data, *, authorize=None):
                 return result(state, receipt)
             # The public wrapper publishes after its own transaction. Use the
             # internal mutation here so no event escapes before this commit.
-            listening._command(uid, command, cached_selection=prepared)
+            listening._command(uid, command, cached_selection=prepared, metadata=False)
             state = listening.p.load(uid)
             owner = listening.session(state)
             if [state['current']] + state['upcoming'][:len(prefix) - 1] != prefix:
@@ -242,7 +242,7 @@ def queue_page(listening, uid, request_path):
     except ValueError:
         raise NativeError(400, 'invalid_request', 'Invalid queue page.') from None
     with listening.a.lock:
-        state = listening.state(uid)
+        state = listening.state(uid, metadata=False)
         current = state['listening']['revision']
         if (offset and revision is None) or (revision is not None and str(current) != revision):
             raise NativeError(409, 'playback_changed', 'Queue changed. Refresh it.')
