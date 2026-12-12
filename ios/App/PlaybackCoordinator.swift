@@ -42,6 +42,8 @@ struct PlaybackNetworkSnapshot: Sendable {
     private var downloadedLoadTask: Task<Void, Never>?
     private var downloadedSyncTask: Task<Void, Never>?
     private var downloadedBase: PlaybackState?
+    private var downloadedRecoveryUsed = false
+    private var downloadedStableSince: TimeInterval?
     private var downloadedVersion = 0
     private var downloadedBoundVersion = -1
     private var downloadedSyncAfter = 0.0
@@ -828,7 +830,23 @@ struct PlaybackNetworkSnapshot: Sendable {
         if downloadedQueue != nil {
             _ = updatePlaybackTimeline()
             if player.currentItem?.status == .failed { failDownloadedItem() }
-            else if isPlaying { progressVerifiedKey = loadedKey; endPlaybackPriority() }
+            else if !busy, loadedKey != completedKey,
+                    permission.allowsPlayback(ownsOutput: true, serverPlaying: currentPlayingIntent, mediaReady: loadedKey != nil) {
+                let sample = player.currentTime().seconds
+                if sample.isFinite, sample > lastProgressPosition + 0.02 {
+                    lastProgressPosition = sample; lastProgressTime = now
+                    if downloadedStableSince == nil { downloadedStableSince = now }
+                    if now - (downloadedStableSince ?? now) >= 5 { downloadedRecoveryUsed = false }
+                    progressVerifiedKey = loadedKey; endPlaybackPriority()
+                } else if now - lastProgressTime > 20, now >= routeSettlingUntil {
+                    downloadedStableSince = nil; lastProgressTime = now
+                    if downloadedRecoveryUsed { failDownloadedItem() }
+                    else {
+                        downloadedRecoveryUsed = true
+                        Task { await loadDownloadedCurrent(position: position, explicit: false, forceReplacement: true) }
+                    }
+                }
+            }
             publishNowPlaying(); return
         }
         refreshCacheStatus()
@@ -3232,10 +3250,12 @@ struct PlaybackNetworkSnapshot: Sendable {
         if !retainInstalled { player.pause(); player.removeAllItems(); downloadedInstalled = [:] }
         protectInstalledCache()
     }
-    private func loadDownloadedCurrent(position target: Double, explicit: Bool) async {
+    private func loadDownloadedCurrent(position target: Double, explicit: Bool, forceReplacement: Bool = false) async {
         guard let queue = downloadedQueue, let song = queue.current, let file = musicDownloads?.file(song),
               !permission.authorizationRevoked else { failDownloadedItem(); return }
         downloadedLoadTask?.cancel()
+        if !forceReplacement { downloadedRecoveryUsed = false }
+        downloadedStableSince = nil
         let operation = UUID(); downloadedLoadGeneration = operation
         let session = sessionGeneration, occurrence = queue.occurrence
         busy = true; playbackFailed = false; message = nil
@@ -3261,7 +3281,7 @@ struct PlaybackNetworkSnapshot: Sendable {
                 guard current() else { return }
                 let key = "download:\(queue.id):\(occurrence)"
                 let item: AVPlayerItem
-                if self.loadedKey == key, let installed = self.player.currentItem, (installed.asset as? AVURLAsset)?.url == file,
+                if !forceReplacement, self.loadedKey == key, let installed = self.player.currentItem, (installed.asset as? AVURLAsset)?.url == file,
                    installed.status != .failed { item = installed; self.player.pause() }
                 else {
                     if self.player.status == .failed { self.resetPlayerEngine() }
