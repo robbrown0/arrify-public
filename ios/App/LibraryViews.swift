@@ -932,6 +932,8 @@ struct DetailScreen: View {
     let model: AppModel
     let entry: LibraryEntry
     @State private var browser: LibraryBrowser
+    @State private var editingPlaylist = false
+    @Environment(\.dismiss) private var dismiss
     init(model: AppModel, entry: LibraryEntry) {
         self.model = model; self.entry = entry
         _browser = State(initialValue: LibraryBrowser(api: model.api, source: entry.source))
@@ -974,6 +976,16 @@ struct DetailScreen: View {
         }.scrollContentBackground(.hidden).background(Color.black)
         .accessibilityIdentifier("libraryDetailScroll")
         .navigationTitle(item.name).navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if item.kind == "playlists", item.editable == true {
+                ToolbarItem(placement: .primaryAction) {
+                    Button("Edit playlist", systemImage: "ellipsis") { editingPlaylist = true }.accessibilityIdentifier("editPlaylist")
+                }
+            }
+        }
+        .sheet(isPresented: $editingPlaylist) {
+            EditPlaylistView(model: model, entry: item, onDeleted: { dismiss() }, onChanged: { Task { await browser.load() } })
+        }
         .task { if browser.updated == nil { await browser.load(around: model.playback.isCurrentSource(item.source) ? model.playback.state?.currentTrackId : nil) }; await browser.refreshPopularity() }.refreshable { await browser.load() }
     }
 }

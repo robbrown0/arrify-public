@@ -5,7 +5,7 @@ import random
 from urllib.parse import parse_qs, urlparse
 from .native_auth import NativeError
 from .channels import PersonalStations
-from .playlists import Playlists
+from .playlists import Playlists, PlaylistConflict
 from .native_moods import MOOD_GROUPS
 from . import carplay_artwork
 
@@ -35,10 +35,13 @@ def enrich_popularity(library, items):
 
 
 def entry(row, kind, section=''):
-    return {'id': str(row.get('slug', row.get('id', ''))), 'kind': kind, 'name': row['name'],
+    result = {'id': str(row.get('slug', row.get('id', ''))), 'kind': kind, 'name': row['name'],
             'subtitle': row.get('artist') or row.get('description') or '', 'section': section,
             'artwork': row.get('artwork'),
             'track_count': row.get('tracks', len(row.get('track_ids', [])))}
+    if kind == 'playlists':
+        result.update(editable=row.get('editable',False),edit_revision=row.get('edit_revision'),visibility=row.get('visibility'))
+    return result
 
 
 def overview(library, accounts, uid):
@@ -217,7 +220,8 @@ def favorites(library, accounts, uid, data=None):
 
 
 def edit_playlist(library, accounts, uid, data):
-    if not isinstance(data, dict) or set(data) - {'id', 'name', 'visibility', 'add_track_id'}:
+    if not isinstance(data, dict) or set(data) - {'id', 'name', 'visibility', 'add_track_id',
+            'expected_edit_revision','delete','remove_track_id','move_track_id','before_track_id','after_track_id','move_to_end'}:
         raise NativeError(400, 'invalid_request', 'Invalid playlist fields.')
     if 'id' in data and (type(data['id']) is not int or data['id'] <= 0):
         raise NativeError(400, 'invalid_request', 'Choose a playlist.')
@@ -228,10 +232,33 @@ def edit_playlist(library, accounts, uid, data):
     if 'add_track_id' in data:
         if type(data['add_track_id']) is not int or data['add_track_id'] not in library.tracks:
             raise NativeError(404, 'not_found', 'Song no longer available.')
+    advanced = {'delete','remove_track_id','move_track_id'} & data.keys()
+    targets = {'before_track_id','after_track_id','move_to_end'} & data.keys()
+    if len(advanced)>1 or (advanced and (not data.get('id') or {'name','visibility','add_track_id'} & data.keys())):
+        raise NativeError(400,'invalid_request','Choose one playlist edit.')
+    if 'move_track_id' in data:
+        if len(targets)!=1 or ('move_to_end' in data and data['move_to_end'] is not True):
+            raise NativeError(400,'invalid_request','Choose one move destination.')
+    elif targets:raise NativeError(400,'invalid_request','Choose a song to move.')
+    if 'delete' in data and data['delete'] is not True:
+        raise NativeError(400,'invalid_request','Confirm playlist deletion.')
+    for field in ('remove_track_id','move_track_id','before_track_id','after_track_id'):
+        if field in data and (type(data[field]) is not int or data[field]<=0):
+            raise NativeError(400,'invalid_request','Choose a playlist song.')
+    needs_revision = advanced or ('id' in data and {'name','visibility'} & data.keys())
+    revision=data.get('expected_edit_revision')
+    if (needs_revision or 'expected_edit_revision' in data) and (not isinstance(revision,str)
+            or len(revision)!=32 or any(c not in '0123456789abcdef' for c in revision)):
+        raise NativeError(400,'invalid_request','Refresh the playlist before editing it.')
+    if 'expected_edit_revision' in data and (not data.get('id') or not isinstance(data['expected_edit_revision'],str)):
+        raise NativeError(400,'invalid_request','Choose an existing playlist revision.')
     playlists = Playlists(accounts, library)
     try:
         result = playlists.edit(uid, data)
+        if data.get('delete') is True:return {'id':str(data['id']),'deleted':True}
         row = playlists.get(uid, result['id'])
+    except PlaylistConflict as exc:
+        raise NativeError(409,'playlist_changed',str(exc)) from None
     except LookupError:
         raise NativeError(404, 'not_found', 'Playlist not found.') from None
     item = entry(row, 'playlists', 'personal')

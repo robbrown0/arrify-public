@@ -12,6 +12,63 @@ class PlaylistTests(unittest.TestCase):
         self.lib=SimpleNamespace(tracks={1:{},2:{}},track=lambda tid:self.lib.tracks[tid])
         self.p=Playlists(self.a,self.lib)
     def tearDown(self):self.a.db.close();self.tmp.cleanup()
+    def test_native_edits_preserve_unloaded_and_unavailable_songs(self):
+        from app.native_library import edit_playlist
+        self.lib.tracks.update({i:{} for i in range(3,151)})
+        pid=self.p.edit(1,{'name':'Long list','track_ids':list(range(1,151))})['id']
+        self.lib.tracks.pop(70)
+        revision=self.p.get(1,pid)['edit_revision']
+        moved=edit_playlist(self.lib,self.a,1,{'id':pid,'expected_edit_revision':revision,'move_track_id':2,'after_track_id':100})
+        raw=__import__('json').loads(self.a.db.execute('SELECT tracks FROM personal_playlists WHERE id=?',(pid,)).fetchone()[0])
+        self.assertEqual(raw[raw.index(100)+1],2)
+        self.assertIn(70,raw)
+        self.assertEqual(set(raw),set(range(1,151)))
+        removed=edit_playlist(self.lib,self.a,1,{'id':pid,'expected_edit_revision':moved['edit_revision'],'remove_track_id':100})
+        raw=__import__('json').loads(self.a.db.execute('SELECT tracks FROM personal_playlists WHERE id=?',(pid,)).fetchone()[0])
+        self.assertNotIn(100,raw);self.assertIn(70,raw)
+        self.assertTrue(removed['editable']);self.assertEqual(removed['track_count'],148)
+
+    def test_native_stale_edit_cannot_overwrite_web_changes_or_delete(self):
+        from app.native_library import edit_playlist
+        from app.native_auth import NativeError
+        pid=self.p.edit(1,{'name':'Before','track_ids':[1,2]})['id']
+        old=self.p.get(1,pid)['edit_revision']
+        self.p.edit(1,{'id':pid,'name':'Changed in web'})
+        for mutation in ({'name':'Stale rename'},{'delete':True},{'remove_track_id':1},{'move_track_id':2,'before_track_id':1}):
+            with self.assertRaises(NativeError) as error:edit_playlist(self.lib,self.a,1,{'id':pid,'expected_edit_revision':old,**mutation})
+            self.assertEqual((error.exception.status,error.exception.code),(409,'playlist_changed'))
+        self.assertEqual(self.p.get(1,pid)['name'],'Changed in web')
+        self.assertEqual(self.p.get(1,pid)['track_ids'],[1,2])
+
+    def test_native_rename_sharing_move_delete_and_owner_only(self):
+        from app.native_library import edit_playlist, selection
+        from app.native_auth import NativeError
+        item=edit_playlist(self.lib,self.a,1,{'name':'Before','visibility':'shared','add_track_id':1})
+        pid=int(item['id']);self.p.edit(1,{'id':pid,'add_track_id':2})
+        item=selection(self.lib,self.a,1,'playlists',str(pid))[0]
+        item=edit_playlist(self.lib,self.a,1,{'id':pid,'expected_edit_revision':item['edit_revision'],'name':'After','visibility':'shared'})
+        self.assertEqual(item['name'],'After')
+        shared=selection(self.lib,self.a,2,'playlists',str(pid))[0];self.assertFalse(shared['editable'])
+        with self.assertRaises(NativeError) as error:edit_playlist(self.lib,self.a,2,{'id':pid,'expected_edit_revision':shared['edit_revision'],'delete':True})
+        self.assertEqual(error.exception.status,404)
+        item=edit_playlist(self.lib,self.a,1,{'id':pid,'expected_edit_revision':item['edit_revision'],'move_track_id':1,'move_to_end':True})
+        self.assertEqual(self.p.get(1,pid)['track_ids'],[2,1])
+        self.assertEqual(edit_playlist(self.lib,self.a,1,{'id':pid,'expected_edit_revision':item['edit_revision'],'delete':True}),{'id':str(pid),'deleted':True})
+        with self.assertRaises(LookupError):self.p.get(1,pid)
+
+    def test_native_edit_validation_and_atomic_destination_failure(self):
+        from app.native_library import edit_playlist
+        from app.native_auth import NativeError
+        pid=self.p.edit(1,{'name':'List','track_ids':[1,2]})['id'];revision=self.p.get(1,pid)['edit_revision']
+        for mutation in ({'remove_track_id':True},{'move_track_id':1},{'move_track_id':1,'before_track_id':2,'move_to_end':True},
+                         {'delete':False},{'name':'Renamed','delete':True},{'remove_track_id':1,'move_track_id':2},
+                         {'before_track_id':2},{'move_track_id':1,'move_to_end':False}):
+            with self.assertRaises(NativeError):edit_playlist(self.lib,self.a,1,{'id':pid,'expected_edit_revision':revision,**mutation})
+        with self.assertRaises(NativeError):edit_playlist(self.lib,self.a,1,{'id':pid,'delete':True})
+        with self.assertRaises(NativeError):edit_playlist(self.lib,self.a,1,{'id':pid,'expected_edit_revision':'é'*32,'add_track_id':1})
+        with self.assertRaises(NativeError) as error:edit_playlist(self.lib,self.a,1,{'id':pid,'expected_edit_revision':revision,'move_track_id':1,'before_track_id':99})
+        self.assertEqual(error.exception.status,409)
+        self.assertEqual(self.p.get(1,pid)['track_ids'],[1,2]);self.assertEqual(self.p.get(1,pid)['edit_revision'],revision)
     def test_private_default_and_owner_only_mutation(self):
         pid=self.p.edit(1,{'name':'Private'})['id']
         self.assertEqual(self.p.get(1,pid)['visibility'],'private');self.assertEqual(self.p.rows(2,'shared'),[])
