@@ -198,3 +198,27 @@ extension PlaybackTransitionTests {
         XCTAssertEqual(player.player.actionAtItemEnd, .pause)
     }
 }
+
+extension PlaybackTransitionTests {
+    @MainActor func testGaplessCachedTransitionCommitsOneFencedNextWithoutNetwork() async throws {
+        let (player, transport) = try await fixture(cachedNext: true, monitorNetwork: false)
+        defer { player.sound.set(NativeSoundPreferences()); player.stop() }
+        await player.sound.configure(); await transport.setNetworkUnavailable(true)
+        let before = try XCTUnwrap(player.state)
+        var preferences = NativeSoundPreferences(); preferences.transition = .gapless
+        player.sound.set(preferences)
+        await player.send("seek", seek: 177)
+        for _ in 0..<500 where !player.soundTransitionPrepared { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(player.soundTransitionPrepared)
+        let engine = player.player, next = try XCTUnwrap(engine.items().dropFirst().first)
+        for _ in 0..<800 where player.currentTrackID == before.currentTrackId { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(player.currentTrackID, before.upcomingTrackIds?.first)
+        XCTAssertTrue(player.player === engine)
+        XCTAssertTrue(engine.currentItem === next)
+        XCTAssertEqual(player.state?.playId, before.playId + 1)
+        XCTAssertEqual(player.state?.ownerEpoch, before.ownerEpoch)
+        XCTAssertTrue(player.isPlaying)
+        let requests = await transport.nextRequests
+        XCTAssertEqual(requests, 0)
+    }
+}
