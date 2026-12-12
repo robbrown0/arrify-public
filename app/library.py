@@ -484,7 +484,7 @@ class Player:
         def safe(i):
             try: return self.lib.track(i)
             except ValueError: return None
-        visible={k:v for k,v in state.items() if k not in ('shuffle_order','_cached_playback_receipt')}
+        visible={k:v for k,v in state.items() if k not in ('shuffle_order','_cached_playback_receipt','_downloaded_playback_receipt','_downloaded_playback_binding')}
         return {**visible, 'track':safe(state['current']) if state['current'] else None,
             'next':safe(state['upcoming'][0]) if state['upcoming'] else None,
             'queue':[t for i in state['upcoming'][:250] if (t:=safe(i))]}

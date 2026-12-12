@@ -535,6 +535,11 @@ public actor APIClient {
         guard credential != nil else { throw APIError.signInRequired }
         return try await router.selected().musicDownloadURL(asset.url, trackId: asset.trackId)
     }
+    public func reconcileDownloadedPlayback(_ request: DownloadedPlaybackRequest) async throws -> PlaybackState {
+        let result: PlaybackState = try await call("/api/v1/native/music-downloads/playback", method: "POST", body: Self.encoder().encode(request))
+        guard request.validates(result) else { throw APIError.invalidResponse }
+        return result
+    }
     public func requestAccountEmail(endpoint text: String, identifier: String, purpose: String) async throws -> AccountRegistration {
         struct Input: Encodable { let identifier: String; let purpose: String }
         let request = try Self.request(endpoint: Endpoint(text), path: "/api/v1/native/account/email", method: "POST", body: Self.encoder().encode(Input(identifier: identifier, purpose: purpose)))

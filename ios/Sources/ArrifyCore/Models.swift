@@ -96,6 +96,7 @@ public struct PlaybackState: Codable, Sendable {
     public var output: String?
     public var lastTransitionId: String?
     public var cachedPlaybackReceipt: CachedPlaybackReceipt?
+    public var downloadedPlaybackReceipt: DownloadedPlaybackReceipt?
 
     /// Local playback intent does not consume a queue entry or invent a server
     /// revision. The existing fenced owner heartbeat reconciles it afterwards.

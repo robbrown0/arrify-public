@@ -26,7 +26,7 @@ def dispatch(handler, path, data=None):
         if path == PREFIX + 'capabilities' and data is None:
             result = service.capabilities()
             if getattr(handler.server, 'native_media', None):
-                result['features'] += ['native_media_manifest_v1', 'native_catalog_v1', 'native_playback_v1', 'native_library_v1', 'native_queue_v1', 'native_favorites_v1', 'native_live_activity_v1', 'cached_playback_v1', 'native_playlist_edit_v1', 'native_music_downloads_v1']
+                result['features'] += ['native_media_manifest_v1', 'native_catalog_v1', 'native_playback_v1', 'native_library_v1', 'native_queue_v1', 'native_favorites_v1', 'native_live_activity_v1', 'cached_playback_v1', 'native_playlist_edit_v1', 'native_music_downloads_v1', 'native_downloaded_playback_v1']
                 result['media_profiles'] = ['original', 'aac', 'mp3']
                 result['media_leveling_modes'] = ['off']
                 result['native_prefetch_tracks'] = 3
@@ -79,7 +79,7 @@ def dispatch(handler, path, data=None):
                     raise NativeError(401, 'invalid_credentials', 'Invalid credentials.') from None
         elif path == PREFIX + 'remote-media/extension' and data is not None:
             result = handler.server.live_activities.remote_media.dispatch(handler.headers.get('X-Arrify-Control-Grant', ''), data)
-        elif path in (PREFIX + 'sessions', PREFIX + 'sessions/revoke', PREFIX + 'playback/manifest', PREFIX + 'catalog', PREFIX + 'playback', PREFIX + 'playback/queue', PREFIX + 'library', PREFIX + 'library/detail', PREFIX + 'favorites', PREFIX + 'live-activity', PREFIX + 'remote-media', PREFIX + 'remote-media/discovery', PREFIX + 'local-presence', PREFIX + 'playlists', PREFIX + 'music-downloads/manifest'):
+        elif path in (PREFIX + 'sessions', PREFIX + 'sessions/revoke', PREFIX + 'playback/manifest', PREFIX + 'catalog', PREFIX + 'playback', PREFIX + 'playback/queue', PREFIX + 'library', PREFIX + 'library/detail', PREFIX + 'favorites', PREFIX + 'live-activity', PREFIX + 'remote-media', PREFIX + 'remote-media/discovery', PREFIX + 'local-presence', PREFIX + 'playlists', PREFIX + 'music-downloads/manifest', PREFIX + 'music-downloads/playback'):
             token, kind = handler.token()
             if kind != 'native':
                 raise NativeError(401, 'unauthenticated', 'A bearer token is required.')
@@ -91,7 +91,15 @@ def dispatch(handler, path, data=None):
             if work:work.bind(user['id'])
             if getattr(handler, 'headers', {}).get('X-Arrify-Foreground') == '1':
                 service.activity(token)
-            if path == PREFIX + 'music-downloads/manifest' and data is not None:
+            if path == PREFIX + 'music-downloads/playback' and data is not None:
+                try:a.rate_limit(('native-downloaded-playback',user['id']),180,60)
+                except ValueError:raise NativeError(429,'rate_limited','Retry shortly.') from None
+                from .native_downloaded_playback import reconcile
+                def authorize_downloaded_playback():
+                    try:a.identity(token,'native')
+                    except PermissionError:raise NativeError(401,'unauthenticated','Sign in again.') from None
+                result=reconcile(handler.server.listening,handler.server.library,user['id'],data,authorize_downloaded_playback)
+            elif path == PREFIX + 'music-downloads/manifest' and data is not None:
                 try:a.rate_limit(('native-music-downloads',user['id']),120,60)
                 except ValueError:raise NativeError(429,'rate_limited','Retry shortly.') from None
                 from .native_music_downloads import NativeMusicDownloads

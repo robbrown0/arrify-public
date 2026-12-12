@@ -9,6 +9,7 @@ import AVKit
     let favorites: FavoritesStore
     let artwork: ArtworkStore
     let books: AudiobookStore
+    let musicDownloads: MusicDownloads
     let homeQuickActions: HomeScreenQuickActionInbox
     private let resumeHistory: HomeScreenResumeHistory
     private var resumeHistoryScope: String?
@@ -42,6 +43,13 @@ import AVKit
         api = APIClient(transport: SessionTransport(diagnostic: { PlaybackDiagnostics.writer.record($0) }, multipathEnabled: { NetworkResilienceSettings.current.multipath && !ProcessInfo.processInfo.isLowPowerModeEnabled }), store: KeychainStore())
         #endif
         }
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["ARRIFY_UI_TESTING"] == "1" {
+            musicDownloads = MusicDownloads(api: api, configuration: { _ in URLSessionConfiguration.ephemeral })
+        } else { musicDownloads = MusicDownloads(api: api) }
+        #else
+        musicDownloads = MusicDownloads(api: api)
+        #endif
         if let suppliedPlayback { playback = suppliedPlayback }
         else {
         #if DEBUG
@@ -73,8 +81,10 @@ import AVKit
         books = AudiobookStore(api:api, music:playback)
         #endif
         }
-        playback.onPlaybackPriority = { [weak books] token, enabled in
+        playback.musicDownloads = musicDownloads
+        playback.onPlaybackPriority = { [weak books, weak musicDownloads] token, enabled in
             books?.downloads.setExplicitPlaybackPriority(token, enabled: enabled)
+            musicDownloads?.setExplicitPlaybackPriority(token, enabled: enabled)
         }
         playback.onUserPlaybackIntent = { [weak self] in self?.userPlaybackIntent() }
         books.onUserPlaybackIntent = { [weak self] in self?.userPlaybackIntent() }
@@ -88,7 +98,8 @@ import AVKit
         playback.onHistoryRecorded = { [weak library] in
             library?.scheduleRefresh()
         }
-        playback.onNetworkPolicy = { [weak books] plan in
+        playback.onNetworkPolicy = { [weak books, weak musicDownloads] plan in
+            musicDownloads?.updateNetworkPolicy(plan)
             guard let books else { return }
             books.downloads.updatePlaybackPriority(book: books.active ? books.book : nil,
                 position: books.position, rate: books.preferences.speed, plan: plan)
@@ -248,7 +259,7 @@ import AVKit
         guard event == "sign-in-required" else { return }
         authenticationGeneration=UUID(); homeQuickActions.authenticationChanged(authenticationGeneration); resumeHistoryScope = nil
         homeQuickActions.restored(authentication: authenticationGeneration, signedIn: false)
-        books.clear(); playback.stop(); library.clear(); favorites.clear(); artwork.clear()
+        books.clear(); playback.stop(); musicDownloads.clear(); library.clear(); favorites.clear(); artwork.clear()
         signedIn = false; error = "Your session has ended. Please sign in again."
         await playback.remoteActivity.stop()
     }
@@ -287,6 +298,7 @@ import AVKit
                 guard ticket==authenticationGeneration, signedIn else { return false }
                 restoring=false
                 playback.start()
+                Task { [weak self] in await self?.musicDownloads.configure() }
                 if !homeQuickActions.hasPendingAction {
                     Task { [weak self] in
                         guard let self, self.authenticationGeneration==ticket, self.signedIn else { return }
@@ -314,6 +326,7 @@ import AVKit
             restoring=false
             homeQuickActions.restored(authentication: ticket, signedIn: true)
             playback.start()
+            Task { [weak self] in await self?.musicDownloads.configure() }
             if !homeQuickActions.hasPendingAction {
                 Task { [weak self] in
                     guard let self, self.authenticationGeneration==ticket, self.signedIn else { return }
@@ -338,6 +351,7 @@ import AVKit
     func finishAccountDeletion() async {
         await playback.remoteActivity.stop()
         playback.stop()
+        await musicDownloads.eraseAccountFiles()
         await artwork.clearPersistentCache()
         UserDefaults.standard.set(false, forKey: "playbackDiagnostics")
         PlaybackDiagnostics.configure(active: false)
@@ -358,7 +372,7 @@ import AVKit
             signingOut=false; restoring=false
             homeQuickActions.restored(authentication: authenticationGeneration, signedIn: false)
         }
-        books.clear(); brandIcon = nil; playback.stop(); library.clear(); favorites.clear(); artwork.clear()
+        books.clear(); brandIcon = nil; playback.stop(); musicDownloads.clear(); library.clear(); favorites.clear(); artwork.clear()
         let remoteCleanup = playback.remoteActivity.beginSignOutCleanup()
         await api.logout()
         await remoteCleanup.value

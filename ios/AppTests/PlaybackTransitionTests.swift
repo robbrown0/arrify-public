@@ -530,6 +530,66 @@ final class PlaybackTransitionTests: XCTestCase {
         XCTAssertFalse(player.ownsOutput)
     }
 
+    @MainActor func testRevisionOnlyRejectedNextRefreshesAndRetriesOnceWithSameIdentity() async throws {
+        let (player, transport) = try await fixture()
+        defer { player.stop() }
+        await transport.allowTransitionsImmediately()
+        await transport.rejectNextForPreviewRefill(times: 1)
+        await player.send("next")
+        let requests = await transport.nextRequests, commits = await transport.nextCommits
+        let ids = await transport.transitionIds
+        XCTAssertEqual(requests, 2)
+        XCTAssertEqual(commits, 1)
+        XCTAssertEqual(ids.count, 2)
+        XCTAssertEqual(Set(ids).count, 1)
+        XCTAssertEqual(player.state?.currentTrackId, 2)
+        XCTAssertNil(player.message)
+    }
+
+    @MainActor func testRepeatedRevisionConflictsStopAfterOneRetryAndKeepAudio() async throws {
+        let (player, transport) = try await fixture()
+        defer { player.stop() }
+        let item = try XCTUnwrap(player.player.currentItem)
+        await transport.allowTransitionsImmediately()
+        await transport.rejectNextForPreviewRefill(times: 2)
+        await player.send("next")
+        let requests = await transport.nextRequests, commits = await transport.nextCommits
+        XCTAssertEqual(requests, 2)
+        XCTAssertEqual(commits, 0)
+        XCTAssertTrue(player.player.currentItem === item)
+        XCTAssertTrue(player.isPlaying)
+        XCTAssertEqual(player.message, "Playback changed. Tap the control again to try.")
+    }
+
+    @MainActor func testPauseDuringConflictRefreshCancelsRecoveredNext() async throws {
+        let (player, transport) = try await fixture()
+        defer { player.stop(); Task { await transport.releaseStateRequests() } }
+        await transport.allowTransitionsImmediately()
+        await transport.rejectNextForPreviewRefill(times: 1)
+        await transport.holdStateRequests()
+        let next = Task { await player.send("next") }
+        for _ in 0..<200 { if await transport.stateRequestWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+        await player.send("pause")
+        await transport.releaseStateRequests()
+        await next.value
+        let requests = await transport.nextRequests, commits = await transport.nextCommits
+        XCTAssertEqual(requests, 1)
+        XCTAssertEqual(commits, 0)
+        XCTAssertEqual(player.player.rate, 0)
+        XCTAssertFalse(player.showsPauseControl)
+    }
+
+    @MainActor func testLostNextResponseIsNotAutomaticallyReplayed() async throws {
+        let (player, transport) = try await fixture()
+        defer { player.stop() }
+        await transport.allowTransitionsImmediately()
+        await transport.dropNextAcknowledgement()
+        await player.send("next")
+        let requests = await transport.nextRequests, commits = await transport.nextCommits
+        XCTAssertEqual(requests, 1)
+        XCTAssertEqual(commits, 1)
+    }
+
     @MainActor func testInterruptedCachedNextStartsBeforeDelayedAcknowledgement() async throws {
         let (player, transport) = try await fixture(cachedNext:true,audioLifecycle:.legacy)
         defer { player.stop() }
@@ -2570,6 +2630,9 @@ actor CallResumeTransitionTransport: HTTPTransport {
     func removeUpcomingOnAcknowledgement() { removeAcknowledgedUpcoming = true }
     private var immediateTransitions = false
     private var rejectedTransitions = false
+    private var previewRejections = 0
+    private var previewRevision = 0
+    func rejectNextForPreviewRefill(times: Int) { previewRejections = times }
     private var conflictingAuthority: (current: Int, revision: Int, owner: String?, playing: Bool, committed: Bool)?
     func conflictNextWithAuthority(current: Int, revision: Int, owner: String? = nil, playing: Bool = true, committed: Bool = true) {
         conflictingAuthority = (current, revision, owner, playing, committed)
@@ -2640,7 +2703,7 @@ actor CallResumeTransitionTransport: HTTPTransport {
     private func state(upcoming: [Int]? = nil) throws -> HTTPResult {
         HTTPResult(status: 200, data: try JSONSerialization.data(withJSONObject: [
             "partial": false, "current_track_id": finishedCachedQueue ? NSNull() : current as Any, "position_seconds": positionSeconds,
-            "server_time": revision, "queue_revision": revision, "owner_device_id": owner,
+            "server_time": revision + previewRevision, "queue_revision": revision + previewRevision, "owner_device_id": owner,
             "owner_epoch": 1, "intent": revision, "playing": playing, "observed": "playing",
             "seek_target_seconds": seekTargetSeconds, "seek_intent": current + seekCounter, "play_id": playOverride ?? current,
             "last_transition_id": lastTransition as Any? ?? NSNull(),
@@ -2723,10 +2786,14 @@ actor CallResumeTransitionTransport: HTTPTransport {
                         transitionIds.append(id)
                         if id == lastTransition { return try state() }
                     }
+                    if previewRejections > 0 {
+                        previewRejections -= 1; previewRevision += 1
+                        return HTTPResult(status: 409, data: Data(#"{"error":{"code":"playback_changed","message":"Preview refilled"}}"#.utf8))
+                    }
                     let expectedCurrent = value["expected_current"] as? Int
                     let expectedRevision = value["expected_revision"] as? Int
                     let expectedEpoch = value["owner_epoch"] as? Int
-                    if expectedCurrent != current || expectedRevision != revision || expectedEpoch != 1 {
+                    if expectedCurrent != current || expectedRevision != revision + previewRevision || expectedEpoch != 1 {
                         return HTTPResult(status: 409, data: Data("{\"error\":{\"code\":\"playback_changed\",\"message\":\"Playback changed\"}}".utf8))
                     }
                     if let authority = conflictingAuthority {

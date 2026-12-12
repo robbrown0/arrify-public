@@ -7,8 +7,16 @@ public struct DownloadedSong: Codable, Equatable, Sendable, Identifiable {
     public let sizeBytes: Int64
     public let mimeType: String
     public let durationSeconds: Double?
+    public init(track: Track, sourceRevision: String, sizeBytes: Int64, mimeType: String, durationSeconds: Double? = nil) {
+        self.track = track; self.sourceRevision = sourceRevision; self.sizeBytes = sizeBytes
+        self.mimeType = mimeType; self.durationSeconds = durationSeconds
+    }
     public var id: Int { track.id }
     public var key: String { String(id) + "-" + sourceRevision }
+    public var media: MediaItem {
+        MediaItem(track: track, trackId: id, sourceRevision: sourceRevision, profile: "original", state: "ready",
+                  url: nil, urlExpires: nil, sizeBytes: Int(sizeBytes), mimeType: mimeType, durationSeconds: durationSeconds)
+    }
     public var valid: Bool {
         id > 0 && sourceRevision.count == 64 && sourceRevision.allSatisfy { "0123456789abcdef".contains($0) }
             && sizeBytes > 0 && sizeBytes <= 8 * 1024 * 1024 * 1024
@@ -71,7 +79,9 @@ public struct MusicDownloadCollection: Codable, Identifiable, Sendable {
     public let revision: String
     public let songs: [DownloadedSong]
     public let savedAt: Date
-    public init(id: String, source: LibrarySource, item: LibraryEntry, revision: String, songs: [DownloadedSong], savedAt: Date = Date()) {
+    public var userPaused: Bool?
+    public init(id: String, source: LibrarySource, item: LibraryEntry, revision: String, songs: [DownloadedSong], savedAt: Date = Date(), userPaused: Bool = false) {
         self.id = id; self.source = source; self.item = item; self.revision = revision; self.songs = songs; self.savedAt = savedAt
+        self.userPaused = userPaused
     }
 }
