@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from app.catalog_engine import Catalog
 from app.errors import CatalogError
+from app.library import PlaybackConflict
 import test_native_media as media_fixtures
 
 
@@ -59,6 +60,58 @@ class NativeChannelCacheTests(unittest.TestCase):
     def saved(self):
         with self.a.lock:
             return copy.deepcopy(self.p.load(1))
+
+    def test_deferred_channel_preview_does_not_invalidate_a_prepared_next(self):
+        # A command can consume a reservation while the catalog lock defers
+        # optional lookahead. A later read must not invalidate its unchanged
+        # successor merely by appending the missing tail.
+        with patch.object(self.p, 'extend_channel', return_value=False):
+            self.cmd('next', expected_next=self.state['upcoming'][0],
+                     transition_id='consume-during-catalog-contention')
+        before = self.saved()
+        self.assertEqual(len(before['upcoming']), 2)
+        fresh = self.s.listening.state(1)
+        self.assertEqual(len(fresh['upcoming']), 3)
+        self.assertEqual(fresh['upcoming'][:2], before['upcoming'])
+        after = self.saved()
+        self.assertEqual({k: v for k, v in after.items() if k != 'upcoming'},
+                         {k: v for k, v in before.items() if k != 'upcoming'})
+        expected = before['upcoming'][0]
+        advanced = self.cmd('next', expected_revision=before['listening']['revision'],
+                            expected_current=before['current'], expected_next=expected,
+                            transition_id='prepared-before-read-refill')
+        self.assertEqual(advanced['current'], expected)
+        self.assertEqual(advanced['listening']['revision'], before['listening']['revision'] + 1)
+        repeated = self.cmd('next', expected_revision=before['listening']['revision'],
+                            expected_current=before['current'], expected_next=expected,
+                            transition_id='prepared-before-read-refill')
+        self.assertEqual(repeated['current'], advanced['current'])
+        self.assertEqual(repeated['listening'], advanced['listening'])
+
+    def test_preview_removal_or_reorder_still_invalidates_prepared_commands(self):
+        for change in ('remove', 'reorder'):
+            with self.subTest(change=change):
+                self.cmd('play', channel='fixture-channel', track_id=1,
+                         expected_revision=self.saved()['listening']['revision'])
+                before = self.saved()
+                previewed = False
+                def changed_preview(state):
+                    nonlocal previewed
+                    if previewed: return
+                    previewed = True
+                    if change == 'remove':
+                        state['upcoming'] = state['upcoming'][1:]
+                    else:
+                        state['upcoming'] = list(reversed(state['upcoming']))
+                with patch.object(self.p, 'preview', side_effect=changed_preview):
+                    fresh = self.s.listening.state(1)
+                self.assertEqual(fresh['listening']['revision'], before['listening']['revision'] + 1)
+                with self.assertRaises(PlaybackConflict):
+                    self.s.listening.command(1, dict(action='next', device_id='a'*32,
+                        expected_revision=before['listening']['revision'],
+                        expected_current=before['current'], expected_next=before['upcoming'][0],
+                        transition_id='stale-after-' + change))
+                self.assertEqual(self.saved()['current'], before['current'])
 
     def test_current_only_startup_skips_channel_extension_and_future_files(self):
         before = self.saved()

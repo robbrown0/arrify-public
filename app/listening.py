@@ -40,7 +40,13 @@ class Listening:
             s=self.load(uid);d=self.session(s)
             before=list(s['upcoming']);self.p.preview(s)
             if before!=s['upcoming']:
-                d['revision']+=1;self.p.save(uid,s)
+                # Deferred channel lookahead only reserves an appended tail,
+                # like the native cache manifest. Preserve already prepared
+                # Next commands against the unchanged current/prefix. Pruning
+                # or reordering still invalidates their revision fences.
+                appended=s.get('channel') and s['upcoming'][:len(before)]==before
+                if not appended:d['revision']+=1
+                self.p.save(uid,s)
             return self.public(s,compact=revision is not None and str(revision)==str(s['listening']['revision']))
     def stream_allowed(self,uid,device,epoch):
         with self.a.lock:
