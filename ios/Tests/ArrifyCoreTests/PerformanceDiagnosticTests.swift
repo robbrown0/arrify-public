@@ -2,6 +2,73 @@ import XCTest
 @testable import ArrifyCore
 
 final class PerformanceDiagnosticTests: XCTestCase, @unchecked Sendable {
+    func testStateBurstPersistsOnceAndReadOnlyExportsDoNotRewrite() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let now = self.now, writes = PerformanceWriteCount()
+        let archive = PerformanceDiagnosticArchive(directory: directory, now: { now }, flushInterval: .seconds(60),
+            didPersist: { writes.record($0) })
+        for index in 0..<20 {
+            await archive.append(.init(kind: .stateTransition, start: now + Double(index) / 100,
+                end: now + Double(index) / 100, receivedAt: now + 1,
+                states: ["phase": index.isMultiple(of: 2) ? "buffering" : "playing"]))
+        }
+        XCTAssertEqual(writes.count, 0)
+        let collected = await archive.collect()
+        XCTAssertEqual(collected.count, 20); XCTAssertEqual(writes.count, 1)
+        let file = directory.appendingPathComponent("performance.json"), original = try Data(contentsOf: file)
+        _ = await archive.export(); _ = await archive.export()
+        XCTAssertEqual(writes.count, 1, "Reading retained history must not replace the archive")
+        XCTAssertEqual(try Data(contentsOf: file), original)
+        let restored = await PerformanceDiagnosticArchive(directory: directory, now: { now }).collect()
+        XCTAssertEqual(restored.count, 20, "Every transition in the burst must survive a new archive instance")
+    }
+    func testExceptionalReportFlushesStateAndClearDiscardsPendingHistory() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let now = self.now, writes = PerformanceWriteCount()
+        let archive = PerformanceDiagnosticArchive(directory: directory, now: { now }, flushInterval: .seconds(60),
+            didPersist: { writes.record($0) })
+        let state = PerformanceDiagnosticRecord(kind: .stateTransition, start: now, end: now, receivedAt: now,
+            states: ["phase": "playing"])
+        await archive.append(state)
+        await archive.append(.init(kind: .crash, start: now, end: now, receivedAt: now))
+        XCTAssertEqual(writes.count, 1, "Crash evidence must flush without waiting for the routine timer")
+        let stored = await PerformanceDiagnosticArchive(directory: directory, now: { now }).collect()
+        XCTAssertEqual(stored.count, 2)
+        await archive.append(state); await archive.clear(); await archive.flush()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
+        let cleared = await archive.collect(); XCTAssertEqual(cleared.status, .empty)
+        XCTAssertEqual(writes.count, 1, "A cancelled pending burst cannot recreate deleted history")
+    }
+    func testScheduledStateFlushPersistsWithoutAnExport() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let now = self.now, writes = PerformanceWriteCount()
+        let archive = PerformanceDiagnosticArchive(directory: directory, now: { now }, flushInterval: .milliseconds(10),
+            didPersist: { writes.record($0) })
+        await archive.append(.init(kind: .stateTransition, start: now, end: now, receivedAt: now))
+        for _ in 0..<300 {
+            if writes.count > 0 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(writes.count, 1)
+        let reopened = await PerformanceDiagnosticArchive(directory: directory, now: { now }).collect()
+        XCTAssertEqual(reopened.count, 1)
+    }
+    func testDelayedStateFlushDoesNotPersistExpiredPendingRecords() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let time = PerformanceTestClock(now), writes = PerformanceWriteCount()
+        let archive = PerformanceDiagnosticArchive(directory: directory, now: { time.value }, flushInterval: .seconds(60),
+            didPersist: { writes.record($0) })
+        await archive.append(.init(kind: .stateTransition, start: now, end: now, receivedAt: now))
+        time.advance(7 * 86400 + 1)
+        await archive.flush()
+        XCTAssertEqual(writes.count, 0)
+        let result = await archive.collect(); XCTAssertEqual(result.status, .empty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
+    }
     func testCachedControlAndAuthenticationCooldownEvidenceRemainSanitized() {
         for event in ["cached-resume local playing=true cached=true op=4",
                       "auth-refresh-cancelled", "auth-refresh-deferred-network",
@@ -285,4 +352,19 @@ final class PerformanceDiagnosticTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(PlaybackDiagnosticSanitizer.event("audiobook-start-failed stage=https://private.example?token=secret reason=private-account title=private-book ms=387"), "audiobook-start-failed ms=387")
         XCTAssertEqual(PlaybackDiagnosticSanitizer.event("audiobook-start-failed stage=local-open-private reason=media-private ms=387"), "audiobook-start-failed ms=387")
     }
+}
+
+private final class PerformanceWriteCount: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+    var count: Int { lock.withLock { value } }
+    func record(_ bytes: Int) { lock.withLock { value += 1 } }
+}
+
+private final class PerformanceTestClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var time: Double
+    init(_ value: Double) { time = value }
+    var value: Double { lock.withLock { time } }
+    func advance(_ seconds: Double) { lock.withLock { time += seconds } }
 }

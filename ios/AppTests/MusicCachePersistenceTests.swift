@@ -35,6 +35,58 @@ import ArrifyCore
         try payload.write(to: store.directory(scope: scope).appendingPathComponent(name))
         return .init(name: name, media: media.localCacheMetadata(), bytes: payload.count)
     }
+    func testIdenticalIndexesDoNotRewriteButChangedCheckpointStillCommits() async throws {
+        let directory = try root(); defer { try? FileManager.default.removeItem(at: directory) }
+        let writes = DiskWriteTestCounter(), scope = "fixture"
+        let disk = MusicCachePersistence(root: directory, beforeCommit: { writes.record() })
+        let file = try await install(disk, scope: scope, media: media())
+        for _ in 0..<20 {
+            disk.save(.init(files: [file], playback: nil), scope: scope); await disk.waitForIdle()
+        }
+        XCTAssertEqual(writes.count, 1, "Identical completed-file indexes should not replace the same JSON")
+        let playback = MusicCacheSnapshot.Playback(state: try state(owner: "owner"), position: 3, duration: 30,
+            transitions: [], expected: [:], before: [:], submitted: [], reconcileRequired: false)
+        disk.save(.init(files: [file], playback: playback), scope: scope); await disk.waitForIdle()
+        XCTAssertEqual(writes.count, 2)
+        let restored = await MusicCachePersistence(root: directory).restore(scope: scope)
+        XCTAssertEqual(restored?.playback?.position, 3); XCTAssertEqual(restored?.files.count, 1)
+    }
+    func testIdenticalCheckpointAfterInvalidationMustCommitUnderNewFence() async throws {
+        let directory = try root(); defer { try? FileManager.default.removeItem(at: directory) }
+        let writes = DiskWriteTestCounter(), scope = "fixture"
+        let disk = MusicCachePersistence(root: directory, beforeCommit: { writes.record() })
+        let file = try await install(disk, scope: scope, media: media())
+        let playback = MusicCacheSnapshot.Playback(state: try state(owner: "owner"), position: 3, duration: 30,
+            transitions: [], expected: [:], before: [:], submitted: [], reconcileRequired: false)
+        let snapshot = MusicCacheSnapshot(files: [file], playback: playback)
+        disk.save(snapshot, scope: scope); await disk.waitForIdle()
+        XCTAssertTrue(disk.invalidatePlayback(scope: scope))
+        let marker = disk.directory(scope: scope).appendingPathComponent("resume-invalid")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: marker.path))
+        disk.save(snapshot, scope: scope); await disk.waitForIdle()
+        XCTAssertEqual(writes.count, 2, "Matching bytes cannot skip a new handoff/account barrier")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
+    }
+    func testFailedIdenticalIndexCommitCanRetryAndEncodingSortsSubmittedIDs() async throws {
+        let directory = try root(); defer { try? FileManager.default.removeItem(at: directory) }
+        let scope = "fixture", writes = DiskWriteTestCounter()
+        let disk = MusicCachePersistence(root: directory, beforeCommit: { writes.record() })
+        let file = try await install(disk, scope: scope, media: media())
+        let index = disk.directory(scope: scope).appendingPathComponent("index.json")
+        try FileManager.default.createDirectory(at: index, withIntermediateDirectories: false)
+        let snapshot = MusicCacheSnapshot(files: [file], playback: nil)
+        disk.save(snapshot, scope: scope); await disk.waitForIdle()
+        try FileManager.default.removeItem(at: index)
+        disk.save(snapshot, scope: scope); await disk.waitForIdle()
+        XCTAssertEqual(writes.count, 2)
+        let restored = await MusicCachePersistence(root: directory).restore(scope: scope)
+        XCTAssertEqual(restored?.files.count, 1)
+        let submitted: Set<String> = ["third", "first", "second"]
+        let playback = MusicCacheSnapshot.Playback(state: try state(owner: "owner"), position: 3, duration: 30,
+            transitions: [], expected: [:], before: [:], submitted: submitted, reconcileRequired: false)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(playback)) as? [String: Any])
+        XCTAssertEqual(object["submitted"] as? [String], submitted.sorted())
+    }
     func testCompletedFilesSurviveNewCacheInstanceWithoutNetworkAndExcludeCapabilities() async throws {
         let directory = try root(); defer { try? FileManager.default.removeItem(at: directory) }
         let disk = MusicCachePersistence(root: directory)
