@@ -172,7 +172,7 @@ import ArrifyCore
                 if record.analysisID == analysisID { record.analysis = nil }
                 self.analyzing = self.records.values.contains { $0.analysis != nil }
             }
-            for attempt in 0..<8 {
+            while !Task.isCancelled {
                 do {
                     let value = try await self.api.loudness(track: media.trackId, source: source, mode: mode)
                     guard self.generation == ticket, record.analysisID == analysisID, record.mode == mode, record.media?.sourceRevision == source,
@@ -189,14 +189,14 @@ import ArrifyCore
                     self.analyzing = true
                 } catch APIError.retryDeferred(let until) {
                     let delay = until.timeIntervalSinceNow
-                    guard attempt < 7, delay <= 30 else { return }
+                    guard delay <= 900 else { return }
                     do { try await Task.sleep(for: .seconds(max(0.1, delay))) } catch { return }
                     continue
                 } catch {
                     if self.generation == ticket, !Task.isCancelled, Self.accessFailure(error) { self.onAccessFailure?(error) }
                     return
                 }
-                if attempt < 7 { do { try await Task.sleep(for: .seconds(30)) } catch { return } }
+                do { try await Task.sleep(for: .seconds(30)) } catch { return }
             }
         }
     }

@@ -49,3 +49,14 @@ class SoundTests(unittest.TestCase):
             self.assertEqual(s.status(1,'track')['status'],'analyzing')
             s.db.execute('INSERT INTO measurements VALUES(1,2,11,NULL,NULL,100,0,1)')
             self.assertEqual(s.status(1,'track')['status'],'silent')
+
+    def test_album_with_more_than_100_tracks_uses_all_verified_measurements(self):
+        with tempfile.TemporaryDirectory() as directory:
+            sound=self.fixture(directory)
+            sound.lib.albums={'album':{'track_ids':list(range(1,151))}}
+            for tid in range(1,151):
+                sound.db.execute('INSERT INTO measurements VALUES(?,1,10,-20,-8,100,0,1)',(tid,))
+            value=sound.status(1,'album')
+            self.assertEqual(value['status'],'ready')
+            self.assertEqual(value['gain_db'],4)
+            self.assertEqual(sound.jobs.qsize(),0)

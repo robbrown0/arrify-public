@@ -4,11 +4,11 @@ import math
 import queue
 import re
 import sqlite3
-import subprocess
 import threading
 import time
 from pathlib import Path
 from app.errors import CatalogError
+from .audio_process import run_audio
 
 TARGET=-16.0
 CEILING=-1.0
@@ -61,7 +61,6 @@ class Sound:
         ids=[tid]
         if mode=='album':
             with self.lib.index_lock:ids=list(self.lib.albums[track['album_id']]['track_ids'])
-            if len(ids)>100:return {'status':'unavailable','gain_db':0,'mode':mode}
         try:measurements=[self.cached(i) for i in ids]
         except (OSError,ValueError,CatalogError):return {'status':'unavailable','gain_db':0,'mode':mode}
         if any(m and m['failed'] for m in measurements):return {'status':'unavailable','gain_db':0,'mode':mode}
@@ -79,7 +78,7 @@ class Sound:
         while True:
             key,path=self.jobs.get()
             try:
-                result=subprocess.run(['ffmpeg','-hide_banner','-nostats','-nostdin','-threads','1','-filter_threads','1','-i',path,'-vn','-sn','-dn','-af','loudnorm=I=-16:TP=-1:LRA=50:print_format=json','-f','null','-'],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,timeout=600,check=True)
+                result=run_audio(['ffmpeg','-hide_banner','-nostats','-nostdin','-progress','pipe:1','-threads','1','-filter_threads','1','-i',path,'-vn','-sn','-dn','-af','loudnorm=I=-16:TP=-1:LRA=50:print_format=json','-f','null','-'])
                 # FFmpeg's summary is small; never retain filenames or stderr in the cache/API.
                 blocks=re.findall(rb'\{[^{}]*"input_i"[^{}]*\}',result.stderr)
                 values=json.loads(blocks[-1]);lufs=float(values['input_i']);peak=float(values['input_tp'])

@@ -3241,7 +3241,7 @@ struct PlaybackNetworkSnapshot: Sendable {
 
     // A prepared marker is deliberately not a replayable transition receipt.
     // Restore ignores it and starts paused at the last confirmed checkpoint.
-    private final class SoundStage {
+    @MainActor private final class SoundStage {
         let id = UUID()
         let engine: AVQueuePlayer
         let old: AVPlayerItem

@@ -1,11 +1,11 @@
 """Bounded, disposable seekable browser renditions; source audio stays untouched."""
 from contextlib import contextmanager
 from .media_identity import source_revision
+from .audio_process import run_audio
 import hashlib
 import json
 import os
 from pathlib import Path
-import subprocess
 import threading
 
 class RenderBusy(Exception):pass
@@ -68,16 +68,18 @@ class RenderCache:
             slots=slots if slots is not None else self.default_slots
             if not slots.acquire(blocking=False):raise RenderBusy()
             temporary=target.with_suffix('.tmp')
-            args=['ffmpeg','-v','error','-nostdin','-y','-threads','1','-filter_threads','1','-i',str(filename),'-vn','-sn','-dn','-map_metadata','-1','-ac','2']
+            args=['ffmpeg','-v','error','-nostdin','-progress','pipe:1','-nostats','-y','-threads','1','-filter_threads','1','-i',str(filename),'-vn','-sn','-dn','-map_metadata','-1','-ac','2']
             if gain:args+=['-af','volume='+str(gain)+'dB']
-            args+=['-c:a','aac' if profile=='aac' else 'libmp3lame','-b:a','192k','-threads','1','-fs',str(128*1024*1024)]
+            args+=['-c:a','aac' if profile=='aac' else 'libmp3lame','-b:a','192k','-threads','1']
             if profile=='aac':args+=['-movflags','+faststart']
             args+=['-f','mp4' if profile=='aac' else 'mp3',str(temporary)]
             try:
-                subprocess.run(args,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=120,check=True)
+                run_audio(args,output=temporary)
                 if self.target(filename,profile,gain)!=target:raise ValueError('Source changed during preparation.')
                 size=temporary.stat().st_size
-                if not size or size>=128*1024*1024:raise ValueError('Song exceeds compatible playback size limit.')
+                if not size:raise ValueError('The prepared audio is empty.')
+                # A cache budget evicts older renditions; it never disqualifies
+                # one larger song. Open responses keep their pinned descriptor.
                 with self.lock:
                     files=sorted((p for p in self.root.iterdir() if p.suffix!='.tmp' and p.is_file()),key=lambda p:p.stat().st_mtime)
                     total=sum(p.stat().st_size for p in files)
