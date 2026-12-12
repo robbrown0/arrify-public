@@ -2930,7 +2930,7 @@ struct PlaybackNetworkSnapshot: Sendable {
             if let old = player.currentItem { queuedTracks.removeValue(forKey: ObjectIdentifier(old)) }
             player.advanceToNextItem(); protectInstalledCache(); item = next
         } else {
-            item = AVPlayerItem(url: file)
+            item = makePlayerItem(file)
             player.removeAllItems(); queuedTracks = [ObjectIdentifier(item): id]; player.insert(item, after: nil); protectInstalledCache()
         }
         let queueFinished = ProcessInfo.processInfo.systemUptime
@@ -3634,7 +3634,7 @@ struct PlaybackNetworkSnapshot: Sendable {
             let url: URL
             if let file = fileForPlayback(media) { url = file } else { break }
             guard !Task.isCancelled, ownsOutput, state?.ownerEpoch == manifest.ownerEpoch, state?.queueRevision == revision else { return }
-            let item = AVPlayerItem(url: url)
+            let item = makePlayerItem(url)
             if player.canInsert(item, after: player.items().last) {
                 queuedTracks[ObjectIdentifier(item)] = id; player.insert(item, after: player.items().last)
             }
