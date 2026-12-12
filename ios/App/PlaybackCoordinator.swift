@@ -250,7 +250,7 @@ struct PlaybackNetworkSnapshot: Sendable {
     private var receiverMetadataKey: String?
     var contextName: String { downloadedQueue?.item.name ?? state?.context?.name ?? "Queue" }
     let deviceId: String
-    var state: PlaybackState? { didSet { requestCacheStatusRefresh() } }
+    var state: PlaybackState? { didSet { requestCacheStatusRefresh(); validateSoundTransition() } }
     var track: Track?
     let artworkStore: ArtworkStore
     var artwork: UIImage?
@@ -320,6 +320,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         controlsLocalOutput && !externalOutput && permission.enabled && !permission.authorizationRevoked && currentTrackID != nil
     }
     func setSleepTimer(_ choice: MusicSleepTimer.Choice, now: Date = Date()) {
+        adoptSoundTransitionIfNeeded(); cancelSoundTransition()
         guard choice == .off || canSetSleepTimer else { return }
         if let queue = downloadedQueue { sleepTimer.setLocal(choice, session: queue.id, occurrence: queue.occurrence, now: now) }
         else { sleepTimer.set(choice, state: state, localDevice: deviceId, now: now) }
@@ -344,7 +345,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         if !pendingLocalStarts.isEmpty { routeCancelledStartIntent = explicitPlaybackIntent }
         pendingLocalStarts.removeAll()
         cancelRecovery(); cancelPreparation(); prepareTask = nil
-        player.pause(); player.currentItem?.cancelPendingSeeks(); permission.userPause()
+        pauseMusicOutput(); player.currentItem?.cancelPendingSeeks(); permission.userPause()
         busy = false; preparationSeeking = false
         finishNavigation(); endPlaybackPriority(); controlRevision += 1
         if songEnded { completedKey = loadedKey }
@@ -398,7 +399,7 @@ struct PlaybackNetworkSnapshot: Sendable {
     private var pollTask: Task<Void, Never>?
     private var eventsTask: Task<Void, Never>?
     private(set) var reconciling = false
-    private var controlRevision = 0
+    private var controlRevision = 0 { didSet { cancelSoundTransition() } }
     private var liveUpdatePending = false
     private var reportPending = false
     private var liveConnected = false
@@ -465,7 +466,10 @@ struct PlaybackNetworkSnapshot: Sendable {
     private var diagnosticState: String?
     private var historyRequestKey: String?
     private var permission = PlaybackPermission() {
-        didSet { if permission.reconciling { invalidateMusicCheckpoint() } }
+        didSet {
+            if permission.reconciling { invalidateMusicCheckpoint() }
+            if !permission.allowsPlayback(ownsOutput: controlsLocalOutput, serverPlaying: currentPlayingIntent, mediaReady: loadedKey != nil) { cancelSoundTransition() }
+        }
     }
     private var commandInFlight = false
     private(set) var navigationPending = false
@@ -555,7 +559,10 @@ struct PlaybackNetworkSnapshot: Sendable {
                 self.checkPlaybackProgress()
             }
         }
-        sound.onChange = { [weak self] in self?.refreshSoundProcessing() }
+        sound.onChange = { [weak self] in
+            self?.adoptSoundTransitionIfNeeded(); self?.cancelSoundTransition()
+            self?.refreshSoundProcessing(); self?.refreshSoundTransition()
+        }
         sound.onAccessFailure = { [weak self] error in
             guard let self else { return }
             if !self.handlePlaybackAccessFailure(error), case APIError.signInRequired = error { self.revokePlaybackAuthorization() }
@@ -573,6 +580,7 @@ struct PlaybackNetworkSnapshot: Sendable {
             }
         }
         observe(AVPlayerItem.didPlayToEndTimeNotification) { owner, note in
+            owner.adoptSoundTransitionIfNeeded()
             if owner.downloadedQueue != nil {
                 guard note.itemId == owner.player.currentItem.map(ObjectIdentifier.init), owner.completedKey != owner.loadedKey else { return }
                 owner.finishDownloadedSong(); return
@@ -630,7 +638,7 @@ struct PlaybackNetworkSnapshot: Sendable {
                    owner.loadedKey != nil, owner.loadedKey == owner.completedKey, owner.state?.playing == true {
                     // Keep the ended item fenced: reloading the unchanged server
                     // track would replay it from an old heartbeat cursor.
-                    owner.player.pause()
+                    owner.pauseMusicOutput()
                     owner.message = "Could not confirm the next song. Tap Next to retry."
                     owner.endedRetryAfter = ProcessInfo.processInfo.systemUptime + 15
                 }
@@ -652,7 +660,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         }
         observe(AVAudioSession.mediaServicesWereLostNotification) { owner, _ in
             owner.audioSession.invalidate()
-            owner.cancelRecovery(); owner.permission.userPause(); owner.player.pause()
+            owner.cancelRecovery(); owner.permission.userPause(); owner.pauseMusicOutput()
             owner.playbackFailed = true; owner.message = "Audio service interrupted. Tap Play to resume."
             PlaybackDiagnostics.event("media-services-lost")
         }
@@ -697,7 +705,7 @@ struct PlaybackNetworkSnapshot: Sendable {
             guard !permission.interrupted else { return }
             cancelRecovery()
             permission.interruptionBegan(wasPlaying: currentPlayingIntent, ownsOutput: controlsLocalOutput)
-            player.pause(); finishBackgroundTransition()
+            pauseMusicOutput(); finishBackgroundTransition()
             PlaybackDiagnostics.event("audio-interruption began")
         case .resumption(let shouldResume):
             // A duplicate/late recommendation cannot change a newer explicit
@@ -740,7 +748,7 @@ struct PlaybackNetworkSnapshot: Sendable {
             endPlaybackPriority()
             if !pendingLocalStarts.isEmpty { routeCancelledStartIntent = explicitPlaybackIntent }
             pendingLocalStarts.removeAll()
-            cancelRecovery(); player.pause(); permission.userPause(); finishNavigation()
+            cancelRecovery(); pauseMusicOutput(); permission.userPause(); finishNavigation()
             controlRevision += 1
             if downloadedQueue != nil { pauseDownloadedMusic(); return nil }
             guard canPauseOwner, let state else { return nil }
@@ -758,7 +766,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         return nil
     }
     private func resetPlayerEngine() {
-        player.pause()
+        pauseMusicOutput()
         if let observer = timeObserver { player.removeTimeObserver(observer); timeObserver = nil }
         statusObservation = nil; currentObservation = nil; itemObservation = nil
         player = AVQueuePlayer(); player.allowsExternalPlayback = false
@@ -772,9 +780,13 @@ struct PlaybackNetworkSnapshot: Sendable {
         statusObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] _, _ in
             Task { @MainActor [weak self] in self?.playerStateChanged() }
         }
-        currentObservation = player.observe(\.currentItem, options: [.new]) { [weak self] _, _ in
+        currentObservation = player.observe(\.currentItem, options: [.new]) { [weak self] engine, _ in
+            // Revoke the one-item arm synchronously, before another engine end
+            // can run while the main actor is occupied. Logical adoption follows.
+            engine.actionAtItemEnd = .pause
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.player === engine else { return }
+                self.adoptSoundTransitionIfNeeded()
                 self.itemObservation = self.player.currentItem?.observe(\.status, options: [.new]) { [weak self] _, _ in
                     Task { @MainActor [weak self] in self?.playerStateChanged() }
                 }
@@ -807,6 +819,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         return true
     }
     private func playerStateChanged() {
+        adoptSoundTransitionIfNeeded(); refreshSoundTransition()
         rowOutputIsPlaying = isPlaying
         let item = player.currentItem
         let waiting: String
@@ -833,6 +846,7 @@ struct PlaybackNetworkSnapshot: Sendable {
     }
     /// Wall-clock observation still runs when AVPlayer's media-time observer stops.
     func checkPlaybackProgress(now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        adoptSoundTransitionIfNeeded(); refreshSoundTransition()
         if checkSleepTimer() { return }
         if downloadedQueue != nil {
             _ = updatePlaybackTimeline()
@@ -955,7 +969,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         routeCancelledStartIntent = nil
         controlRevision += 1
         endPlaybackPriority()
-        externalOutput = true; permission.userPause(); player.pause()
+        externalOutput = true; permission.userPause(); pauseMusicOutput()
         cancelPreparation(); cancelRecovery(); activationTask?.cancel(); activationTask = nil
         if busy || preparationSeeking { desiredKey = nil; loadedKey = nil; busy = false; preparationSeeking = false }
         audioSession.invalidate()
@@ -1080,6 +1094,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         }
     }
     func stop() {
+        cancelSoundTransition(); nextSoundAttemptAfter = 0
         sound.stop()
         leaveDownloadedPlayback()
         sleepTimer.cancel()
@@ -1114,7 +1129,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         aheadTask?.cancel(); aheadTask = nil; aheadCompletedRevision = nil; finishBackgroundTransition()
         eventsTask?.cancel(); eventsTask = nil; liveUpdatePending = false; reportPending = false; liveConnected = false
         pollTask?.cancel(); pollTask = nil; cancelPreparation(); prepareTask = nil
-        player.pause(); player.removeAllItems(); queuedTracks = [:]; cache.reset()
+        pauseMusicOutput(); player.removeAllItems(); queuedTracks = [:]; cache.reset()
         artworkPrefetchTask?.cancel(); artworkPrefetchTask = nil
         artworkTask?.cancel(); artworkTask = nil; artwork = nil; receiverArtwork = nil; systemArtwork = nil
         endedRetryAfter = nil
@@ -1311,6 +1326,7 @@ struct PlaybackNetworkSnapshot: Sendable {
     }
     func send(_ action: String, ids: [Int]? = nil, seek: Double? = nil, automatic: Bool = false,
               source: LibrarySource? = nil, trackId: Int? = nil, shuffle: Bool? = nil, mode: String? = nil, index: Int? = nil, from: Int? = nil, to: Int? = nil, revision: Int? = nil, selection: UUID? = nil, expectedSource: LibrarySource? = nil, routeLoss: RouteLossPause? = nil) async {
+        adoptSoundTransitionIfNeeded(); cancelSoundTransition()
         if downloadedQueue != nil {
             if action == "play" { leaveDownloadedPlayback(retainInstalled: true) }
             else { await downloadedControl(action, seek: seek, automatic: automatic, shuffle: shuffle, mode: mode, index: index, from: from, to: to); return }
@@ -1441,7 +1457,7 @@ struct PlaybackNetworkSnapshot: Sendable {
                       !Task.isCancelled else { return }
             } else {
                 cancelRecovery(); cancelPreparation(); prepareTask = nil
-                player.pause(); player.currentItem?.cancelPendingSeeks()
+                pauseMusicOutput(); player.currentItem?.cancelPendingSeeks()
                 busy = false; preparationSeeking = false
                 permission.userPause(); finishNavigation()
                 endPlaybackPriority()
@@ -1469,7 +1485,7 @@ struct PlaybackNetworkSnapshot: Sendable {
                     defer { if preparationGeneration == preparation { finishPreparationBackgroundTask() } }
                     if player.status == .failed { resetPlayerEngine() }
                     let item = makePlayerItem(file)
-                    player.pause(); player.removeAllItems(); queuedTracks = [ObjectIdentifier(item): cachedID]
+                    pauseMusicOutput(); player.removeAllItems(); queuedTracks = [ObjectIdentifier(item): cachedID]
                     player.insert(item, after: nil); queuedEpoch = before.ownerEpoch
                     desiredKey = key; loadedKey = key
                     loadedProfile = (mediaWindow[cachedID] ?? cache.completedMedia(cachedID))?.profile ?? loadedProfile
@@ -1506,7 +1522,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         if action == "pause" {
             endPlaybackPriority()
             selectionToken = UUID(); selectingTrackID = nil
-            cancelRecovery(); player.pause(); permission.userPause(); finishNavigation(); controlRevision += 1
+            cancelRecovery(); pauseMusicOutput(); permission.userPause(); finishNavigation(); controlRevision += 1
             routeRevision = controlRevision
             publishNowPlaying()
             if commandInFlight, routeLoss == nil { pendingPause = true; return }
@@ -1598,7 +1614,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         if automatic, action == "next", state?.currentTrackId != tapTrack || state?.playId != tapPlay { return }
         trace("command-queue-ready ms=\(Int((ProcessInfo.processInfo.systemUptime - commandStarted) * 1000))")
         let action = action == "resume" && loadedKey != nil && completedKey == loadedKey ? "next" : action
-        if action == "pause" { player.pause(); permission.userPause() }
+        if action == "pause" { pauseMusicOutput(); permission.userPause() }
         let endedTrack = state?.currentTrackId
         let endedPlay = state?.playId
         controlRevision += 1
@@ -1786,7 +1802,7 @@ struct PlaybackNetworkSnapshot: Sendable {
             return true
         } catch {
             guard generation == sessionGeneration, revision == controlRevision, !RequestCancellation.matches(error), !Task.isCancelled else { return false }
-            player.pause(); permission.userPause()
+            pauseMusicOutput(); permission.userPause()
             message = "Audio output is unavailable. Tap Play to try again."
             return false
         }
@@ -1879,7 +1895,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         onPlaybackState?(metadataState)
         // Music polling still observes ownership, but must not clear a book's
         // Lock Screen metadata or replace its system controls while suspended.
-        if externalOutput { player.pause(); return }
+        if externalOutput { pauseMusicOutput(); return }
         let incomingKey = metadataState.currentTrackId.map { "\($0):\(metadataState.ownerEpoch):\(metadataState.playId)" }
         if let target = playbackPriority?.target, target != incomingKey { endPlaybackPriority() }
         // Acquire protection while the old audio is still running, before pausing
@@ -1904,7 +1920,7 @@ struct PlaybackNetworkSnapshot: Sendable {
                 previous?.intent == metadataState.intent && incomingKey == loadedKey &&
                 seekCheckpoint?.identity == PlaybackIdentity(metadataState)
             if !unchangedPausedSeek { cancelRecovery() }
-            player.pause()
+            pauseMusicOutput()
             if !ownsOutput { cancelPreparation() }
         }
         if previous?.upcomingTrackIds != metadataState.upcomingTrackIds {
@@ -1971,7 +1987,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         guard ownsOutput, permission.enabled, !permission.authorizationRevoked, let id = state.currentTrackId else {
             cancelRecovery(); mediaWindow = [:]
             aheadTask?.cancel(); aheadTask = nil
-            cancelPreparation(); prepareTask = nil; player.pause(); player.removeAllItems(); queuedTracks = [:]
+            cancelPreparation(); prepareTask = nil; pauseMusicOutput(); player.removeAllItems(); queuedTracks = [:]
             protectInstalledCache()
             loadedKey = nil; desiredKey = nil; seekCheckpoint = nil; resumeCheckpoint = nil; busy = false
             systemSession.clear()
@@ -2009,7 +2025,7 @@ struct PlaybackNetworkSnapshot: Sendable {
             desiredKey = key; aheadTask?.cancel(); aheadTask = nil; aheadCompletedRevision = nil
             cache.prioritizePlaybackStartup()
             if player.status == .failed || player.currentItem?.status == .unknown { resetPlayerEngine() }
-            player.pause(); player.removeAllItems(); queuedTracks = [:]; loadedKey = nil; busy = true
+            pauseMusicOutput(); player.removeAllItems(); queuedTracks = [:]; loadedKey = nil; busy = true
             protectInstalledCache()
             position = max(0, state.positionSeconds); duration = 0
             let preparationToken = preparationGeneration
@@ -2030,7 +2046,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         }
         if !state.playing {
             if !applyingSeek, seekCheckpoint == nil { cancelRecovery() }
-            player.pause(); aheadTask?.cancel(); aheadTask = nil
+            pauseMusicOutput(); aheadTask?.cancel(); aheadTask = nil
         } else { playIfAllowed() }
         synchronizeQueuedItems()
         if loadedKey != nil, state.playing { startReadAhead() }
@@ -2092,7 +2108,7 @@ struct PlaybackNetworkSnapshot: Sendable {
     }
     private func failPreparation() {
         if let target = playbackPriority?.target, target == desiredKey { endPlaybackPriority() }
-        cancelPreparation(); player.pause(); player.currentItem?.cancelPendingSeeks()
+        cancelPreparation(); pauseMusicOutput(); player.currentItem?.cancelPendingSeeks()
         cache.playbackStarted()
         busy = false; preparationSeeking = false; playbackFailed = true
         finishNavigation()
@@ -2117,7 +2133,7 @@ struct PlaybackNetworkSnapshot: Sendable {
     private func failRecovery() {
         if let target = playbackPriority?.target, target == loadedKey { endPlaybackPriority() }
         cache.playbackStarted()
-        cancelRecovery(); playbackFailed = true; player.pause()
+        cancelRecovery(); playbackFailed = true; pauseMusicOutput()
         finishNavigation()
         recoveryRetryAfter = ProcessInfo.processInfo.systemUptime + 15
         message = "Waiting for playback to reconnect. Tap Retry to try now."
@@ -2232,7 +2248,7 @@ struct PlaybackNetworkSnapshot: Sendable {
             cache.bypass(id, matching: originalURL)
         }
         aheadTask?.cancel(); aheadTask = nil; aheadGeneration = UUID(); aheadCompletedRevision = nil
-        player.pause(); message = "Reconnecting playback…"
+        pauseMusicOutput(); message = "Reconnecting playback…"
         PlaybackDiagnostics.event("recovery-start cached=\(cachedPlaybackMedia(id).flatMap { fileForPlayback($0) } != nil)")
         cache.traceLookup(cachedPlaybackMedia(id), purpose: "recovery")
         recoveryDeadlineTask = Task { @MainActor [weak self] in
@@ -2339,7 +2355,7 @@ struct PlaybackNetworkSnapshot: Sendable {
                         return
                     }
                     if self.handlePlaybackReadFailure(error) { return }
-                    self.player.pause()
+                    self.pauseMusicOutput()
                     if let failedItem = self.player.currentItem,
                        let failedURL = (failedItem.asset as? AVURLAsset)?.url, failedURL.isFileURL {
                         if failedItem.status == .failed || failedItem.error != nil {
@@ -2644,7 +2660,7 @@ struct PlaybackNetworkSnapshot: Sendable {
             self.failPreparation()
         }
         let item = makePlayerItem(file)
-        player.pause(); player.removeAllItems(); queuedTracks = [ObjectIdentifier(item): target]
+        pauseMusicOutput(); player.removeAllItems(); queuedTracks = [ObjectIdentifier(item): target]
         player.insert(item, after: nil); queuedEpoch = after.ownerEpoch
         state = after; mediaWindow[target] = media; track = media.track ?? cachedMetadata[target]
         artwork = nil; receiverArtwork = nil; systemArtwork = nil; refreshArtwork()
@@ -2757,7 +2773,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         restoredCacheEligibility = false
         if !cache.revokePersistedPlayback() { invalidateFailedCachePersistence() }
         authorizationRevision += 1
-        permission.revokeAuthorization(); player.pause(); cancelRecovery(); cancelPreparation(); prepareTask = nil
+        permission.revokeAuthorization(); pauseMusicOutput(); cancelRecovery(); cancelPreparation(); prepareTask = nil
         activationTask?.cancel(); activationTask = nil
         busy = false; preparationSeeking = false
         cache.playbackStarted(); endPlaybackPriority()
@@ -2791,7 +2807,7 @@ struct PlaybackNetworkSnapshot: Sendable {
             cachedResumeCandidate = nil; cachedReconcileRequired = true
             permission.beginReconciliation(); cancelPreparation(); cancelRecovery()
             activationTask?.cancel(); activationTask = nil
-            player.pause(); busy = false; preparationSeeking = false
+            pauseMusicOutput(); busy = false; preparationSeeking = false
             cache.playbackStarted(); endPlaybackPriority(); finishNavigation()
             message = Self.changedQueueMessage
             cachedSyncAfter = 0; synchronizeCachedTransitions()
@@ -2860,7 +2876,7 @@ struct PlaybackNetworkSnapshot: Sendable {
                 if case APIError.rejected(let status, _, _) = error, [401, 403, 409].contains(status) {
                     self.handlePlaybackAccessFailure(error)
                     self.cachedControl = nil; self.cachedControlTask = nil
-                    self.player.pause(); self.permission.userPause()
+                    self.pauseMusicOutput(); self.permission.userPause()
                     if status == 409 { self.message = Self.changedQueueMessage }
                     self.publishNowPlaying()
                     if status == 409 {
@@ -2895,12 +2911,12 @@ struct PlaybackNetworkSnapshot: Sendable {
               let after = before.advancingCached(to: id, automatic: automatic) else { return nil }
         return CachedSuccessor(before: before, after: after, id: id, file: file, media: media)
     }
-    private func advanceCachedSuccessor(automatic: Bool = true) -> Bool {
+    private func advanceCachedSuccessor(automatic: Bool = true, prepared: CachedSuccessor? = nil, installed: AVPlayerItem? = nil, transitionID: String? = nil) -> Bool {
         defer { persistMusicCheckpoint(force: true) }
         let started = ProcessInfo.processInfo.systemUptime
         // Explicit intent can replace an unhealthy current engine with an
         // authorized complete successor without waiting for a server request.
-        guard let successor = cachedSuccessor(automatic: automatic),
+        guard let successor = prepared ?? cachedSuccessor(automatic: automatic),
               permission.allowsPlayback(ownsOutput: ownsOutput, serverPlaying: successor.before.playing, mediaReady: true) else { return false }
         let before = successor.before, after = successor.after, id = successor.id, file = successor.file
         cache.traceLookup(successor.media, purpose: "next")
@@ -2910,7 +2926,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         var command = PlaybackCommand(action: "next", deviceId: deviceId)
         command.ownerEpoch = before.ownerEpoch; command.expectedRevision = before.queueRevision
         command.expectedCurrent = before.currentTrackId; command.expectedNext = id
-        command.automatic = automatic; command.transitionId = automatic ? (endedTransitionID ?? UUID().uuidString.lowercased()) : UUID().uuidString.lowercased()
+        command.automatic = automatic; command.transitionId = transitionID ?? (automatic ? (endedTransitionID ?? UUID().uuidString.lowercased()) : UUID().uuidString.lowercased())
         cachedTransitions.append(command)
         cachedExpected[command.transitionId!] = after
         cachedBefore[command.transitionId!] = before
@@ -2925,7 +2941,8 @@ struct PlaybackNetworkSnapshot: Sendable {
         }
         let queueStarted = ProcessInfo.processInfo.systemUptime
         let item: AVPlayerItem
-        if let next = player.items().dropFirst().first, queuedTracks[ObjectIdentifier(next)] == id,
+        if let installed, player.currentItem === installed { item = installed }
+        else if let next = player.items().dropFirst().first, queuedTracks[ObjectIdentifier(next)] == id,
            next.status != .failed, (next.asset as? AVURLAsset)?.url == file {
             if let old = player.currentItem { queuedTracks.removeValue(forKey: ObjectIdentifier(old)) }
             player.advanceToNextItem(); protectInstalledCache(); item = next
@@ -3099,7 +3116,7 @@ struct PlaybackNetworkSnapshot: Sendable {
                         self.cachedTransitions = []; self.cachedExpected = [:]; self.cachedBefore = [:]; self.cachedSubmitted = []; self.cachedMutationDependency = nil; self.cachedReconcileRequired = true
                         self.retireCachedControl()
                         self.aheadTask?.cancel(); self.aheadTask = nil
-                        self.player.pause(); self.permission.userPause(); self.cancelRecovery()
+                        self.pauseMusicOutput(); self.permission.userPause(); self.cancelRecovery()
                         self.finishNavigation(); self.message = Self.changedQueueMessage
                         self.publishNowPlaying()
                         PlaybackDiagnostics.event("cached-transition tail-changed")
@@ -3143,7 +3160,7 @@ struct PlaybackNetworkSnapshot: Sendable {
                     self.permission.beginReconciliation()
                     self.cancelPreparation()
                     self.protectCachedReconciliation()
-                    self.player.pause(); self.cancelRecovery()
+                    self.pauseMusicOutput(); self.cancelRecovery()
                     self.activationTask?.cancel(); self.activationTask = nil
                     if self.busy || self.preparationSeeking {
                         self.desiredKey = nil; self.loadedKey = nil; self.busy = false; self.preparationSeeking = false
@@ -3201,7 +3218,7 @@ struct PlaybackNetworkSnapshot: Sendable {
             guard let self, self.preparationGeneration == token else { return }
             self.cachedResumeCandidate = nil
             self.permission.userPause()
-            self.player.pause(); self.finishNavigation()
+            self.pauseMusicOutput(); self.finishNavigation()
             self.message = Self.changedQueueMessage
             self.publishNowPlaying()
             self.finishPreparationBackgroundTask()
@@ -3209,14 +3226,237 @@ struct PlaybackNetworkSnapshot: Sendable {
     }
 
     private func protectInstalledCache() {
-        sound.retain(items: player.items())
-        cache.protect(Set(player.items().compactMap { ($0.asset as? AVURLAsset)?.url }.filter(\.isFileURL)))
-        let urls = Set(player.items().compactMap { ($0.asset as? AVURLAsset)?.url })
+        let installed = player.items() + (soundStage?.standby?.items() ?? []) + (soundTail?.items() ?? [])
+        sound.retain(items: installed)
+        cache.protect(Set(installed.compactMap { ($0.asset as? AVURLAsset)?.url }.filter(\.isFileURL)))
+        let urls = Set(installed.compactMap { ($0.asset as? AVURLAsset)?.url })
         downloadedInstalled = downloadedInstalled.filter { _, song in musicDownloads?.url(for: song).map(urls.contains) == true }
         musicDownloads?.protect((downloadedQueue?.songs ?? []) + Array(downloadedInstalled.values))
     }
+
+    // A prepared marker is deliberately not a replayable transition receipt.
+    // Restore ignores it and starts paused at the last confirmed checkpoint.
+    private final class SoundStage {
+        let id = UUID()
+        let engine: AVQueuePlayer
+        let old: AVPlayerItem
+        let next: AVPlayerItem
+        let file: URL
+        let media: MediaItem
+        let session: UUID
+        let control: Int
+        let authorization: Int
+        let localID: UUID?
+        let localOccurrence: UUID?
+        let localVersion: Int
+        let localAfter: DownloadedMusicQueue?
+        let cached: CachedSuccessor?
+        let preferences: NativeSoundPreferences
+        let marker: URL
+        var standby: AVQueuePlayer?
+        var boundary: Any?
+        var task: Task<Void, Never>?
+        var armed = false
+        init(engine: AVQueuePlayer, old: AVPlayerItem, next: AVPlayerItem, file: URL, media: MediaItem,
+             session: UUID, control: Int, authorization: Int, local: DownloadedMusicQueue?, localVersion: Int,
+             localAfter: DownloadedMusicQueue?, cached: CachedSuccessor?, preferences: NativeSoundPreferences) {
+            self.engine = engine; self.old = old; self.next = next; self.file = file; self.media = media
+            self.session = session; self.control = control; self.authorization = authorization
+            localID = local?.id; localOccurrence = local?.occurrence; self.localVersion = localVersion
+            self.localAfter = localAfter; self.cached = cached; self.preferences = preferences
+            marker = file.deletingLastPathComponent().appendingPathComponent(id.uuidString + ".sound-stage")
+        }
+    }
+    @ObservationIgnored private var soundStage: SoundStage?
+    @ObservationIgnored private var soundTail: AVQueuePlayer?
+    @ObservationIgnored private var soundFade: Task<Void, Never>?
+    private var nextSoundAttemptAfter = 0.0
+    var soundTransitionPrepared: Bool { soundStage?.armed == true }
+    var soundTransitionOverlapping: Bool { soundTail != nil }
+
+    private func pauseMusicOutput() {
+        cancelSoundTransition()
+        player.pause()
+    }
+    private func cancelSoundTransition() {
+        if let stage = soundStage {
+            soundStage = nil; stage.task?.cancel(); stage.engine.actionAtItemEnd = .pause
+            if let boundary = stage.boundary { stage.engine.removeTimeObserver(boundary); stage.boundary = nil }
+            stage.standby?.pause(); stage.standby?.cancelPendingPrerolls(); stage.standby?.removeAllItems()
+            if stage.engine.currentItem === stage.next { stage.engine.pause() }
+            else if stage.engine.items().contains(where: { $0 === stage.next }) { stage.engine.remove(stage.next) }
+            Task { await SoundTransitionStorage.shared.remove(stage.marker) }
+        }
+        soundFade?.cancel(); soundFade = nil
+        soundTail?.pause(); soundTail?.removeAllItems(); soundTail = nil
+        player.volume = 1
+    }
+    private func soundStageMatches(_ stage: SoundStage, advanced: Bool = false) -> Bool {
+        guard soundStage === stage, stage.session == sessionGeneration, stage.control == controlRevision,
+              stage.authorization == authorizationRevision, stage.engine === player, !externalOutput,
+              stage.preferences == sound.preferences, !busy, !recovering, !preparationSeeking,
+              permission.allowsPlayback(ownsOutput: controlsLocalOutput, serverPlaying: currentPlayingIntent, mediaReady: true),
+              sleepTimer.choice != .endOfSong, !(sleepTimer.deadline.map { $0 <= Date() } ?? false),
+              stage.engine.currentItem === (advanced ? stage.next : stage.old) else { return false }
+        if let queue = downloadedQueue {
+            guard queue.id == stage.localID, queue.occurrence == stage.localOccurrence, downloadedVersion == stage.localVersion,
+                  let next = stage.localAfter?.current, musicDownloads?.file(next) == stage.file else { return false }
+        } else {
+            guard stage.localID == nil, let plan = stage.cached, let current = state,
+                  PlaybackIdentity(current) == PlaybackIdentity(plan.before), current.queueRevision == plan.before.queueRevision,
+                  current.intent == plan.before.intent, current.seekIntent == plan.before.seekIntent,
+                  current.playing == plan.before.playing, current.repeatMode == plan.before.repeatMode,
+                  current.shuffle == plan.before.shuffle, current.upcomingTrackIds == plan.before.upcomingTrackIds,
+                  !cachedReconcileRequired, cachedTransitions.count < 63,
+                  !commandMutationInFlight || cachedMutationDependency != nil,
+                  fileForPlayback(stage.media) == stage.file else { return false }
+        }
+        return true
+    }
+    private func validateSoundTransition() {
+        if let stage = soundStage, !soundStageMatches(stage, advanced: stage.engine.currentItem === stage.next) { cancelSoundTransition() }
+    }
+    private func refreshSoundTransition() {
+        validateSoundTransition()
+        guard soundStage == nil, soundTail == nil, sound.preferences.transition != .off,
+              ProcessInfo.processInfo.systemUptime >= nextSoundAttemptAfter,
+              controlsLocalOutput, !externalOutput, !busy, !recovering, !preparationSeeking,
+              loadedKey != nil, loadedKey != completedKey, isPlaying, !endedInFlight,
+              sleepTimer.choice != .endOfSong, let old = player.currentItem,
+              old.status == .readyToPlay, player.timeControlStatus == .playing else { return }
+        let prefs = sound.preferences
+        if prefs.transition == .crossfade && repeatMode == "one" { return }
+        var localAfter: DownloadedMusicQueue?, cached: CachedSuccessor?, media: MediaItem?, file: URL?
+        if var queue = downloadedQueue, queue.advance(automatic: true), let next = queue.current,
+           let verified = musicDownloads?.file(next) {
+            localAfter = queue; media = next.media; file = verified
+            downloadedInstalled[next.key] = next
+        } else if downloadedQueue == nil, let successor = cachedSuccessor(automatic: true) {
+            cached = successor; media = successor.media; file = successor.file
+        }
+        guard let media, let file, file.isFileURL else { return }
+        let remaining = old.duration.seconds - old.currentTime().seconds
+        if let deadline = sleepTimer.deadline, (!remaining.isFinite || deadline.timeIntervalSinceNow <= remaining) { return }
+        nextSoundAttemptAfter = ProcessInfo.processInfo.systemUptime + 2
+        let next: AVPlayerItem
+        if prefs.transition == .gapless, let installed = player.items().dropFirst().first,
+           (installed.asset as? AVURLAsset)?.url == file, installed.status != .failed { next = installed }
+        else { next = makePlayerItem(file) }
+        // The engine is allowed exactly one verified automatic successor.
+        for extra in player.items().dropFirst() where extra !== next { player.remove(extra) }
+        queuedTracks[ObjectIdentifier(next)] = media.trackId
+        let stage = SoundStage(engine: player, old: old, next: next, file: file, media: media,
+            session: sessionGeneration, control: controlRevision, authorization: authorizationRevision,
+            local: downloadedQueue, localVersion: downloadedVersion, localAfter: localAfter, cached: cached, preferences: prefs)
+        soundStage = stage
+        if prefs.transition == .crossfade {
+            let standby = AVQueuePlayer(); standby.allowsExternalPlayback = false; standby.actionAtItemEnd = .pause
+            standby.volume = 0; standby.insert(next, after: nil); stage.standby = standby
+        } else if !player.items().contains(where: { $0 === next }) { player.insert(next, after: old) }
+        sound.prepare(next, media: media); protectInstalledCache()
+        stage.task = Task { [weak self, weak stage] in
+            guard let self, let stage else { return }
+            for _ in 0..<500 {
+                guard self.soundStageMatches(stage), !Task.isCancelled, next.status != .failed else {
+                    if self.soundStage === stage { self.cancelSoundTransition() }; return
+                }
+                if next.status == .readyToPlay { break }
+                do { try await Task.sleep(for: .milliseconds(10)) } catch { return }
+            }
+            guard next.status == .readyToPlay, self.soundStageMatches(stage), !Task.isCancelled else {
+                if self.soundStage === stage { self.cancelSoundTransition() }; return
+            }
+            let marker = SoundTransitionStorage.Marker(id: stage.id, current: self.currentTrackID ?? 0, next: media.trackId,
+                source: media.sourceRevision, localQueue: stage.localID, occurrence: stage.localOccurrence,
+                ownerEpoch: stage.cached?.before.ownerEpoch, playID: stage.cached?.before.playId)
+            let saved = await SoundTransitionStorage.shared.prepare(marker, at: stage.marker)
+            guard saved, self.soundStageMatches(stage), !Task.isCancelled else {
+                await SoundTransitionStorage.shared.remove(stage.marker)
+                if self.soundStage === stage { self.cancelSoundTransition() }; return
+            }
+            stage.armed = true
+            if prefs.transition == .gapless { stage.engine.actionAtItemEnd = .advance }
+            else { self.armCrossfade(stage) }
+        }
+    }
+    private func armCrossfade(_ stage: SoundStage) {
+        let length = stage.old.duration.seconds
+        guard length.isFinite, length > 1, soundStageMatches(stage) else { cancelSoundTransition(); return }
+        let seconds = min(stage.preferences.crossfadeSeconds, length / 2)
+        let target = length - seconds
+        if stage.old.currentTime().seconds >= target { beginCrossfade(stage); return }
+        stage.boundary = stage.engine.addBoundaryTimeObserver(forTimes: [NSValue(time: CMTime(seconds: target, preferredTimescale: 600))], queue: .main) { [weak self, weak stage] in
+            MainActor.assumeIsolated { if let self, let stage { self.beginCrossfade(stage) } }
+        }
+    }
+    private func beginCrossfade(_ stage: SoundStage) {
+        guard stage.armed, soundStageMatches(stage), stage.engine.timeControlStatus == .playing,
+              let incoming = stage.standby, incoming.currentItem === stage.next, stage.next.status == .readyToPlay else {
+            cancelSoundTransition(); return
+        }
+        let seconds = min(stage.preferences.crossfadeSeconds, stage.old.duration.seconds - stage.old.currentTime().seconds)
+        guard seconds.isFinite, seconds > 0.25,
+              !(sleepTimer.deadline.map { $0.timeIntervalSinceNow <= seconds } ?? false) else { cancelSoundTransition(); return }
+        soundStage = nil; stage.task = nil
+        if let boundary = stage.boundary { stage.engine.removeTimeObserver(boundary); stage.boundary = nil }
+        if let observer = timeObserver { stage.engine.removeTimeObserver(observer); timeObserver = nil }
+        statusObservation = nil; currentObservation = nil; itemObservation = nil
+        player = incoming; stage.standby = nil; installTimeObserver()
+        if systemSession.replacePlayer(player) { nowPlayingGate = NowPlayingUpdateGate(); configureSystemControls() }
+        guard commitSoundTransition(stage) else {
+            incoming.pause(); incoming.removeAllItems(); stage.engine.pause(); stage.engine.removeAllItems()
+            Task { await SoundTransitionStorage.shared.remove(stage.marker) }; return
+        }
+        soundTail = stage.engine; protectInstalledCache()
+        let session = sessionGeneration, revision = controlRevision, authorization = authorizationRevision
+        let occurrence = downloadedQueue?.occurrence, key = loadedKey, started = ProcessInfo.processInfo.systemUptime
+        soundFade = Task { [weak self, weak incoming] in
+            guard let self, let incoming else { return }
+            while !Task.isCancelled {
+                guard self.player === incoming, self.sessionGeneration == session, self.controlRevision == revision,
+                      self.authorizationRevision == authorization, self.loadedKey == key,
+                      self.downloadedQueue?.occurrence == occurrence, !self.externalOutput,
+                      self.permission.allowsPlayback(ownsOutput: self.controlsLocalOutput, serverPlaying: self.currentPlayingIntent, mediaReady: true) else { break }
+                if self.checkSleepTimer() { break }
+                let fraction = min(1, (ProcessInfo.processInfo.systemUptime - started) / seconds)
+                incoming.volume = Float(fraction); stage.engine.volume = Float(1 - fraction)
+                if fraction >= 1 { break }
+                do { try await Task.sleep(for: .milliseconds(20)) } catch { break }
+            }
+            stage.engine.pause(); stage.engine.removeAllItems()
+            if self.soundTail === stage.engine { self.soundTail = nil; self.soundFade = nil }
+            if self.player === incoming { incoming.volume = 1 }
+            self.protectInstalledCache()
+        }
+    }
+    private func adoptSoundTransitionIfNeeded() {
+        guard let stage = soundStage, stage.engine.currentItem === stage.next else { return }
+        guard stage.armed, stage.preferences.transition == .gapless, soundStageMatches(stage, advanced: true) else {
+            cancelSoundTransition(); return
+        }
+        soundStage = nil; stage.task = nil; stage.engine.actionAtItemEnd = .pause
+        _ = commitSoundTransition(stage)
+    }
+    @discardableResult private func commitSoundTransition(_ stage: SoundStage) -> Bool {
+        Task { await SoundTransitionStorage.shared.remove(stage.marker) }
+        if let after = stage.localAfter, let song = after.current {
+            downloadedQueue = after; downloadedVersion += 1
+            let key = "download:\(after.id):\(after.occurrence)"
+            loadedKey = key; desiredKey = key; completedKey = nil; loadedProfile = "original"
+            track = song.track; position = 0; duration = song.durationSeconds ?? 0
+            artwork = nil; receiverArtwork = nil; systemArtwork = nil; refreshArtwork(); updateReceiverMetadata()
+            resetProgressClock(); playbackFailed = false; message = nil; player.play()
+            protectInstalledCache(); publishNowPlaying(); persistMusicCheckpoint(force: true)
+            Task { await reconcileDownloadedMusic(report: true) }
+            return true
+        }
+        guard let plan = stage.cached,
+              advanceCachedSuccessor(prepared: plan, installed: stage.next, transitionID: stage.id.uuidString.lowercased()) else { return false }
+        synchronizeCachedTransitions(); return true
+    }
+
     private func soundMedia(_ url: URL) -> MediaItem? {
-        if let song = downloadedQueue?.current, musicDownloads?.file(song) == url { return song.media }
+        if let song = downloadedInstalled.values.first(where: { musicDownloads?.file($0) == url }) { return song.media }
         return mediaWindow.values.first { media in
             cache.file(for: media) == url || musicDownloads?.song(for: media).flatMap({ musicDownloads?.file($0) }) == url ||
             (!url.isFileURL && url.path == "/api/v1/stream/\(media.trackId)")
@@ -3228,7 +3468,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         return item
     }
     private func refreshSoundProcessing() {
-        for item in player.items() {
+        for item in player.items() + (soundStage?.standby?.items() ?? []) + (soundTail?.items() ?? []) {
             let url = (item.asset as? AVURLAsset)?.url
             sound.prepare(item, media: sound.preferences.normalization == .off ? nil : url.flatMap { soundMedia($0) })
         }
@@ -3242,6 +3482,7 @@ struct PlaybackNetworkSnapshot: Sendable {
     }
 
     func playDownloaded(_ collection: MusicDownloadCollection, startingKey: String? = nil, shuffled: Bool = false) async {
+        adoptSoundTransitionIfNeeded(); cancelSoundTransition()
         guard let downloads = musicDownloads, !permission.authorizationRevoked else { return }
         onUserPlaybackIntent?(); onExplicitMusic?(); externalOutput = false
         explicitPlaybackIntent = UUID(); startAdmission = UUID(); controlRevision += 1
@@ -3290,7 +3531,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         if cancelSynchronization { downloadedSyncTask?.cancel() }
         downloadedSyncTask = nil; downloadedPending = nil; downloadedBase = nil
         downloadedQueue = nil; downloadedBoundVersion = -1; downloadedSyncConflict = false; sleepTimer.cancel()
-        if !retainInstalled { player.pause(); player.removeAllItems(); downloadedInstalled = [:] }
+        if !retainInstalled { pauseMusicOutput(); player.removeAllItems(); downloadedInstalled = [:] }
         protectInstalledCache()
     }
     private func loadDownloadedCurrent(position target: Double, explicit: Bool, forceReplacement: Bool = false) async {
@@ -3325,11 +3566,11 @@ struct PlaybackNetworkSnapshot: Sendable {
                 let key = "download:\(queue.id):\(occurrence)"
                 let item: AVPlayerItem
                 if !forceReplacement, self.loadedKey == key, let installed = self.player.currentItem, (installed.asset as? AVURLAsset)?.url == file,
-                   installed.status != .failed { item = installed; self.player.pause() }
+                   installed.status != .failed { item = installed; self.pauseMusicOutput() }
                 else {
                     if self.player.status == .failed { self.resetPlayerEngine() }
                     item = self.makePlayerItem(file)
-                    self.player.pause(); self.player.removeAllItems(); self.queuedTracks = [ObjectIdentifier(item): song.id]
+                    self.pauseMusicOutput(); self.player.removeAllItems(); self.queuedTracks = [ObjectIdentifier(item): song.id]
                     self.downloadedInstalled[song.key] = song; self.player.insert(item, after: nil)
                 }
                 self.loadedKey = key; self.desiredKey = key; self.completedKey = nil; self.loadedProfile = "original"
@@ -3354,7 +3595,7 @@ struct PlaybackNetworkSnapshot: Sendable {
     private func pauseDownloadedMusic(synchronize: Bool = true) {
         guard downloadedQueue != nil else { return }
         downloadedLoadGeneration = UUID(); downloadedLoadTask?.cancel(); downloadedLoadTask = nil
-        player.pause(); player.currentItem?.cancelPendingSeeks(); permission.userPause()
+        pauseMusicOutput(); player.currentItem?.cancelPendingSeeks(); permission.userPause()
         downloadedQueue?.setPlaying(false); downloadedVersion += 1; controlRevision += 1; busy = false
         endPlaybackPriority(); publishNowPlaying()
         persistMusicCheckpoint(force: true)
@@ -3362,7 +3603,7 @@ struct PlaybackNetworkSnapshot: Sendable {
     }
     private func failDownloadedItem() {
         guard downloadedQueue != nil else { return }
-        player.pause(); permission.userPause(); downloadedQueue?.setPlaying(false); downloadedVersion += 1
+        pauseMusicOutput(); permission.userPause(); downloadedQueue?.setPlaying(false); downloadedVersion += 1
         busy = false; playbackFailed = true; endPlaybackPriority()
         message = "This downloaded song couldn’t play. Try it again or choose another downloaded song."
         publishNowPlaying()
@@ -3511,7 +3752,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         sleepTimer.validateLocal(session: local.id, occurrence: local.occurrence)
         if !fresh.playing {
             downloadedLoadGeneration = UUID(); downloadedLoadTask?.cancel(); downloadedLoadTask = nil
-            player.pause(); permission.userPause(); busy = false; endPlaybackPriority()
+            pauseMusicOutput(); permission.userPause(); busy = false; endPlaybackPriority()
         } else if !base.playing, fresh.intent > base.intent, permission.enabled, !permission.interrupted {
             permission.userPlay()
         }
@@ -3621,6 +3862,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         }
     }
     private func enqueueAhead(_ manifest: Manifest, expectedRevision: Int? = nil) async throws {
+        guard soundStage == nil else { return }
         let revision = expectedRevision ?? manifest.queueRevision
         guard state?.queueRevision == revision, player.currentItem != nil, !endedInFlight else { return }
         // currentItem KVO does not fire when a future item is appended. Protect
@@ -3808,7 +4050,7 @@ struct PlaybackNetworkSnapshot: Sendable {
                 self.refreshOutput(trigger: "playback-activated"); self.player.play()
             } catch {
                 guard !Task.isCancelled, self.sessionGeneration == generation, self.activationGeneration == activation, !RequestCancellation.matches(error) else { return }
-                self.player.pause(); self.permission.userPause(); self.finishNavigation()
+                self.pauseMusicOutput(); self.permission.userPause(); self.finishNavigation()
                 self.message = "Audio is unavailable. Tap Play to try again."
             }
         }

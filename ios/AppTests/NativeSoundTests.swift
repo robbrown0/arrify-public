@@ -99,3 +99,102 @@ private actor LoudnessSignalTransport: HTTPTransport {
         return try await fallback.send(request)
     }
 }
+
+extension PlaybackTransitionTests {
+    @MainActor func testGaplessDownloadedTransitionKeepsEngineAndAdvancesOnceOffline() async throws {
+        let (player, transport) = try await fixture(monitorNetwork: false)
+        let (downloads, collection, root) = try await permanentDownloads(player)
+        defer {
+            player.sound.set(NativeSoundPreferences()); player.stop(); downloads.clear()
+            try? FileManager.default.removeItem(at: root)
+        }
+        await player.sound.configure()
+        await transport.setNetworkUnavailable(true)
+        await player.playDownloaded(collection)
+        var preferences = NativeSoundPreferences(); preferences.transition = .gapless
+        player.sound.set(preferences)
+        await player.send("seek", seek: 177)
+        for _ in 0..<500 where !player.soundTransitionPrepared { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(player.soundTransitionPrepared)
+        let engine = player.player, old = try XCTUnwrap(engine.currentItem)
+        let next = try XCTUnwrap(engine.items().dropFirst().first)
+        for _ in 0..<800 where player.currentTrackID == 1 { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(player.currentTrackID, 2)
+        XCTAssertTrue(player.player === engine)
+        XCTAssertTrue(engine.currentItem === next, "Adoption must reuse the exact prepared file item")
+        XCTAssertTrue(player.isPlaying)
+        NotificationCenter.default.post(name: AVPlayerItem.didPlayToEndTimeNotification, object: old)
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(player.currentTrackID, 2, "The old end callback must not advance a second time")
+        let requests = await transport.nextRequests
+        XCTAssertEqual(requests, 0)
+        XCTAssertEqual((engine.currentItem?.asset as? AVURLAsset)?.url, downloads.file(collection.songs[1]))
+    }
+
+    @MainActor func testCrossfadeDownloadedPromotionAndPauseStopBothEnginesOffline() async throws {
+        let (player, transport) = try await fixture(monitorNetwork: false)
+        let (downloads, collection, root) = try await permanentDownloads(player)
+        defer {
+            player.sound.set(NativeSoundPreferences()); player.stop(); downloads.clear()
+            try? FileManager.default.removeItem(at: root)
+        }
+        await player.sound.configure(); await transport.setNetworkUnavailable(true)
+        await player.playDownloaded(collection)
+        var preferences = NativeSoundPreferences(); preferences.transition = .crossfade; preferences.crossfadeSeconds = 6
+        player.sound.set(preferences)
+        await player.send("seek", seek: 172)
+        let outgoing = player.player
+        for _ in 0..<500 where !player.soundTransitionPrepared { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(player.soundTransitionPrepared)
+        for _ in 0..<800 where !player.soundTransitionOverlapping { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(player.soundTransitionOverlapping)
+        XCTAssertEqual(player.currentTrackID, 2)
+        let incoming = player.player
+        XCTAssertFalse(incoming === outgoing)
+        XCTAssertGreaterThan(outgoing.rate, 0)
+        XCTAssertGreaterThan(incoming.rate, 0)
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertGreaterThan(incoming.volume, 0)
+        XCTAssertLessThan(incoming.volume, 1)
+        XCTAssertEqual(incoming.volume + outgoing.volume, 1, accuracy: 0.02)
+        await player.send("pause")
+        XCTAssertEqual(incoming.rate, 0)
+        XCTAssertEqual(outgoing.rate, 0)
+        XCTAssertFalse(player.soundTransitionOverlapping)
+        XCTAssertEqual(player.currentTrackID, 2)
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(incoming.rate, 0, "A cancelled fade must never resume its promoted player")
+        let requests = await transport.nextRequests
+        XCTAssertEqual(requests, 0)
+    }
+
+    @MainActor func testEndOfSongTimerAndCallRevokeAnArmedGaplessTransition() async throws {
+        let (player, transport) = try await fixture(monitorNetwork: false)
+        let (downloads, collection, root) = try await permanentDownloads(player)
+        defer {
+            player.sound.set(NativeSoundPreferences()); player.stop(); downloads.clear()
+            try? FileManager.default.removeItem(at: root)
+        }
+        await player.sound.configure(); await transport.setNetworkUnavailable(true)
+        await player.playDownloaded(collection)
+        var preferences = NativeSoundPreferences(); preferences.transition = .gapless
+        player.sound.set(preferences)
+        for _ in 0..<500 where !player.soundTransitionPrepared { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(player.soundTransitionPrepared)
+        player.setSleepTimer(.endOfSong)
+        XCTAssertFalse(player.soundTransitionPrepared)
+        XCTAssertEqual(player.player.actionAtItemEnd, .pause)
+        await player.send("seek", seek: 179)
+        for _ in 0..<500 where player.showsPauseControl { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(player.currentTrackID, 1)
+        XCTAssertEqual(player.player.rate, 0)
+        XCTAssertFalse(player.soundTransitionPrepared)
+        player.setSleepTimer(.off)
+        await player.send("resume")
+        for _ in 0..<500 where !player.soundTransitionPrepared { try await Task.sleep(for: .milliseconds(10)) }
+        player.handleAudioSessionLifecycle(.inactive(.unknown))
+        XCTAssertFalse(player.soundTransitionPrepared)
+        XCTAssertEqual(player.player.rate, 0)
+        XCTAssertEqual(player.player.actionAtItemEnd, .pause)
+    }
+}
