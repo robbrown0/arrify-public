@@ -536,7 +536,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.json(self.server.branding.update(user,self.body(maximum=1400000)))
         # A downloaded playlist carries at most 10,000 integer identities, not
         # media or credentials. Keep its explicit larger envelope bounded.
-        data=self.body(maximum=256*1024 if path=='/api/v1/native/music-downloads/playback' else 128000); a,lib,p=self.server.accounts,self.server.library,self.server.player
+        data=self.body(maximum=256*1024) if path=='/api/v1/native/music-downloads/playback' else self.body()
+        a,lib,p=self.server.accounts,self.server.library,self.server.player
         from .account_email_http import dispatch as email_dispatch
         if email_dispatch(self,path,data):return
         if native_http.dispatch(self,path,data):return
