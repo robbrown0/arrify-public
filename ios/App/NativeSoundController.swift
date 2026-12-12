@@ -159,6 +159,7 @@ import ArrifyCore
             if mode == .track { return }
         }
         let ticket = generation, analysisID = record.analysisID
+        analyzing = true
         record.analysis = Task { [weak self, weak record] in
             guard let self, let record else { return }
             defer {
