@@ -182,9 +182,9 @@ private struct TaggedSongDetailContent: View {
                 } else {
                     Text("No exact match found. You can search your library for other versions.").font(.subheadline).foregroundStyle(.secondary)
                 }
-                NavigationLink("Search your library", systemImage: "magnifyingglass") {
+                NavigationLink {
                     BrowserScreen(model: model, title: "Songs", kind: "tracks", externalQuery: song.title)
-                }
+                } label: { Label("Search your library", systemImage: "magnifyingglass") }
             }.padding(18).frame(maxWidth: .infinity, alignment: .leading).background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 18))
             VStack(spacing: 12) {
                 if model.songIdentification.shazamSaved.contains(song.id) {

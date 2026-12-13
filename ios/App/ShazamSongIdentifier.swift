@@ -49,8 +49,8 @@ import AVFoundation
             return song.valid ? .match(song) : .failed(signature: nil)
         case .noMatch: return .noMatch
         case .error(_, let signature):
-            let data = signature?.dataRepresentation
-            return .failed(signature: data.flatMap { Self.signature($0) == nil ? nil : $0 })
+            let data = signature.dataRepresentation
+            return .failed(signature: Self.signature(data) == nil ? nil : data)
         @unknown default: return .failed(signature: nil)
         }
     }
