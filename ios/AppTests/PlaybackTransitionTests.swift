@@ -34,6 +34,42 @@ final class PlaybackTransitionTests: XCTestCase {
         return (downloads, collection, base)
     }
 
+    @MainActor func testDownloadPresentationKeepsSavedFilesReadyAcrossPausePriorityAndAutomaticRetry() async throws {
+        let (player, transport) = try await fixture()
+        let (downloads, saved, base) = try await permanentDownloads(player)
+        defer { player.stop(); downloads.clear(); try? FileManager.default.removeItem(at: base) }
+        let priority = UUID()
+        downloads.setExplicitPlaybackPriority(priority, enabled: true)
+        XCTAssertEqual(downloads.status(saved).phase, .downloaded, "Playback priority does not relabel completed files")
+        downloads.clear()
+        let scopeValue = await player.api.musicCacheScope(), scope = try XCTUnwrap(scopeValue)
+        let digest = SHA256.hash(data: Data(scope.utf8)).map { String(format: "%02x", $0) }.joined()
+        let files = MusicDownloadFiles(root: base.appending(path: digest), authority: MusicDownloadAuthority())
+        _ = try await files.load()
+        let track = try JSONDecoder().decode(Track.self, from: Data(#"{"id":55,"title":"Pending song","artist":"Artist","album":"Offline album"}"#.utf8))
+        let pending = DownloadedSong(track: track, sourceRevision: String(repeating: "a", count: 64), sizeBytes: 1000000, mimeType: "audio/mpeg")
+        let partial = MusicDownloadCollection(id: saved.id, source: saved.source, item: saved.item,
+            revision: saved.revision, songs: saved.songs + [pending])
+        try await files.save(partial)
+        await transport.setNetworkUnavailable(true)
+        await downloads.configure()
+        downloads.setExplicitPlaybackPriority(priority, enabled: true)
+        XCTAssertEqual(downloads.status(partial).phase, .waitingForPlayback)
+        XCTAssertEqual(downloads.status(partial).ready, 4)
+        await downloads.pause(partial.id, paused: true)
+        XCTAssertEqual(downloads.status(try XCTUnwrap(downloads.collections[partial.id])).phase, .paused)
+        downloads.setExplicitPlaybackPriority(priority, enabled: false)
+        await downloads.pause(partial.id, paused: false)
+        for _ in 0..<200 where downloads.errors[pending.key] == nil { try await Task.sleep(for: .milliseconds(100)) }
+        let retrying = downloads.status(try XCTUnwrap(downloads.collections[partial.id]))
+        XCTAssertEqual(retrying.phase, .retrying)
+        XCTAssertFalse(retrying.needsResume, "Automatic retry is not a user-paused download")
+        XCTAssertEqual(retrying.ready, 4)
+        XCTAssertGreaterThan(retrying.fraction, 0)
+        XCTAssertLessThan(retrying.fraction, 1)
+        for song in saved.songs { XCTAssertNotNil(downloads.file(song)) }
+    }
+
     @MainActor func testPermanentDownloadsPlayAndSkipMoreThanTwiceWithAllNetworkingBlocked() async throws {
         let (player, transport) = try await fixture()
         let (downloads, collection, root) = try await permanentDownloads(player)

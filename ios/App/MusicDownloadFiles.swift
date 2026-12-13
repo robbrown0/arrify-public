@@ -8,8 +8,19 @@ final class MusicDownloadAuthority: @unchecked Sendable {
     private let lock = NSLock()
     private var active = true
     private var protected: Set<String> = []
+    private var retained: Set<String>?
     func invalidate() { lock.withLock { active = false } }
     func protect(_ keys: Set<String>) { lock.withLock { protected = keys } }
+    func retain(_ keys: Set<String>) { lock.withLock { retained = keys } }
+    /// Recheck live references at each deletion. A queued pruning operation can
+    /// carry an old snapshot while another selection or file is being saved.
+    func removeIfUnreferenced(_ key: String, keeping fallback: Set<String>, _ body: () throws -> Void) throws {
+        try lock.withLock {
+            guard active else { throw CancellationError() }
+            guard !(retained ?? fallback).contains(key), !protected.contains(key) else { return }
+            try body()
+        }
+    }
     func perform<T>(_ body: () throws -> T) throws -> T {
         try lock.withLock {
             guard active else { throw CancellationError() }
@@ -24,7 +35,7 @@ final class MusicDownloadAuthority: @unchecked Sendable {
     }
 }
 
-enum MusicDownloadStorageError: Error { case fileInUse }
+enum MusicDownloadStorageError: Error { case fileInUse, invalidStaging(Int) }
 
 struct MusicDownloadedFile: Codable, Sendable {
     let key: String
@@ -135,9 +146,18 @@ actor MusicDownloadFiles {
         try authority.perform { try bytes.write(to: root.appending(path: "playback-cursor.json"), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]) }
     }
     func publish(_ staging: URL, song: DownloadedSong) throws -> MusicDownloadedFile {
-        guard song.valid, staging.deletingLastPathComponent().standardizedFileURL == root.appending(path: "staging").standardizedFileURL,
-              let values = try? staging.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey]),
-              values.isRegularFile == true, values.isSymbolicLink != true, Int64(values.fileSize ?? -1) == song.sizeBytes else { throw APIError.invalidResponse }
+        guard song.valid else { throw APIError.invalidResponse }
+        // Compare canonical filesystem components, not URL directory hints or
+        // relative bases. Resolve root aliases before appending "staging", so
+        // a symbolic staging directory cannot redirect publication elsewhere.
+        let expected = root.standardizedFileURL.resolvingSymlinksInPath().appendingPathComponent("staging", isDirectory: true)
+        guard root.isFileURL, staging.isFileURL,
+              staging.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath().pathComponents == expected.pathComponents else {
+            throw MusicDownloadStorageError.invalidStaging(1)
+        }
+        guard let values = try? staging.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey]),
+              values.isRegularFile == true, values.isSymbolicLink != true else { throw MusicDownloadStorageError.invalidStaging(2) }
+        guard Int64(values.fileSize ?? -1) == song.sizeBytes else { throw MusicDownloadStorageError.invalidStaging(3) }
         // Hash once on completion, off the UI actor, before publication.
         let handle = try FileHandle(forReadingFrom: staging)
         defer { try? handle.close() }
@@ -175,11 +195,7 @@ actor MusicDownloadFiles {
             let paths = try FileManager.default.contentsOfDirectory(at: root.appending(path: directory), includingPropertiesForKeys: nil)
             for path in paths {
                 let key = path.deletingPathExtension().lastPathComponent
-                if !keep.contains(key) {
-                    try authority.publication(key: key) { isProtected in
-                        if !isProtected { try? FileManager.default.removeItem(at: path) }
-                    }
-                }
+                try authority.removeIfUnreferenced(key, keeping: keep) { try? FileManager.default.removeItem(at: path) }
             }
         }
     }

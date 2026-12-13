@@ -3,6 +3,37 @@ import Observation
 import CryptoKit
 import ArrifyCore
 
+struct MusicDownloadStatus {
+    enum Phase: Equatable { case downloaded, downloading, queued, waitingForPlayback, paused, retrying, interrupted }
+    let phase: Phase
+    let ready: Int
+    let total: Int
+    let receivedBytes: Int64
+    let totalBytes: Int64
+    let message: String?
+    var fraction: Double { totalBytes > 0 ? min(1, max(0, Double(receivedBytes) / Double(totalBytes))) : 0 }
+    var finished: Bool { phase == .downloaded }
+    var needsResume: Bool { phase == .paused || phase == .interrupted }
+    var title: String {
+        switch phase {
+        case .downloaded: "Downloaded"
+        case .downloading: "Downloading"
+        case .queued: "Queued"
+        case .waitingForPlayback: "Waiting to download"
+        case .paused: "Download paused"
+        case .retrying: "Retrying download"
+        case .interrupted: "Download interrupted"
+        }
+    }
+    var countLabel: String { "\(ready) of \(total) \(total == 1 ? "song" : "songs")" }
+    var sizeLabel: String {
+        let total = ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
+        if finished { return total }
+        return ByteCountFormatter.string(fromByteCount: receivedBytes, countStyle: .file) + " of " + total
+    }
+    var actionTitle: String { phase == .interrupted ? "Retry download" : needsResume ? "Resume download" : "Pause download" }
+}
+
 @MainActor @Observable final class MusicDownloads {
     private let api: APIClient
     private let configuration: @MainActor (String) -> URLSessionConfiguration
@@ -16,6 +47,7 @@ import ArrifyCore
     private var scheduler: Task<Void, Never>?
     private var scheduling = UUID()
     private var retryTask: Task<Void, Never>?
+    private var individualTask: Task<Void, Never>?
     private var playbackCheckpointTask: Task<Void, Never>?
     private var playbackCheckpointIdentity: String?
     private(set) var savedPlayback: DownloadedMusicCheckpoint?
@@ -24,6 +56,7 @@ import ArrifyCore
     private var active: [String: (song: DownloadedSong, task: URLSessionDownloadTask)] = [:]
     private var finishing: Set<String> = []
     private var receipts: [String: MusicDownloadedFile] = [:]
+    private(set) var readyTrackIDs: Set<Int> = []
     private var protectedKeys: Set<String> = []
     private var knownSongs: [String: DownloadedSong] = [:]
     private var desiredKeys: Set<String> = []
@@ -42,6 +75,7 @@ import ArrifyCore
     private var observations: [String: APIClient.MediaTransferObservation] = [:]
     private(set) var collections: [String: MusicDownloadCollection] = [:]
     private(set) var preparing: Set<String> = []
+    private(set) var preparingSongs: Set<Int> = []
     private(set) var progress: [String: (Int64, Int64)] = [:]
     private(set) var errors: [String: String] = [:]
     private(set) var loading = false
@@ -67,12 +101,50 @@ import ArrifyCore
     var storedBytes: Int64 { receipts.values.reduce(0) { $0 + $1.sizeBytes } }
     var transferring: Bool { !active.isEmpty || !preparing.isEmpty || !finishing.isEmpty }
     func collection(for source: LibrarySource) -> MusicDownloadCollection? { collections[Self.key(source)] }
+    static let individualSource = LibrarySource(kind: "tracks", id: "downloaded-songs")
+    var individualCollection: MusicDownloadCollection? { collection(for: Self.individualSource) }
+    func hasIndividualDownload(_ trackID: Int) -> Bool { individualCollection?.songs.contains { $0.id == trackID } == true }
+    func isDownloaded(_ trackID: Int) -> Bool { readyTrackIDs.contains(trackID) }
     static func key(_ source: LibrarySource) -> String {
         SHA256.hash(data: Data((source.kind + "\n" + source.id).utf8)).map { String(format: "%02x", $0) }.joined()
     }
     func readyCount(_ collection: MusicDownloadCollection) -> Int { collection.songs.filter { receipts[$0.key] != nil }.count }
     func complete(_ collection: MusicDownloadCollection) -> Bool { readyCount(collection) == collection.songs.count }
     func isReady(_ song: DownloadedSong) -> Bool { receipts[song.key] != nil }
+    /// Presentation follows actual transfer state. A scheduled automatic retry
+    /// is not a user pause, and a failed request does not prove a network outage.
+    func status(_ collection: MusicDownloadCollection) -> MusicDownloadStatus {
+        // At most two active/finishing transfers; avoid allocating a large key
+        // set or repeatedly scanning a long playlist on each progress update.
+        let transferring = Set(active.values.map { $0.song.key }).union(finishing)
+        var ready = 0, hasActiveTransfer = false, hasRetry = false, interrupted = false
+        var total: Int64 = 0, received: Int64 = 0
+        var failureMessage: String?
+        for song in collection.songs {
+            total += song.sizeBytes
+            if isReady(song) { ready += 1; received += song.sizeBytes }
+            else { received += min(song.sizeBytes, max(0, progress[song.key]?.0 ?? 0)) }
+            hasActiveTransfer = hasActiveTransfer || transferring.contains(song.key)
+            hasRetry = hasRetry || errors[song.key] != nil
+            if !interrupted, (failures[song.key] ?? 0) >= 5 {
+                interrupted = true; failureMessage = errors[song.key]
+            }
+        }
+        let phase: MusicDownloadStatus.Phase
+        let message: String?
+        if ready == collection.songs.count, ready > 0 { phase = .downloaded; message = "Available offline." }
+        else if collection.userPaused == true { phase = .paused; message = "Completed songs are available offline." }
+        else if interrupted { phase = .interrupted; message = failureMessage }
+        else if !explicitPriorities.isEmpty || deferNonessential {
+            phase = .waitingForPlayback; message = "Playback has priority. Downloads resume automatically."
+        } else if hasActiveTransfer {
+            phase = .downloading; message = nil
+        } else if hasRetry {
+            phase = .retrying; message = "Trying again automatically. Completed songs are saved."
+        } else { phase = .queued; message = nil }
+        return MusicDownloadStatus(phase: phase, ready: ready, total: collection.songs.count,
+                                  receivedBytes: received, totalBytes: total, message: message)
+    }
     func song(for media: MediaItem) -> DownloadedSong? {
         guard media.profile == "original", let revision = media.sourceRevision,
               let song = knownSongs[String(media.trackId) + "-" + revision],
@@ -123,6 +195,7 @@ import ArrifyCore
             let loaded = try await disk.load()
             guard epoch == ticket, current == (await api.musicCacheScope()) else { authority.invalidate(); return }
             collections = Dictionary(uniqueKeysWithValues: loaded.collections.map { ($0.id, $0) }); receipts = loaded.receipts
+            readyTrackIDs = Set(loaded.receipts.keys.compactMap { Int($0.prefix(while: { $0 != "-" })) })
             savedPlayback = try await disk.savedPlayback()
             guard epoch == ticket else { return }
             rebuildPending()
@@ -164,11 +237,12 @@ import ArrifyCore
     /// Keeps completed files in their account directory; another account never
     /// receives their collection metadata or active background session.
     func clear() {
+        individualTask?.cancel(); individualTask = nil; preparingSongs.removeAll()
         playbackCheckpointTask?.cancel(); playbackCheckpointTask = nil; playbackCheckpointIdentity = nil; savedPlayback = nil
         epoch = UUID(); authority?.invalidate(); delegate?.invalidate()
         scheduling = UUID(); scheduler?.cancel(); scheduler = nil; retryTask?.cancel(); retryTask = nil
         session?.invalidateAndCancel(); session = nil; delegate = nil; authority = nil; disk = nil; scope = nil
-        collections.removeAll(); receipts.removeAll(); active.removeAll(); finishing.removeAll(); progress.removeAll()
+        collections.removeAll(); receipts.removeAll(); readyTrackIDs.removeAll(); active.removeAll(); finishing.removeAll(); progress.removeAll()
         pending.removeAll(); pendingIndex = 0; preparing.removeAll(); checkpoints.removeAll(); observations.removeAll()
         failures.removeAll(); retryAfter.removeAll(); errors.removeAll(); protectedKeys.removeAll(); explicitPriorities.removeAll()
         knownSongs.removeAll(); desiredKeys.removeAll(); policyCanceled.removeAll(); needsPrune = false; deferNonessential = false
@@ -220,8 +294,74 @@ import ArrifyCore
             guard epoch == ticket else { return }
             collections[id] = collection; rebuildPending(); schedule()
         } catch {
-            if epoch == ticket { errors[id] = "Couldn’t prepare this download. Check the connection, then try again." }
+            if epoch == ticket {
+                recordFailure(error, stage: "collection")
+                errors[id] = "Couldn’t prepare this download. Try again."
+            }
         }
+    }
+    /// Individual selections share one bounded collection, so downloading songs
+    /// does not consume an album slot per track. Serialize explicit edits to
+    /// preserve concurrent selections and recheck account authority after awaits.
+    func download(_ track: Track) async {
+        await configure()
+        guard let disk, track.id > 0, !preparingSongs.contains(track.id) else { return }
+        let generation = epoch, previous = individualTask
+        preparingSongs.insert(track.id)
+        let operation = Task {
+            await previous?.value
+            guard epoch == generation, !Task.isCancelled else { return }
+            defer { if epoch == generation { preparingSongs.remove(track.id) } }
+            let id = Self.key(Self.individualSource)
+            do {
+                let page = try await api.musicDownloads(ids: [track.id])
+                guard epoch == generation, !Task.isCancelled, let song = page.items.first?.song else { return }
+                let existing = individualCollection
+                var songs = (existing?.songs ?? []).filter { $0.id != song.id }; songs.append(song)
+                guard songs.count <= 10000, existing != nil || collections.count < 256,
+                      Set(knownSongs.keys).union(songs.map(\.key)).count <= 50000 else { throw APIError.invalidResponse }
+                let value = individualSelection(songs, revision: page.revision, savedAt: existing?.savedAt ?? Date())
+                try await disk.save(value)
+                guard epoch == generation, !Task.isCancelled else { return }
+                collections[id] = value; errors[id] = nil
+                rebuildPending()
+                for (_, transfer) in active where knownSongs[transfer.song.key] == nil { transfer.task.cancel() }
+                checkpoints = checkpoints.filter { knownSongs[$0.key] != nil }
+                needsPrune = true; prune(); schedule()
+            } catch {
+                if epoch == generation { recordFailure(error, stage: "selection"); errors[id] = "Couldn’t download this song. Try again." }
+            }
+        }
+        individualTask = operation
+        await operation.value
+    }
+    func removeSong(_ trackID: Int) async {
+        let generation = epoch, previous = individualTask
+        let operation = Task {
+            await previous?.value
+            guard epoch == generation, !Task.isCancelled, let disk, let existing = individualCollection else { return }
+            let songs = existing.songs.filter { $0.id != trackID }
+            guard songs.count != existing.songs.count else { return }
+            if songs.isEmpty { await remove(existing.id); return }
+            do {
+                let value = individualSelection(songs, revision: existing.revision, savedAt: existing.savedAt)
+                try await disk.save(value)
+                guard epoch == generation, !Task.isCancelled else { return }
+                collections[existing.id] = value; errors[existing.id] = nil
+                rebuildPending()
+                for (_, transfer) in active where knownSongs[transfer.song.key] == nil { transfer.task.cancel() }
+                checkpoints = checkpoints.filter { knownSongs[$0.key] != nil }
+                needsPrune = true; prune(); schedule()
+            } catch { if epoch == generation { errors[existing.id] = "Couldn’t remove this song download. Try again." } }
+        }
+        individualTask = operation
+        await operation.value
+    }
+    private func individualSelection(_ songs: [DownloadedSong], revision: String, savedAt: Date) -> MusicDownloadCollection {
+        let source = Self.individualSource
+        return MusicDownloadCollection(id: Self.key(source), source: source,
+            item: LibraryEntry(id: source.id, kind: source.kind, name: "Downloaded songs", trackCount: songs.count),
+            revision: revision, songs: songs, savedAt: savedAt)
     }
     func pause(_ id: String, paused: Bool) async {
         guard var collection = collections[id], let disk else { return }
@@ -274,9 +414,11 @@ import ArrifyCore
                 if collection.userPaused != true { desiredKeys.insert(song.key) }
             }
         }
+        authority?.retain(Set(knownSongs.keys))
         var seen: Set<String> = []
-        pending = sortedCollections.filter { $0.userPaused != true }.flatMap(\.songs).filter {
-            receipts[$0.key] == nil && seen.insert($0.key).inserted
+        pending.removeAll(keepingCapacity: true)
+        for collection in sortedCollections where collection.userPaused != true {
+            for song in collection.songs where receipts[song.key] == nil && seen.insert(song.key).inserted { pending.append(song) }
         }
         pendingIndex = 0
     }
@@ -284,6 +426,7 @@ import ArrifyCore
         guard let disk else { return }
         let keys = Set(songMap().keys), protection = protectedKeys, ticket = epoch
         receipts = receipts.filter { keys.contains($0.key) || protection.contains($0.key) }
+        readyTrackIDs = knownSongs.values.reduce(into: Set<Int>()) { if receipts[$1.key] != nil { $0.insert($1.id) } }
         Task {
             guard epoch == ticket else { return }
             try? await disk.prune(keeping: keys, protected: protection)
@@ -308,6 +451,7 @@ import ArrifyCore
                       !finishing.contains(song.key), (failures[song.key] ?? 0) < 5,
                       (retryAfter[song.key] ?? .distantPast) <= Date() else { continue }
                 retryAfter[song.key] = nil
+                var preparationStage = "manifest"
                 do {
                     let config: MusicDownloadDelegate.Ticket
                     let resume: Data?
@@ -319,6 +463,7 @@ import ArrifyCore
                         let page = try await api.musicDownloads(ids: [song.id])
                         guard epoch == generation, scheduling == operation, !Task.isCancelled, wanted(song.key) else { return }
                         guard let asset = page.items.first, asset.song.key == song.key, asset.song.sizeBytes == song.sizeBytes else {
+                            PlaybackDiagnostics.event("music-download-failed stage=manifest reason=source-changed")
                             failures[song.key] = 5; errors[song.key] = "This song changed. Remove and download this collection again to get the updated file."; continue
                         }
                         let url = try await api.musicDownloadURL(asset)
@@ -326,13 +471,17 @@ import ArrifyCore
                         resume = nil
                     }
                     guard epoch == generation, scheduling == operation, !Task.isCancelled, wanted(song.key) else { return }
+                    preparationStage = "storage"
                     let space = try? disk.root.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage
                     let reserved = active.values.reduce(Int64(0)) { $0 + $1.song.sizeBytes }
                     if let space, space < song.sizeBytes + reserved + 64 * 1024 * 1024 {
+                        PlaybackDiagnostics.event("music-download-failed stage=storage reason=space")
                         failures[song.key] = 5; errors[song.key] = "Free some device storage, then resume this download."; continue
                     }
+                    preparationStage = "routing"
                     let observation = try await api.beginMediaTransfer(config.url)
                     guard epoch == generation, scheduling == operation, !Task.isCancelled else { return }
+                    preparationStage = "request"
                     let attempt = UUID().uuidString.lowercased()
                     let task: URLSessionDownloadTask
                     if let resume { task = session.downloadTask(withResumeData: resume) }
@@ -345,9 +494,11 @@ import ArrifyCore
                     task.taskDescription = song.key + "." + attempt; task.priority = URLSessionTask.lowPriority
                     delegate.register(config, attempt: attempt); observations[attempt] = observation
                     active[attempt] = (song, task); errors[song.key] = nil
+                    PlaybackDiagnostics.event("music-download-start bytes=\(song.sizeBytes) resumed=\(resume != nil)")
                     if explicitPriorities.isEmpty && !deferNonessential && wanted(song.key) { task.resume() }
                 } catch {
                     guard epoch == generation, !Task.isCancelled else { return }
+                    recordFailure(error, stage: preparationStage)
                     failed(song.key)
                 }
             }
@@ -356,7 +507,21 @@ import ArrifyCore
     private func failed(_ key: String) {
         let count = (failures[key] ?? 0) + 1; failures[key] = count
         retryAfter[key] = Date().addingTimeInterval(min(60, pow(2, Double(count))))
-        errors[key] = count < 5 ? "Waiting to reconnect. Completed songs are saved." : "Download paused. Check the connection, then tap Resume."
+        errors[key] = count < 5 ? "Trying again automatically. Completed songs are saved." : "Couldn’t finish this download. Tap Retry to try again."
+    }
+    private func recordFailure(_ error: any Error, stage: String) {
+        let status: Int, kind: String
+        var check = 0
+        switch error {
+        case MusicDownloadStorageError.invalidStaging(let value): status = 0; kind = "invalid-response"; check = value
+        case APIError.rejected(let value, _, _): status = value; kind = "http"
+        case APIError.invalidResponse: status = 0; kind = "invalid-response"
+        case is DecodingError: status = 0; kind = "invalid-response"
+        case APIError.invalidEndpoint: status = 0; kind = "invalid-endpoint"
+        case APIError.signInRequired: status = 0; kind = "authentication"
+        default: status = 0; kind = error is URLError ? "transport" : "local"
+        }
+        PlaybackDiagnostics.event("music-download-failed stage=\(stage) kind=\(kind) http=\(status) code=\((error as NSError).code) check=\(check)")
     }
     private func scheduleRetry() {
         guard retryTask == nil, let date = retryAfter.filter({ wanted($0.key) && receipts[$0.key] == nil && (failures[$0.key] ?? 0) < 5 }).values.min() else { return }
@@ -388,10 +553,17 @@ import ArrifyCore
             do {
                 let receipt = try await disk.publish(file, song: result.song)
                 guard epoch == generation else { return }
+                guard knownSongs[result.song.key] != nil else { needsPrune = true; prune(); return }
                 receipts[result.song.key] = receipt; failures[result.song.key] = nil; retryAfter[result.song.key] = nil
+                readyTrackIDs.insert(result.song.id)
                 errors[result.song.key] = nil; checkpoints[result.song.key] = nil
+                PlaybackDiagnostics.event("music-download-ready bytes=\(receipt.sizeBytes)")
                 return
-            } catch { try? FileManager.default.removeItem(at: file) }
+            } catch {
+                try? FileManager.default.removeItem(at: file)
+                guard epoch == generation else { return }
+                recordFailure(error, stage: "publication"); failed(result.song.key); return
+            }
         }
         guard epoch == generation else { return }
         if let data = result.resumeData, !data.isEmpty, data.count <= 512 * 1024,
@@ -401,8 +573,12 @@ import ArrifyCore
                 ticket: MusicDownloadDelegate.Ticket(song: result.song, url: result.url, expires: result.expires, etag: etag, cellular: result.cellular), created: Date())
         }
         if let observation, let error = result.error, !RequestCancellation.matches(error) {
+            recordFailure(error, stage: "transfer")
             try? await api.recordMediaTransferFailure(observation, evidence: .transportFailure)
             guard epoch == generation else { return }
+        }
+        if result.error == nil {
+            PlaybackDiagnostics.event("music-download-failed stage=verification http=\(result.status) check=\(result.verificationFailure)")
         }
         failed(result.song.key)
     }

@@ -53,6 +53,25 @@ actor UITestTransport: HTTPTransport {
     private var seriesCoverReads: [Int:Int] = [:]
     func send(_ request: URLRequest) async throws -> HTTPResult {
         let path = request.url!.path
+        if path.hasSuffix("/native/music-downloads/manifest"),
+           let mode = ProcessInfo.processInfo.environment["ARRIFY_UI_MUSIC_DOWNLOADS"] {
+            let body = (try JSONSerialization.jsonObject(with: request.httpBody ?? Data())) as? [String: Any] ?? [:]
+            let requested = body["ids"] as? [Int]
+            var tracks = try JSONSerialization.jsonObject(with: Data(songs.utf8)) as! [[String: Any]]
+            if mode == "one-song" { tracks = [["id":1,"title":"Rainy Night","artist":"","album":"Rain"]] }
+            if let requested { tracks = requested.compactMap { id in tracks.first { $0["id"] as? Int == id } } }
+            let items: [[String: Any]] = tracks.map { track in
+                let id = track["id"] as! Int
+                return ["track_id":id,"track":track,"source_revision":String(repeating:"a",count:64),
+                        "size_bytes":1920044,"mime_type":"audio/wav","duration_seconds":120,
+                        "url":"/api/v1/native/music-downloads/audio/\(id)?download_grant=fixture.signature",
+                        "url_expires":Date().timeIntervalSince1970 + 3600]
+            }
+            var item = try JSONSerialization.jsonObject(with: Data(album.utf8)) as! [String: Any]
+            if mode == "one-song" { item["name"] = "Rain — Quiet Evenings and Peaceful Nights"; item["subtitle"] = ""; item["track_count"] = 1 }
+            return HTTPResult(status:200,data:try JSONSerialization.data(withJSONObject:
+                ["item":item,"revision":String(repeating:"a",count:32),"items":items,"total":items.count,"next_offset":NSNull()]))
+        }
         if path.hasPrefix("/api/v1/audiobooks/cover/") {
             guard ProcessInfo.processInfo.environment["ARRIFY_UI_SERIES_ARTWORK"] == "1" else { return HTTPResult(status:200,data:UITestSeriesCovers.image(2)) }
             let number = Int(path.split(separator:"-").last ?? "") ?? 2
@@ -382,7 +401,7 @@ enum UITestSeriesCovers {
     }
 }
 @MainActor enum UITestAudiobookAudio {
-    static func data(seconds: Double = 120) -> Data {
+    nonisolated static func data(seconds: Double = 120) -> Data {
         precondition(seconds.isFinite && seconds > 0 && seconds <= 600)
         let frames = Int((8000*seconds).rounded()), payload = UInt32(frames*2)
         precondition(frames > 0)
@@ -415,6 +434,24 @@ final class UITestBookDownloadProtocol: URLProtocol, @unchecked Sendable {
         let response = HTTPURLResponse(url:url,statusCode:200,httpVersion:"HTTP/1.1",headerFields:["Content-Type":"audio/wav","Content-Length":String(total)])!
         client?.urlProtocol(self,didReceive:response,cacheStoragePolicy:.notAllowed)
         client?.urlProtocol(self,didLoad:Data(count:total/2))
+    }
+    override func stopLoading() {}
+}
+
+/// Exercise the real download delegate and receipt publication without a live
+/// server. In-progress fixtures stay at 50%; the completed fixture delivers WAV.
+final class UITestMusicDownloadProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { request.url?.path.contains("/native/music-downloads/audio/") == true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        guard let url = request.url else { return }
+        let bytes = UITestAudiobookAudio.data()
+        let response = HTTPURLResponse(url:url,statusCode:200,httpVersion:"HTTP/1.1",
+            headerFields:["Content-Type":"audio/wav","Content-Length":String(bytes.count),"ETag":"\"fixture-audio\""])!
+        client?.urlProtocol(self,didReceive:response,cacheStoragePolicy:.notAllowed)
+        if ProcessInfo.processInfo.environment["ARRIFY_UI_MUSIC_DOWNLOADS"] == "complete" {
+            client?.urlProtocol(self,didLoad:bytes); client?.urlProtocolDidFinishLoading(self)
+        } else { client?.urlProtocol(self,didLoad:bytes.prefix(bytes.count/2)) }
     }
     override func stopLoading() {}
 }

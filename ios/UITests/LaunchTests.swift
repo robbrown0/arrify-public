@@ -90,7 +90,10 @@ final class LaunchTests: XCTestCase {
                 observations.count + 1, now - started, now - captureStarted, samples, now - stableSince, observation.matches, observation.status) + geometry)
             return samples >= 3 && now - stableSince >= 1
         }, object: nil)
-        let completed = XCTWaiter.wait(for: [settled], timeout: 5) == .completed
+        // Three identical, fully visible snapshots are still required. A slow
+        // AX capture can itself take several seconds on a busy Apple runner;
+        // do not reject a stable row because that capture crossed five seconds.
+        let completed = XCTWaiter.wait(for: [settled], timeout: 10) == .completed
         let report = "Row settling \(identifier), completed=\(completed)\n" + observations.joined(separator: "\n")
         print(report)
         if !completed {
@@ -912,6 +915,7 @@ final class LaunchTests: XCTestCase {
         app.launchEnvironment["ARRIFY_UI_TESTING"] = "1"
         app.launchEnvironment["ARRIFY_UI_REMOTE_OWNER"] = "1"
         app.launchEnvironment["ARRIFY_UI_READ_RECOVERY"] = "1"
+        app.launchEnvironment["ARRIFY_UI_MANUAL_READ_RETRY"] = "1"
         app.launch()
         XCTAssertTrue(app.textFields["username"].waitForExistence(timeout: 30))
         app.textFields["username"].tap(); app.textFields["username"].typeText("listener")

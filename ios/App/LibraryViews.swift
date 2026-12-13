@@ -784,10 +784,12 @@ struct SongRow: View {
                     if let playbackStatus { TrackPlaybackLabel(status: playbackStatus) }
                 }
                 Spacer(minLength: 0)
-
+                if model.musicDownloads.isDownloaded(track.id) {
+                    Image(systemName: "arrow.down.circle.fill").font(.caption).foregroundStyle(.secondary).accessibilityHidden(true)
+                }
             }.frame(minHeight: 48).contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityLabel("Play \(track.title) by \(track.artist)")
-            .accessibilityValue(playbackStatus?.rawValue ?? "")
+            .accessibilityValue([playbackStatus?.rawValue, model.musicDownloads.isDownloaded(track.id) ? "Downloaded" : nil].compactMap { $0 }.joined(separator: ", "))
             .accessibilityIdentifier("songRow-\(track.id)")
         if let popularity = track.popularity, popularity.doubloons > 0 {
             Button { showPopularity = true } label: {
@@ -876,6 +878,8 @@ struct SongActionsMenu: View, Equatable {
     @State private var destination: LibraryEntry?
     @State private var originalAlbumTrack: Track?
     @State private var showSleepTimer = false
+    @State private var removingSongDownload: Track?
+    @State private var songDownloadError: String?
     var body: some View {
         StableSongMenu(label: "More options for \(track.title)") {
             // Evaluated once when the menu opens. Playback/metadata updates may
@@ -895,6 +899,18 @@ struct SongActionsMenu: View, Equatable {
                 action("Go to song radio", "dot.radiowaves.left.and.right") {
                     destination = LibraryEntry(id: String(selected.id), kind: "radio-track", name: selected.title + " Radio")
                 }]
+            if model.musicDownloads.hasIndividualDownload(selected.id) {
+                actions.insert(action("Remove Download", "trash") { removingSongDownload = selected }, at: 2)
+            } else {
+                let download = action("Download", "arrow.down.circle") {
+                    Task {
+                        await model.musicDownloads.download(selected)
+                        songDownloadError = model.musicDownloads.errors[MusicDownloads.key(MusicDownloads.individualSource)]
+                    }
+                }
+                if model.musicDownloads.preparingSongs.contains(selected.id) { download.attributes = .disabled }
+                actions.insert(download, at: 2)
+            }
             if let id = selected.artistId {
                 actions.append(action("Go to artist radio", "dot.radiowaves.left.and.right") { destination = LibraryEntry(id: id, kind: "radio-artist", name: selected.artist + " Radio") })
                 actions.append(action("Go to artist", "person") { destination = LibraryEntry(id: id, kind: "artists", name: selected.artist) })
@@ -914,6 +930,19 @@ struct SongActionsMenu: View, Equatable {
             }
             return actions
         }.frame(width: 44, height: 44)
+        .confirmationDialog("Remove song download?", isPresented: Binding(get: { removingSongDownload != nil }, set: { if !$0 { removingSongDownload = nil } }), titleVisibility: .visible) {
+            Button("Remove Download", role: .destructive) {
+                guard let selected = removingSongDownload else { return }
+                removingSongDownload = nil
+                Task {
+                    await model.musicDownloads.removeSong(selected.id)
+                    songDownloadError = model.musicDownloads.errors[MusicDownloads.key(MusicDownloads.individualSource)]
+                }
+            }
+        } message: { Text("The song stays in your library. Downloaded albums or playlists can also keep it on this device. Current playback continues.") }
+        .alert("Couldn’t update download", isPresented: Binding(get: { songDownloadError != nil }, set: { if !$0 { songDownloadError = nil } })) {
+            Button("OK") { songDownloadError = nil }
+        } message: { Text(songDownloadError ?? "Try again.") }
         .sheet(item: $playlistTrack) { selected in AddToPlaylistView(model: model, track: selected) }
         .sheet(isPresented: $showQueue) { UpNextView(playback: model.playback) }
         .sheet(isPresented: $showSleepTimer) {
@@ -949,6 +978,18 @@ struct DetailScreen: View {
                     Text(item.name).font(.title.bold()).multilineTextAlignment(.center)
                     if !item.subtitle.isEmpty { Text(item.subtitle).foregroundStyle(.secondary).multilineTextAlignment(.center) }
                     Text("\(item.trackCount) songs").font(.subheadline).foregroundStyle(.secondary)
+                    if let download = model.musicDownloads.collection(for: item.source) {
+                        let status = model.musicDownloads.status(download)
+                        Label(status.finished ? "Downloaded" : status.title, systemImage: status.finished ? "checkmark.circle.fill" : "arrow.down.circle")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                            .accessibilityElement(children: .combine)
+                            .accessibilityIdentifier("collectionDownloadStatus")
+                    } else if model.musicDownloads.preparing.contains(MusicDownloads.key(item.source)) {
+                        Text("Preparing download").font(.subheadline).foregroundStyle(.secondary)
+                            .accessibilityIdentifier("collectionDownloadStatus")
+                    } else if let error = model.musicDownloads.errors[MusicDownloads.key(item.source)] {
+                        Text(error).font(.footnote).foregroundStyle(.orange).multilineTextAlignment(.center)
+                    }
                     HStack(spacing: 16) {
                         Button { Task { await model.playback.toggleSource(item.source) } } label: { Label(model.playback.sourceShowsPause(item.source) ? "Pause" : "Play", systemImage: model.playback.sourceShowsPause(item.source) ? "pause.fill" : "play.fill").frame(maxWidth: .infinity, minHeight: 36) }.buttonStyle(.borderedProminent).tint(.green).foregroundStyle(.black).accessibilityIdentifier("playCollection")
                         if item.kind != "channels" {
@@ -982,13 +1023,19 @@ struct DetailScreen: View {
             if ["albums", "playlists", "collections"].contains(item.kind) {
                 ToolbarItem(placement: .primaryAction) {
                     Button {
-                        downloadOptions = true
-                        if model.musicDownloads.collection(for: item.source) == nil {
+                        if model.musicDownloads.collection(for: item.source) != nil || model.musicDownloads.preparing.contains(MusicDownloads.key(item.source)) {
+                            downloadOptions = true
+                        } else {
                             Task { await model.musicDownloads.download(item.source) }
                         }
                     } label: {
-                        Image(systemName: model.musicDownloads.collection(for: item.source).map({ model.musicDownloads.complete($0) }) == true ? "checkmark.circle.fill" : "arrow.down.circle")
-                    }.accessibilityLabel("Download options").accessibilityIdentifier("downloadMusicCollection")
+                        if let collection = model.musicDownloads.collection(for: item.source) {
+                            MusicDownloadIndicator(status: model.musicDownloads.status(collection))
+                        } else if model.musicDownloads.preparing.contains(MusicDownloads.key(item.source)) {
+                            ProgressView().frame(width: 26, height: 26)
+                        } else { Image(systemName: "arrow.down.circle") }
+                    }.accessibilityLabel(model.musicDownloads.collection(for: item.source) != nil ? "View download" : "Download")
+                        .accessibilityIdentifier("downloadMusicCollection")
                 }
             }
             if item.kind == "playlists", item.editable == true {
@@ -1003,8 +1050,15 @@ struct DetailScreen: View {
         .sheet(isPresented: $downloadOptions) {
             NavigationStack {
                 MusicDownloadDetail(model: model, id: MusicDownloads.key(item.source), placeholder: item)
-                    .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { downloadOptions = false } } }
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Close", systemImage: "xmark") { downloadOptions = false }
+                                .labelStyle(.iconOnly).accessibilityLabel("Close downloads")
+                                .accessibilityIdentifier("closeMusicDownloads")
+                        }
+                    }
             }
+            .presentationSizing(.page).presentationDetents([.large]).presentationDragIndicator(.visible)
         }
         .task { if browser.updated == nil { await browser.load(around: model.playback.isCurrentSource(item.source) ? model.playback.state?.currentTrackId : nil) }; await browser.refreshPopularity() }.refreshable { await browser.load() }
     }
