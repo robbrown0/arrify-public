@@ -294,7 +294,10 @@ struct MusicDownloadStatus {
             guard epoch == ticket else { return }
             collections[id] = collection; rebuildPending(); schedule()
         } catch {
-            if epoch == ticket { errors[id] = "Couldn’t prepare this download. Check the connection, then try again." }
+            if epoch == ticket {
+                recordFailure(error, stage: "collection")
+                errors[id] = "Couldn’t prepare this download. Try again."
+            }
         }
     }
     /// Individual selections share one bounded collection, so downloading songs
@@ -446,6 +449,7 @@ struct MusicDownloadStatus {
                       !finishing.contains(song.key), (failures[song.key] ?? 0) < 5,
                       (retryAfter[song.key] ?? .distantPast) <= Date() else { continue }
                 retryAfter[song.key] = nil
+                var preparationStage = "manifest"
                 do {
                     let config: MusicDownloadDelegate.Ticket
                     let resume: Data?
@@ -457,6 +461,7 @@ struct MusicDownloadStatus {
                         let page = try await api.musicDownloads(ids: [song.id])
                         guard epoch == generation, scheduling == operation, !Task.isCancelled, wanted(song.key) else { return }
                         guard let asset = page.items.first, asset.song.key == song.key, asset.song.sizeBytes == song.sizeBytes else {
+                            PlaybackDiagnostics.event("music-download-failed stage=manifest reason=source-changed")
                             failures[song.key] = 5; errors[song.key] = "This song changed. Remove and download this collection again to get the updated file."; continue
                         }
                         let url = try await api.musicDownloadURL(asset)
@@ -464,13 +469,17 @@ struct MusicDownloadStatus {
                         resume = nil
                     }
                     guard epoch == generation, scheduling == operation, !Task.isCancelled, wanted(song.key) else { return }
+                    preparationStage = "storage"
                     let space = try? disk.root.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage
                     let reserved = active.values.reduce(Int64(0)) { $0 + $1.song.sizeBytes }
                     if let space, space < song.sizeBytes + reserved + 64 * 1024 * 1024 {
+                        PlaybackDiagnostics.event("music-download-failed stage=storage reason=space")
                         failures[song.key] = 5; errors[song.key] = "Free some device storage, then resume this download."; continue
                     }
+                    preparationStage = "routing"
                     let observation = try await api.beginMediaTransfer(config.url)
                     guard epoch == generation, scheduling == operation, !Task.isCancelled else { return }
+                    preparationStage = "request"
                     let attempt = UUID().uuidString.lowercased()
                     let task: URLSessionDownloadTask
                     if let resume { task = session.downloadTask(withResumeData: resume) }
@@ -487,7 +496,7 @@ struct MusicDownloadStatus {
                     if explicitPriorities.isEmpty && !deferNonessential && wanted(song.key) { task.resume() }
                 } catch {
                     guard epoch == generation, !Task.isCancelled else { return }
-                    recordFailure(error, stage: "manifest")
+                    recordFailure(error, stage: preparationStage)
                     failed(song.key)
                 }
             }
@@ -496,7 +505,7 @@ struct MusicDownloadStatus {
     private func failed(_ key: String) {
         let count = (failures[key] ?? 0) + 1; failures[key] = count
         retryAfter[key] = Date().addingTimeInterval(min(60, pow(2, Double(count))))
-        errors[key] = count < 5 ? "Waiting to reconnect. Completed songs are saved." : "Download paused. Check the connection, then tap Resume."
+        errors[key] = count < 5 ? "Trying again automatically. Completed songs are saved." : "Couldn’t finish this download. Tap Retry to try again."
     }
     private func recordFailure(_ error: any Error, stage: String) {
         let status: Int, kind: String
@@ -545,7 +554,11 @@ struct MusicDownloadStatus {
                 errors[result.song.key] = nil; checkpoints[result.song.key] = nil
                 PlaybackDiagnostics.event("music-download-ready bytes=\(receipt.sizeBytes)")
                 return
-            } catch { recordFailure(error, stage: "publication"); try? FileManager.default.removeItem(at: file) }
+            } catch {
+                try? FileManager.default.removeItem(at: file)
+                guard epoch == generation else { return }
+                recordFailure(error, stage: "publication"); failed(result.song.key); return
+            }
         }
         guard epoch == generation else { return }
         if let data = result.resumeData, !data.isEmpty, data.count <= 512 * 1024,
