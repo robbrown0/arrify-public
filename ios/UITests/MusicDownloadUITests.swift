@@ -73,9 +73,20 @@ final class MusicDownloadUITests: XCTestCase {
         app.buttons["More download options"].tap()
         XCTAssertTrue(app.buttons["removeMusicDownload"].waitForExistence(timeout: 5))
         app.buttons["removeMusicDownload"].tap()
-        XCTAssertTrue(app.buttons["Cancel"].waitForExistence(timeout: 5))
-        app.buttons["Cancel"].tap()
+        let confirmation = app.staticTexts["Remove this download?"].firstMatch
+        XCTAssertTrue(confirmation.waitForExistence(timeout: 5))
+        capture("Confirm removal of downloaded music", app: app)
+        let cancel = app.buttons["Cancel"].firstMatch
+        if cancel.exists, cancel.isHittable { cancel.tap() }
+        else {
+            // Native popover confirmations dismiss outside their bounds.
+            // The captured dialog is centered; keep this tap inside the page.
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.8)).tap()
+        }
+        let dismissed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: confirmation)
+        XCTAssertEqual(XCTWaiter.wait(for: [dismissed], timeout: 5), .completed)
         XCTAssertTrue(app.buttons["playDownloadedMusic"].exists)
+        XCTAssertTrue(app.buttons["playDownloadedMusic"].isEnabled)
     }
     @MainActor func testSingleSongDownloadSupportsLongTitleAndLargeText() {
         let app = openAlbum(mode: "one-song", largeText: true)
@@ -112,7 +123,8 @@ final class MusicDownloadUITests: XCTestCase {
         capture("Individual song downloaded from its menu", app: app)
         options.tap()
         XCTAssertTrue(app.buttons["Remove Download"].waitForExistence(timeout: 5)); app.buttons["Remove Download"].tap()
-        XCTAssertTrue(app.buttons["Cancel"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Remove song download?"].firstMatch.waitForExistence(timeout: 5))
+        capture("Confirm individual song removal", app: app)
         app.buttons["Remove Download"].tap()
         let removed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "NOT (value CONTAINS %@)", "Downloaded"), object: song)
         XCTAssertEqual(XCTWaiter.wait(for: [removed], timeout: 10), .completed)
