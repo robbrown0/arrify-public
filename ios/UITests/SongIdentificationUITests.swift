@@ -8,7 +8,10 @@ final class SongIdentificationUITests: XCTestCase {
         app.launchEnvironment["ARRIFY_UI_IDENTIFICATION"] = mode
         app.launchArguments += ["-UIPreferredContentSizeCategoryName", largeText ? "UICTContentSizeCategoryAccessibilityXXXL" : "UICTContentSizeCategoryL"]
         app.launch()
-        XCTAssertTrue(app.textFields["serverAddress"].waitForExistence(timeout: 30))
+        XCTAssertTrue(app.navigationBars["Arrify"].waitForExistence(timeout: 30))
+        let address = app.textFields["serverAddress"]
+        for _ in 0..<6 where !address.exists || !address.isHittable { app.swipeUp(velocity: .slow) }
+        XCTAssertTrue(address.waitForExistence(timeout: 10))
         for _ in 0..<6 where !app.textFields["username"].isHittable { app.swipeUp(velocity: .slow) }
         app.textFields["username"].tap(); app.textFields["username"].typeText("tag" + UUID().uuidString.prefix(8))
         app.secureTextFields["password"].tap(); app.secureTextFields["password"].typeText("fixture")

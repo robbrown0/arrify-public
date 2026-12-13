@@ -3,16 +3,19 @@ import ArrifyCore
 
 struct IdentifySongButton: View {
     let model: AppModel
+    @Environment(\.dynamicTypeSize) private var typeSize
     var body: some View {
         Button { model.songIdentification.start() } label: {
             HStack(spacing: 16) {
                 Image(systemName: "shazam.logo").font(.system(size: 32)).foregroundStyle(.green)
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Identify song").font(.headline).foregroundStyle(.primary)
-                    Text("Hear something you like? Tag it here.").font(.subheadline).foregroundStyle(.secondary)
+                    if !typeSize.isAccessibilitySize {
+                        Text("Hear something you like? Tag it here.").font(.subheadline).foregroundStyle(.secondary)
+                    }
                 }
                 Spacer(minLength: 0)
-                Image(systemName: "mic.fill").foregroundStyle(.green)
+                if !typeSize.isAccessibilitySize { Image(systemName: "mic.fill").foregroundStyle(.green) }
             }.padding(18).frame(maxWidth: .infinity, alignment: .leading)
                 .background(Color.green.opacity(0.09), in: RoundedRectangle(cornerRadius: 20))
         }.buttonStyle(.plain).accessibilityIdentifier("identifySong")
@@ -60,7 +63,7 @@ struct SongIdentificationView: View {
             Text("Microphone access needed").font(.title.bold())
             Text("Allow microphone access in Settings to identify music around you.").foregroundStyle(.secondary).multilineTextAlignment(.center)
             if let url = URL(string: UIApplication.openSettingsURLString) { Link("Open Settings", destination: url).buttonStyle(.borderedProminent) }
-            retry
+            identifyAgain.buttonStyle(.bordered)
         case .noMatch:
             Text("No song found").font(.title.bold())
             Text("Try again closer to the music. Some recordings may not be in Shazam’s catalog.").foregroundStyle(.secondary).multilineTextAlignment(.center)
@@ -81,7 +84,10 @@ struct SongIdentificationView: View {
         }
     }
     private var retry: some View {
-        Button("Identify song", systemImage: "shazam.logo") { store.start() }.buttonStyle(.borderedProminent).controlSize(.large)
+        identifyAgain.buttonStyle(.borderedProminent)
+    }
+    private var identifyAgain: some View {
+        Button("Identify song", systemImage: "shazam.logo") { store.start() }.controlSize(.large)
             .accessibilityIdentifier("retrySongIdentification")
     }
 }

@@ -468,9 +468,11 @@ import AVKit
             .fullScreenCover(isPresented: Binding(get: { model.songIdentification.presented || model.musicPlayerPresented || model.books.presented }, set: { visible in
                 if !visible { model.songIdentification.close(); model.musicPlayerPresented = false; model.books.presented = false }
             })) {
-                if model.songIdentification.presented { SongIdentificationView(model: model) }
-                else if model.books.presented { AudiobookPlayer(model: model) }
-                else { NowPlayingView(model: model) }
+                Group {
+                    if model.songIdentification.presented { SongIdentificationView(model: model) }
+                    else if model.books.presented { AudiobookPlayer(model: model) }
+                    else { NowPlayingView(model: model) }
+                }.tint(.green).preferredColorScheme(.dark)
             }
             .alert("Account deleted", isPresented: $model.accountDeleted) {
                 Button("OK", role: .cancel) {}
