@@ -35,7 +35,7 @@ final class MusicDownloadAuthority: @unchecked Sendable {
     }
 }
 
-enum MusicDownloadStorageError: Error { case fileInUse }
+enum MusicDownloadStorageError: Error { case fileInUse, invalidStaging(Int) }
 
 struct MusicDownloadedFile: Codable, Sendable {
     let key: String
@@ -146,9 +146,18 @@ actor MusicDownloadFiles {
         try authority.perform { try bytes.write(to: root.appending(path: "playback-cursor.json"), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]) }
     }
     func publish(_ staging: URL, song: DownloadedSong) throws -> MusicDownloadedFile {
-        guard song.valid, staging.deletingLastPathComponent().standardizedFileURL == root.appending(path: "staging").standardizedFileURL,
-              let values = try? staging.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey]),
-              values.isRegularFile == true, values.isSymbolicLink != true, Int64(values.fileSize ?? -1) == song.sizeBytes else { throw APIError.invalidResponse }
+        guard song.valid else { throw APIError.invalidResponse }
+        // Compare canonical filesystem components, not URL directory hints or
+        // relative bases. Resolve root aliases before appending "staging", so
+        // a symbolic staging directory cannot redirect publication elsewhere.
+        let expected = root.standardizedFileURL.resolvingSymlinksInPath().appendingPathComponent("staging", isDirectory: true)
+        guard root.isFileURL, staging.isFileURL,
+              staging.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath().pathComponents == expected.pathComponents else {
+            throw MusicDownloadStorageError.invalidStaging(1)
+        }
+        guard let values = try? staging.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey]),
+              values.isRegularFile == true, values.isSymbolicLink != true else { throw MusicDownloadStorageError.invalidStaging(2) }
+        guard Int64(values.fileSize ?? -1) == song.sizeBytes else { throw MusicDownloadStorageError.invalidStaging(3) }
         // Hash once on completion, off the UI actor, before publication.
         let handle = try FileHandle(forReadingFrom: staging)
         defer { try? handle.close() }

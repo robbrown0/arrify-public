@@ -16,6 +16,9 @@ final class MusicDownloadUITests: XCTestCase {
         let signIn = app.buttons["signIn"]
         for _ in 0..<5 where !signIn.exists || !signIn.isHittable { app.swipeUp(velocity: .slow) }
         XCTAssertTrue(signIn.isEnabled); signIn.tap()
+        // Large accessibility text collapses the iPad sidebar into Navigation.
+        let navigation = app.buttons["tabletNavigationMenu"]
+        if navigation.waitForExistence(timeout: largeText ? 20 : 2), navigation.isHittable { navigation.tap() }
         let albums = app.buttons["Albums"].firstMatch
         if !albums.waitForExistence(timeout: 45) {
             let library = app.buttons["Library"].firstMatch
