@@ -207,11 +207,17 @@ extension PlaybackTransitionTests {
     @MainActor func testGaplessCachedTransitionCommitsOneFencedNextWithoutNetwork() async throws {
         let (player, transport) = try await fixture(cachedNext: true, windowSize: 4, monitorNetwork: false)
         defer { player.sound.set(NativeSoundPreferences()); player.stop() }
-        await player.sound.configure(); await transport.setNetworkUnavailable(true)
+        await player.sound.configure()
         let before = try XCTUnwrap(player.state)
         var preferences = NativeSoundPreferences(); preferences.transition = .gapless
         player.sound.set(preferences)
+        // The legacy seek control needs its server ACK. Establish the old
+        // song's real near-end position before simulating total network loss;
+        // the automatic cached transition itself must then remain local.
         await player.send("seek", seek: 174)
+        for _ in 0..<300 where player.player.currentTime().seconds < 174 { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertGreaterThanOrEqual(player.player.currentTime().seconds, 174)
+        await transport.setNetworkUnavailable(true)
         for _ in 0..<500 where !player.soundTransitionPrepared { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertTrue(player.soundTransitionPrepared)
         let engine = player.player, next = try XCTUnwrap(engine.items().dropFirst().first)
