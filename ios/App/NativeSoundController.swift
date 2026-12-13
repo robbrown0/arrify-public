@@ -142,7 +142,8 @@ import ArrifyCore
         if !preferences.needsAudioTap {
             for record in records.values {
                 record.attachment?.cancel(); record.analysisID = UUID(); record.analysis?.cancel()
-                if let item = record.item, item.audioMix === record.mix { item.audioMix = nil }
+                // AVPlayerItem copies audioMix; getter identity cannot prove ownership.
+                if record.mix != nil { record.item?.audioMix = nil }
             }
             records.removeAll(); analyzing = false; return
         }

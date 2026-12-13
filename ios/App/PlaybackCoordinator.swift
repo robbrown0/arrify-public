@@ -2936,7 +2936,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         aheadTask?.cancel(); aheadTask = nil; aheadCompletedRevision = nil
         cache.prioritizeCachedTransition(keeping: Set([id] + (after.upcomingTrackIds ?? [])))
         cancelPreparation(); cancelRecovery()
-        if player.status == .failed || player.currentItem?.status != .readyToPlay { resetPlayerEngine() }
+        if player.status == .failed || (installed == nil && player.currentItem?.status != .readyToPlay) { resetPlayerEngine() }
         let token = preparationGeneration
         preparationBackgroundTask = backgroundTasks.begin("Prepare current song") { [weak self] in
             guard let self, self.preparationGeneration == token else { return }
@@ -2950,7 +2950,7 @@ struct PlaybackNetworkSnapshot: Sendable {
             if let old = player.currentItem { queuedTracks.removeValue(forKey: ObjectIdentifier(old)) }
             player.advanceToNextItem(); protectInstalledCache(); item = next
         } else {
-            item = makePlayerItem(file)
+            item = makeQueuedPlayerItem(file)
             player.removeAllItems(); queuedTracks = [ObjectIdentifier(item): id]; player.insert(item, after: nil); protectInstalledCache()
         }
         let queueFinished = ProcessInfo.processInfo.systemUptime
@@ -3346,7 +3346,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         let next: AVPlayerItem
         if prefs.transition == .gapless, let installed = player.items().dropFirst().first,
            (installed.asset as? AVURLAsset)?.url == file, installed.status != .failed { next = installed }
-        else { next = makePlayerItem(file) }
+        else { next = makeQueuedPlayerItem(file) }
         // The engine is allowed exactly one verified automatic successor.
         for extra in player.items().dropFirst() where extra !== next { player.remove(extra) }
         queuedTracks[ObjectIdentifier(next)] = media.trackId
@@ -3361,14 +3361,19 @@ struct PlaybackNetworkSnapshot: Sendable {
         sound.prepare(next, media: media); protectInstalledCache()
         stage.task = Task { [weak self, weak stage] in
             guard let self, let stage else { return }
-            for _ in 0..<500 {
-                guard self.soundStageMatches(stage), !Task.isCancelled, next.status != .failed else {
-                    if self.soundStage === stage { self.cancelSoundTransition() }; return
-                }
-                if next.status == .readyToPlay, stage.standby == nil || stage.standby?.status == .readyToPlay { break }
-                do { try await Task.sleep(for: .milliseconds(10)) } catch { return }
+            guard (try? await next.asset.load(.isPlayable)) == true else {
+                if self.soundStage === stage { self.cancelSoundTransition() }; return
             }
-            guard next.status == .readyToPlay, self.soundStageMatches(stage), !Task.isCancelled else {
+            if stage.standby != nil {
+                for _ in 0..<500 {
+                    guard self.soundStageMatches(stage), !Task.isCancelled, next.status != .failed else {
+                        if self.soundStage === stage { self.cancelSoundTransition() }; return
+                    }
+                    if next.status == .readyToPlay, stage.standby?.status == .readyToPlay { break }
+                    do { try await Task.sleep(for: .milliseconds(10)) } catch { return }
+                }
+            }
+            guard self.soundStageMatches(stage), next.status != .failed, !Task.isCancelled else {
                 if self.soundStage === stage { self.cancelSoundTransition() }; return
             }
             if let standby = stage.standby {
@@ -3475,6 +3480,11 @@ struct PlaybackNetworkSnapshot: Sendable {
     }
     private func makePlayerItem(_ url: URL) -> AVPlayerItem {
         let item = itemFactory(url)
+        if sound.preferences.needsAudioTap { sound.prepare(item, media: sound.preferences.normalization == .off ? nil : soundMedia(url)) }
+        return item
+    }
+    private func makeQueuedPlayerItem(_ url: URL) -> AVPlayerItem {
+        let item = AVPlayerItem(url: url)
         if sound.preferences.needsAudioTap { sound.prepare(item, media: sound.preferences.normalization == .off ? nil : soundMedia(url)) }
         return item
     }
@@ -3887,7 +3897,7 @@ struct PlaybackNetworkSnapshot: Sendable {
             let url: URL
             if let file = fileForPlayback(media) { url = file } else { break }
             guard !Task.isCancelled, ownsOutput, state?.ownerEpoch == manifest.ownerEpoch, state?.queueRevision == revision else { return }
-            let item = makePlayerItem(url)
+            let item = makeQueuedPlayerItem(url)
             if player.canInsert(item, after: player.items().last) {
                 queuedTracks[ObjectIdentifier(item)] = id; player.insert(item, after: player.items().last)
             }

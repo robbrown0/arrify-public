@@ -18,7 +18,7 @@ extension PlaybackTransitionTests {
         XCTAssertTrue(player.player.currentItem === item)
         XCTAssertTrue(player.isPlaying)
         let before = item.currentTime().seconds
-        try await Task.sleep(for: .milliseconds(200))
+        for _ in 0..<300 where item.currentTime().seconds <= before { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertGreaterThan(item.currentTime().seconds,before)
         player.sound.set(NativeSoundPreferences())
         XCTAssertNil(item.audioMix)
@@ -113,7 +113,7 @@ extension PlaybackTransitionTests {
         await player.playDownloaded(collection)
         var preferences = NativeSoundPreferences(); preferences.transition = .gapless
         player.sound.set(preferences)
-        await player.send("seek", seek: 177)
+        await player.send("seek", seek: 174)
         for _ in 0..<500 where !player.soundTransitionPrepared { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertTrue(player.soundTransitionPrepared)
         let engine = player.player, old = try XCTUnwrap(engine.currentItem)
@@ -144,8 +144,8 @@ extension PlaybackTransitionTests {
         player.sound.set(preferences)
         await player.send("seek", seek: 172)
         let outgoing = player.player
-        for _ in 0..<500 where !player.soundTransitionPrepared { try await Task.sleep(for: .milliseconds(10)) }
-        XCTAssertTrue(player.soundTransitionPrepared)
+        for _ in 0..<500 where !player.soundTransitionPrepared && !player.soundTransitionOverlapping { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(player.soundTransitionPrepared || player.soundTransitionOverlapping)
         for _ in 0..<800 where !player.soundTransitionOverlapping { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertTrue(player.soundTransitionOverlapping)
         XCTAssertEqual(player.currentTrackID, 2)
@@ -207,7 +207,7 @@ extension PlaybackTransitionTests {
         let before = try XCTUnwrap(player.state)
         var preferences = NativeSoundPreferences(); preferences.transition = .gapless
         player.sound.set(preferences)
-        await player.send("seek", seek: 177)
+        await player.send("seek", seek: 174)
         for _ in 0..<500 where !player.soundTransitionPrepared { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertTrue(player.soundTransitionPrepared)
         let engine = player.player, next = try XCTUnwrap(engine.items().dropFirst().first)

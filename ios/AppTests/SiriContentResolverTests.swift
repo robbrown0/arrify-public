@@ -88,7 +88,7 @@ private actor SiriCatalogTransport: HTTPTransport {
             return try response(["track": song])
         }
         if path == "/api/v1/audiobooks/library" {
-            return try response(["libraries": [], "items": [["id": "book", "title": "Good", "author": "Artist", "narrator": "", "series": "", "duration": 600, "cover": "/cover", "description": ""]], "total": 1])
+            return try response(["libraries": [], "items": [["id": "book", "library_id": "books", "title": "Good", "author": "Artist", "narrator": "", "series": "", "duration": 600, "cover": "/cover", "description": ""]], "total": 1])
         }
         return try await fallback.send(request)
     }
