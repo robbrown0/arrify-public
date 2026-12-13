@@ -784,10 +784,12 @@ struct SongRow: View {
                     if let playbackStatus { TrackPlaybackLabel(status: playbackStatus) }
                 }
                 Spacer(minLength: 0)
-
+                if model.musicDownloads.isDownloaded(track.id) {
+                    Image(systemName: "arrow.down.circle.fill").font(.caption).foregroundStyle(.secondary).accessibilityHidden(true)
+                }
             }.frame(minHeight: 48).contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityLabel("Play \(track.title) by \(track.artist)")
-            .accessibilityValue(playbackStatus?.rawValue ?? "")
+            .accessibilityValue([playbackStatus?.rawValue, model.musicDownloads.isDownloaded(track.id) ? "Downloaded" : nil].compactMap { $0 }.joined(separator: ", "))
             .accessibilityIdentifier("songRow-\(track.id)")
         if let popularity = track.popularity, popularity.doubloons > 0 {
             Button { showPopularity = true } label: {
@@ -876,6 +878,8 @@ struct SongActionsMenu: View, Equatable {
     @State private var destination: LibraryEntry?
     @State private var originalAlbumTrack: Track?
     @State private var showSleepTimer = false
+    @State private var removingSongDownload: Track?
+    @State private var songDownloadError: String?
     var body: some View {
         StableSongMenu(label: "More options for \(track.title)") {
             // Evaluated once when the menu opens. Playback/metadata updates may
@@ -895,6 +899,18 @@ struct SongActionsMenu: View, Equatable {
                 action("Go to song radio", "dot.radiowaves.left.and.right") {
                     destination = LibraryEntry(id: String(selected.id), kind: "radio-track", name: selected.title + " Radio")
                 }]
+            if model.musicDownloads.hasIndividualDownload(selected.id) {
+                actions.insert(action("Remove Download", "trash") { removingSongDownload = selected }, at: 2)
+            } else {
+                let download = action("Download", "arrow.down.circle") {
+                    Task {
+                        await model.musicDownloads.download(selected)
+                        songDownloadError = model.musicDownloads.errors[MusicDownloads.key(MusicDownloads.individualSource)]
+                    }
+                }
+                if model.musicDownloads.preparingSongs.contains(selected.id) { download.attributes = .disabled }
+                actions.insert(download, at: 2)
+            }
             if let id = selected.artistId {
                 actions.append(action("Go to artist radio", "dot.radiowaves.left.and.right") { destination = LibraryEntry(id: id, kind: "radio-artist", name: selected.artist + " Radio") })
                 actions.append(action("Go to artist", "person") { destination = LibraryEntry(id: id, kind: "artists", name: selected.artist) })
@@ -914,6 +930,16 @@ struct SongActionsMenu: View, Equatable {
             }
             return actions
         }.frame(width: 44, height: 44)
+        .confirmationDialog("Remove song download?", isPresented: Binding(get: { removingSongDownload != nil }, set: { if !$0 { removingSongDownload = nil } }), titleVisibility: .visible) {
+            Button("Remove Download", role: .destructive) {
+                guard let selected = removingSongDownload else { return }
+                removingSongDownload = nil
+                Task { await model.musicDownloads.removeSong(selected.id) }
+            }
+        } message: { Text("The song stays in your library. Downloaded albums or playlists can also keep it on this device. Current playback continues.") }
+        .alert("Couldn’t start download", isPresented: Binding(get: { songDownloadError != nil }, set: { if !$0 { songDownloadError = nil } })) {
+            Button("OK") { songDownloadError = nil }
+        } message: { Text(songDownloadError ?? "Try again.") }
         .sheet(item: $playlistTrack) { selected in AddToPlaylistView(model: model, track: selected) }
         .sheet(isPresented: $showQueue) { UpNextView(playback: model.playback) }
         .sheet(isPresented: $showSleepTimer) {

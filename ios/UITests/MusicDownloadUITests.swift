@@ -81,4 +81,29 @@ final class MusicDownloadUITests: XCTestCase {
         XCTAssertTrue(song.exists)
         capture("Single song download rows with accessibility text", app: app)
     }
+    @MainActor func testIndividualSongDownloadsWithoutDownloadingTheAlbum() throws {
+        let app = openAlbum(mode: "complete")
+        let options = app.buttons["More options for Just Like a Pill"].firstMatch
+        for _ in 0..<5 {
+            if options.exists, options.isHittable, options.frame.maxY < app.frame.height * 0.8 { break }
+            app.swipeUp(velocity: .slow)
+        }
+        XCTAssertTrue(options.isHittable); options.tap()
+        let actions = app.buttons.matching(NSPredicate(format: "label == %@", "Download"))
+        let download = try XCTUnwrap(actions.allElementsBoundByIndex.first { $0.isHittable })
+        download.tap()
+        let song = app.buttons["songRow-1"]
+        let ready = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value CONTAINS %@", "Downloaded"), object: song)
+        XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 20), .completed)
+        XCTAssertFalse((app.buttons["songRow-2"].value as? String ?? "").contains("Downloaded"))
+        XCTAssertFalse(app.descendants(matching: .any)["collectionDownloadStatus"].firstMatch.exists,
+                       "Saving one song must not mark the whole album downloaded")
+        capture("Individual song downloaded from its menu", app: app)
+        options.tap()
+        XCTAssertTrue(app.buttons["Remove Download"].waitForExistence(timeout: 5)); app.buttons["Remove Download"].tap()
+        XCTAssertTrue(app.buttons["Cancel"].waitForExistence(timeout: 5))
+        app.buttons["Remove Download"].tap()
+        let removed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "NOT (value CONTAINS %@)", "Downloaded"), object: song)
+        XCTAssertEqual(XCTWaiter.wait(for: [removed], timeout: 10), .completed)
+    }
 }

@@ -97,4 +97,74 @@ import ArrifyCore
         let corrupt = try await files.savedPlayback()
         XCTAssertNil(corrupt)
     }
+    func testIndividualHTTPDownloadsCompleteSurviveRelaunchAndPreserveSharedPlayingFiles() async throws {
+        let api = APIClient(transport: IndividualDownloadTransport(), store: UITestStore())
+        try await api.login(endpoint: "https://fixture.invalid", username: "fixture", password: "fixture", deviceName: "Test")
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        let config: @MainActor (String) -> URLSessionConfiguration = { _ in
+            let value = URLSessionConfiguration.ephemeral; value.protocolClasses = [IndividualDownloadProtocol.self]; return value
+        }
+        let downloads = MusicDownloads(api: api, root: root, configuration: config)
+        defer { downloads.clear(); try? FileManager.default.removeItem(at: root) }
+        let tracks = try [1, 2].map { id in
+            try JSONDecoder().decode(Track.self, from: JSONSerialization.data(withJSONObject:
+                ["id":id,"title":"Song \(id)","artist":"Artist","album":"Album"]))
+        }
+        async let first: Void = downloads.download(tracks[0])
+        async let second: Void = downloads.download(tracks[1])
+        _ = await (first, second)
+        for _ in 0..<1000 where !downloads.isDownloaded(1) || !downloads.isDownloaded(2) { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(downloads.isDownloaded(1), "The real URLSession delegate must publish and verify the first file")
+        XCTAssertTrue(downloads.isDownloaded(2))
+        XCTAssertEqual(downloads.collections.count, 1, "Individual songs share a collection instead of using an album slot each")
+        XCTAssertEqual(Set(try XCTUnwrap(downloads.individualCollection).songs.map(\.id)), [1, 2])
+        downloads.clear()
+        await downloads.configure()
+        XCTAssertTrue(downloads.isDownloaded(1)); XCTAssertTrue(downloads.isDownloaded(2))
+        let album = LibrarySource(kind: "albums", id: "album-fixture")
+        await downloads.download(album)
+        let song = try XCTUnwrap(downloads.individualCollection?.songs.first { $0.id == 1 })
+        let file = try XCTUnwrap(downloads.file(song))
+        await downloads.removeSong(1)
+        XCTAssertFalse(downloads.hasIndividualDownload(1)); XCTAssertTrue(downloads.hasIndividualDownload(2))
+        XCTAssertTrue(downloads.isDownloaded(1), "A downloaded album retains its shared file")
+        downloads.protect([song])
+        await downloads.remove(MusicDownloads.key(album))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path), "Removing a download must preserve active playback")
+        downloads.protect([])
+        for _ in 0..<100 where FileManager.default.fileExists(atPath: file.path) { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        XCTAssertTrue(downloads.isDownloaded(2), "Removing one song cannot remove another song's file")
+    }
+}
+
+private actor IndividualDownloadTransport: HTTPTransport {
+    let auth = UITestTransport()
+    func send(_ request: URLRequest) async throws -> HTTPResult {
+        guard request.url?.path.hasSuffix("/music-downloads/manifest") == true else { return try await auth.send(request) }
+        let input = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
+        let ids = input["ids"] as? [Int] ?? [1, 2]
+        let source = input["source"] as? [String: String]
+        let items: [[String: Any]] = ids.map { id in
+            ["track_id":id,"track":["id":id,"title":"Song \(id)","artist":"Artist","album":"Album"],
+             "source_revision":String(repeating:"a",count:64),"size_bytes":16044,"mime_type":"audio/wav","duration_seconds":1,
+             "url":"/api/v1/native/music-downloads/audio/\(id)?download_grant=fixture.signature","url_expires":Date().timeIntervalSince1970+3600]
+        }
+        let item: [String: Any] = ["id":source?["id"] ?? "songs","kind":source?["kind"] ?? "tracks","name":"Album","track_count":ids.count]
+        return HTTPResult(status:200,data:try JSONSerialization.data(withJSONObject:
+            ["item":item,"revision":String(repeating:"a",count:32),"items":items,"total":ids.count,"next_offset":NSNull()]))
+    }
+}
+
+private final class IndividualDownloadProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let bytes = UITestAudiobookAudio.data(seconds: 1)
+        let response = HTTPURLResponse(url:request.url!,statusCode:200,httpVersion:"HTTP/1.1",
+            headerFields:["Content-Type":"audio/wav","Content-Length":String(bytes.count),"ETag":"\"fixture-audio\""])!
+        client?.urlProtocol(self,didReceive:response,cacheStoragePolicy:.notAllowed)
+        client?.urlProtocol(self,didLoad:bytes); client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
 }

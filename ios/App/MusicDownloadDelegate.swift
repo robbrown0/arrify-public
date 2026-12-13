@@ -11,6 +11,7 @@ struct MusicDownloadCompletion: @unchecked Sendable {
     let resumeData: Data?
     let cellular: Bool
     let status: Int
+    let verificationFailure: Int
     let error: (any Error)?
 }
 
@@ -36,6 +37,7 @@ final class MusicDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchec
     private var tickets: [String: Ticket] = [:]
     private var offsets: [String: Int64] = [:]
     private var staged: [String: URL] = [:]
+    private var verificationFailures: [String: Int] = [:]
     private var progressAt: [String: TimeInterval] = [:]
     private var pendingCompletions: Set<String> = []
     init(root: URL, identifier: String, songs: [String: DownloadedSong], origins: Set<String>,
@@ -50,7 +52,7 @@ final class MusicDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchec
     }
     func invalidate() {
         let files = lock.withLock {
-            active = false; tickets.removeAll(); songs.removeAll(); pendingCompletions.removeAll()
+            active = false; tickets.removeAll(); songs.removeAll(); pendingCompletions.removeAll(); verificationFailures.removeAll()
             let files = Array(staged.values); staged.removeAll(); return files
         }
         for file in files { try? FileManager.default.removeItem(at: file) }
@@ -121,22 +123,33 @@ final class MusicDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchec
     }
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
         lock.withLock {
-            guard let (attempt, ticket) = ticket(downloadTask), let response = downloadTask.response as? HTTPURLResponse,
-                  response.url == ticket.url, let etag = response.value(forHTTPHeaderField: "ETag"),
-                  !etag.isEmpty, !etag.hasPrefix("W/"), ticket.etag == nil || ticket.etag == etag,
+            guard let (attempt, ticket) = ticket(downloadTask) else { return }
+            // Fixed numeric stages expose no song, path, URL or capability:
+            // 1=response, 2=validator, 3=size, 4=range, 5=local staging.
+            guard let response = downloadTask.response as? HTTPURLResponse,
+                  response.url == ticket.url, [200, 206].contains(response.statusCode) else {
+                verificationFailures[attempt] = 1; return
+            }
+            guard let etag = response.value(forHTTPHeaderField: "ETag"),
+                  !etag.isEmpty, !etag.hasPrefix("W/"), ticket.etag == nil || ticket.etag == etag else {
+                verificationFailures[attempt] = 2; return
+            }
+            guard
                   let bytes = try? location.resourceValues(forKeys: [.fileSizeKey]).fileSize,
-                  Int64(bytes) == ticket.song.sizeBytes else { return }
+                  Int64(bytes) == ticket.song.sizeBytes else { verificationFailures[attempt] = 3; return }
             if response.statusCode == 206 {
                 guard let offset = offsets[attempt],
-                      response.value(forHTTPHeaderField: "Content-Range") == "bytes \(offset)-\(ticket.song.sizeBytes - 1)/\(ticket.song.sizeBytes)" else { return }
-            } else if response.statusCode != 200 { return }
+                      response.value(forHTTPHeaderField: "Content-Range") == "bytes \(offset)-\(ticket.song.sizeBytes - 1)/\(ticket.song.sizeBytes)" else {
+                    verificationFailures[attempt] = 4; return
+                }
+            }
             let destination = root.appending(path: "staging/" + attempt + ".tmp")
             do {
                 try? FileManager.default.removeItem(at: destination)
                 try FileManager.default.moveItem(at: location, to: destination)
                 try FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: destination.path)
                 staged[attempt] = destination
-            } catch { /* Completion reports a missing verified file; never mark it ready. */ }
+            } catch { verificationFailures[attempt] = 5 }
         }
     }
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
@@ -147,7 +160,8 @@ final class MusicDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchec
             let opaque = (error as NSError?)?.userInfo[NSURLSessionDownloadTaskResumeData] as? Data
             let result = MusicDownloadCompletion(song: ticket.song, attempt: attempt, file: staged.removeValue(forKey: attempt),
                 url: ticket.url, expires: ticket.expires, etag: validator, resumeData: opaque,
-                cellular: ticket.cellular, status: response?.statusCode ?? 0, error: error)
+                cellular: ticket.cellular, status: response?.statusCode ?? 0,
+                verificationFailure: verificationFailures.removeValue(forKey: attempt) ?? 0, error: error)
             pendingCompletions.insert(attempt)
             tickets.removeValue(forKey: attempt); offsets.removeValue(forKey: attempt); progressAt.removeValue(forKey: attempt)
             return result

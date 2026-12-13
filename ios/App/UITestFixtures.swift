@@ -447,7 +447,7 @@ final class UITestMusicDownloadProtocol: URLProtocol, @unchecked Sendable {
         guard let url = request.url else { return }
         let bytes = UITestAudiobookAudio.data()
         let response = HTTPURLResponse(url:url,statusCode:200,httpVersion:"HTTP/1.1",
-            headerFields:["Content-Type":"audio/wav","Content-Length":String(bytes.count)])!
+            headerFields:["Content-Type":"audio/wav","Content-Length":String(bytes.count),"ETag":"\"fixture-audio\""])!
         client?.urlProtocol(self,didReceive:response,cacheStoragePolicy:.notAllowed)
         if ProcessInfo.processInfo.environment["ARRIFY_UI_MUSIC_DOWNLOADS"] == "complete" {
             client?.urlProtocol(self,didLoad:bytes); client?.urlProtocolDidFinishLoading(self)
