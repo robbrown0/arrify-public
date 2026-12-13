@@ -117,6 +117,7 @@ extension PlaybackTransitionTests {
         for _ in 0..<500 where !player.soundTransitionPrepared { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertTrue(player.soundTransitionPrepared)
         let engine = player.player, old = try XCTUnwrap(engine.currentItem)
+        XCTAssertEqual(engine.items().count, 2, "An arm contains only the current and one verified successor")
         let next = try XCTUnwrap(engine.items().dropFirst().first)
         for _ in 0..<800 where player.currentTrackID == 1 { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertEqual(player.currentTrackID, 2)
@@ -201,7 +202,7 @@ extension PlaybackTransitionTests {
 
 extension PlaybackTransitionTests {
     @MainActor func testGaplessCachedTransitionCommitsOneFencedNextWithoutNetwork() async throws {
-        let (player, transport) = try await fixture(cachedNext: true, monitorNetwork: false)
+        let (player, transport) = try await fixture(cachedNext: true, windowSize: 4, monitorNetwork: false)
         defer { player.sound.set(NativeSoundPreferences()); player.stop() }
         await player.sound.configure(); await transport.setNetworkUnavailable(true)
         let before = try XCTUnwrap(player.state)
@@ -211,6 +212,7 @@ extension PlaybackTransitionTests {
         for _ in 0..<500 where !player.soundTransitionPrepared { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertTrue(player.soundTransitionPrepared)
         let engine = player.player, next = try XCTUnwrap(engine.items().dropFirst().first)
+        XCTAssertEqual(engine.items().count, 2, "Read-ahead cannot leave an unarmed third item in the engine")
         for _ in 0..<800 where player.currentTrackID == before.currentTrackId { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertEqual(player.currentTrackID, before.upcomingTrackIds?.first)
         XCTAssertTrue(player.player === engine)

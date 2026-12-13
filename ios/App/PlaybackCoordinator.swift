@@ -581,6 +581,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         }
         observe(AVPlayerItem.didPlayToEndTimeNotification) { owner, note in
             owner.adoptSoundTransitionIfNeeded()
+            if owner.handlePreparedGaplessEnd(note.itemId) { return }
             if owner.downloadedQueue != nil {
                 guard note.itemId == owner.player.currentItem.map(ObjectIdentifier.init), owner.completedKey != owner.loadedKey else { return }
                 owner.finishDownloadedSong(); return
@@ -783,9 +784,9 @@ struct PlaybackNetworkSnapshot: Sendable {
             Task { @MainActor [weak self] in self?.playerStateChanged() }
         }
         currentObservation = player.observe(\.currentItem, options: [.new]) { [weak self] engine, _ in
-            // Revoke the one-item arm synchronously, before another engine end
-            // can run while the main actor is occupied. Logical adoption follows.
-            engine.actionAtItemEnd = .pause
+            // The arm contains exactly two verified items and read-ahead cannot
+            // append while it exists. Let AVQueuePlayer finish its transition;
+            // changing actionAtItemEnd inside its KVO callback can stop it.
             Task { @MainActor [weak self] in
                 guard let self, self.player === engine else { return }
                 self.adoptSoundTransitionIfNeeded()
@@ -3262,6 +3263,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         var boundary: Any?
         var task: Task<Void, Never>?
         var armed = false
+        var background: UIBackgroundTaskIdentifier = .invalid
         init(engine: AVQueuePlayer, old: AVPlayerItem, next: AVPlayerItem, file: URL, media: MediaItem,
              session: UUID, control: Int, authorization: Int, local: DownloadedMusicQueue?, localVersion: Int,
              localAfter: DownloadedMusicQueue?, cached: CachedSuccessor?, preferences: NativeSoundPreferences) {
@@ -3286,6 +3288,7 @@ struct PlaybackNetworkSnapshot: Sendable {
     private func cancelSoundTransition() {
         if let stage = soundStage {
             soundStage = nil; stage.task?.cancel(); stage.engine.actionAtItemEnd = .pause
+            if stage.background != .invalid { backgroundTasks.end(stage.background); stage.background = .invalid }
             if let boundary = stage.boundary { stage.engine.removeTimeObserver(boundary); stage.boundary = nil }
             stage.standby?.pause(); stage.standby?.cancelPendingPrerolls(); stage.standby?.removeAllItems()
             if stage.engine.currentItem === stage.next { stage.engine.pause() }
@@ -3390,6 +3393,12 @@ struct PlaybackNetworkSnapshot: Sendable {
                 await SoundTransitionStorage.shared.remove(stage.marker)
                 if self.soundStage === stage { self.cancelSoundTransition() }; return
             }
+            if prefs.transition == .gapless {
+                let items = stage.engine.items()
+                guard items.count == 2, items.first === stage.old, items.last === stage.next else {
+                    self.cancelSoundTransition(); return
+                }
+            }
             stage.armed = true
             if prefs.transition == .gapless { stage.engine.actionAtItemEnd = .advance }
             else { self.armCrossfade(stage) }
@@ -3445,6 +3454,34 @@ struct PlaybackNetworkSnapshot: Sendable {
             self.protectInstalledCache()
         }
     }
+    private func handlePreparedGaplessEnd(_ identity: ObjectIdentifier?) -> Bool {
+        guard let stage = soundStage, stage.armed, stage.preferences.transition == .gapless,
+              identity == ObjectIdentifier(stage.old), soundStageMatches(stage) else { return false }
+        if checkSleepTimer(songEnded: true) { return true }
+        // End and current-item notifications have no guaranteed ordering. The
+        // prepared arm owns this end; the ordinary EOF path must not also consume
+        // it. Usually KVO adopts immediately. A short, fenced fallback advances
+        // the already queued item if the engine keeps the ended item installed.
+        stage.task?.cancel()
+        if stage.background == .invalid {
+            stage.background = backgroundTasks.begin("Finish prepared song transition") { [weak self, weak stage] in
+                guard let self, let stage, self.soundStage === stage else { return }
+                self.pauseMusicOutput(); self.permission.userPause(); self.completedKey = self.loadedKey
+                self.message = "Couldn’t continue to the next song. Tap Next to retry."
+            }
+        }
+        stage.task = Task { [weak self, weak stage] in
+            do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+            guard let self, let stage, self.soundStage === stage, stage.armed, !Task.isCancelled else { return }
+            if self.checkSleepTimer(songEnded: true) { return }
+            if stage.engine.currentItem === stage.old, self.soundStageMatches(stage) {
+                stage.engine.actionAtItemEnd = .pause
+                stage.engine.advanceToNextItem()
+            }
+            self.adoptSoundTransitionIfNeeded()
+        }
+        return true
+    }
     private func adoptSoundTransitionIfNeeded() {
         guard let stage = soundStage, stage.engine.currentItem === stage.next else { return }
         guard stage.armed, stage.preferences.transition == .gapless, soundStageMatches(stage, advanced: true) else {
@@ -3455,6 +3492,7 @@ struct PlaybackNetworkSnapshot: Sendable {
     }
     @discardableResult private func commitSoundTransition(_ stage: SoundStage) -> Bool {
         Task { await SoundTransitionStorage.shared.remove(stage.marker) }
+        if stage.background != .invalid { backgroundTasks.end(stage.background); stage.background = .invalid }
         if let after = stage.localAfter, let song = after.current {
             downloadedQueue = after; downloadedVersion += 1
             let key = "download:\(after.id):\(after.occurrence)"
