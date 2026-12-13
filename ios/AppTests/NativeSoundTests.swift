@@ -123,7 +123,10 @@ extension PlaybackTransitionTests {
         XCTAssertEqual(player.currentTrackID, 2)
         XCTAssertTrue(player.player === engine)
         XCTAssertTrue(engine.currentItem === next, "Adoption must reuse the exact prepared file item")
+        for _ in 0..<300 where !player.isPlaying || engine.currentTime().seconds <= 0.05 { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertTrue(player.isPlaying)
+        XCTAssertGreaterThan(engine.currentTime().seconds, 0.05, "The adopted file must produce clock progress")
+        XCTAssertTrue(engine.currentItem === next)
         NotificationCenter.default.post(name: AVPlayerItem.didPlayToEndTimeNotification, object: old)
         try await Task.sleep(for: .milliseconds(100))
         XCTAssertEqual(player.currentTrackID, 2, "The old end callback must not advance a second time")
@@ -219,7 +222,10 @@ extension PlaybackTransitionTests {
         XCTAssertTrue(engine.currentItem === next)
         XCTAssertEqual(player.state?.playId, before.playId + 1)
         XCTAssertEqual(player.state?.ownerEpoch, before.ownerEpoch)
+        for _ in 0..<300 where !player.isPlaying || engine.currentTime().seconds <= 0.05 { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertTrue(player.isPlaying)
+        XCTAssertGreaterThan(engine.currentTime().seconds, 0.05, "The cached successor must actually advance")
+        XCTAssertTrue(engine.currentItem === next)
         let requests = await transport.nextRequests
         XCTAssertEqual(requests, 0)
     }
