@@ -547,6 +547,12 @@ struct MainView: View {
         }
         .task { await model.refreshBranding(); await model.favorites.refresh() }
         .task(id: scenePhase == .active && (model.library.needsRecovery || model.favorites.needsRecovery)) {
+            #if DEBUG
+            // The manual-Retry UI fixture must retain its simulated error until
+            // the test taps Retry, independently of slow simulator interactions.
+            if ProcessInfo.processInfo.environment["ARRIFY_UI_TESTING"] == "1",
+               ProcessInfo.processInfo.environment["ARRIFY_UI_MANUAL_READ_RETRY"] == "1" { return }
+            #endif
             guard scenePhase == .active else { return }
             var attempt = 0
             while model.signedIn, model.library.needsRecovery || model.favorites.needsRecovery {

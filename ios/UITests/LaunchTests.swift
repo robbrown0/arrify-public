@@ -915,6 +915,7 @@ final class LaunchTests: XCTestCase {
         app.launchEnvironment["ARRIFY_UI_TESTING"] = "1"
         app.launchEnvironment["ARRIFY_UI_REMOTE_OWNER"] = "1"
         app.launchEnvironment["ARRIFY_UI_READ_RECOVERY"] = "1"
+        app.launchEnvironment["ARRIFY_UI_MANUAL_READ_RETRY"] = "1"
         app.launch()
         XCTAssertTrue(app.textFields["username"].waitForExistence(timeout: 30))
         app.textFields["username"].tap(); app.textFields["username"].typeText("listener")
