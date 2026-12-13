@@ -40,6 +40,7 @@ final class MusicDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchec
     private var verificationFailures: [String: Int] = [:]
     private var progressAt: [String: TimeInterval] = [:]
     private var pendingCompletions: Set<String> = []
+    private var backgroundEventsFinished = false
     init(root: URL, identifier: String, songs: [String: DownloadedSong], origins: Set<String>,
          progress: @escaping @Sendable (String, String, Int64, Int64) -> Void,
          completed: @escaping @Sendable (MusicDownloadCompletion) -> Void) {
@@ -56,6 +57,7 @@ final class MusicDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchec
             let files = Array(staged.values); staged.removeAll(); return files
         }
         for file in files { try? FileManager.default.removeItem(at: file) }
+        finishBackgroundEventsIfReady()
     }
     func restore(_ task: URLSessionTask) -> (attempt: String, song: DownloadedSong)? {
         lock.withLock {
@@ -63,7 +65,18 @@ final class MusicDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchec
             return (attempt, ticket.song)
         }
     }
-    func acknowledged(_ attempt: String) { lock.withLock { _ = pendingCompletions.remove(attempt) } }
+    func acknowledged(_ attempt: String) {
+        lock.withLock { _ = pendingCompletions.remove(attempt) }
+        finishBackgroundEventsIfReady()
+    }
+    private func finishBackgroundEventsIfReady() {
+        let finish = lock.withLock {
+            guard backgroundEventsFinished, pendingCompletions.isEmpty else { return false }
+            backgroundEventsFinished = false
+            return true
+        }
+        if finish { Task { @MainActor [identifier] in AudiobookBackgroundEvents.finish(identifier) } }
+    }
     func cleanStaging() {
         lock.withLock {
             guard active, let files = try? FileManager.default.contentsOfDirectory(at: root.appending(path: "staging"), includingPropertiesForKeys: nil) else { return }
@@ -169,6 +182,10 @@ final class MusicDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchec
         if let result { completed(result) }
     }
     func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
-        Task { @MainActor [identifier] in AudiobookBackgroundEvents.finish(identifier) }
+        // The delegate callback hands publication to an async file actor. Do
+        // not tell iOS the wakeup is finished until that work is acknowledged;
+        // otherwise suspension can leave only a staging file and no receipt.
+        lock.withLock { backgroundEventsFinished = true }
+        finishBackgroundEventsIfReady()
     }
 }

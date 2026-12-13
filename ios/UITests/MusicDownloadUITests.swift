@@ -6,12 +6,16 @@ final class MusicDownloadUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchEnvironment["ARRIFY_UI_TESTING"] = "1"
         app.launchEnvironment["ARRIFY_UI_MUSIC_DOWNLOADS"] = mode
-        if largeText { app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"] }
+        app.launchArguments += ["-UIPreferredContentSizeCategoryName", largeText ? "UICTContentSizeCategoryAccessibilityXXXL" : "UICTContentSizeCategoryL"]
         app.launch()
-        XCTAssertTrue(app.textFields["username"].waitForExistence(timeout: 30))
-        app.textFields["username"].tap(); app.textFields["username"].typeText("listener")
+        _ = app.textFields["serverAddress"].waitForExistence(timeout: 30)
+        for _ in 0..<6 where !app.textFields["username"].exists || !app.textFields["username"].isHittable { app.swipeUp(velocity: .slow) }
+        XCTAssertTrue(app.textFields["username"].exists)
+        app.textFields["username"].tap(); app.textFields["username"].typeText("dl" + UUID().uuidString.prefix(8))
         app.secureTextFields["password"].tap(); app.secureTextFields["password"].typeText("fixture")
-        app.buttons["signIn"].tap()
+        let signIn = app.buttons["signIn"]
+        for _ in 0..<5 where !signIn.exists || !signIn.isHittable { app.swipeUp(velocity: .slow) }
+        XCTAssertTrue(signIn.isEnabled); signIn.tap()
         XCTAssertTrue(app.buttons["Library"].firstMatch.waitForExistence(timeout: 20)); app.buttons["Library"].firstMatch.tap()
         XCTAssertTrue(app.buttons["Albums"].firstMatch.waitForExistence(timeout: 20)); app.buttons["Albums"].firstMatch.tap()
         let album = app.staticTexts["M!ssundaztood"].firstMatch

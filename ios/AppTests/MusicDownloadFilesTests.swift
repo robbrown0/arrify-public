@@ -116,6 +116,8 @@ import ArrifyCore
     func testIndividualHTTPDownloadsCompleteSurviveRelaunchAndPreserveSharedPlayingFiles() async throws {
         let api = APIClient(transport: IndividualDownloadTransport(), store: UITestStore())
         try await api.login(endpoint: "https://fixture.invalid", username: "fixture", password: "fixture", deviceName: "Test")
+        let page = try await api.musicDownloads(ids: [1, 2])
+        XCTAssertEqual(page.items.map(\.trackId), [1, 2])
         let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         let config: @MainActor (String) -> URLSessionConfiguration = { _ in
             let value = URLSessionConfiguration.ephemeral; value.protocolClasses = [IndividualDownloadProtocol.self]; return value
@@ -130,7 +132,11 @@ import ArrifyCore
         async let second: Void = downloads.download(tracks[1])
         _ = await (first, second)
         for _ in 0..<1000 where !downloads.isDownloaded(1) || !downloads.isDownloaded(2) { try await Task.sleep(for: .milliseconds(10)) }
-        XCTAssertTrue(downloads.isDownloaded(1), "The real URLSession delegate must publish and verify the first file")
+        if !downloads.isDownloaded(1) || !downloads.isDownloaded(2),
+           let report = try? await PlaybackDiagnostics.writer.export(), let text = try? String(contentsOf: report, encoding: .utf8) {
+            print(text.split(separator: "\n").filter { $0.contains("music-download-") }.suffix(20).joined(separator: "\n"))
+        }
+        XCTAssertTrue(downloads.isDownloaded(1), "The real URLSession delegate must publish and verify the first file; status=\(downloads.errors)")
         XCTAssertTrue(downloads.isDownloaded(2))
         XCTAssertEqual(downloads.collections.count, 1, "Individual songs share a collection instead of using an album slot each")
         XCTAssertEqual(Set(try XCTUnwrap(downloads.individualCollection).songs.map(\.id)), [1, 2])
@@ -152,7 +158,42 @@ import ArrifyCore
         XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
         XCTAssertTrue(downloads.isDownloaded(2), "Removing one song cannot remove another song's file")
     }
+    func testBackgroundWakeupWaitsForDownloadedFilePublicationAcknowledgement() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        let files = MusicDownloadFiles(root: root, authority: MusicDownloadAuthority()); _ = try await files.load()
+        let holder = DownloadCompletionHolder()
+        let song = DownloadedSong(track: try song().track, sourceRevision: String(repeating: "a", count: 64),
+                                  sizeBytes: 16044, mimeType: "audio/wav", durationSeconds: 1)
+        let identifier = "download-test-" + UUID().uuidString
+        let url = URL(string: "https://fixture.invalid/api/v1/native/music-downloads/audio/17?download_grant=fixture.signature")!
+        let delegate = MusicDownloadDelegate(root: root, identifier: identifier, songs: [song.key:song], origins: ["fixture.invalid:443"],
+            progress: { _, _, _, _ in }, completed: { result in Task { @MainActor in holder.result = result } })
+        let config = URLSessionConfiguration.ephemeral; config.protocolClasses = [IndividualDownloadProtocol.self]
+        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        defer { session.invalidateAndCancel(); delegate.invalidate(); try? FileManager.default.removeItem(at: root) }
+        let attempt = UUID().uuidString.lowercased(), task = session.downloadTask(with: url)
+        task.taskDescription = song.key + "." + attempt
+        delegate.register(.init(song: song, url: url, expires: Date().addingTimeInterval(3600), etag: nil, cellular: false), attempt: attempt)
+        task.resume()
+        for _ in 0..<500 where holder.result == nil { try await Task.sleep(for: .milliseconds(10)) }
+        let result = try XCTUnwrap(holder.result)
+        XCTAssertNil(result.error); XCTAssertNotNil(result.file, "Verification stage \(result.verificationFailure), HTTP \(result.status)")
+        var systemCompletions = 0
+        AudiobookBackgroundEvents.receive(identifier) { systemCompletions += 1 }
+        delegate.urlSessionDidFinishEvents(forBackgroundURLSession: session)
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(systemCompletions, 0, "iOS must not suspend the app before its saved-file receipt is durable")
+        let receipt = try await files.publish(try XCTUnwrap(result.file), song: song)
+        XCTAssertTrue(receipt.matches(song, at: files.file(song)))
+        delegate.acknowledged(result.attempt)
+        for _ in 0..<100 where systemCompletions == 0 { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(systemCompletions, 1)
+        delegate.acknowledged(result.attempt)
+        try await Task.sleep(for: .milliseconds(20)); XCTAssertEqual(systemCompletions, 1)
+    }
 }
+
+@MainActor private final class DownloadCompletionHolder { var result: MusicDownloadCompletion? }
 
 private actor IndividualDownloadTransport: HTTPTransport {
     let auth = UITestTransport()
@@ -166,7 +207,7 @@ private actor IndividualDownloadTransport: HTTPTransport {
              "source_revision":String(repeating:"a",count:64),"size_bytes":16044,"mime_type":"audio/wav","duration_seconds":1,
              "url":"/api/v1/native/music-downloads/audio/\(id)?download_grant=fixture.signature","url_expires":Date().timeIntervalSince1970+3600]
         }
-        let item: [String: Any] = ["id":source?["id"] ?? "songs","kind":source?["kind"] ?? "tracks","name":"Album","track_count":ids.count]
+        let item: [String: Any] = ["id":source?["id"] ?? "songs","kind":source?["kind"] ?? "tracks","name":"Album","subtitle":"Artist","section":"","track_count":ids.count]
         return HTTPResult(status:200,data:try JSONSerialization.data(withJSONObject:
             ["item":item,"revision":String(repeating:"a",count:32),"items":items,"total":ids.count,"next_offset":NSNull()]))
     }

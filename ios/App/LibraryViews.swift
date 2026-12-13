@@ -979,6 +979,7 @@ struct DetailScreen: View {
                         let status = model.musicDownloads.status(download)
                         Label(status.finished ? "Downloaded" : status.title, systemImage: status.finished ? "checkmark.circle.fill" : "arrow.down.circle")
                             .font(.subheadline).foregroundStyle(.secondary)
+                            .accessibilityElement(children: .combine)
                             .accessibilityIdentifier("collectionDownloadStatus")
                     } else if model.musicDownloads.preparing.contains(MusicDownloads.key(item.source)) {
                         Text("Preparing download").font(.subheadline).foregroundStyle(.secondary)
