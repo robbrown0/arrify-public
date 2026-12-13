@@ -62,6 +62,7 @@ actor MusicDownloadFiles {
     }
     private var checkpointIdentity: String?
     private var checkpointDigest: String?
+    private var pauseIntents: [String: (revision: UInt64, paused: Bool)] = [:]
     struct Loaded: Sendable {
         let collections: [MusicDownloadCollection]
         let receipts: [String: MusicDownloadedFile]
@@ -115,12 +116,28 @@ actor MusicDownloadFiles {
         guard !collection.songs.isEmpty, collection.songs.count <= 10000, collection.songs.allSatisfy(\.valid),
               Set(collection.songs.map(\.key)).count == collection.songs.count else { throw APIError.invalidResponse }
         let path = try collectionFile(collection.id)
-        let data = try JSONEncoder().encode(collection)
+        var current = collection
+        current.userPaused = pauseIntents[collection.id]?.paused ?? current.userPaused
+        let data = try JSONEncoder().encode(current)
         try authority.perform { try data.write(to: path, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]) }
+    }
+    /// Merge intent into the latest selection on this file actor. An older
+    /// snapshot or a delayed Pause cannot overwrite a newer Resume.
+    func setPaused(_ id: String, paused: Bool, revision: UInt64) throws {
+        if let intent = pauseIntents[id], revision <= intent.revision { return }
+        let path = try collectionFile(id)
+        guard let size = try? path.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 32 * 1024 * 1024,
+              let bytes = try? Data(contentsOf: path),
+              let current = try? JSONDecoder().decode(MusicDownloadCollection.self, from: bytes), current.id == id else {
+            throw APIError.invalidResponse
+        }
+        pauseIntents[id] = (revision, paused)
+        try save(current)
     }
     func removeCollection(_ id: String) throws {
         let path = try collectionFile(id)
         try authority.perform { if FileManager.default.fileExists(atPath: path.path) { try FileManager.default.removeItem(at: path) } }
+        pauseIntents[id] = nil
     }
     func savedPlayback() throws -> DownloadedMusicCheckpoint? {
         let queueFile = root.appending(path: "playback-queue.json"), cursorFile = root.appending(path: "playback-cursor.json")
@@ -201,5 +218,6 @@ actor MusicDownloadFiles {
     }
     func removeAll() throws {
         try authority.perform { if FileManager.default.fileExists(atPath: root.path) { try FileManager.default.removeItem(at: root) } }
+        pauseIntents.removeAll()
     }
 }

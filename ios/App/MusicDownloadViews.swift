@@ -148,7 +148,7 @@ struct MusicDownloadDetail: View {
                                     .font(.subheadline).foregroundStyle(.secondary)
                             }
                             Spacer(minLength: 8)
-                            if !status.finished {
+                            if status.canPause {
                                 Button {
                                     Task { await model.musicDownloads.pause(id, paused: !status.needsResume) }
                                 } label: {
@@ -174,6 +174,9 @@ struct MusicDownloadDetail: View {
                         .listRowSeparator(.hidden)
                 }
                 if let error = model.musicDownloads.errors[id] {
+                    Text(error).font(.footnote).foregroundStyle(.orange)
+                }
+                if let error = model.favorites.error, error != FavoritesStore.refreshError {
                     Text(error).font(.footnote).foregroundStyle(.orange)
                 }
                 Section("Songs") {
@@ -227,10 +230,10 @@ struct MusicDownloadDetail: View {
                 if model.musicDownloads.isReady(song) { MusicDownloadedBadge(ready: true) }
                 else if let progress = model.musicDownloads.progress[song.key] {
                     DownloadProgressRing(fraction: min(1, max(0, Double(progress.0) / Double(song.sizeBytes))), symbol: status.phase == .paused ? "pause.fill" : "arrow.down")
-                        .frame(width: 28, height: 44)
+                        .modifier(MusicSongStatusColumn())
                 } else {
                     Image(systemName: status.phase == .paused ? "pause.circle" : model.musicDownloads.errors[song.key] != nil ? "exclamationmark.circle" : "arrow.down.circle")
-                        .font(.title3).foregroundStyle(.secondary).frame(width: 28, height: 44)
+                        .font(.title3).foregroundStyle(.secondary).modifier(MusicSongStatusColumn())
                         .accessibilityLabel(status.phase == .paused ? "Paused" : model.musicDownloads.errors[song.key] != nil ? "Waiting to retry" : "Queued")
                 }
             }.accessibilityIdentifier("downloadSongStatus-\(song.id)")
@@ -256,8 +259,15 @@ struct MusicDownloadedBadge: View {
     let ready: Bool
     var body: some View {
         Image(systemName: "arrow.down.circle.fill").font(.title3).foregroundStyle(.green)
-            .frame(width: 28, height: 44).opacity(ready ? 1 : 0)
+            .modifier(MusicSongStatusColumn()).opacity(ready ? 1 : 0)
             .accessibilityLabel("Downloaded").accessibilityHidden(!ready)
+    }
+}
+
+private struct MusicSongStatusColumn: ViewModifier {
+    @ScaledMetric(relativeTo: .title3) private var iconSize: CGFloat = 20
+    func body(content: Content) -> some View {
+        content.frame(width: max(28, iconSize + 8), height: max(44, iconSize + 16))
     }
 }
 

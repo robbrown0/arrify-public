@@ -183,7 +183,11 @@ import ArrifyCore
         let pause = Task { await downloads.pause(id, paused: true) }
         for _ in 0..<100 where downloads.collections[id]?.userPaused != true { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertEqual(downloads.collections[id]?.userPaused, true, "Pause updates intent before pending preparation finishes")
-        await transport.releaseSelection(); await selection.value; await pause.value
+        await pause.value
+        let accountRoot = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil).first)
+        let pausedSnapshot = try await MusicDownloadFiles(root: accountRoot, authority: MusicDownloadAuthority()).load(prepare: false)
+        XCTAssertEqual(pausedSnapshot.collections.first?.userPaused, true, "Pause must be durable while metadata is still held")
+        await transport.releaseSelection(); await selection.value
         XCTAssertEqual(downloads.collections[id]?.userPaused, true, "Adding a selection must not silently resume paused downloads")
         XCTAssertEqual(Set(downloads.collections[id]?.songs.map(\.id) ?? []), [1, 2])
         try await Task.sleep(for: .milliseconds(300))
@@ -200,6 +204,82 @@ import ArrifyCore
         await downloads.pause(id, paused: true)
         await downloads.removeSong(1)
         XCTAssertEqual(downloads.collections[id]?.userPaused, true, "Removing one selection must not resume the remaining songs")
+    }
+    func testPausePersistenceMergesNewSelectionsAndRejectsAnOlderIntent() async throws {
+        let root = URL.applicationSupportDirectory.appending(path: "Music Pause Merge/" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let files = MusicDownloadFiles(root: root, authority: MusicDownloadAuthority()); _ = try await files.load()
+        let first = try song(), initial = collection("a", song: first)
+        try await files.save(initial)
+        try await files.setPaused(initial.id, paused: true, revision: 1)
+        let track = try JSONDecoder().decode(Track.self, from: Data(#"{"id":18,"title":"Another song","artist":"Artist","album":"Album"}"#.utf8))
+        let second = DownloadedSong(track: track, sourceRevision: String(repeating: "b", count: 64), sizeBytes: 3, mimeType: "audio/mpeg")
+        let stale = MusicDownloadCollection(id: initial.id, source: initial.source, item: initial.item, revision: "new-selection", songs: [first, second])
+        try await files.save(stale)
+        var snapshot = try await files.load(prepare: false)
+        XCTAssertEqual(snapshot.collections.first?.userPaused, true)
+        XCTAssertEqual(snapshot.collections.first?.songs.count, 2, "Pause cannot overwrite a newer selection with an older snapshot")
+        try await files.setPaused(initial.id, paused: false, revision: 3)
+        try await files.setPaused(initial.id, paused: true, revision: 2)
+        var pausedSnapshot = stale; pausedSnapshot.userPaused = true
+        try await files.save(pausedSnapshot)
+        snapshot = try await files.load(prepare: false)
+        XCTAssertEqual(snapshot.collections.first?.userPaused, false, "An older Pause or paused snapshot cannot undo Resume")
+    }
+    func testUserPauseStopsRealHTTPAndRetainsAValidatedRangeInForegroundAndBackgroundSessions() async throws {
+        for background in [false, true] {
+            let server = try RangeDownloadFixture(byteCount: 8 * 1024 * 1024, chunkDelayMilliseconds: 25)
+            defer { server.stop() }
+            for _ in 0..<500 where server.port == nil { try await Task.sleep(for: .milliseconds(10)) }
+            let port = try XCTUnwrap(server.port)
+            let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/fixture"))
+            let root = URL.applicationSupportDirectory.appending(path: "Music Pause HTTP/" + UUID().uuidString)
+            let files = MusicDownloadFiles(root: root, authority: MusicDownloadAuthority()); _ = try await files.load()
+            let song = DownloadedSong(track: try song().track, sourceRevision: String(repeating: "a", count: 64),
+                                      sizeBytes: Int64(server.payloadSize), mimeType: "audio/mpeg", durationSeconds: 120)
+            let holder = PausedHTTPDownloadHolder()
+            let identifier = "pause-http-" + UUID().uuidString
+            let delegate = MusicDownloadDelegate(root: root, identifier: identifier, songs: [song.key:song], origins: [],
+                progress: { _, _, bytes, _ in Task { @MainActor in holder.bytes = bytes } },
+                completed: { result in Task { @MainActor in holder.results[result.attempt] = result } })
+            let config = background ? URLSessionConfiguration.background(withIdentifier: identifier) : .ephemeral
+            config.isDiscretionary = false
+            let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+            defer { session.invalidateAndCancel(); delegate.invalidate(); try? FileManager.default.removeItem(at: root) }
+            let attempt = UUID().uuidString.lowercased(), task = session.downloadTask(with: url)
+            task.taskDescription = song.key + "." + attempt
+            delegate.register(.init(song: song, url: url, expires: Date().addingTimeInterval(3600), etag: nil, cellular: true), attempt: attempt)
+            task.resume()
+            for _ in 0..<1000 where holder.bytes < 128 * 1024 { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertGreaterThan(holder.bytes, 0)
+            XCTAssertLessThan(holder.bytes, song.sizeBytes)
+            let opaque = await MusicDownloads.pauseTransfer(task)
+            let checkpoint = try XCTUnwrap(opaque, "A validated ranged GET must preserve its actual prefix; background=\(background)")
+            for _ in 0..<500 where holder.results[attempt] == nil { try await Task.sleep(for: .milliseconds(10)) }
+            let canceled = try XCTUnwrap(holder.results[attempt])
+            XCTAssertEqual((canceled.error as? URLError)?.code, .cancelled)
+            XCTAssertNil(canceled.file, "An interrupted file cannot become available offline")
+            delegate.acknowledged(attempt)
+            try await Task.sleep(for: .milliseconds(200))
+            let stopped = server.responseBytesSent
+            try await Task.sleep(for: .milliseconds(500))
+            XCTAssertEqual(server.responseBytesSent, stopped, "Actual socket response bytes must stop while paused")
+            XCTAssertEqual(server.requestedOffsets.count, 1, "Pause must not restart itself")
+            let resumedAttempt = UUID().uuidString.lowercased()
+            let resumed = session.downloadTask(withResumeData: checkpoint)
+            resumed.taskDescription = song.key + "." + resumedAttempt
+            delegate.register(.init(song: song, url: url, expires: Date().addingTimeInterval(3600), etag: canceled.etag, cellular: true), attempt: resumedAttempt)
+            resumed.resume()
+            for _ in 0..<2000 where holder.results[resumedAttempt] == nil { try await Task.sleep(for: .milliseconds(10)) }
+            let completed = try XCTUnwrap(holder.results[resumedAttempt])
+            XCTAssertNil(completed.error)
+            XCTAssertGreaterThan(server.requestedOffsets.last ?? 0, 0, "Resume must request the remaining range")
+            let input = try XCTUnwrap(completed.file, "Verification check \(completed.verificationFailure), HTTP \(completed.status)")
+            let receipt = try await files.publish(input, song: song)
+            XCTAssertTrue(receipt.matches(song, at: files.file(song)))
+            XCTAssertEqual(try Data(contentsOf: files.file(song)), server.expectedPayload)
+            delegate.acknowledged(resumedAttempt)
+        }
     }
     func testPublicationUsesTheCanonicalStagingDirectoryAndRejectsOutsideFilesAndLinks() async throws {
         let root = URL.applicationSupportDirectory.appending(path: "Music URL Test/" + UUID().uuidString)
@@ -259,6 +339,10 @@ import ArrifyCore
 }
 
 @MainActor private final class DownloadCompletionHolder { var result: MusicDownloadCompletion? }
+@MainActor private final class PausedHTTPDownloadHolder {
+    var bytes: Int64 = 0
+    var results: [String: MusicDownloadCompletion] = [:]
+}
 
 private actor IndividualDownloadTransport: HTTPTransport {
     let auth = UITestTransport()

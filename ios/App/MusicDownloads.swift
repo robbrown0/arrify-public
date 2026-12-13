@@ -4,7 +4,7 @@ import CryptoKit
 import ArrifyCore
 
 struct MusicDownloadStatus {
-    enum Phase: Equatable { case downloaded, downloading, queued, waitingForPlayback, paused, retrying, interrupted }
+    enum Phase: Equatable { case downloaded, downloading, finishing, queued, waitingForPlayback, paused, retrying, interrupted }
     let phase: Phase
     let ready: Int
     let total: Int
@@ -13,11 +13,13 @@ struct MusicDownloadStatus {
     let message: String?
     var fraction: Double { totalBytes > 0 ? min(1, max(0, Double(receivedBytes) / Double(totalBytes))) : 0 }
     var finished: Bool { phase == .downloaded }
+    var canPause: Bool { !finished && phase != .finishing }
     var needsResume: Bool { phase == .paused || phase == .interrupted }
     var title: String {
         switch phase {
         case .downloaded: "Downloaded"
         case .downloading: "Downloading"
+        case .finishing: "Finishing download"
         case .queued: "Queued"
         case .waitingForPlayback: "Waiting to download"
         case .paused: "Download paused"
@@ -48,6 +50,9 @@ struct MusicDownloadStatus {
     private var scheduling = UUID()
     private var retryTask: Task<Void, Never>?
     private var individualTask: Task<Void, Never>?
+    private var pauseIntents: [String: Bool] = [:]
+    private var pauseSequence: UInt64 = 0
+    private var userPausing: [String: Task<Data?, Never>] = [:]
     private var playbackCheckpointTask: Task<Void, Never>?
     private var playbackCheckpointIdentity: String?
     private(set) var savedPlayback: DownloadedMusicCheckpoint?
@@ -118,12 +123,16 @@ struct MusicDownloadStatus {
         // set or repeatedly scanning a long playlist on each progress update.
         let transferring = Set(active.values.map { $0.song.key }).union(finishing)
         var ready = 0, hasActiveTransfer = false, hasRetry = false, interrupted = false
+        var allRemainingFinishing = true
         var total: Int64 = 0, received: Int64 = 0
         var failureMessage: String?
         for song in collection.songs {
             total += song.sizeBytes
             if isReady(song) { ready += 1; received += song.sizeBytes }
-            else { received += min(song.sizeBytes, max(0, progress[song.key]?.0 ?? 0)) }
+            else {
+                received += min(song.sizeBytes, max(0, progress[song.key]?.0 ?? 0))
+                allRemainingFinishing = allRemainingFinishing && finishing.contains(song.key)
+            }
             hasActiveTransfer = hasActiveTransfer || transferring.contains(song.key)
             hasRetry = hasRetry || errors[song.key] != nil
             if !interrupted, (failures[song.key] ?? 0) >= 5 {
@@ -135,6 +144,9 @@ struct MusicDownloadStatus {
         if ready == collection.songs.count, ready > 0 { phase = .downloaded; message = "Available offline." }
         else if collection.userPaused == true { phase = .paused; message = "Completed songs are available offline." }
         else if interrupted { phase = .interrupted; message = failureMessage }
+        else if allRemainingFinishing, ready < collection.songs.count {
+            phase = .finishing; message = "Completed audio is being saved."
+        }
         else if !explicitPriorities.isEmpty || deferNonessential {
             phase = .waitingForPlayback; message = "Playback has priority. Downloads resume automatically."
         } else if hasActiveTransfer {
@@ -206,7 +218,8 @@ struct MusicDownloadStatus {
             let handler = MusicDownloadDelegate(root: root, identifier: identifier, songs: songMap(), origins: origins,
                 progress: { [weak self] key, attempt, bytes, total in
                     Task { @MainActor in
-                        guard let self, self.epoch == ticket, self.active[attempt]?.song.key == key else { return }
+                        guard let self, self.epoch == ticket, self.active[attempt]?.song.key == key,
+                              self.wanted(key), self.userPausing[attempt] == nil else { return }
                         self.progress[key] = (bytes, total)
                     }
                 }, completed: { [weak self] result in
@@ -238,6 +251,8 @@ struct MusicDownloadStatus {
     /// receives their collection metadata or active background session.
     func clear() {
         individualTask?.cancel(); individualTask = nil; preparingSongs.removeAll()
+        for task in userPausing.values { task.cancel() }
+        userPausing.removeAll(); pauseIntents.removeAll(); pauseSequence = 0
         playbackCheckpointTask?.cancel(); playbackCheckpointTask = nil; playbackCheckpointIdentity = nil; savedPlayback = nil
         epoch = UUID(); authority?.invalidate(); delegate?.invalidate()
         scheduling = UUID(); scheduler?.cancel(); scheduler = nil; retryTask?.cancel(); retryTask = nil
@@ -320,9 +335,10 @@ struct MusicDownloadStatus {
                 var songs = (existing?.songs ?? []).filter { $0.id != song.id }; songs.append(song)
                 guard songs.count <= 10000, existing != nil || collections.count < 256,
                       Set(knownSongs.keys).union(songs.map(\.key)).count <= 50000 else { throw APIError.invalidResponse }
-                let value = individualSelection(songs, revision: page.revision, savedAt: existing?.savedAt ?? Date())
+                var value = individualSelection(songs, revision: page.revision, savedAt: existing?.savedAt ?? Date())
                 try await disk.save(value)
                 guard epoch == generation, !Task.isCancelled else { return }
+                value.userPaused = pauseIntents[id] ?? value.userPaused
                 collections[id] = value; errors[id] = nil
                 rebuildPending()
                 for (_, transfer) in active where knownSongs[transfer.song.key] == nil { transfer.task.cancel() }
@@ -344,9 +360,10 @@ struct MusicDownloadStatus {
             guard songs.count != existing.songs.count else { return }
             if songs.isEmpty { await remove(existing.id); return }
             do {
-                let value = individualSelection(songs, revision: existing.revision, savedAt: existing.savedAt)
+                var value = individualSelection(songs, revision: existing.revision, savedAt: existing.savedAt)
                 try await disk.save(value)
                 guard epoch == generation, !Task.isCancelled else { return }
+                value.userPaused = pauseIntents[existing.id] ?? value.userPaused
                 collections[existing.id] = value; errors[existing.id] = nil
                 rebuildPending()
                 for (_, transfer) in active where knownSongs[transfer.song.key] == nil { transfer.task.cancel() }
@@ -361,18 +378,25 @@ struct MusicDownloadStatus {
         let source = Self.individualSource
         return MusicDownloadCollection(id: Self.key(source), source: source,
             item: LibraryEntry(id: source.id, kind: source.kind, name: "Downloaded songs", trackCount: songs.count),
-            revision: revision, songs: songs, savedAt: savedAt)
+            revision: revision, songs: songs, savedAt: savedAt,
+            userPaused: pauseIntents[Self.key(source)] ?? individualCollection?.userPaused ?? false)
     }
     func pause(_ id: String, paused: Bool) async {
         guard var collection = collections[id], let disk else { return }
-        let ticket = epoch; collection.userPaused = paused
+        let ticket = epoch
+        pauseSequence += 1; let revision = pauseSequence
+        pauseIntents[id] = paused; collection.userPaused = paused
         errors[id] = nil
+        // Both transfer cancellation and durable intent are independent of a
+        // pending metadata fetch. Publication merges the latest intent too.
         collections[id] = collection; rebuildPending(); reconcileTasks()
         do {
-            try await disk.save(collection)
+            try await disk.setPaused(id, paused: paused, revision: revision)
             guard epoch == ticket else { return }
-            if !paused {
-                for song in collection.songs { errors[song.key] = nil; failures[song.key] = nil; retryAfter[song.key] = nil }
+            if collections[id]?.userPaused != true {
+                for song in collections[id]?.songs ?? [] {
+                    errors[song.key] = nil; failures[song.key] = nil; retryAfter[song.key] = nil
+                }
             }
             reconcileTasks(); rebuildPending(); schedule()
         } catch { if epoch == ticket { errors[id] = "Couldn’t save this download change. Try again." } }
@@ -383,7 +407,7 @@ struct MusicDownloadStatus {
         do {
             try await disk.removeCollection(id)
             guard epoch == ticket else { return }
-            collections.removeValue(forKey: id); errors[id] = nil
+            collections.removeValue(forKey: id); errors[id] = nil; pauseIntents[id] = nil
             rebuildPending()
             let keys = Set(songMap().keys)
             for value in active.values where !keys.contains(value.song.key) { value.task.cancel() }
@@ -399,11 +423,27 @@ struct MusicDownloadStatus {
     }
     private func reconcileTasks() {
         var budget = 2
-        for (_, value) in active.sorted(by: { $0.key < $1.key }) {
+        for (attempt, value) in active.sorted(by: { $0.key < $1.key }) {
+            guard userPausing[attempt] == nil else { continue }
+            if !wanted(value.song.key) {
+                // User Pause terminates the transfer and retains Foundation's
+                // resumable checkpoint instead of leaving a background request
+                // suspended. Completion waits for the checkpoint callback.
+                let task = value.task
+                userPausing[attempt] = Task { await Self.pauseTransfer(task) }
+                continue
+            }
             let permitted = budget > 0 && wanted(value.song.key) && explicitPriorities.isEmpty && !deferNonessential
             if permitted { budget -= 1 }
             if permitted && value.task.state == .suspended { value.task.resume() }
             else if !permitted && value.task.state == .running { value.task.suspend() }
+        }
+    }
+    /// Wait for Foundation to finish cancellation before consuming its opaque
+    /// checkpoint or admitting a replacement task for the same file.
+    nonisolated static func pauseTransfer(_ task: URLSessionDownloadTask) async -> Data? {
+        await withCheckedContinuation { continuation in
+            task.cancel(byProducingResumeData: { continuation.resume(returning: $0) })
         }
     }
     private func rebuildPending() {
@@ -480,7 +520,7 @@ struct MusicDownloadStatus {
                     }
                     preparationStage = "routing"
                     let observation = try await api.beginMediaTransfer(config.url)
-                    guard epoch == generation, scheduling == operation, !Task.isCancelled else { return }
+                    guard epoch == generation, scheduling == operation, !Task.isCancelled, wanted(song.key) else { return }
                     preparationStage = "request"
                     let attempt = UUID().uuidString.lowercased()
                     let task: URLSessionDownloadTask
@@ -538,18 +578,29 @@ struct MusicDownloadStatus {
         guard epoch == generation else {
             if let file = result.file { try? FileManager.default.removeItem(at: file) }; return
         }
-        active.removeValue(forKey: result.attempt); progress[result.song.key] = nil
+        let pause = userPausing[result.attempt]
+        let pausedData = await pause?.value
+        guard epoch == generation else {
+            if let file = result.file { try? FileManager.default.removeItem(at: file) }; return
+        }
+        userPausing[result.attempt] = nil
+        active.removeValue(forKey: result.attempt)
+        if pause == nil { progress[result.song.key] = nil }
         let observation = observations.removeValue(forKey: result.attempt)
         guard let disk, knownSongs[result.song.key] != nil else {
+            progress[result.song.key] = nil
             if let file = result.file { try? FileManager.default.removeItem(at: file) }; schedule(); return
         }
         if policyCanceled.remove(result.attempt) != nil {
+            progress[result.song.key] = nil
             if let file = result.file { try? FileManager.default.removeItem(at: file) }
             rebuildPending(); schedule(); return
         }
         finishing.insert(result.song.key)
         defer { if epoch == generation { finishing.remove(result.song.key); reconcileTasks(); schedule() } }
         if result.error == nil, let file = result.file {
+            progress[result.song.key] = (result.song.sizeBytes, result.song.sizeBytes)
+            defer { if epoch == generation { progress[result.song.key] = nil } }
             do {
                 let receipt = try await disk.publish(file, song: result.song)
                 guard epoch == generation else { return }
@@ -566,11 +617,17 @@ struct MusicDownloadStatus {
             }
         }
         guard epoch == generation else { return }
-        if let data = result.resumeData, !data.isEmpty, data.count <= 512 * 1024,
+        if let data = pausedData ?? result.resumeData, !data.isEmpty, data.count <= 512 * 1024,
            let etag = result.etag, !etag.isEmpty, !etag.hasPrefix("W/"), result.expires.timeIntervalSinceNow > 30 {
             if checkpoints.count >= 4, let oldest = checkpoints.min(by: { $0.value.created < $1.value.created })?.key { checkpoints[oldest] = nil }
             checkpoints[result.song.key] = Checkpoint(data: data,
                 ticket: MusicDownloadDelegate.Ticket(song: result.song, url: result.url, expires: result.expires, etag: etag, cellular: result.cellular), created: Date())
+        }
+        if pause != nil {
+            if checkpoints[result.song.key] == nil { progress[result.song.key] = nil }
+            errors[result.song.key] = nil; failures[result.song.key] = nil; retryAfter[result.song.key] = nil
+            rebuildPending(); schedule()
+            return
         }
         if let observation, let error = result.error, !RequestCancellation.matches(error) {
             recordFailure(error, stage: "transfer")
