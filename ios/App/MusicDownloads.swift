@@ -3,6 +3,37 @@ import Observation
 import CryptoKit
 import ArrifyCore
 
+struct MusicDownloadStatus {
+    enum Phase: Equatable { case downloaded, downloading, queued, waitingForPlayback, paused, retrying, interrupted }
+    let phase: Phase
+    let ready: Int
+    let total: Int
+    let receivedBytes: Int64
+    let totalBytes: Int64
+    let message: String?
+    var fraction: Double { totalBytes > 0 ? min(1, max(0, Double(receivedBytes) / Double(totalBytes))) : 0 }
+    var finished: Bool { phase == .downloaded }
+    var needsResume: Bool { phase == .paused || phase == .interrupted }
+    var title: String {
+        switch phase {
+        case .downloaded: "Downloaded"
+        case .downloading: "Downloading"
+        case .queued: "Queued"
+        case .waitingForPlayback: "Waiting to download"
+        case .paused: "Download paused"
+        case .retrying: "Retrying download"
+        case .interrupted: "Download interrupted"
+        }
+    }
+    var countLabel: String { "\(ready) of \(total) \(total == 1 ? "song" : "songs")" }
+    var sizeLabel: String {
+        let total = ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
+        if finished { return total }
+        return ByteCountFormatter.string(fromByteCount: receivedBytes, countStyle: .file) + " of " + total
+    }
+    var actionTitle: String { phase == .interrupted ? "Retry download" : needsResume ? "Resume download" : "Pause download" }
+}
+
 @MainActor @Observable final class MusicDownloads {
     private let api: APIClient
     private let configuration: @MainActor (String) -> URLSessionConfiguration
@@ -73,6 +104,40 @@ import ArrifyCore
     func readyCount(_ collection: MusicDownloadCollection) -> Int { collection.songs.filter { receipts[$0.key] != nil }.count }
     func complete(_ collection: MusicDownloadCollection) -> Bool { readyCount(collection) == collection.songs.count }
     func isReady(_ song: DownloadedSong) -> Bool { receipts[song.key] != nil }
+    /// Presentation follows actual transfer state. A scheduled automatic retry
+    /// is not a user pause, and a failed request does not prove a network outage.
+    func status(_ collection: MusicDownloadCollection) -> MusicDownloadStatus {
+        // At most two active/finishing transfers; avoid allocating a large key
+        // set or repeatedly scanning a long playlist on each progress update.
+        let transferring = Set(active.values.map { $0.song.key }).union(finishing)
+        var ready = 0, hasActiveTransfer = false, hasRetry = false, interrupted = false
+        var total: Int64 = 0, received: Int64 = 0
+        var failureMessage: String?
+        for song in collection.songs {
+            total += song.sizeBytes
+            if isReady(song) { ready += 1; received += song.sizeBytes }
+            else { received += min(song.sizeBytes, max(0, progress[song.key]?.0 ?? 0)) }
+            hasActiveTransfer = hasActiveTransfer || transferring.contains(song.key)
+            hasRetry = hasRetry || errors[song.key] != nil
+            if !interrupted, (failures[song.key] ?? 0) >= 5 {
+                interrupted = true; failureMessage = errors[song.key]
+            }
+        }
+        let phase: MusicDownloadStatus.Phase
+        let message: String?
+        if ready == collection.songs.count, ready > 0 { phase = .downloaded; message = "Available offline." }
+        else if collection.userPaused == true { phase = .paused; message = "Completed songs are available offline." }
+        else if interrupted { phase = .interrupted; message = failureMessage }
+        else if !explicitPriorities.isEmpty || deferNonessential {
+            phase = .waitingForPlayback; message = "Playback has priority. Downloads resume automatically."
+        } else if hasActiveTransfer {
+            phase = .downloading; message = nil
+        } else if hasRetry {
+            phase = .retrying; message = "Trying again automatically. Completed songs are saved."
+        } else { phase = .queued; message = nil }
+        return MusicDownloadStatus(phase: phase, ready: ready, total: collection.songs.count,
+                                  receivedBytes: received, totalBytes: total, message: message)
+    }
     func song(for media: MediaItem) -> DownloadedSong? {
         guard media.profile == "original", let revision = media.sourceRevision,
               let song = knownSongs[String(media.trackId) + "-" + revision],

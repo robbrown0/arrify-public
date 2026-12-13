@@ -54,18 +54,15 @@ struct MusicDownloadsView: View {
     let model: AppModel
     var body: some View {
         List {
-            Section {
-                LabeledContent("Downloaded music", value: ByteCountFormatter.string(fromByteCount: model.musicDownloads.storedBytes, countStyle: .file))
-                Toggle("Download over cellular", isOn: Binding(get: { model.musicDownloads.allowCellular }, set: { model.musicDownloads.allowCellular = $0 }))
-                    .accessibilityIdentifier("musicDownloadsCellular")
-            } footer: { Text("Downloads stay on this device until you remove them. Cellular downloads use your mobile data allowance.") }
-            if model.musicDownloads.loading { ProgressView("Loading downloads…") }
+            if model.musicDownloads.loading { ProgressView().frame(maxWidth: .infinity) }
             if model.musicDownloads.sortedCollections.isEmpty && !model.musicDownloads.loading {
                 ContentUnavailableView("No downloaded music", systemImage: "arrow.down.circle",
                     description: Text("Open an album or playlist and tap Download."))
+                    .listRowSeparator(.hidden)
             }
             Section {
                 ForEach(model.musicDownloads.sortedCollections) { collection in
+                    let status = model.musicDownloads.status(collection)
                     NavigationLink {
                         MusicDownloadDetail(model: model, id: collection.id, placeholder: collection.item)
                     } label: {
@@ -74,16 +71,31 @@ struct MusicDownloadsView: View {
                                 .frame(width: 56, height: 56).clipShape(RoundedRectangle(cornerRadius: 8))
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(collection.item.name).font(.headline).lineLimit(2)
-                                Text("\(model.musicDownloads.readyCount(collection)) of \(collection.songs.count) songs downloaded")
-                                    .font(.subheadline).foregroundStyle(.secondary)
+                                Text(status.finished ? "\(status.total) \(status.total == 1 ? "song" : "songs") · \(status.sizeLabel)" : "\(status.title) · \(status.countLabel)")
+                                    .font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
                             }
-                            if model.musicDownloads.complete(collection) { Image(systemName: "checkmark.circle.fill").foregroundStyle(.green) }
+                            Spacer(minLength: 8)
+                            MusicDownloadIndicator(status: status)
                         }
-                    }
+                        .padding(.vertical, 6)
+                    }.accessibilityIdentifier("musicDownloadCollection-\(collection.id)")
+                }
+            } footer: {
+                if !model.musicDownloads.sortedCollections.isEmpty {
+                    Text("\(ByteCountFormatter.string(fromByteCount: model.musicDownloads.storedBytes, countStyle: .file)) on this device. Downloads stay until you remove them.")
                 }
             }
             if let error = model.musicDownloads.errors["storage"] { Text(error).foregroundStyle(.orange) }
-        }.navigationTitle("Downloads").scrollContentBackground(.hidden).background(Color.black)
+        }.listStyle(.plain).navigationTitle("Downloads").scrollContentBackground(.hidden).background(Color.black)
+            .toolbar {
+                ToolbarItem(placement: .primaryAction) {
+                    Menu {
+                        Toggle("Use Cellular Data", isOn: Binding(get: { model.musicDownloads.allowCellular }, set: { model.musicDownloads.allowCellular = $0 }))
+                            .accessibilityIdentifier("musicDownloadsCellular")
+                    } label: { Image(systemName: "ellipsis.circle") }
+                        .accessibilityLabel("Download settings")
+                }
+            }
             .task { await model.musicDownloads.configure() }
     }
 }
@@ -97,65 +109,112 @@ struct MusicDownloadDetail: View {
     var body: some View {
         List {
             if let collection = model.musicDownloads.collections[id] {
+                let status = model.musicDownloads.status(collection)
                 Section {
-                    VStack(spacing: 14) {
+                    HStack(alignment: .center, spacing: 16) {
                         RemoteCover(path: collection.item.artwork, title: collection.item.name, artwork: model.artwork)
-                            .frame(maxWidth: 240).clipShape(RoundedRectangle(cornerRadius: 16))
-                        Text(collection.item.name).font(.title2.bold()).multilineTextAlignment(.center)
-                        Text("\(model.musicDownloads.readyCount(collection)) of \(collection.songs.count) songs downloaded")
-                            .font(.subheadline).foregroundStyle(.secondary)
+                            .frame(width: 80, height: 80).clipShape(RoundedRectangle(cornerRadius: 10))
+                            .accessibilityIdentifier("musicDownloadArtwork")
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(collection.item.name).font(.title2.bold()).fixedSize(horizontal: false, vertical: true)
+                            if !collection.item.subtitle.isEmpty {
+                                Text(collection.item.subtitle).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
+                            }
+                            Text("\(status.total) \(status.total == 1 ? "song" : "songs") · \(ByteCountFormatter.string(fromByteCount: status.totalBytes, countStyle: .file))")
+                                .font(.subheadline).foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 0)
+                    }.padding(.vertical, 12)
+                    if status.ready > 0 {
                         Button {
                             Task { await model.playback.playDownloaded(collection) }
                         } label: {
-                            Label(model.musicDownloads.savedPlayback?.queue.collectionId == collection.id ? "Resume" : model.musicDownloads.complete(collection) ? "Play" : "Play downloaded songs", systemImage: "play.fill")
-                                .frame(maxWidth: .infinity, minHeight: 40)
+                            Label(model.musicDownloads.savedPlayback?.queue.collectionId == collection.id ? "Resume" : "Play", systemImage: "play.fill")
+                                .font(.headline).frame(maxWidth: .infinity, minHeight: 36)
                         }.buttonStyle(.borderedProminent).tint(.green).foregroundStyle(.black)
-                            .disabled(model.musicDownloads.readyCount(collection) == 0)
                             .accessibilityIdentifier("playDownloadedMusic")
-                    }.frame(maxWidth: .infinity).padding(.vertical)
-                }.listRowBackground(Color.clear)
-                if !model.musicDownloads.complete(collection) {
-                    let failed = collection.songs.contains { model.musicDownloads.errors[$0.key] != nil }
-                    let paused = collection.userPaused == true || failed
-                    Section {
-                        Button(paused ? "Resume download" : "Pause download", systemImage: paused ? "arrow.down.circle" : "pause.circle") {
-                            Task { await model.musicDownloads.pause(id, paused: !paused) }
-                        }.accessibilityIdentifier("pauseResumeMusicDownload")
-                        if let error = collection.songs.compactMap({ model.musicDownloads.errors[$0.key] }).first { Text(error).font(.footnote).foregroundStyle(.orange) }
+                            .accessibilityHint(status.finished ? "Play offline" : "Play the \(status.ready) downloaded \(status.ready == 1 ? "song" : "songs")")
                     }
+                }.listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                Section {
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Label(status.title, systemImage: status.finished ? "checkmark.circle.fill" : "arrow.down.circle")
+                                    .font(.headline).foregroundStyle(status.finished ? Color.green : Color.primary)
+                                Text(status.finished ? "Available offline" : status.countLabel)
+                                    .font(.subheadline).foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 8)
+                            if !status.finished {
+                                Button {
+                                    Task { await model.musicDownloads.pause(id, paused: !status.needsResume) }
+                                } label: {
+                                    Image(systemName: status.needsResume ? "arrow.down" : "pause.fill")
+                                        .font(.headline).frame(width: 44, height: 44)
+                                        .background(.quaternary, in: Circle())
+                                }.buttonStyle(.plain).foregroundStyle(.green)
+                                    .accessibilityLabel(status.actionTitle)
+                                    .accessibilityIdentifier("pauseResumeMusicDownload")
+                            }
+                        }
+                        if !status.finished {
+                            ProgressView(value: status.fraction).tint(.green)
+                                .accessibilityLabel("Download progress")
+                                .accessibilityValue(status.fraction.formatted(.percent.precision(.fractionLength(0))))
+                            Text(status.sizeLabel).font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                            if let message = status.message {
+                                Text(message).font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }.padding(16).background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 16))
+                        .accessibilityIdentifier("musicDownloadStatus")
+                        .listRowInsets(EdgeInsets(top: 12, leading: 16, bottom: 16, trailing: 16))
+                        .listRowSeparator(.hidden)
+                }
+                if let error = model.musicDownloads.errors[id] {
+                    Text(error).font(.footnote).foregroundStyle(.orange)
                 }
                 Section("Songs") {
-                    ForEach(collection.songs) { song in
-                        let ready = model.musicDownloads.isReady(song)
-                        Button {
-                            Task { await model.playback.playDownloaded(collection, startingKey: song.key) }
-                        } label: {
-                            HStack(spacing: 12) {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(song.track.title).foregroundStyle(.primary).lineLimit(1)
-                                    Text(song.track.artist).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
-                                }
-                                Spacer()
-                                if ready { Image(systemName: "checkmark.circle.fill").foregroundStyle(.green) }
-                                else if let progress = model.musicDownloads.progress[song.key], progress.1 > 0 {
-                                    ProgressView(value: Double(progress.0), total: Double(progress.1)).frame(width: 48)
-                                } else { Image(systemName: "arrow.down.circle").foregroundStyle(.secondary) }
-                            }
-                        }.disabled(!ready)
+                    ForEach(Array(collection.songs.enumerated()), id: \.element.key) { index, song in
+                        if model.musicDownloads.isReady(song) {
+                            Button { Task { await model.playback.playDownloaded(collection, startingKey: song.key) } } label: {
+                                songRow(song, number: index + 1, status: status)
+                            }.buttonStyle(.plain).accessibilityLabel("Play \(song.track.title), \(song.track.artist)")
+                                .accessibilityValue("Downloaded")
+                        } else {
+                            // Unavailable audio is informational, not a disabled
+                            // button that dims the song's title and artist.
+                            songRow(song, number: index + 1, status: status)
+                        }
                     }
                 }
-                Section { Button("Remove download", role: .destructive) { confirmingRemoval = true }.accessibilityIdentifier("removeMusicDownload") }
             } else {
                 Section {
-                    if model.musicDownloads.preparing.contains(id) { ProgressView("Preparing download…") }
+                    if model.musicDownloads.preparing.contains(id) {
+                        HStack(spacing: 12) { ProgressView(); Text("Preparing download").foregroundStyle(.secondary) }
+                            .padding(.vertical, 16)
+                    }
                     else {
                         Text(model.musicDownloads.errors[id] ?? "This music is not downloaded.").foregroundStyle(.secondary)
                         Button("Download", systemImage: "arrow.down.circle") { Task { await model.musicDownloads.download(placeholder.source) } }
                     }
                 }
             }
-        }.navigationTitle(placeholder.name).navigationBarTitleDisplayMode(.inline)
+        }.listStyle(.plain).navigationTitle("Downloads").navigationBarTitleDisplayMode(.inline)
             .scrollContentBackground(.hidden).background(Color.black)
+            .toolbar {
+                if model.musicDownloads.collections[id] != nil {
+                    ToolbarItem(placement: .primaryAction) {
+                        Menu {
+                            Button("Remove Download…", systemImage: "trash", role: .destructive) { confirmingRemoval = true }
+                                .accessibilityIdentifier("removeMusicDownload")
+                        } label: { Image(systemName: "ellipsis.circle") }
+                            .accessibilityLabel("More download options")
+                    }
+                }
+            }
             .confirmationDialog("Remove this download?", isPresented: $confirmingRemoval, titleVisibility: .visible) {
                 Button("Remove download", role: .destructive) {
                     Task {
@@ -164,5 +223,54 @@ struct MusicDownloadDetail: View {
                     }
                 }
             } message: { Text("Music already in your current downloaded queue stays available until you finish listening.") }
+    }
+    private func songRow(_ song: DownloadedSong, number: Int, status: MusicDownloadStatus) -> some View {
+        HStack(spacing: 12) {
+            Text(number, format: .number).font(.subheadline).monospacedDigit().foregroundStyle(.secondary)
+                .frame(minWidth: 20).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(song.track.title).foregroundStyle(.primary).lineLimit(2)
+                if !song.track.artist.isEmpty { Text(song.track.artist).font(.subheadline).foregroundStyle(.secondary).lineLimit(1) }
+            }
+            Spacer(minLength: 8)
+            if model.musicDownloads.isReady(song) {
+                Image(systemName: "checkmark.circle.fill").foregroundStyle(.secondary).accessibilityLabel("Downloaded")
+            } else if let progress = model.musicDownloads.progress[song.key] {
+                DownloadProgressRing(fraction: min(1, max(0, Double(progress.0) / Double(song.sizeBytes))), symbol: "arrow.down")
+            } else {
+                Image(systemName: status.phase == .paused ? "pause.circle" : model.musicDownloads.errors[song.key] != nil ? "exclamationmark.circle" : "arrow.down.circle")
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel(status.phase == .paused ? "Paused" : model.musicDownloads.errors[song.key] != nil ? "Waiting to retry" : "Queued")
+            }
+        }.padding(.vertical, 8).accessibilityElement(children: .combine)
+            .accessibilityIdentifier("musicDownloadSong-\(song.id)")
+    }
+}
+
+struct MusicDownloadIndicator: View {
+    let status: MusicDownloadStatus
+    var body: some View {
+        Group {
+            if status.finished { Image(systemName: "checkmark.circle.fill").font(.title3).foregroundStyle(.green) }
+            else {
+                DownloadProgressRing(fraction: status.fraction,
+                    symbol: status.phase == .paused ? "pause.fill" : status.phase == .interrupted ? "exclamationmark" : "arrow.down")
+            }
+        }.frame(width: 26, height: 26)
+            .accessibilityElement(children: .ignore).accessibilityLabel(status.title)
+            .accessibilityValue(status.finished ? "Available offline" : status.fraction.formatted(.percent.precision(.fractionLength(0))))
+    }
+}
+
+private struct DownloadProgressRing: View {
+    let fraction: Double
+    let symbol: String
+    var body: some View {
+        ZStack {
+            Circle().stroke(.quaternary, lineWidth: 2)
+            Circle().trim(from: 0, to: fraction).stroke(.green, style: StrokeStyle(lineWidth: 2, lineCap: .round)).rotationEffect(.degrees(-90))
+            Image(systemName: symbol).font(.system(size: 10, weight: .semibold)).foregroundStyle(.green)
+        }.frame(width: 24, height: 24).accessibilityElement(children: .ignore)
+            .accessibilityLabel("Download progress").accessibilityValue(fraction.formatted(.percent.precision(.fractionLength(0))))
     }
 }

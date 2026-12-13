@@ -949,6 +949,17 @@ struct DetailScreen: View {
                     Text(item.name).font(.title.bold()).multilineTextAlignment(.center)
                     if !item.subtitle.isEmpty { Text(item.subtitle).foregroundStyle(.secondary).multilineTextAlignment(.center) }
                     Text("\(item.trackCount) songs").font(.subheadline).foregroundStyle(.secondary)
+                    if let download = model.musicDownloads.collection(for: item.source) {
+                        let status = model.musicDownloads.status(download)
+                        Label(status.finished ? "Downloaded" : status.title, systemImage: status.finished ? "checkmark.circle.fill" : "arrow.down.circle")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                            .accessibilityIdentifier("collectionDownloadStatus")
+                    } else if model.musicDownloads.preparing.contains(MusicDownloads.key(item.source)) {
+                        Text("Preparing download").font(.subheadline).foregroundStyle(.secondary)
+                            .accessibilityIdentifier("collectionDownloadStatus")
+                    } else if let error = model.musicDownloads.errors[MusicDownloads.key(item.source)] {
+                        Text(error).font(.footnote).foregroundStyle(.orange).multilineTextAlignment(.center)
+                    }
                     HStack(spacing: 16) {
                         Button { Task { await model.playback.toggleSource(item.source) } } label: { Label(model.playback.sourceShowsPause(item.source) ? "Pause" : "Play", systemImage: model.playback.sourceShowsPause(item.source) ? "pause.fill" : "play.fill").frame(maxWidth: .infinity, minHeight: 36) }.buttonStyle(.borderedProminent).tint(.green).foregroundStyle(.black).accessibilityIdentifier("playCollection")
                         if item.kind != "channels" {
@@ -982,13 +993,19 @@ struct DetailScreen: View {
             if ["albums", "playlists", "collections"].contains(item.kind) {
                 ToolbarItem(placement: .primaryAction) {
                     Button {
-                        downloadOptions = true
-                        if model.musicDownloads.collection(for: item.source) == nil {
+                        if model.musicDownloads.collection(for: item.source) != nil || model.musicDownloads.preparing.contains(MusicDownloads.key(item.source)) {
+                            downloadOptions = true
+                        } else {
                             Task { await model.musicDownloads.download(item.source) }
                         }
                     } label: {
-                        Image(systemName: model.musicDownloads.collection(for: item.source).map({ model.musicDownloads.complete($0) }) == true ? "checkmark.circle.fill" : "arrow.down.circle")
-                    }.accessibilityLabel("Download options").accessibilityIdentifier("downloadMusicCollection")
+                        if let collection = model.musicDownloads.collection(for: item.source) {
+                            MusicDownloadIndicator(status: model.musicDownloads.status(collection))
+                        } else if model.musicDownloads.preparing.contains(MusicDownloads.key(item.source)) {
+                            ProgressView().frame(width: 26, height: 26)
+                        } else { Image(systemName: "arrow.down.circle") }
+                    }.accessibilityLabel(model.musicDownloads.collection(for: item.source) != nil ? "View download" : "Download")
+                        .accessibilityIdentifier("downloadMusicCollection")
                 }
             }
             if item.kind == "playlists", item.editable == true {
@@ -1003,8 +1020,15 @@ struct DetailScreen: View {
         .sheet(isPresented: $downloadOptions) {
             NavigationStack {
                 MusicDownloadDetail(model: model, id: MusicDownloads.key(item.source), placeholder: item)
-                    .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { downloadOptions = false } } }
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Close", systemImage: "xmark") { downloadOptions = false }
+                                .labelStyle(.iconOnly).accessibilityLabel("Close downloads")
+                                .accessibilityIdentifier("closeMusicDownloads")
+                        }
+                    }
             }
+            .presentationSizing(.page).presentationDetents([.large]).presentationDragIndicator(.visible)
         }
         .task { if browser.updated == nil { await browser.load(around: model.playback.isCurrentSource(item.source) ? model.playback.state?.currentTrackId : nil) }; await browser.refreshPopularity() }.refreshable { await browser.load() }
     }

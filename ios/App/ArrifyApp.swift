@@ -47,7 +47,13 @@ import AVKit
         else {
         #if DEBUG
         if ProcessInfo.processInfo.environment["ARRIFY_UI_TESTING"] == "1" {
-            musicDownloads = MusicDownloads(api: api, configuration: { _ in URLSessionConfiguration.ephemeral })
+            musicDownloads = MusicDownloads(api: api, configuration: { _ in
+                let config = URLSessionConfiguration.ephemeral
+                if ProcessInfo.processInfo.environment["ARRIFY_UI_MUSIC_DOWNLOADS"] != nil {
+                    config.protocolClasses = [UITestMusicDownloadProtocol.self]
+                }
+                return config
+            })
         } else { musicDownloads = MusicDownloads(api: api) }
         #else
         musicDownloads = MusicDownloads(api: api)

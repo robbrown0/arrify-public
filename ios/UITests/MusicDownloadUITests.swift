@@ -1,0 +1,84 @@
+import XCTest
+
+final class MusicDownloadUITests: XCTestCase {
+    override func setUpWithError() throws { continueAfterFailure = false }
+    @MainActor private func openAlbum(mode: String, largeText: Bool = false) -> XCUIApplication {
+        let app = XCUIApplication()
+        app.launchEnvironment["ARRIFY_UI_TESTING"] = "1"
+        app.launchEnvironment["ARRIFY_UI_MUSIC_DOWNLOADS"] = mode
+        if largeText { app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"] }
+        app.launch()
+        XCTAssertTrue(app.textFields["username"].waitForExistence(timeout: 30))
+        app.textFields["username"].tap(); app.textFields["username"].typeText("listener")
+        app.secureTextFields["password"].tap(); app.secureTextFields["password"].typeText("fixture")
+        app.buttons["signIn"].tap()
+        XCTAssertTrue(app.buttons["Library"].firstMatch.waitForExistence(timeout: 20)); app.buttons["Library"].firstMatch.tap()
+        XCTAssertTrue(app.buttons["Albums"].firstMatch.waitForExistence(timeout: 20)); app.buttons["Albums"].firstMatch.tap()
+        let album = app.staticTexts["M!ssundaztood"].firstMatch
+        XCTAssertTrue(album.waitForExistence(timeout: 20)); album.tap()
+        XCTAssertTrue(app.buttons["downloadMusicCollection"].waitForExistence(timeout: 20))
+        return app
+    }
+    @MainActor private func capture(_ name: String, app: XCUIApplication) {
+        let shot = XCTAttachment(screenshot: app.screenshot()); shot.name = name; shot.lifetime = .keepAlways; add(shot)
+    }
+    @MainActor func testDownloadStartsInlineAndPauseResumeKeepsProgressVisible() {
+        let app = openAlbum(mode: "progress")
+        let download = app.buttons["downloadMusicCollection"]
+        download.tap()
+        let status = app.descendants(matching: .any)["collectionDownloadStatus"].firstMatch
+        XCTAssertTrue(status.waitForExistence(timeout: 20))
+        XCTAssertFalse(app.buttons["closeMusicDownloads"].exists, "Starting a download keeps the album visible")
+        capture("Album downloads inline", app: app)
+        download.tap()
+        let control = app.buttons["pauseResumeMusicDownload"]
+        XCTAssertTrue(control.waitForExistence(timeout: 20))
+        XCTAssertEqual(control.label, "Pause download")
+        XCTAssertFalse(app.buttons["playDownloadedMusic"].exists, "Do not show a disabled Play action before files are ready")
+        XCTAssertTrue(app.descendants(matching: .any)["musicDownloadStatus"].firstMatch.exists)
+        control.tap()
+        let paused = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", "Resume download"), object: control)
+        XCTAssertEqual(XCTWaiter.wait(for: [paused], timeout: 10), .completed)
+        capture("Download paused", app: app)
+        control.tap()
+        let resumed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", "Pause download"), object: control)
+        XCTAssertEqual(XCTWaiter.wait(for: [resumed], timeout: 10), .completed)
+        capture("Download progress", app: app)
+        app.buttons["closeMusicDownloads"].tap()
+        XCTAssertTrue(download.waitForExistence(timeout: 10))
+    }
+    @MainActor func testCompletedDownloadShowsOfflinePlayAndConfirmedRemoval() {
+        let app = openAlbum(mode: "complete")
+        app.buttons["downloadMusicCollection"].tap()
+        let status = app.descendants(matching: .any)["collectionDownloadStatus"].firstMatch
+        XCTAssertTrue(status.waitForExistence(timeout: 20))
+        let finished = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label CONTAINS %@", "Downloaded"), object: status)
+        XCTAssertEqual(XCTWaiter.wait(for: [finished], timeout: 20), .completed)
+        app.buttons["downloadMusicCollection"].tap()
+        XCTAssertTrue(app.buttons["playDownloadedMusic"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["playDownloadedMusic"].isEnabled)
+        XCTAssertFalse(app.buttons["pauseResumeMusicDownload"].exists)
+        capture("Downloaded music available offline", app: app)
+        app.buttons["More download options"].tap()
+        XCTAssertTrue(app.buttons["removeMusicDownload"].waitForExistence(timeout: 5))
+        app.buttons["removeMusicDownload"].tap()
+        XCTAssertTrue(app.buttons["Cancel"].waitForExistence(timeout: 5))
+        app.buttons["Cancel"].tap()
+        XCTAssertTrue(app.buttons["playDownloadedMusic"].exists)
+    }
+    @MainActor func testSingleSongDownloadSupportsLongTitleAndLargeText() {
+        let app = openAlbum(mode: "one-song", largeText: true)
+        app.buttons["downloadMusicCollection"].tap()
+        XCTAssertTrue(app.descendants(matching: .any)["collectionDownloadStatus"].firstMatch.waitForExistence(timeout: 20))
+        app.buttons["downloadMusicCollection"].tap()
+        XCTAssertTrue(app.buttons["closeMusicDownloads"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["Rain — Quiet Evenings and Peaceful Nights"].waitForExistence(timeout: 10))
+        XCTAssertFalse(app.buttons["playDownloadedMusic"].exists)
+        capture("Single song download with accessibility text", app: app)
+        app.swipeUp(velocity: .slow)
+        let song = app.descendants(matching: .any)["musicDownloadSong-1"].firstMatch
+        for _ in 0..<4 where !song.exists || !song.isHittable { app.swipeUp(velocity: .slow) }
+        XCTAssertTrue(song.exists)
+        capture("Single song download rows with accessibility text", app: app)
+    }
+}
