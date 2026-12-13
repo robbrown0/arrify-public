@@ -8,8 +8,19 @@ final class MusicDownloadAuthority: @unchecked Sendable {
     private let lock = NSLock()
     private var active = true
     private var protected: Set<String> = []
+    private var retained: Set<String>?
     func invalidate() { lock.withLock { active = false } }
     func protect(_ keys: Set<String>) { lock.withLock { protected = keys } }
+    func retain(_ keys: Set<String>) { lock.withLock { retained = keys } }
+    /// Recheck live references at each deletion. A queued pruning operation can
+    /// carry an old snapshot while another selection or file is being saved.
+    func removeIfUnreferenced(_ key: String, keeping fallback: Set<String>, _ body: () throws -> Void) throws {
+        try lock.withLock {
+            guard active else { throw CancellationError() }
+            guard !(retained ?? fallback).contains(key), !protected.contains(key) else { return }
+            try body()
+        }
+    }
     func perform<T>(_ body: () throws -> T) throws -> T {
         try lock.withLock {
             guard active else { throw CancellationError() }
@@ -175,11 +186,7 @@ actor MusicDownloadFiles {
             let paths = try FileManager.default.contentsOfDirectory(at: root.appending(path: directory), includingPropertiesForKeys: nil)
             for path in paths {
                 let key = path.deletingPathExtension().lastPathComponent
-                if !keep.contains(key) {
-                    try authority.publication(key: key) { isProtected in
-                        if !isProtected { try? FileManager.default.removeItem(at: path) }
-                    }
-                }
+                try authority.removeIfUnreferenced(key, keeping: keep) { try? FileManager.default.removeItem(at: path) }
             }
         }
     }

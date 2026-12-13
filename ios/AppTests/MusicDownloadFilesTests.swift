@@ -60,6 +60,22 @@ import ArrifyCore
         do { try await files.save(collection("a", song: song)); XCTFail("Saved after account revocation") } catch is CancellationError {}
         XCTAssertFalse(FileManager.default.fileExists(atPath: files.file(song).path))
     }
+    func testPruningUsesLiveSelectionsWhenItsQueuedSnapshotIsOld() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let authority = MusicDownloadAuthority(), song = try song()
+        let files = MusicDownloadFiles(root: root, authority: authority); _ = try await files.load()
+        _ = try await files.publish(staging(root), song: song)
+        authority.retain([song.key])
+        try await files.prune(keeping: [], protected: [])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: files.file(song).path), "A new selection supersedes an old prune snapshot")
+        authority.retain([]); authority.protect([song.key])
+        try await files.prune(keeping: [song.key], protected: [])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: files.file(song).path))
+        authority.protect([])
+        try await files.prune(keeping: [song.key], protected: [])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: files.file(song).path), "An old retained snapshot cannot leave removed files behind")
+    }
     func testPartialOrChangedFilesCannotBeMarkedReadyOrReplaceAnActiveFile() async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

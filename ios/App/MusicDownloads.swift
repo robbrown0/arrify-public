@@ -195,7 +195,7 @@ struct MusicDownloadStatus {
             let loaded = try await disk.load()
             guard epoch == ticket, current == (await api.musicCacheScope()) else { authority.invalidate(); return }
             collections = Dictionary(uniqueKeysWithValues: loaded.collections.map { ($0.id, $0) }); receipts = loaded.receipts
-            readyTrackIDs = Set(loaded.collections.flatMap(\.songs).filter { loaded.receipts[$0.key] != nil }.map(\.id))
+            readyTrackIDs = Set(loaded.receipts.keys.compactMap { Int($0.prefix(while: { $0 != "-" })) })
             savedPlayback = try await disk.savedPlayback()
             guard epoch == ticket else { return }
             rebuildPending()
@@ -414,9 +414,11 @@ struct MusicDownloadStatus {
                 if collection.userPaused != true { desiredKeys.insert(song.key) }
             }
         }
+        authority?.retain(Set(knownSongs.keys))
         var seen: Set<String> = []
-        pending = sortedCollections.filter { $0.userPaused != true }.flatMap(\.songs).filter {
-            receipts[$0.key] == nil && seen.insert($0.key).inserted
+        pending.removeAll(keepingCapacity: true)
+        for collection in sortedCollections where collection.userPaused != true {
+            for song in collection.songs where receipts[song.key] == nil && seen.insert(song.key).inserted { pending.append(song) }
         }
         pendingIndex = 0
     }
@@ -424,7 +426,7 @@ struct MusicDownloadStatus {
         guard let disk else { return }
         let keys = Set(songMap().keys), protection = protectedKeys, ticket = epoch
         receipts = receipts.filter { keys.contains($0.key) || protection.contains($0.key) }
-        readyTrackIDs = Set(knownSongs.values.filter { receipts[$0.key] != nil }.map(\.id))
+        readyTrackIDs = knownSongs.values.reduce(into: Set<Int>()) { if receipts[$1.key] != nil { $0.insert($1.id) } }
         Task {
             guard epoch == ticket else { return }
             try? await disk.prune(keeping: keys, protected: protection)
