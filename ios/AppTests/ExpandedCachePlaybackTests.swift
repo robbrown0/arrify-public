@@ -1081,6 +1081,8 @@ extension PlaybackTransitionTests {
         await transport.holdStateRequests()
         await player.send("next")
         for _ in 0..<500 { if await transport.stateRequestWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+        let verifying = await transport.stateRequestWaiting
+        XCTAssertTrue(verifying, "Exercise the held conflict verification read")
         let next = Task { await player.send("next") }
         for _ in 0..<100 where !player.navigationPending { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertTrue(player.navigationPending)
@@ -1088,8 +1090,16 @@ extension PlaybackTransitionTests {
         for _ in 0..<500 where player.state?.currentTrackId != 3 || !player.isPlaying { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertEqual(player.state?.currentTrackId, 3)
         XCTAssertTrue(player.isPlaying)
+        // Cached audio starts before its asynchronous journal POST. Wait for
+        // the actual transport observation before asserting the exact count.
+        for _ in 0..<500 {
+            if await transport.nextRequests >= 2 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
         let requests = await transport.nextRequests
+        let commits = await transport.nextCommits
         XCTAssertEqual(requests, 2, "The rejected Next plus exactly one new explicit Next")
+        XCTAssertEqual(commits, 1, "Only the new explicit Next commits after verification")
     }
 
     @MainActor func testRetryDuringConflictReadWaitsForVerificationThenHonorsExplicitPlay() async throws {
