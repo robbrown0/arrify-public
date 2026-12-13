@@ -74,11 +74,12 @@ struct FavoritesRefreshStatus: View {
 struct FavoriteButton: View {
     @Bindable var favorites: FavoritesStore
     let track: Track
+    @ScaledMetric(relativeTo: .title3) private var iconSize: CGFloat = 20
     var body: some View {
         Button { Task { await favorites.toggle(track.id) } } label: {
             Image(systemName: favorites.ids.contains(track.id) ? "checkmark.circle.fill" : "plus.circle")
                 .font(.title3).foregroundStyle(favorites.ids.contains(track.id) ? Color.green : Color.secondary)
-                .frame(width: 44, height: 44)
+                .frame(width: max(44, iconSize + 16), height: max(44, iconSize + 16))
         }.buttonStyle(.plain).disabled(favorites.pending.contains(track.id))
             .accessibilityLabel("\(favorites.ids.contains(track.id) ? "Remove from" : "Add to") Liked songs: \(track.title)")
     }

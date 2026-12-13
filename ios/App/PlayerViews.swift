@@ -154,7 +154,11 @@ struct NowPlayingView: View {
                 Text(playback.track?.title ?? "Nothing playing").font(.title2.bold()).lineLimit(2)
                 Text(playback.track?.artist ?? "").font(.title3).foregroundStyle(.white.opacity(0.65)).lineLimit(2)
             }.frame(maxWidth: .infinity, alignment: .leading)
-            if let track = playback.track { FavoriteButton(favorites: favorites, track: track) }
+            if let track = playback.track {
+                MusicDownloadedBadge(ready: model.musicDownloads.isDownloaded(track.id))
+                    .accessibilityIdentifier("nowPlayingDownloadedBadge")
+                FavoriteButton(favorites: favorites, track: track)
+            }
             }
             FavoritesRefreshStatus(favorites: favorites)
             if playback.downloadedSyncConflict { DownloadedPlaybackConflictView(playback: playback) }

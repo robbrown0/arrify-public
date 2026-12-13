@@ -89,6 +89,30 @@ final class MusicDownloadUITests: XCTestCase {
         XCTAssertEqual(XCTWaiter.wait(for: [dismissed], timeout: 5), .completed)
         XCTAssertTrue(app.buttons["playDownloadedMusic"].exists)
         XCTAssertTrue(app.buttons["playDownloadedMusic"].isEnabled)
+        let downloadRow = app.descendants(matching: .any)["musicDownloadSong-1"].firstMatch
+        let like = downloadRow.buttons["Add to Liked songs: Just Like a Pill"].firstMatch
+        XCTAssertTrue(like.waitForExistence(timeout: 10)); like.tap()
+        XCTAssertTrue(downloadRow.buttons["Remove from Liked songs: Just Like a Pill"].firstMatch.waitForExistence(timeout: 10))
+        XCTAssertEqual(app.buttons["playDownloadedMusic"].label, "Play", "Liking a download must not also play the row")
+        capture("Downloaded songs with matching saved and liked icons", app: app)
+        app.buttons["playDownloadedMusic"].tap()
+        app.buttons["closeMusicDownloads"].tap()
+        let expand = app.buttons["expandPlayer"]
+        XCTAssertTrue(expand.waitForExistence(timeout: 20)); expand.tap()
+        let player = app.scrollViews["fullScreenPlayer"].firstMatch
+        XCTAssertTrue(player.waitForExistence(timeout: 20))
+        let badge = player.descendants(matching: .any)["nowPlayingDownloadedBadge"].firstMatch
+        XCTAssertTrue(badge.waitForExistence(timeout: 10))
+        let liked = player.buttons["Remove from Liked songs: Just Like a Pill"].firstMatch
+        XCTAssertTrue(liked.waitForExistence(timeout: 10))
+        let badgeX = badge.frame.midX, likeX = liked.frame.midX
+        capture("Now Playing saved song and liked icon", app: app)
+        liked.tap()
+        let unliked = player.buttons["Add to Liked songs: Just Like a Pill"].firstMatch
+        XCTAssertTrue(unliked.waitForExistence(timeout: 10))
+        XCTAssertEqual(badge.frame.midX, badgeX, accuracy: 0.5)
+        XCTAssertEqual(unliked.frame.midX, likeX, accuracy: 0.5)
+        capture("Now Playing saved song and unliked icon in the same position", app: app)
     }
     @MainActor func testSingleSongDownloadSupportsLongTitleAndLargeText() {
         let app = openAlbum(mode: "one-song", largeText: true)
@@ -123,6 +147,17 @@ final class MusicDownloadUITests: XCTestCase {
         XCTAssertFalse(app.descendants(matching: .any)["collectionDownloadStatus"].firstMatch.exists,
                        "Saving one song must not mark the whole album downloaded")
         capture("Individual song downloaded from its menu", app: app)
+        let badge = app.descendants(matching: .any)["downloadedSongBadge-1"].firstMatch
+        XCTAssertTrue(badge.waitForExistence(timeout: 10))
+        let like = app.buttons["Add to Liked songs: Just Like a Pill"].firstMatch
+        XCTAssertTrue(like.waitForExistence(timeout: 10))
+        let badgeX = badge.frame.midX, likeX = like.frame.midX
+        like.tap()
+        let liked = app.buttons["Remove from Liked songs: Just Like a Pill"].firstMatch
+        XCTAssertTrue(liked.waitForExistence(timeout: 10))
+        XCTAssertEqual(badge.frame.midX, badgeX, accuracy: 0.5)
+        XCTAssertEqual(liked.frame.midX, likeX, accuracy: 0.5)
+        capture("Saved badge stays beside Like when the song becomes liked", app: app)
         options.tap()
         XCTAssertTrue(app.buttons["Remove Download"].waitForExistence(timeout: 5)); app.buttons["Remove Download"].tap()
         XCTAssertTrue(app.staticTexts["Remove song download?"].firstMatch.waitForExistence(timeout: 5))

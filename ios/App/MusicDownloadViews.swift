@@ -148,7 +148,7 @@ struct MusicDownloadDetail: View {
                                     .font(.subheadline).foregroundStyle(.secondary)
                             }
                             Spacer(minLength: 8)
-                            if !status.finished {
+                            if status.canPause {
                                 Button {
                                     Task { await model.musicDownloads.pause(id, paused: !status.needsResume) }
                                 } label: {
@@ -176,18 +176,12 @@ struct MusicDownloadDetail: View {
                 if let error = model.musicDownloads.errors[id] {
                     Text(error).font(.footnote).foregroundStyle(.orange)
                 }
+                if let error = model.favorites.error, error != FavoritesStore.refreshError {
+                    Text(error).font(.footnote).foregroundStyle(.orange)
+                }
                 Section("Songs") {
                     ForEach(Array(collection.songs.enumerated()), id: \.element.key) { index, song in
-                        if model.musicDownloads.isReady(song) {
-                            Button { Task { await model.playback.playDownloaded(collection, startingKey: song.key) } } label: {
-                                songRow(song, number: index + 1, status: status)
-                            }.buttonStyle(.plain).accessibilityLabel("Play \(song.track.title), \(song.track.artist)")
-                                .accessibilityValue("Downloaded")
-                        } else {
-                            // Unavailable audio is informational, not a disabled
-                            // button that dims the song's title and artist.
-                            songRow(song, number: index + 1, status: status)
-                        }
+                        songRow(song, number: index + 1, status: status, collection: collection)
                     }
                 }
             } else {
@@ -224,7 +218,30 @@ struct MusicDownloadDetail: View {
                 }
             } message: { Text("Music already in your current downloaded queue stays available until you finish listening.") }
     }
-    private func songRow(_ song: DownloadedSong, number: Int, status: MusicDownloadStatus) -> some View {
+    private func songRow(_ song: DownloadedSong, number: Int, status: MusicDownloadStatus, collection: MusicDownloadCollection) -> some View {
+        HStack(spacing: 0) {
+            if model.musicDownloads.isReady(song) {
+                Button { Task { await model.playback.playDownloaded(collection, startingKey: song.key) } } label: {
+                    songMetadata(song, number: number)
+                }.buttonStyle(.plain).accessibilityLabel("Play \(song.track.title), \(song.track.artist)")
+                    .accessibilityValue("Downloaded")
+            } else { songMetadata(song, number: number) }
+            Group {
+                if model.musicDownloads.isReady(song) { MusicDownloadedBadge(ready: true) }
+                else if let progress = model.musicDownloads.progress[song.key] {
+                    DownloadProgressRing(fraction: min(1, max(0, Double(progress.0) / Double(song.sizeBytes))), symbol: status.phase == .paused ? "pause.fill" : "arrow.down")
+                        .modifier(MusicSongStatusColumn())
+                } else {
+                    Image(systemName: status.phase == .paused ? "pause.circle" : model.musicDownloads.errors[song.key] != nil ? "exclamationmark.circle" : "arrow.down.circle")
+                        .font(.title3).foregroundStyle(.secondary).modifier(MusicSongStatusColumn())
+                        .accessibilityLabel(status.phase == .paused ? "Paused" : model.musicDownloads.errors[song.key] != nil ? "Waiting to retry" : "Queued")
+                }
+            }.accessibilityIdentifier("downloadSongStatus-\(song.id)")
+            FavoriteButton(favorites: model.favorites, track: song.track)
+        }.padding(.vertical, 8).accessibilityElement(children: .contain)
+            .accessibilityIdentifier("musicDownloadSong-\(song.id)")
+    }
+    private func songMetadata(_ song: DownloadedSong, number: Int) -> some View {
         HStack(spacing: 12) {
             Text(number, format: .number).font(.subheadline).monospacedDigit().foregroundStyle(.secondary)
                 .frame(minWidth: 20).accessibilityHidden(true)
@@ -233,17 +250,24 @@ struct MusicDownloadDetail: View {
                 if !song.track.artist.isEmpty { Text(song.track.artist).font(.subheadline).foregroundStyle(.secondary).lineLimit(1) }
             }
             Spacer(minLength: 8)
-            if model.musicDownloads.isReady(song) {
-                Image(systemName: "checkmark.circle.fill").foregroundStyle(.secondary).accessibilityLabel("Downloaded")
-            } else if let progress = model.musicDownloads.progress[song.key] {
-                DownloadProgressRing(fraction: min(1, max(0, Double(progress.0) / Double(song.sizeBytes))), symbol: "arrow.down")
-            } else {
-                Image(systemName: status.phase == .paused ? "pause.circle" : model.musicDownloads.errors[song.key] != nil ? "exclamationmark.circle" : "arrow.down.circle")
-                    .foregroundStyle(.secondary)
-                    .accessibilityLabel(status.phase == .paused ? "Paused" : model.musicDownloads.errors[song.key] != nil ? "Waiting to retry" : "Queued")
-            }
-        }.padding(.vertical, 8).accessibilityElement(children: .combine)
-            .accessibilityIdentifier("musicDownloadSong-\(song.id)")
+        }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+    }
+}
+
+/// A stable status column beside Like; its symbol matches Like's title3 size.
+struct MusicDownloadedBadge: View {
+    let ready: Bool
+    var body: some View {
+        Image(systemName: "arrow.down.circle.fill").font(.title3).foregroundStyle(.green)
+            .modifier(MusicSongStatusColumn()).opacity(ready ? 1 : 0)
+            .accessibilityLabel("Downloaded").accessibilityHidden(!ready)
+    }
+}
+
+private struct MusicSongStatusColumn: ViewModifier {
+    @ScaledMetric(relativeTo: .title3) private var iconSize: CGFloat = 20
+    func body(content: Content) -> some View {
+        content.frame(width: max(28, iconSize + 8), height: max(44, iconSize + 16))
     }
 }
 
@@ -266,7 +290,7 @@ struct MusicDownloadIndicator: View {
     let status: MusicDownloadStatus
     var body: some View {
         Group {
-            if status.finished { Image(systemName: "checkmark.circle.fill").font(.title3).foregroundStyle(.green) }
+            if status.finished { Image(systemName: "arrow.down.circle.fill").font(.title3).foregroundStyle(.green) }
             else {
                 DownloadProgressRing(fraction: status.fraction,
                     symbol: status.phase == .paused ? "pause.fill" : status.phase == .interrupted ? "exclamationmark" : "arrow.down")

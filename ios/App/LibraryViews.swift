@@ -784,9 +784,6 @@ struct SongRow: View {
                     if let playbackStatus { TrackPlaybackLabel(status: playbackStatus) }
                 }
                 Spacer(minLength: 0)
-                if model.musicDownloads.isDownloaded(track.id) {
-                    Image(systemName: "arrow.down.circle.fill").font(.caption).foregroundStyle(.secondary).accessibilityHidden(true)
-                }
             }.frame(minHeight: 48).contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityLabel("Play \(track.title) by \(track.artist)")
             .accessibilityValue([playbackStatus?.rawValue, model.musicDownloads.isDownloaded(track.id) ? "Downloaded" : nil].compactMap { $0 }.joined(separator: ", "))
@@ -797,6 +794,8 @@ struct SongRow: View {
                     .font(.caption).frame(minHeight: 44)
             }.buttonStyle(.plain).accessibilityLabel("Popularity: \(popularity.doubloons) of 3. View sources")
         }
+        MusicDownloadedBadge(ready: model.musicDownloads.isDownloaded(track.id))
+            .accessibilityIdentifier("downloadedSongBadge-\(track.id)")
         FavoriteButton(favorites: favorites, track: track)
         SongActionsMenu(track: track, model: model).equatable()
         }

@@ -125,17 +125,22 @@ final class RangeDownloadFixture: @unchecked Sendable {
     private var offsets: [Int] = []
     private var workHints: [String] = []
     private var secondBytes = 0
+    private var totalBytesSent = 0
+    private let chunkDelayMilliseconds: Int
     private var priorityDeferral = false
-    private var payload = Data(repeating: 0x39, count: 2 * 1024 * 1024)
+    private var payload: Data
     private var validator = "\"fixture-one\""
     private var modified = "Fri, 04 Dec 2026 12:00:00 GMT"
     var port: UInt16? { lock.withLock { listeningPort } }
     var requestedOffsets: [Int] { lock.withLock { offsets } }
     var requestedWorkHints: [String] { lock.withLock { workHints } }
     var secondResponseBytes: Int { lock.withLock { secondBytes } }
+    var responseBytesSent: Int { lock.withLock { totalBytesSent } }
     var payloadSize: Int { queue.sync { payload.count } }
     var expectedPayload: Data { queue.sync { payload } }
-    init() throws {
+    init(byteCount: Int = 2 * 1024 * 1024, chunkDelayMilliseconds: Int = 20) throws {
+        self.payload = Data(repeating: 0x39, count: byteCount)
+        self.chunkDelayMilliseconds = chunkDelayMilliseconds
         listener = try NWListener(using: .tcp, on: .any)
         listener.stateUpdateHandler = { [weak self] state in
             guard let self, case .ready = state else { return }
@@ -206,8 +211,11 @@ final class RangeDownloadFixture: @unchecked Sendable {
         let end = min(body.count, offset + 32 * 1024)
         connection.send(content: body.subdata(in: offset..<end), completion: .contentProcessed { [weak self] error in
             guard let self, error == nil else { connection.cancel(); return }
-            if second { self.lock.withLock { self.secondBytes += end - offset } }
-            self.queue.asyncAfter(deadline: .now() + .milliseconds(20)) {
+            self.lock.withLock {
+                self.totalBytesSent += end - offset
+                if second { self.secondBytes += end - offset }
+            }
+            self.queue.asyncAfter(deadline: .now() + .milliseconds(self.chunkDelayMilliseconds)) {
                 self.send(connection, body: body, offset: end, second: second)
             }
         })
