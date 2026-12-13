@@ -179,6 +179,44 @@ import ArrifyCore
         await store.addToShazam(song)
         XCTAssertNil(store.shazamError); XCTAssertTrue(store.shazamSaved.contains(song.id))
     }
+    func testFailedRemovalKeepsTheSavedSongVisible() async throws {
+        let (store, identifier, _, directory) = await fixture()
+        defer { store.clear(); try? FileManager.default.removeItem(at: directory) }
+        store.start(); try await wait { identifier.waiting }; identifier.finish(.match(song))
+        try await wait { if case .match(_, saved: true) = store.phase { return true }; return false }
+        let file = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil).first)
+        try FileManager.default.removeItem(at: file)
+        try FileManager.default.createDirectory(at: file, withIntermediateDirectories: true)
+        try Data([1]).write(to: file.appendingPathComponent("block-write"))
+        await store.removeSong(song.id)
+        XCTAssertEqual(store.songs.map(\.id), [song.id]); XCTAssertNotNil(store.storageError)
+    }
+    func testAccountDeletionErasesDurableHistoryAndRejectsAnInFlightCapture() async throws {
+        let (store, identifier, files, directory) = await fixture()
+        defer { store.clear(); try? FileManager.default.removeItem(at: directory) }
+        store.start(); try await wait { identifier.waiting }; identifier.finish(.match(song))
+        try await wait { if case .match(_, saved: true) = store.phase { return true }; return false }
+        store.start(); try await wait { identifier.waiting }
+        try await store.eraseAccountFiles()
+        identifier.finish(.match(song)); await Task.yield(); await Task.yield()
+        XCTAssertTrue(store.songs.isEmpty); XCTAssertFalse(store.presented)
+        let restored = try await files.load(scope: "account-one")
+        XCTAssertTrue(restored.songs.isEmpty)
+    }
+    func testDeletingPendingTagWhileRetryIsInFlightCannotResurrectIt() async throws {
+        let (store, identifier, files, directory) = await fixture()
+        defer { store.clear(); try? FileManager.default.removeItem(at: directory) }
+        store.start(); try await wait { identifier.waiting }; identifier.finish(.failed(signature: Data([1])))
+        try await wait { store.pending.count == 1 && store.phase != .listening }
+        let id = store.pending[0].id
+        identifier.holdRetries = true
+        store.retryPending(id); try await wait { identifier.retryWaiting }
+        await store.removePending(id)
+        identifier.finishRetry(.match(song)); try await wait { store.retrying == nil }
+        XCTAssertTrue(store.songs.isEmpty); XCTAssertTrue(store.pending.isEmpty)
+        let restored = try await files.load(scope: "account-one")
+        XCTAssertTrue(restored.songs.isEmpty); XCTAssertTrue(restored.pending.isEmpty)
+    }
     func testInvalidSavedSignatureIsRejectedWithoutMicrophoneOrNetwork() async {
         let result = await ShazamSongIdentifier().retry(signature: Data([1, 2, 3]))
         XCTAssertEqual(result, .noMatch)
@@ -219,17 +257,25 @@ extension PlaybackTransitionTests {
 
 @MainActor private final class IdentifierFixture: SongIdentifying {
     private var continuation: CheckedContinuation<SongIdentificationResult, Never>?
+    private var retryContinuation: CheckedContinuation<SongIdentificationResult, Never>?
     var captures = 0, cancellations = 0, libraryWrites = 0
     var retries: [Data] = []
     var retryResult: SongIdentificationResult = .failed(signature: nil)
     var failLibrary = false
+    var holdRetries = false
     var waiting: Bool { continuation != nil }
+    var retryWaiting: Bool { retryContinuation != nil }
     func identify() async -> SongIdentificationResult {
         captures += 1
         return await withCheckedContinuation { continuation = $0 }
     }
     func finish(_ result: SongIdentificationResult) { continuation?.resume(returning: result); continuation = nil }
-    func retry(signature: Data) async -> SongIdentificationResult { retries.append(signature); return retryResult }
+    func retry(signature: Data) async -> SongIdentificationResult {
+        retries.append(signature)
+        if holdRetries { return await withCheckedContinuation { retryContinuation = $0 } }
+        return retryResult
+    }
+    func finishRetry(_ result: SongIdentificationResult) { retryContinuation?.resume(returning: result); retryContinuation = nil }
     func cancel() { cancellations += 1 } // Deliberately uncooperative to prove late-result fences.
     func addToShazam(_ song: TaggedSong) async throws {
         libraryWrites += 1

@@ -56,10 +56,11 @@ import Observation
     }
     func eraseAccountFiles() async throws {
         guard let scope else { return }
+        let ticket = account
         stop(); retryTask?.cancel(); retryTask = nil; retrying = nil
         revision += 1
         try await files.remove(scope: scope, revision: revision)
-        clear()
+        if account == ticket { clear() }
     }
     func start() {
         guard scope != nil, foreground else { return }
@@ -127,10 +128,14 @@ import Observation
         }
     }
     func removeSong(_ id: String) async {
-        snapshot.songs.removeAll { $0.id == id }; _ = await persist()
+        let previous = snapshot, ticket = account, writeRevision = revision + 1
+        snapshot.songs.removeAll { $0.id == id }
+        if !(await persist()), account == ticket, revision <= writeRevision { snapshot = previous }
     }
     func removePending(_ id: UUID) async {
-        snapshot.pending.removeAll { $0.id == id }; _ = await persist()
+        let previous = snapshot, ticket = account, writeRevision = revision + 1
+        snapshot.pending.removeAll { $0.id == id }
+        if !(await persist()), account == ticket, revision <= writeRevision { snapshot = previous }
     }
     func saveMatchAgain(_ song: TaggedSong) async { await receive(.match(song), discovered: song.discovered) }
     func addToShazam(_ song: TaggedSong) async {
@@ -167,10 +172,14 @@ import Observation
                snapshot.pending.count < TaggedSongsFiles.maximumPending {
                 let pending = PendingSongTag(id: UUID(), discovered: discovered, signature: signature)
                 snapshot.pending.insert(pending, at: 0)
+                let writeRevision = revision + 1
                 let saved = await persist()
                 guard account == ticket else { return }
                 if saved { if operation == attempt { phase = .pending(pending.id) } }
-                else { snapshot.pending.removeAll { $0.id == pending.id }; if operation == attempt { phase = .failed } }
+                else {
+                    if revision <= writeRevision { snapshot.pending.removeAll { $0.id == pending.id } }
+                    if operation == attempt { phase = .failed }
+                }
             } else {
                 phase = .failed
                 if signature != nil, snapshot.pending.count >= TaggedSongsFiles.maximumPending {
