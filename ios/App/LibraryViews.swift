@@ -81,6 +81,7 @@ struct LibraryHome: View {
                     NavigationLink { BrowserScreen(model: model, title: "Albums", kind: "albums") } label: { Label("Albums", systemImage: "square.stack") }
                     NavigationLink { BrowserScreen(model: model, title: "Artists", kind: "artists") } label: { Label("Artists", systemImage: "music.mic") }
                     NavigationLink { PlaylistLibraryView(model: model) } label: { Label("Playlists", systemImage: "music.note.list") }
+                    NavigationLink { MusicDownloadsView(model: model) } label: { Label("Downloads", systemImage: "arrow.down.circle") }.accessibilityIdentifier("musicDownloadsLibrary")
                     if model.books.visible { NavigationLink { AudiobookShelf(model:model) } label: { Label("Audiobooks", systemImage:"book.closed") } }
                     NavigationLink { MoodScreen(model: model) } label: { Label("Moods", systemImage: "circle.lefthalf.filled") }
                 }.font(.title3).listRowBackground(Color.white.opacity(0.04))
@@ -932,6 +933,9 @@ struct DetailScreen: View {
     let model: AppModel
     let entry: LibraryEntry
     @State private var browser: LibraryBrowser
+    @State private var editingPlaylist = false
+    @State private var downloadOptions = false
+    @Environment(\.dismiss) private var dismiss
     init(model: AppModel, entry: LibraryEntry) {
         self.model = model; self.entry = entry
         _browser = State(initialValue: LibraryBrowser(api: model.api, source: entry.source))
@@ -974,6 +978,34 @@ struct DetailScreen: View {
         }.scrollContentBackground(.hidden).background(Color.black)
         .accessibilityIdentifier("libraryDetailScroll")
         .navigationTitle(item.name).navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if ["albums", "playlists", "collections"].contains(item.kind) {
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        downloadOptions = true
+                        if model.musicDownloads.collection(for: item.source) == nil {
+                            Task { await model.musicDownloads.download(item.source) }
+                        }
+                    } label: {
+                        Image(systemName: model.musicDownloads.collection(for: item.source).map({ model.musicDownloads.complete($0) }) == true ? "checkmark.circle.fill" : "arrow.down.circle")
+                    }.accessibilityLabel("Download options").accessibilityIdentifier("downloadMusicCollection")
+                }
+            }
+            if item.kind == "playlists", item.editable == true {
+                ToolbarItem(placement: .primaryAction) {
+                    Button("Edit playlist", systemImage: "ellipsis") { editingPlaylist = true }.accessibilityIdentifier("editPlaylist")
+                }
+            }
+        }
+        .sheet(isPresented: $editingPlaylist) {
+            EditPlaylistView(model: model, entry: item, onDeleted: { dismiss() }, onChanged: { Task { await browser.load() } })
+        }
+        .sheet(isPresented: $downloadOptions) {
+            NavigationStack {
+                MusicDownloadDetail(model: model, id: MusicDownloads.key(item.source), placeholder: item)
+                    .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { downloadOptions = false } } }
+            }
+        }
         .task { if browser.updated == nil { await browser.load(around: model.playback.isCurrentSource(item.source) ? model.playback.state?.currentTrackId : nil) }; await browser.refreshPopularity() }.refreshable { await browser.load() }
     }
 }

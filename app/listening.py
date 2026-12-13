@@ -4,6 +4,7 @@ import json
 import math
 import re
 import time
+import uuid
 from .library import PlaybackConflict
 
 class Listening:
@@ -73,7 +74,7 @@ class Listening:
         with self.a.transaction():result=self._command(uid,data)
         if self.events:self.events.publish(uid)
         return result
-    def _command(self,uid,data,*,cached_selection=None):
+    def _command(self,uid,data,*,cached_selection=None,explicit_selection_owner=False):
         device=self.device(data);action=data.get('action')
         with self.a.transaction():
             s=self.load(uid);d=self.session(s)
@@ -125,7 +126,7 @@ class Listening:
             if (action in ('play','resume') and data.get('takeover_if_inactive') is True
                     and d['owner'] and d['owner']!=device and not recover_inactive):
                 raise PlaybackConflict('Another device is playing. Choose Play here to transfer playback.')
-            if action=='takeover' or recover_offline or recover_inactive or (not d['owner'] and action in ('play','resume')):
+            if action=='takeover' or recover_offline or recover_inactive or (not d['owner'] and action in ('play','resume')) or (explicit_selection_owner and action=='play'):
                 pos=self.position(s)
                 if d['owner']!=device:d['epoch']+=1
                 d.update(owner=device,device_name=str(data.get('device_name','Browser'))[:60],seen=self.now(),observed='paused',duration=0,quality='',output='')
@@ -163,6 +164,11 @@ class Listening:
                 d['revision']+=1
                 if action in ('play','next','previous','queue_jump'):
                     d.update(action='play',playing=bool(s['current']),duration=0,quality='',seek_target=s['position']);d['seek_intent']+=1;d['intent']+=1;d['play_id']+=1
+                    binding=s.get('_downloaded_playback_binding')
+                    if binding and (s.get('playback_context') or {}).get('kind')=='downloads':
+                        binding['occurrence']=str(uuid.uuid4())
+                    elif binding:
+                        s.pop('_downloaded_playback_binding',None)
             self.p.save(uid,s);return self.public(s)
 
     def logout(self,uid,data,digest):

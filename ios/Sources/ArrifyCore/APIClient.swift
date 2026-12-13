@@ -501,6 +501,61 @@ public actor APIClient {
         struct Input: Encodable { let id: Int; let addTrackId: Int }
         return try await call("/api/v1/native/playlists", method: "POST", body: Self.encoder().encode(Input(id: id, addTrackId: trackId)))
     }
+    public func editPlaylist(id: Int, revision: String, edit: PlaylistEdit) async throws -> LibraryEntry? {
+        let body = try Self.encoder().encode(PlaylistEditRequest(id: id, revision: revision, edit: edit))
+        if case .delete = edit {
+            struct Deleted: Decodable, Sendable { let id: String; let deleted: Bool }
+            let result: Deleted = try await call("/api/v1/native/playlists", method: "POST", body: body)
+            guard result.deleted, result.id == String(id) else { throw APIError.invalidResponse }
+            return nil
+        }
+        return try await call("/api/v1/native/playlists", method: "POST", body: body)
+    }
+    public func musicDownloads(source: LibrarySource, offset: Int = 0, revision: String? = nil) async throws -> MusicDownloadPage {
+        let result = try await musicDownloadPage(source: source, ids: nil, offset: offset, revision: revision)
+        guard result.item.source == source else { throw APIError.invalidResponse }
+        return result
+    }
+    public func musicDownloads(ids: [Int]) async throws -> MusicDownloadPage {
+        let result = try await musicDownloadPage(source: nil, ids: ids, offset: 0, revision: nil)
+        var seen: Set<Int> = []
+        let requested = ids.filter { seen.insert($0).inserted }
+        guard result.items.map(\.trackId) == requested else { throw APIError.invalidResponse }
+        return result
+    }
+    private func musicDownloadPage(source: LibrarySource?, ids: [Int]?, offset: Int, revision: String?) async throws -> MusicDownloadPage {
+        struct Input: Encodable { let source: LibrarySource?; let ids: [Int]?; let offset: Int; let revision: String? }
+        let response = try await authorizedResponse("/api/v1/native/music-downloads/manifest", method: "POST",
+            body: Self.encoder().encode(Input(source: source, ids: ids, offset: offset, revision: revision)), supporting: true)
+        let result = try Self.decode(response, as: MusicDownloadPage.self)
+        try result.validate(offset: offset)
+        return result
+    }
+    public func musicDownloadURL(_ asset: MusicDownloadAsset) async throws -> URL {
+        guard credential != nil else { throw APIError.signInRequired }
+        return try await router.selected().musicDownloadURL(asset.url, trackId: asset.trackId)
+    }
+    public func reconcileDownloadedPlayback(_ request: DownloadedPlaybackRequest) async throws -> PlaybackState {
+        let result: PlaybackState = try await call("/api/v1/native/music-downloads/playback", method: "POST", body: Self.encoder().encode(request))
+        guard request.validates(result) else { throw APIError.invalidResponse }
+        return result
+    }
+    public func downloadedPlaybackState() async throws -> DownloadedPlaybackSnapshot {
+        let result: DownloadedPlaybackSnapshot = try await call("/api/v1/native/music-downloads/playback")
+        guard result.valid else { throw APIError.invalidResponse }
+        return result
+    }
+    public func soundPreferences() async throws -> ServerSoundPreferences { try await call("/api/v1/native/sound") }
+    public func setSoundPreferences(_ value: ServerSoundPreferences) async throws -> ServerSoundPreferences {
+        try await call("/api/v1/native/sound", method: "POST", body: Self.encoder().encode(value))
+    }
+    public func loudness(track: Int, source: String, mode: NativeSoundPreferences.Normalization) async throws -> SourceLoudness {
+        var path = URLComponents(); path.path = "/api/v1/native/sound/leveling"
+        path.queryItems = [.init(name: "track_id", value: String(track)), .init(name: "source_revision", value: source), .init(name: "mode", value: mode.rawValue)]
+        let value: SourceLoudness = try await call(path.string!, supporting: true)
+        guard value.valid(track: track, source: source, mode: mode) else { throw APIError.invalidResponse }
+        return value
+    }
     public func requestAccountEmail(endpoint text: String, identifier: String, purpose: String) async throws -> AccountRegistration {
         struct Input: Encodable { let identifier: String; let purpose: String }
         let request = try Self.request(endpoint: Endpoint(text), path: "/api/v1/native/account/email", method: "POST", body: Self.encoder().encode(Input(identifier: identifier, purpose: purpose)))

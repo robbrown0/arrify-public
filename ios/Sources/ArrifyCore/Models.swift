@@ -96,6 +96,7 @@ public struct PlaybackState: Codable, Sendable {
     public var output: String?
     public var lastTransitionId: String?
     public var cachedPlaybackReceipt: CachedPlaybackReceipt?
+    public var downloadedPlaybackReceipt: DownloadedPlaybackReceipt?
 
     /// Local playback intent does not consume a queue entry or invent a server
     /// revision. The existing fenced owner heartbeat reconciles it afterwards.
@@ -311,6 +312,17 @@ public struct Endpoint: Sendable {
         guard path.range(of: "^/api/v1/audiobooks/stream/[A-Za-z0-9_-]{43}/[0-9]{1,4}$", options:.regularExpression) != nil,
               let candidate = URL(string:path, relativeTo:url)?.absoluteURL,
               candidate.host == url.host, candidate.scheme == url.scheme, candidate.port == url.port else { throw APIError.invalidEndpoint }
+        return candidate
+    }
+    public func musicDownloadURL(_ path: String, trackId: Int) throws -> URL {
+        guard trackId > 0, let parts = URLComponents(string: path), parts.scheme == nil, parts.host == nil,
+              parts.user == nil, parts.password == nil, parts.fragment == nil,
+              parts.percentEncodedPath == "/api/v1/native/music-downloads/audio/\(trackId)",
+              let query = parts.queryItems, query.count == 1, query[0].name == "download_grant",
+              let token = query[0].value, token.utf8.count <= 1800,
+              token.range(of: "^[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+$", options: .regularExpression) != nil,
+              let candidate = URL(string: path, relativeTo: url)?.absoluteURL,
+              candidate.scheme == url.scheme, candidate.host == url.host, candidate.port == url.port else { throw APIError.invalidEndpoint }
         return candidate
     }
 }

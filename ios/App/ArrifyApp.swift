@@ -9,6 +9,7 @@ import AVKit
     let favorites: FavoritesStore
     let artwork: ArtworkStore
     let books: AudiobookStore
+    let musicDownloads: MusicDownloads
     let homeQuickActions: HomeScreenQuickActionInbox
     private let resumeHistory: HomeScreenResumeHistory
     private var resumeHistoryScope: String?
@@ -28,7 +29,7 @@ import AVKit
     private var siriTask: Task<Void, Error>?
     private var signingOut=false
     init(api suppliedAPI: APIClient? = nil, playback suppliedPlayback: PlaybackCoordinator? = nil,
-         books suppliedBooks: AudiobookStore? = nil, quickActions: HomeScreenQuickActionInbox = .shared,
+         books suppliedBooks: AudiobookStore? = nil, musicDownloads suppliedDownloads: MusicDownloads? = nil, quickActions: HomeScreenQuickActionInbox = .shared,
          resumeHistory: HomeScreenResumeHistory = HomeScreenResumeHistory()) {
         homeQuickActions = quickActions; self.resumeHistory = resumeHistory
         if let suppliedAPI { api = suppliedAPI }
@@ -40,6 +41,16 @@ import AVKit
         } else { api = APIClient(transport: SessionTransport(diagnostic: { PlaybackDiagnostics.writer.record($0) }, multipathEnabled: { NetworkResilienceSettings.current.multipath && !ProcessInfo.processInfo.isLowPowerModeEnabled }), store: KeychainStore()) }
         #else
         api = APIClient(transport: SessionTransport(diagnostic: { PlaybackDiagnostics.writer.record($0) }, multipathEnabled: { NetworkResilienceSettings.current.multipath && !ProcessInfo.processInfo.isLowPowerModeEnabled }), store: KeychainStore())
+        #endif
+        }
+        if let suppliedDownloads { musicDownloads = suppliedDownloads }
+        else {
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["ARRIFY_UI_TESTING"] == "1" {
+            musicDownloads = MusicDownloads(api: api, configuration: { _ in URLSessionConfiguration.ephemeral })
+        } else { musicDownloads = MusicDownloads(api: api) }
+        #else
+        musicDownloads = MusicDownloads(api: api)
         #endif
         }
         if let suppliedPlayback { playback = suppliedPlayback }
@@ -73,8 +84,10 @@ import AVKit
         books = AudiobookStore(api:api, music:playback)
         #endif
         }
-        playback.onPlaybackPriority = { [weak books] token, enabled in
+        playback.musicDownloads = musicDownloads
+        playback.onPlaybackPriority = { [weak books, weak musicDownloads] token, enabled in
             books?.downloads.setExplicitPlaybackPriority(token, enabled: enabled)
+            musicDownloads?.setExplicitPlaybackPriority(token, enabled: enabled)
         }
         playback.onUserPlaybackIntent = { [weak self] in self?.userPlaybackIntent() }
         books.onUserPlaybackIntent = { [weak self] in self?.userPlaybackIntent() }
@@ -88,7 +101,8 @@ import AVKit
         playback.onHistoryRecorded = { [weak library] in
             library?.scheduleRefresh()
         }
-        playback.onNetworkPolicy = { [weak books] plan in
+        playback.onNetworkPolicy = { [weak books, weak musicDownloads] plan in
+            musicDownloads?.updateNetworkPolicy(plan)
             guard let books else { return }
             books.downloads.updatePlaybackPriority(book: books.active ? books.book : nil,
                 position: books.position, rate: books.preferences.speed, plan: plan)
@@ -175,6 +189,29 @@ import AVKit
         guard signedIn, !restoring else { throw SiriPlaybackError.signIn }
         try await SiriPlaybackContext.$delivery.withValue(delivery) {
             switch request {
+            case .playNamed(let selected):
+                guard let scope = await api.musicCacheScope(), selected.scope == SiriContentResolver.digest(scope) else { throw SiriPlaybackError.signIn }
+                let resolver = try await SiriContentResolver(api: api, downloadsRoot: musicDownloads.baseDirectory)
+                guard let content = try await resolver.resolve(selected.id) else { throw SiriPlaybackError.chooseMedia }
+                guard current() else { throw CancellationError() }
+                if content.kind == .audiobook {
+                    guard !books.needsPlaceReview(content.contentId) else { throw SiriPlaybackError.reviewBook }
+                    guard await books.resumeLastFromQuickAction(lastBookID: content.contentId) else {
+                        if books.needsPlaceReview(content.contentId) { throw SiriPlaybackError.reviewBook }
+                        throw SiriPlaybackError.playbackUnavailable
+                    }
+                } else {
+                    guard !playback.hasOtherOutput else { throw SiriPlaybackError.localPlayback }
+                    await musicDownloads.configure()
+                    guard current() else { throw CancellationError() }
+                    if content.kind == .song, let id = Int(content.contentId) {
+                        if let collection = musicDownloads.sortedCollections.first(where: { $0.songs.contains { $0.id == id && musicDownloads.isReady($0) } }),
+                           let song = collection.songs.first(where: { $0.id == id }) {
+                            await playback.playDownloaded(collection, startingKey: song.key)
+                        } else { await playback.send("play", ids: [id]) }
+                    } else if let source = content.source { await playback.play(source: source) }
+                    guard current(), playback.showsPauseControl || playback.busy else { throw SiriPlaybackError.playbackUnavailable }
+                }
             case .resumeMusic, .resumeAudiobook:
                 let action: HomeScreenQuickAction = request == .resumeMusic ? .music : .audiobook
                 guard await performHomeQuickAction(action, authentication: authentication, reportsFailure: false) else {
@@ -192,12 +229,13 @@ import AVKit
                     case .nextSong, .previousSong: throw SiriPlaybackError.musicOnly
                     }
                 } else {
-                    guard playback.ownsOutput, playback.state?.currentTrackId != nil else { throw SiriPlaybackError.localPlayback }
+                    guard playback.controlsLocalOutput, playback.currentTrackID != nil else { throw SiriPlaybackError.localPlayback }
                     guard action != .forward && action != .back else { throw SiriPlaybackError.bookOnly }
-                    let before = playback.state?.playId
+                    let before = playback.downloadedQueue?.occurrence.uuidString ?? String(playback.state?.playId ?? -1)
                     await playback.send(action == .pause ? "pause" : action == .nextSong ? "next" : "previous")
                     guard current() else { throw CancellationError() }
-                    if action != .pause, before == playback.state?.playId { throw SiriPlaybackError.playbackUnavailable }
+                    let after = playback.downloadedQueue?.occurrence.uuidString ?? String(playback.state?.playId ?? -1)
+                    if action != .pause, before == after { throw SiriPlaybackError.playbackUnavailable }
                 }
             case .sleep(let duration):
                 if books.active {
@@ -248,7 +286,7 @@ import AVKit
         guard event == "sign-in-required" else { return }
         authenticationGeneration=UUID(); homeQuickActions.authenticationChanged(authenticationGeneration); resumeHistoryScope = nil
         homeQuickActions.restored(authentication: authenticationGeneration, signedIn: false)
-        books.clear(); playback.stop(); library.clear(); favorites.clear(); artwork.clear()
+        books.clear(); playback.stop(); musicDownloads.clear(); library.clear(); favorites.clear(); artwork.clear()
         signedIn = false; error = "Your session has ended. Please sign in again."
         await playback.remoteActivity.stop()
     }
@@ -287,6 +325,7 @@ import AVKit
                 guard ticket==authenticationGeneration, signedIn else { return false }
                 restoring=false
                 playback.start()
+                Task { [weak self] in await self?.musicDownloads.configure() }
                 if !homeQuickActions.hasPendingAction {
                     Task { [weak self] in
                         guard let self, self.authenticationGeneration==ticket, self.signedIn else { return }
@@ -314,6 +353,7 @@ import AVKit
             restoring=false
             homeQuickActions.restored(authentication: ticket, signedIn: true)
             playback.start()
+            Task { [weak self] in await self?.musicDownloads.configure() }
             if !homeQuickActions.hasPendingAction {
                 Task { [weak self] in
                     guard let self, self.authenticationGeneration==ticket, self.signedIn else { return }
@@ -337,7 +377,9 @@ import AVKit
     }
     func finishAccountDeletion() async {
         await playback.remoteActivity.stop()
+        playback.sound.eraseAccountFiles()
         playback.stop()
+        await musicDownloads.eraseAccountFiles()
         await artwork.clearPersistentCache()
         UserDefaults.standard.set(false, forKey: "playbackDiagnostics")
         PlaybackDiagnostics.configure(active: false)
@@ -358,7 +400,7 @@ import AVKit
             signingOut=false; restoring=false
             homeQuickActions.restored(authentication: authenticationGeneration, signedIn: false)
         }
-        books.clear(); brandIcon = nil; playback.stop(); library.clear(); favorites.clear(); artwork.clear()
+        books.clear(); brandIcon = nil; playback.stop(); musicDownloads.clear(); library.clear(); favorites.clear(); artwork.clear()
         let remoteCleanup = playback.remoteActivity.beginSignOutCleanup()
         await api.logout()
         await remoteCleanup.value
@@ -590,6 +632,7 @@ private struct PhonePlaybackFooter: View {
             if model.books.active { AudiobookMiniPlayer(model:model) }
             else {
             // Keep status beside playback controls and out of search fields.
+            if model.playback.downloadedSyncConflict { DownloadedPlaybackConflictView(playback: model.playback) }
             if model.playback.offersTakeover {
                 PlaybackTakeoverBanner(playback: model.playback)
             }
@@ -633,6 +676,7 @@ struct SettingsView: View {
                         Text("Original").tag("original"); Text("AAC").tag("aac"); Text("MP3").tag("mp3")
                     }
                     Text("Applies to the next song.").font(.footnote).foregroundStyle(.secondary)
+                    NavigationLink("Sound") { NativeSoundSettingsView(sound: model.playback.sound) }
                     NavigationLink("Playback diagnostics") { PlaybackDiagnosticsView() }
                     #if DEBUG
                     NavigationLink("Audio output diagnostics") { AudioRouteDiagnosticsView(playback: model.playback) }

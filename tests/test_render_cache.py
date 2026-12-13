@@ -18,7 +18,7 @@ class RenderCacheTests(unittest.TestCase):
             output=cache.render(source,'aac',0)
             data=output.read_bytes()
             self.assertLess(data.index(b'moov'),data.index(b'mdat'))
-            with patch('app.render_cache.subprocess.run',side_effect=AssertionError('rendered twice')):
+            with patch('app.render_cache.run_audio',side_effect=AssertionError('rendered twice')):
                 self.assertEqual(cache.render(source,'aac',0).read_bytes(),data)
             self.assertNotEqual(cache.render(source,'aac',-3),output)
 
@@ -72,7 +72,7 @@ class RenderCacheTests(unittest.TestCase):
             a=Path(directory)/'a';a.write_bytes(b'a')
             b=Path(directory)/'b';b.write_bytes(b'b')
             def render(args,**kwargs):Path(args[-1]).write_bytes(b'audio')
-            with patch('app.render_cache.subprocess.run',side_effect=render):cache.render(a,'mp3',0)
+            with patch('app.render_cache.run_audio',side_effect=render):cache.render(a,'mp3',0)
             entered=threading.Event();release=threading.Event()
             def slow(args,**kwargs):
                 entered.set()
@@ -80,7 +80,7 @@ class RenderCacheTests(unittest.TestCase):
                 render(args)
             def read_cached():
                 with cache.open(a,'mp3',0,threading.BoundedSemaphore(0)) as audio:return audio.read()
-            with ThreadPoolExecutor(2) as pool,patch('app.render_cache.subprocess.run',side_effect=slow):
+            with ThreadPoolExecutor(2) as pool,patch('app.render_cache.run_audio',side_effect=slow):
                 pending=pool.submit(cache.render,b,'mp3',0)
                 try:
                     self.assertTrue(entered.wait(1))
@@ -94,7 +94,7 @@ class RenderCacheTests(unittest.TestCase):
             a=Path(directory)/'a';a.write_bytes(b'a')
             b=Path(directory)/'b';b.write_bytes(b'b')
             def render(args,**kwargs):Path(args[-1]).write_bytes(b'audio')
-            with patch('app.render_cache.subprocess.run',side_effect=render):
+            with patch('app.render_cache.run_audio',side_effect=render):
                 old=cache.render(a,'mp3',0)
                 with cache.open(a,'mp3',0,threading.BoundedSemaphore(0)) as audio:
                     cache.render(b,'mp3',0)
@@ -118,7 +118,7 @@ class ParallelRenderTests(unittest.TestCase):
                 tmp=Path(args[-1]);tmp.write_bytes(b'audio');entered.wait(timeout=2)
                 if str(a)==args[args.index('-i')+1]:release.wait(2);self.assertTrue(tmp.exists())
                 else:release.set()
-            with ThreadPoolExecutor(2) as pool,patch('app.render_cache.subprocess.run',side_effect=render):
+            with ThreadPoolExecutor(2) as pool,patch('app.render_cache.run_audio',side_effect=render):
                 jobs=[pool.submit(cache.render,x,'mp3',0,threading.BoundedSemaphore(2)) for x in [a,b]]
                 for job in jobs:self.assertEqual(job.result(timeout=3).read_bytes(),b'audio')
             self.assertEqual(cache.render_locks,{})
@@ -127,7 +127,7 @@ class ParallelRenderTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             cache=RenderCache(directory);a=Path(directory)/'a';a.write_bytes(b'a');calls=[]
             def render(args,**kwargs):calls.append(1);Path(args[-1]).write_bytes(b'audio')
-            with ThreadPoolExecutor(4) as pool,patch('app.render_cache.subprocess.run',side_effect=render):
+            with ThreadPoolExecutor(4) as pool,patch('app.render_cache.run_audio',side_effect=render):
                 jobs=[pool.submit(cache.render,a,'mp3',0) for _ in range(4)]
                 self.assertEqual(len({str(j.result()) for j in jobs}),1)
             self.assertEqual(len(calls),1);self.assertEqual(cache.render_locks,{})
@@ -143,7 +143,25 @@ class ParallelRenderTests(unittest.TestCase):
                 import os
                 stamp=source.stat()
                 os.utime(source, ns=(stamp.st_atime_ns, stamp.st_mtime_ns+1_000_000_000))
-            with patch('app.render_cache.subprocess.run',side_effect=render):
+            with patch('app.render_cache.run_audio',side_effect=render):
                 with self.assertRaisesRegex(ValueError,'Source changed'):
                     cache.render(source,'aac',0)
             self.assertEqual(list(cache.root.iterdir()),[])
+
+class LargeRenderTests(unittest.TestCase):
+    def test_finished_rendition_over_old_128mb_ceiling_is_seekable_and_source_unchanged(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source=Path(directory)/'source';source.write_bytes(b'original')
+            cache=RenderCache(directory,limit=1024)
+            size=128*1024*1024+4096
+            def rendered(args,**kwargs):
+                self.assertNotIn('-fs',args)
+                self.assertNotIn('timeout',kwargs)
+                with Path(args[-1]).open('wb') as output:
+                    output.write(b'header');output.seek(size-4);output.write(b'tail')
+            with patch('app.render_cache.run_audio',side_effect=rendered):
+                target=cache.render(source,'aac',-3)
+            self.assertEqual(target.stat().st_size,size)
+            with cache.open(source,'aac',-3,threading.BoundedSemaphore(0)) as audio:
+                audio.seek(-4,2);self.assertEqual(audio.read(),b'tail')
+            self.assertEqual(source.read_bytes(),b'original')

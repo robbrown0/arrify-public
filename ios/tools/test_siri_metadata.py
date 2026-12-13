@@ -30,7 +30,7 @@ class SiriMetadataTests(unittest.TestCase):
 
     def test_accepts_expected_packaged_shortcuts_and_nonempty_voice_assets(self):
         result = verify(self.app)
-        self.assertEqual(result["shortcuts"], 7)
+        self.assertEqual(result["shortcuts"], 8)
         self.assertEqual(result["voiceAssets"], ["nlu/en/nlu.appintents"])
 
     def test_requires_language_metadata_even_without_translations(self):

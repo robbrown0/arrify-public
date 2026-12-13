@@ -198,6 +198,13 @@ jobs:
           fi
           if [ "$MUSIC_STARTUP_ONLY" = "true" ]; then
             ONLY_TESTS=(
+              -only-testing:ArrifyAppTests/NativeLoudnessSignalTests
+              -only-testing:ArrifyAppTests/SiriContentResolverTests
+              -only-testing:ArrifyAppTests/PlaybackTransitionTests/testEqualizerChangesOnTheSameCachedItemWhileNetworkIsUnavailable
+              -only-testing:ArrifyAppTests/PlaybackTransitionTests/testGaplessCachedTransitionCommitsOneFencedNextWithoutNetwork
+              -only-testing:ArrifyAppTests/PlaybackTransitionTests/testGaplessDownloadedTransitionKeepsEngineAndAdvancesOnceOffline
+              -only-testing:ArrifyAppTests/PlaybackTransitionTests/testCrossfadeDownloadedPromotionAndPauseStopBothEnginesOffline
+              -only-testing:ArrifyAppTests/PlaybackTransitionTests/testEndOfSongTimerAndCallRevokeAnArmedGaplessTransition
               -only-testing:ArrifyAppTests/MusicStartupRecoveryTests
               -only-testing:ArrifyAppTests/MusicSeekRecoveryTests
               -only-testing:ArrifyAppTests/SystemMediaControlTests/testQueuedSeekDoesNotGrantPlaybackAfterTakeoverRouteLoss

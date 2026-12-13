@@ -97,3 +97,30 @@ class InternalDistributionPollingTests(unittest.TestCase):
         api = lambda _: {'data': {'attributes': {'internalBuildState': 'EXPIRED'}}}
         with self.assertRaisesRegex(RuntimeError, 'not ready'):
             wait_for_internal_testing(api, 'build-30', sleep=lambda _: self.fail('Unexpected retry'))
+
+class InternalNotesTests(unittest.TestCase):
+    def test_build80_notes_fit_and_include_all_eight_shortcuts(self):
+        value=internal.build_notes('80','0.4.1')
+        self.assertLessEqual(len(value),4000)
+        for action in ['Play content:', 'Resume music:', 'Resume audiobook:', 'Control playback:', 'Set sleep timer:', 'Cancel sleep timer:', 'Set narration speed:', 'Bookmark audiobook:']:
+            self.assertIn(action,value)
+        self.assertIn('What to test',value)
+
+    def test_notes_update_only_the_exact_build_and_never_review_or_group_access(self):
+        for exists in [False,True]:
+            with self.subTest(existing=exists):
+                writes=[];rows=[{'id':'notes','attributes':{'locale':'en-US','whatsNew':'old'}}] if exists else []
+                def api(path,method='GET',payload=None):
+                    if method=='GET':
+                        self.assertEqual(path,'/v1/builds/exact-build/betaBuildLocalizations')
+                        return {'data':rows}
+                    writes.append((path,method))
+                    self.assertIn(path,('/v1/betaBuildLocalizations','/v1/betaBuildLocalizations/notes'))
+                    value=payload['data']['attributes']['whatsNew']
+                    if not exists:self.assertEqual(payload['data']['relationships']['build']['data']['id'],'exact-build')
+                    rows[:]=[{'id':'notes','attributes':{'locale':'en-US','whatsNew':value}}]
+                    return {}
+                internal.publish_internal_notes(api,'exact-build','80','0.4.1')
+                self.assertEqual(len(writes),1)
+                internal.publish_internal_notes(api,'exact-build','80','0.4.1')
+                self.assertEqual(len(writes),1,'Matching notes must not be rewritten')

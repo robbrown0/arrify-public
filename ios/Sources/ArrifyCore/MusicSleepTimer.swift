@@ -25,6 +25,8 @@ public struct MusicSleepTimer: Equatable, Sendable {
     private var epoch: Int?
     private var track: Int?
     private var play: Int?
+    private var localSession: UUID?
+    private var localOccurrence: UUID?
     public init() {}
     public var isActive: Bool { choice != .off }
 
@@ -40,11 +42,25 @@ public struct MusicSleepTimer: Equatable, Sendable {
         track = state.currentTrackId; play = state.playId
     }
     public mutating func cancel() { self = Self() }
+    public mutating func setLocal(_ choice: Choice, session: UUID, occurrence: UUID, now: Date = Date()) {
+        cancel()
+        guard choice != .off else { return }
+        if case .minutes(let minutes) = choice {
+            guard (1...1440).contains(minutes) else { return }
+            deadline = now.addingTimeInterval(Double(minutes) * 60)
+        }
+        self.choice = choice; localSession = session; localOccurrence = occurrence
+    }
+    public mutating func validateLocal(session: UUID?, occurrence: UUID?) {
+        guard isActive else { return }
+        guard let session, session == localSession, let occurrence else { cancel(); return }
+        if choice == .endOfSong, occurrence != localOccurrence { cancel() }
+    }
 
     /// Revalidation never consumes expiry; the playback owner must pause first.
     public mutating func validate(state: PlaybackState?, localDevice: String) {
         guard isActive else { return }
-        guard let state, state.ownerDeviceId == localDevice, state.ownerDeviceId == owner,
+        guard localSession == nil, let state, state.ownerDeviceId == localDevice, state.ownerDeviceId == owner,
               state.ownerEpoch == epoch, state.currentTrackId != nil else { cancel(); return }
         if choice == .endOfSong, state.currentTrackId != track || state.playId != play { cancel() }
     }

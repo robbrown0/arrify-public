@@ -4,10 +4,11 @@ import os
 import re
 import time
 import urllib.parse
+from pathlib import Path
 if __package__:
-    from .testflight_beta_review import API, request, signing_token
+    from .testflight_beta_review import API, request, signing_token, build_notes, resource, relation
 else:
-    from testflight_beta_review import API, request, signing_token
+    from testflight_beta_review import API, request, signing_token, build_notes, resource, relation
 
 
 def wait_for_internal_testing(api, build_id, sleep=time.sleep, attempts=30):
@@ -56,6 +57,29 @@ def require_staged_build(api, build, app):
         raise RuntimeError('Selected build has individually assigned testers')
 
 
+def publish_internal_notes(api, build, number, version):
+    """Publish this exact build's What to Test without submitting beta review."""
+    path=Path(__file__).resolve().parents[1]/'docs'/'releases'/(version+'-'+number+'.md')
+    if not path.is_file():return
+    notes=build_notes(number,version)
+    route=f'/v1/builds/{build}/betaBuildLocalizations'
+    result=api(route)
+    if result.get('links',{}).get('next'):raise RuntimeError('Build notes require complete locale inspection')
+    matches=[x for x in result['data'] if x['attributes']['locale']=='en-US']
+    if len(matches)>1:raise RuntimeError('Duplicate build notes locale')
+    attrs={'whatsNew':notes}
+    if matches:
+        selected=matches[0]
+        if selected['attributes'].get('whatsNew')!=notes:
+            api('/v1/betaBuildLocalizations/'+selected['id'],'PATCH',resource('betaBuildLocalizations',attrs,selected['id']))
+    else:
+        api('/v1/betaBuildLocalizations','POST',resource('betaBuildLocalizations',{**attrs,'locale':'en-US'},relationships={'build':relation('builds',build)}))
+    verified=api(route)
+    if verified.get('links',{}).get('next') or sum(x['attributes'].get('locale')=='en-US' and x['attributes'].get('whatsNew')==notes for x in verified['data'])!=1:
+        raise RuntimeError('Internal What to Test notes were not verified')
+    print('Verified build-specific internal What to Test notes.')
+
+
 def main():
     number, version = os.environ['BUILD_NUMBER'], os.environ['APP_VERSION']
     if not re.fullmatch(r'[1-9][0-9]*', number) or not re.fullmatch(r'\d+\.\d+\.\d+', version):
@@ -101,6 +125,7 @@ def main():
     wait_for_internal_testing(api, build["id"])
     if audience == 'APP_STORE_ELIGIBLE':
         require_staged_build(api, build, app)
+    publish_internal_notes(api,build['id'],number,version)
     print(f'Arrify {version} ({number}) assigned to internal groups only. No beta-review submission.')
 
 if __name__ == '__main__':

@@ -14,12 +14,53 @@ public struct LibraryEntry: Codable, Identifiable, Hashable, Sendable {
     public let artwork: String?
     public let carplayArtwork: String?
     public let trackCount: Int
-    public init(id: String, kind: String, name: String, subtitle: String = "", section: String = "", artwork: String? = nil, carplayArtwork: String? = nil, trackCount: Int = 0) {
+    public var editable: Bool?
+    public var editRevision: String?
+    public var visibility: String?
+    public init(id: String, kind: String, name: String, subtitle: String = "", section: String = "", artwork: String? = nil, carplayArtwork: String? = nil, trackCount: Int = 0, editable: Bool? = nil, editRevision: String? = nil, visibility: String? = nil) {
         self.id = id; self.kind = kind; self.name = name; self.subtitle = subtitle
         self.section = section; self.artwork = artwork; self.carplayArtwork = carplayArtwork; self.trackCount = trackCount
+        self.editable = editable; self.editRevision = editRevision; self.visibility = visibility
     }
     public var source: LibrarySource { LibrarySource(kind: kind, id: id) }
     public var identity: String { kind + ":" + id }
+}
+
+/// Edits address unique playlist song identities, never partial-page offsets.
+public enum PlaylistEdit: Sendable {
+    case details(name: String, shared: Bool)
+    case remove(Int)
+    case moveBefore(track: Int, anchor: Int)
+    case moveAfter(track: Int, anchor: Int)
+    case moveToEnd(Int)
+    case delete
+}
+public struct PlaylistEditRequest: Encodable, Sendable {
+    public let id: Int
+    public let expectedEditRevision: String
+    public let edit: PlaylistEdit
+    public init(id: Int, revision: String, edit: PlaylistEdit) {
+        self.id = id; expectedEditRevision = revision; self.edit = edit
+    }
+    enum CodingKeys: String, CodingKey {
+        case id, expectedEditRevision, name, visibility, removeTrackId, moveTrackId, beforeTrackId, afterTrackId, moveToEnd, delete
+    }
+    public func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(id, forKey: .id); try values.encode(expectedEditRevision, forKey: .expectedEditRevision)
+        switch edit {
+        case .details(let name, let shared):
+            try values.encode(name, forKey: .name); try values.encode(shared ? "shared" : "private", forKey: .visibility)
+        case .remove(let id): try values.encode(id, forKey: .removeTrackId)
+        case .moveBefore(let track, let anchor):
+            try values.encode(track, forKey: .moveTrackId); try values.encode(anchor, forKey: .beforeTrackId)
+        case .moveAfter(let track, let anchor):
+            try values.encode(track, forKey: .moveTrackId); try values.encode(anchor, forKey: .afterTrackId)
+        case .moveToEnd(let id):
+            try values.encode(id, forKey: .moveTrackId); try values.encode(true, forKey: .moveToEnd)
+        case .delete: try values.encode(true, forKey: .delete)
+        }
+    }
 }
 public struct MoodGroup: Codable, Identifiable, Hashable, Sendable {
     public let id: String

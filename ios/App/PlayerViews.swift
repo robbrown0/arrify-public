@@ -38,7 +38,7 @@ struct MiniPlayerView: View {
                         }.contentShape(Rectangle())
                     }.buttonStyle(.plain).accessibilityLabel("Now playing, \(track.title), \(track.artist)").accessibilityIdentifier("expandPlayer")
                     if !playback.serverConnection.connected || playback.serverConnection.degraded { ServerConnectionBadge(connection: playback.serverConnection) }
-                    AirPlayPicker(enabled: playback.ownsOutput, onDismiss: { playback.outputSelectionChanged() }, onPresent: { playback.refreshOutput(trigger: "picker-presented") }).frame(width: 44, height: 44).accessibilityIdentifier("miniAirPlay")
+                    AirPlayPicker(enabled: playback.controlsLocalOutput, onDismiss: { playback.outputSelectionChanged() }, onPresent: { playback.refreshOutput(trigger: "picker-presented") }).frame(width: 44, height: 44).accessibilityIdentifier("miniAirPlay")
                     Button { Task { await playback.send(playback.showsPauseControl ? "pause" : "resume") } } label: {
                         Image(systemName: playback.showsPauseControl ? "pause.fill" : "play.fill")
                             .font(.system(size: 21, weight: .semibold)).frame(width: 44, height: 44).overlay { PlaybackProgressRing(progress: playback.progress).padding(3) }
@@ -157,6 +157,7 @@ struct NowPlayingView: View {
             if let track = playback.track { FavoriteButton(favorites: favorites, track: track) }
             }
             FavoritesRefreshStatus(favorites: favorites)
+            if playback.downloadedSyncConflict { DownloadedPlaybackConflictView(playback: playback) }
             if playback.sleepTimer.isActive {
                 TimelineView(.periodic(from: .now, by: 1)) { context in
                     Label("Sleep timer · \(playback.sleepTimer.remaining(at: context.date))", systemImage: "moon.zzz")
@@ -169,7 +170,7 @@ struct NowPlayingView: View {
             }
             if let transition = playback.transitionMessage { Text(transition).font(.caption).foregroundStyle(.secondary).accessibilityIdentifier("playbackTransition") }
             VStack(spacing: 4) {
-                PlaybackPositionSlider(timeline: playback.timeline, ownsOutput: playback.ownsOutput,
+                PlaybackPositionSlider(timeline: playback.timeline, ownsOutput: playback.controlsLocalOutput,
                                        seeking: $seeking, seekPosition: $seekPosition) { position in
                     Task { await playback.send("seek", seek: position) }
                 }
@@ -180,8 +181,8 @@ struct NowPlayingView: View {
             }
             HStack {
                 Button { Task { await playback.send("shuffle") } } label: {
-                    Image(systemName: "shuffle").font(.title3).foregroundStyle(playback.state?.shuffle == true ? Color.green : Color.white).frame(width: 44, height: 44)
-                }.accessibilityLabel("Shuffle upcoming songs").accessibilityValue(playback.state?.shuffle == true ? "on" : "off").disabled(playback.state?.queueControlsAvailable != true)
+                    Image(systemName: "shuffle").font(.title3).foregroundStyle(playback.shuffleEnabled ? Color.green : Color.white).frame(width: 44, height: 44)
+                }.accessibilityLabel("Shuffle upcoming songs").accessibilityValue(playback.shuffleEnabled ? "on" : "off").disabled(!playback.queueControlsAvailable)
                 Spacer(minLength: 4)
                 Button { Task { await playback.send("previous") } } label: {
                     Image(systemName: "backward.end.fill").font(.system(size: 27)).frame(width: 44, height: 44)
@@ -200,11 +201,11 @@ struct NowPlayingView: View {
                 }.accessibilityLabel(playback.skipPending ? "Skipping" : "Next song").disabled(playback.skipPending)
                 Spacer(minLength: 4)
                 Button { Task { await playback.cycleRepeat() } } label: {
-                    Image(systemName: playback.state?.repeatMode == "one" ? "repeat.1" : "repeat")
-                        .font(.title3).foregroundStyle(playback.state?.repeatMode == "off" ? Color.white : Color.green)
+                    Image(systemName: playback.repeatMode == "one" ? "repeat.1" : "repeat")
+                        .font(.title3).foregroundStyle(playback.repeatMode == "off" ? Color.white : Color.green)
                         .frame(width: 44, height: 44)
-                }.accessibilityLabel("Repeat").accessibilityValue(playback.state?.repeatMode ?? "off")
-                    .disabled(playback.state?.queueControlsAvailable != true)
+                }.accessibilityLabel("Repeat").accessibilityValue(playback.repeatMode)
+                    .disabled(!playback.queueControlsAvailable)
             }.buttonStyle(.plain)
             if playback.hasOtherOutput {
                 if playback.offersTakeover { PlaybackTakeoverBanner(playback: playback, actionIdentifier: "fullScreenTakeOverPlayback").tint(.green) }
@@ -218,7 +219,7 @@ struct NowPlayingView: View {
                     ServerConnectionBadge(connection: playback.serverConnection)
                 }.frame(width: 92, alignment: .leading)
                 VStack(spacing: 0) {
-                    AirPlayPicker(enabled: playback.ownsOutput, onDismiss: { playback.outputSelectionChanged() }, onPresent: { playback.refreshOutput(trigger: "picker-presented") }).frame(width: 54, height: 44).accessibilityIdentifier("playerAirPlay")
+                    AirPlayPicker(enabled: playback.controlsLocalOutput, onDismiss: { playback.outputSelectionChanged() }, onPresent: { playback.refreshOutput(trigger: "picker-presented") }).frame(width: 54, height: 44).accessibilityIdentifier("playerAirPlay")
                     Text(playback.routeDescription).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                         .accessibilityIdentifier("playerOutputDescription")
                 }.frame(maxWidth: .infinity)
@@ -267,7 +268,11 @@ struct UpNextView: View {
     @State private var editMode: EditMode = .inactive
     @State private var viewport = CGRect.zero
     @State private var failedOffset = 0
-    var body: some View {
+    @ViewBuilder var body: some View {
+        if playback.downloadedQueue != nil { DownloadedUpNextView(playback: playback) }
+        else { remoteQueue }
+    }
+    private var remoteQueue: some View {
         NavigationStack {
             ScrollViewReader { proxy in
             List {
@@ -290,7 +295,7 @@ struct UpNextView: View {
                             .accessibilityIdentifier("queueEntry-\(entry.index)")
                             .contextMenu {
                                 Button("Play now", systemImage: "play.fill") { Task { await change("queue_jump", index: entry.index) } }
-                                if playback.state?.queueControlsAvailable == true {
+                                if playback.queueControlsAvailable {
                                     Button("Play next", systemImage: "text.line.first.and.arrowtriangle.forward") { Task { await change("reorder", from: entry.index, to: 0) } }
                                     Button("Remove", systemImage: "minus.circle", role: .destructive) { Task { await change("remove", index: entry.index) } }
                                 }
@@ -303,8 +308,8 @@ struct UpNextView: View {
                         let target = destination > first ? destination - 1 : destination
                         guard entries.indices.contains(target) else { return }
                         Task { await change("reorder", from: entries[first].index, to: entries[target].index) }
-                    }.deleteDisabled(playback.state?.queueControlsAvailable != true)
-                        .moveDisabled(playback.state?.queueControlsAvailable != true)
+                    }.deleteDisabled(!playback.queueControlsAvailable)
+                        .moveDisabled(!playback.queueControlsAvailable)
                     if let error {
                         Text(error).foregroundStyle(.orange)
                         Button("Retry") { Task { await load(offset: failedOffset, preservingPages: failedOffset == 0) } }.disabled(loading)
@@ -331,7 +336,7 @@ struct UpNextView: View {
                 .environment(\.editMode, $editMode)
                 .navigationTitle("Queue").navigationBarTitleDisplayMode(.inline)
                 .toolbar {
-                    ToolbarItem(placement: .topBarLeading) { if playback.state?.queueControlsAvailable == true { EditButton() } }
+                    ToolbarItem(placement: .topBarLeading) { if playback.queueControlsAvailable { EditButton() } }
                     ToolbarItem(placement: .topBarTrailing) { Button("Done") { dismiss() } }
                 }
                 .task(id: playback.state?.queueRevision) { await load(preservingPages: true) }
@@ -472,7 +477,7 @@ struct TabletPlayerBar: View {
                         .accessibilityIdentifier("localVolumeControl")
                 }
                 if !playback.serverConnection.connected || playback.serverConnection.degraded { ServerConnectionBadge(connection: playback.serverConnection) }
-                AirPlayPicker(enabled: playback.ownsOutput, onDismiss: { playback.outputSelectionChanged() }, onPresent: { playback.refreshOutput(trigger: "picker-presented") }).frame(width: 44, height: 44)
+                AirPlayPicker(enabled: playback.controlsLocalOutput, onDismiss: { playback.outputSelectionChanged() }, onPresent: { playback.refreshOutput(trigger: "picker-presented") }).frame(width: 44, height: 44)
                 Button { showQueue = true } label: { Image(systemName: "list.bullet").frame(width: 44, height: 44) }.accessibilityLabel("Up next")
                 }
             }.padding(16).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20))

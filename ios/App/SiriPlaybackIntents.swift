@@ -1,5 +1,6 @@
 import AppIntents
 import Foundation
+import ArrifyCore
 
 enum SiriPlaybackContext {
     @TaskLocal static var delivery: UUID?
@@ -35,6 +36,7 @@ enum SiriNarrationSpeed: String, AppEnum {
 }
 enum SiriPlaybackRequest: Equatable, Sendable {
     case resumeMusic, resumeAudiobook, transport(SiriTransport), sleep(SiriSleepDuration), cancelSleep, speed(SiriNarrationSpeed), bookmark
+    case playNamed(SiriContentReference)
 }
 enum SiriPlaybackError: LocalizedError {
     case signIn, chooseMedia, localPlayback, bookOnly, musicOnly, reviewBook, playbackUnavailable, bookmarkUnavailable
@@ -102,6 +104,9 @@ struct BookmarkArrifyAudiobookIntent: AppIntent {
 }
 struct ArrifyShortcuts: AppShortcutsProvider {
     static var appShortcuts: [AppShortcut] {
+        AppShortcut(intent: PlayNamedContentIntent(),
+                    phrases: ["Play \(\.$content) in \(.applicationName)", "Listen to \(\.$content) in \(.applicationName)"],
+                    shortTitle: "Play from library", systemImageName: "play.circle")
         AppShortcut(intent: ResumeMusicIntent(),
                     phrases: ["Resume music in \(.applicationName)", "Play my music in \(.applicationName)"],
                     shortTitle: "Resume music", systemImageName: "music.note")

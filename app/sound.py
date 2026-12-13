@@ -4,11 +4,11 @@ import math
 import queue
 import re
 import sqlite3
-import subprocess
 import threading
 import time
 from pathlib import Path
 from app.errors import CatalogError
+from .audio_process import run_audio
 
 TARGET=-16.0
 CEILING=-1.0
@@ -25,6 +25,16 @@ class Sound:
         self.db.row_factory=sqlite3.Row
         self.db.execute('PRAGMA journal_mode=WAL')
         self.db.execute('CREATE TABLE IF NOT EXISTS measurements(track_id INTEGER,modified_ns INTEGER,size INTEGER,lufs REAL,peak REAL,duration REAL,failed INTEGER,analyzed INTEGER,PRIMARY KEY(track_id,modified_ns,size))')
+        # Old fixed analysis deadlines could cache a large valid recording as
+        # failed for an hour. Retry those once under progress supervision while
+        # preserving successful measurements and user preferences.
+        if self.db.execute('PRAGMA user_version').fetchone()[0]<1:
+            self.db.execute('BEGIN IMMEDIATE')
+            try:
+                self.db.execute('DELETE FROM measurements WHERE failed=1')
+                self.db.execute('PRAGMA user_version=1');self.db.execute('COMMIT')
+            except BaseException:
+                self.db.execute('ROLLBACK');raise
         with accounts.lock:
             accounts.db.execute("CREATE TABLE IF NOT EXISTS sound_preferences(user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,leveling TEXT NOT NULL DEFAULT 'off',gapless INTEGER NOT NULL DEFAULT 0)")
         self.jobs=queue.Queue(maxsize=128)
@@ -61,7 +71,6 @@ class Sound:
         ids=[tid]
         if mode=='album':
             with self.lib.index_lock:ids=list(self.lib.albums[track['album_id']]['track_ids'])
-            if len(ids)>100:return {'status':'unavailable','gain_db':0,'mode':mode}
         try:measurements=[self.cached(i) for i in ids]
         except (OSError,ValueError,CatalogError):return {'status':'unavailable','gain_db':0,'mode':mode}
         if any(m and m['failed'] for m in measurements):return {'status':'unavailable','gain_db':0,'mode':mode}
@@ -79,7 +88,7 @@ class Sound:
         while True:
             key,path=self.jobs.get()
             try:
-                result=subprocess.run(['ffmpeg','-hide_banner','-nostats','-nostdin','-threads','1','-filter_threads','1','-i',path,'-vn','-sn','-dn','-af','loudnorm=I=-16:TP=-1:LRA=50:print_format=json','-f','null','-'],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,timeout=600,check=True)
+                result=run_audio(['ffmpeg','-hide_banner','-nostats','-nostdin','-progress','pipe:1','-threads','1','-filter_threads','1','-i',path,'-vn','-sn','-dn','-af','loudnorm=I=-16:TP=-1:LRA=50:print_format=json','-f','null','-'])
                 # FFmpeg's summary is small; never retain filenames or stderr in the cache/API.
                 blocks=re.findall(rb'\{[^{}]*"input_i"[^{}]*\}',result.stderr)
                 values=json.loads(blocks[-1]);lufs=float(values['input_i']);peak=float(values['input_tp'])

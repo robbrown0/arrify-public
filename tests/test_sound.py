@@ -49,3 +49,30 @@ class SoundTests(unittest.TestCase):
             self.assertEqual(s.status(1,'track')['status'],'analyzing')
             s.db.execute('INSERT INTO measurements VALUES(1,2,11,NULL,NULL,100,0,1)')
             self.assertEqual(s.status(1,'track')['status'],'silent')
+
+    def test_album_with_more_than_100_tracks_uses_all_verified_measurements(self):
+        with tempfile.TemporaryDirectory() as directory:
+            sound=self.fixture(directory)
+            sound.lib.albums={'album':{'track_ids':list(range(1,151))}}
+            for tid in range(1,151):
+                sound.db.execute('INSERT INTO measurements VALUES(?,1,10,-20,-8,100,0,1)',(tid,))
+            value=sound.status(1,'album')
+            self.assertEqual(value['status'],'ready')
+            self.assertEqual(value['gain_db'],4)
+            self.assertEqual(sound.jobs.qsize(),0)
+
+    def test_old_timeout_failures_are_retried_once_without_losing_successful_measurements(self):
+        with tempfile.TemporaryDirectory() as directory:
+            old=self.fixture(directory)
+            old.db.execute('INSERT INTO measurements VALUES(1,1,10,NULL,NULL,0,1,?)',(int(__import__('time').time()),))
+            old.db.execute('INSERT INTO measurements VALUES(2,1,10,-20,-8,100,0,1)')
+            old.db.execute('PRAGMA user_version=0');old.db.close()
+            sound=self.fixture(directory)
+            self.assertEqual(sound.status(1,'track')['status'],'analyzing')
+            self.assertEqual(sound.status(2,'track')['status'],'ready')
+            sound.db.execute('INSERT OR REPLACE INTO measurements VALUES(1,1,10,NULL,NULL,0,1,?)',(int(__import__('time').time()),))
+            sound.db.close()
+            restarted=self.fixture(directory)
+            self.assertEqual(restarted.status(1,'track')['status'],'unavailable')
+            self.assertEqual(restarted.status(2,'track')['gain_db'],4)
+            restarted.db.close()

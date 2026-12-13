@@ -29,20 +29,34 @@ final class PlaybackDiagnosticsUITests: XCTestCase {
         // Real fixture AVPlayer playback keeps the model and footer updating.
         app.buttons["Close audiobook player"].tap()
         app.buttons["Settings"].firstMatch.tap()
+        // Full-screen swipes can fling a Form row behind the translucent
+        // navigation bar. XCTest may still report that row as hittable. Reveal
+        // the complete row in the clear center of the screen before tapping.
+        @MainActor func reveal(_ element: XCUIElement) -> Bool {
+            for _ in 0..<12 {
+                let window = app.frame
+                let top = window.minY + window.height * 0.24
+                let bottom = window.minY + window.height * 0.72
+                let frame = element.exists ? element.frame : .zero
+                if !frame.isEmpty, frame.minY >= top, frame.maxY <= bottom,
+                   element.isHittable { return true }
+                let moveDown = !frame.isEmpty && frame.midY < top
+                let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.7, dy: moveDown ? 0.38 : 0.58))
+                let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.7, dy: moveDown ? 0.58 : 0.38))
+                start.press(forDuration: 0.05, thenDragTo: end,
+                            withVelocity: .slow, thenHoldForDuration: 0.2)
+            }
+            return false
+        }
         let diagnostics = app.buttons["Playback diagnostics"].firstMatch
-        for _ in 0..<5 {
-            if diagnostics.exists && diagnostics.isHittable { break }
-            app.swipeUp()
-        }
-        XCTAssertTrue(diagnostics.isHittable); diagnostics.tap()
+        XCTAssertTrue(reveal(diagnostics)); diagnostics.tap()
+        XCTAssertTrue(app.navigationBars["Playback diagnostics"].waitForExistence(timeout: 10))
         let prepare = app.buttons["exportPlaybackDiagnostics"]
-        for _ in 0..<5 {
-            if prepare.exists && prepare.isHittable { break }
-            app.swipeUp()
-        }
-        XCTAssertTrue(prepare.isHittable); prepare.tap()
+        XCTAssertTrue(prepare.waitForExistence(timeout: 10))
+        XCTAssertTrue(reveal(prepare)); prepare.tap()
         let share = app.buttons["sharePlaybackDiagnostics"]
-        XCTAssertTrue(share.waitForExistence(timeout: 10)); share.tap()
+        XCTAssertTrue(share.waitForExistence(timeout: 10))
+        XCTAssertTrue(reveal(share)); share.tap()
         // This runtime exposes the chooser's contents from a system process,
         // without the identifier assigned to the activity controller's root view.
         // Observe real destination actions, not an app-owned presentation shell.
