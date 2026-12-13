@@ -420,7 +420,7 @@ import AVKit
         await resumeHistoryWrite?.value
         if let scope = resumeHistoryScope { await resumeHistory.remove(scope: scope) }
         do { try await songIdentification.eraseAccountFiles() }
-        catch { error = "Your account was deleted, but Tagged songs could not be removed from this device." }
+        catch { self.error = "Your account was deleted, but Tagged songs could not be removed from this device." }
         await logout()
         accountDeleted = true
     }
