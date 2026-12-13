@@ -48,9 +48,24 @@ import AVFoundation
                 artworkURL: media.artworkURL, appleMusicURL: media.appleMusicURL, shazamURL: media.webURL, discovered: Date())
             return song.valid ? .match(song) : .failed(signature: nil)
         case .noMatch: return .noMatch
-        case .error(_, let signature):
+        case .error(let failure, let signature):
             let data = signature.dataRepresentation
-            return .failed(signature: Self.signature(data) == nil ? nil : data)
+            let usable = Self.signature(data) != nil
+            let error = failure as NSError
+            let kind: String
+            switch error.domain {
+            case SHErrorDomain: kind = "shazam"
+            case NSURLErrorDomain: kind = "network"
+            case AVFoundationErrorDomain, NSOSStatusErrorDomain: kind = "audio"
+            default: kind = "other"
+            }
+            // Numeric codes help distinguish catalog/service, capture and network
+            // failures. Never log descriptions, metadata, signatures or URLs.
+            PlaybackDiagnostics.event("song-identification-error kind=\(kind) code=\(error.code) signature=\(usable)")
+            if let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError, underlying.domain == NSURLErrorDomain {
+                PlaybackDiagnostics.event("song-identification-underlying kind=network code=\(underlying.code)")
+            }
+            return .failed(signature: usable ? data : nil)
         @unknown default: return .failed(signature: nil)
         }
     }

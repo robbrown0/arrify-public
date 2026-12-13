@@ -20,19 +20,22 @@ import Observation
     private let identifier: any SongIdentifying
     private let files: TaggedSongsFiles
     private let deadline: @MainActor () async throws -> Void
+    private let uptime: @MainActor () -> TimeInterval
     private var scope: String?
     private var account = UUID()
     private var operation = UUID()
     private var revision = 0
     private var readable = true
     private var foreground = true
+    private var pendingQuickActionUntil: TimeInterval?
     private var captureTask: Task<Void, Never>?
     private var timeoutTask: Task<Void, Never>?
     private var retryTask: Task<Void, Never>?
 
     init(identifier: any SongIdentifying = ShazamSongIdentifier(), files: TaggedSongsFiles = TaggedSongsFiles(),
-         deadline: @escaping @MainActor () async throws -> Void = { try await Task.sleep(for: .seconds(30)) }) {
-        self.identifier = identifier; self.files = files; self.deadline = deadline
+         deadline: @escaping @MainActor () async throws -> Void = { try await Task.sleep(for: .seconds(30)) },
+         uptime: @escaping @MainActor () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
+        self.identifier = identifier; self.files = files; self.deadline = deadline; self.uptime = uptime
     }
     func configure(scope: String) async {
         guard self.scope != scope else { return }
@@ -86,8 +89,18 @@ import Observation
             self.stop(); self.phase = .timedOut
         }
     }
+    /// UIKit can deliver a warm shortcut before SwiftUI reports an active scene.
+    /// Preserve that explicit intent briefly; a previously stopped capture is
+    /// never queued merely because the app is returning to the foreground.
+    @discardableResult func startFromQuickAction() -> Bool {
+        guard scope != nil else { return false }
+        if foreground { start() }
+        else { pendingQuickActionUntil = uptime() + 30 }
+        return true
+    }
     func stop() {
         operation = UUID()
+        pendingQuickActionUntil = nil
         identifier.cancel(); captureTask?.cancel(); captureTask = nil
         timeoutTask?.cancel(); timeoutTask = nil
         if phase == .listening { phase = .cancelled }
@@ -96,6 +109,10 @@ import Observation
     func setForeground(_ active: Bool) {
         foreground = active
         if !active { stop(); retryTask?.cancel(); retryTask = nil; retrying = nil }
+        else if let deadline = pendingQuickActionUntil {
+            pendingQuickActionUntil = nil
+            if uptime() <= deadline { start() }
+        }
     }
     func retryPending(_ id: UUID? = nil) {
         guard foreground, scope != nil, retryTask == nil, phase != .listening else { return }

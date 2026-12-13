@@ -60,6 +60,7 @@ struct SongIdentificationView: View {
             Text("Microphone access needed").font(.title.bold())
             Text("Allow microphone access in Settings to identify music around you.").foregroundStyle(.secondary).multilineTextAlignment(.center)
             if let url = URL(string: UIApplication.openSettingsURLString) { Link("Open Settings", destination: url).buttonStyle(.borderedProminent) }
+            retry
         case .noMatch:
             Text("No song found").font(.title.bold())
             Text("Try again closer to the music. Some recordings may not be in Shazam’s catalog.").foregroundStyle(.secondary).multilineTextAlignment(.center)
@@ -81,6 +82,7 @@ struct SongIdentificationView: View {
     }
     private var retry: some View {
         Button("Identify song", systemImage: "shazam.logo") { store.start() }.buttonStyle(.borderedProminent).controlSize(.large)
+            .accessibilityIdentifier("retrySongIdentification")
     }
 }
 

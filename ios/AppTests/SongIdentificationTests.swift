@@ -94,6 +94,42 @@ import ArrifyCore
         store.setForeground(true); await Task.yield()
         XCTAssertEqual(identifier.captures, 1)
     }
+    func testWarmQuickActionWaitsForForegroundThenStartsExactlyOnce() async throws {
+        let (store, identifier, _, directory) = await fixture()
+        defer { store.clear(); try? FileManager.default.removeItem(at: directory) }
+        store.setForeground(false)
+        XCTAssertTrue(store.startFromQuickAction()); XCTAssertTrue(store.startFromQuickAction())
+        await Task.yield()
+        XCTAssertEqual(identifier.captures, 0); XCTAssertFalse(store.presented)
+        store.setForeground(true)
+        try await wait { identifier.waiting }
+        store.setForeground(true); await Task.yield()
+        XCTAssertEqual(identifier.captures, 1); XCTAssertTrue(store.presented)
+        store.close(); identifier.finish(.cancelled)
+    }
+    func testQueuedQuickActionIsDiscardedByCancellationOrAccountChange() async throws {
+        let (store, identifier, _, directory) = await fixture()
+        defer { store.clear(); try? FileManager.default.removeItem(at: directory) }
+        store.setForeground(false); XCTAssertTrue(store.startFromQuickAction())
+        store.stop(); store.setForeground(true); await Task.yield()
+        XCTAssertEqual(identifier.captures, 0)
+        store.setForeground(false); XCTAssertTrue(store.startFromQuickAction())
+        await store.configure(scope: "other-account")
+        store.setForeground(true); await Task.yield()
+        XCTAssertEqual(identifier.captures, 0)
+    }
+    func testExpiredQuickActionCannotStartTheMicrophoneOnALaterAppVisit() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let identifier = IdentifierFixture()
+        var uptime: TimeInterval = 100
+        let store = SongIdentificationStore(identifier: identifier, files: TaggedSongsFiles(directory: directory), uptime: { uptime })
+        defer { store.clear(); try? FileManager.default.removeItem(at: directory) }
+        await store.configure(scope: "one")
+        store.setForeground(false); XCTAssertTrue(store.startFromQuickAction())
+        uptime += 31
+        store.setForeground(true); await Task.yield()
+        XCTAssertEqual(identifier.captures, 0); XCTAssertFalse(store.presented)
+    }
     func testCaptureDeadlineCancelsMicrophoneAndCannotAcceptLateMatch() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let identifier = IdentifierFixture(), deadline = IdentificationDeadline()

@@ -74,6 +74,7 @@ final class SongIdentificationUITests: XCTestCase {
         app.buttons["identifySong"].tap()
         XCTAssertTrue(app.staticTexts["Microphone access needed"].waitForExistence(timeout: 10))
         XCTAssertTrue(app.descendants(matching: .any)["Open Settings"].firstMatch.exists)
+        XCTAssertTrue(app.buttons["retrySongIdentification"].exists)
         XCTAssertFalse(app.staticTexts["identifiedSongSaveStatus"].exists)
         capture("Contextual microphone access guidance", app)
     }

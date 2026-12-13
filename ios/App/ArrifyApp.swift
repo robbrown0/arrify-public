@@ -159,13 +159,13 @@ import AVKit
     }
     private func userPlaybackIntent() {
         homeQuickActions.userPlaybackIntent()
+        songIdentification.stop()
         if SiriPlaybackContext.delivery == nil { siriGeneration = UUID(); siriTask?.cancel() }
     }
     private func performHomeQuickAction(_ action: HomeScreenQuickAction, authentication ticket: UUID, reportsFailure: Bool = true) async -> Bool {
         if action == .identify {
             guard ticket == authenticationGeneration, signedIn, !Task.isCancelled else { return false }
-            songIdentification.start()
-            return true
+            return songIdentification.startFromQuickAction()
         }
         guard ticket == authenticationGeneration, signedIn, !restoring, !Task.isCancelled else { return false }
         let succeeded: Bool
@@ -479,6 +479,7 @@ import AVKit
                 Button("OK", role: .cancel) { model.quickActionMessage = nil }
             } message: { Text(model.quickActionMessage ?? "") }
             .task {
+                model.songIdentification.setForeground(scenePhase == .active)
                 PlaybackDiagnostics.event("launch build=" + (Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "unknown"))
                 PlaybackDiagnostics.configure(active: scenePhase == .active)
                 await AppRuntime.setPhoneActive(scenePhase == .active)
