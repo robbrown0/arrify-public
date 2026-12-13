@@ -1,0 +1,201 @@
+import Foundation
+import Observation
+
+@MainActor @Observable final class SongIdentificationStore {
+    enum Phase: Equatable {
+        case idle, listening, noMatch, microphoneDenied, cancelled, timedOut, failed
+        case match(TaggedSong, saved: Bool)
+        case pending(UUID)
+    }
+    private(set) var snapshot = TaggedSongsSnapshot()
+    private(set) var phase: Phase = .idle
+    private(set) var storageError: String?
+    private(set) var retrying: UUID?
+    private(set) var shazamSaving = Set<String>()
+    private(set) var shazamSaved = Set<String>()
+    private(set) var shazamError: String?
+    var presented = false
+    var songs: [TaggedSong] { snapshot.songs.sorted { $0.discovered > $1.discovered } }
+    var pending: [PendingSongTag] { snapshot.pending.sorted { $0.discovered > $1.discovered } }
+    private let identifier: any SongIdentifying
+    private let files: TaggedSongsFiles
+    private let deadline: @MainActor () async throws -> Void
+    private var scope: String?
+    private var account = UUID()
+    private var operation = UUID()
+    private var revision = 0
+    private var readable = true
+    private var foreground = true
+    private var captureTask: Task<Void, Never>?
+    private var timeoutTask: Task<Void, Never>?
+    private var retryTask: Task<Void, Never>?
+
+    init(identifier: any SongIdentifying = ShazamSongIdentifier(), files: TaggedSongsFiles = TaggedSongsFiles(),
+         deadline: @escaping @MainActor () async throws -> Void = { try await Task.sleep(for: .seconds(30)) }) {
+        self.identifier = identifier; self.files = files; self.deadline = deadline
+    }
+    func configure(scope: String) async {
+        guard self.scope != scope else { return }
+        clear(); self.scope = scope
+        let ticket = account
+        do {
+            let value = try await files.load(scope: scope)
+            guard account == ticket else { return }
+            snapshot = value
+        } catch {
+            guard account == ticket else { return }
+            readable = false
+            storageError = "Tagged songs couldn’t be opened. Existing history has been kept. You can still identify a song."
+        }
+    }
+    func clear() {
+        stop(); retryTask?.cancel(); retryTask = nil; retrying = nil
+        account = UUID(); scope = nil; snapshot = TaggedSongsSnapshot(); phase = .idle
+        presented = false; readable = true; storageError = nil
+        shazamSaving.removeAll(); shazamSaved.removeAll(); shazamError = nil
+    }
+    func eraseAccountFiles() async throws {
+        guard let scope else { return }
+        stop(); retryTask?.cancel(); retryTask = nil; retrying = nil
+        revision += 1
+        try await files.remove(scope: scope, revision: revision)
+        clear()
+    }
+    func start() {
+        guard scope != nil, foreground else { return }
+        presented = true
+        guard phase != .listening else { return }
+        stop(); retryTask?.cancel(); retryTask = nil; retrying = nil
+        let ticket = account, attempt = operation
+        phase = .listening
+        PlaybackDiagnostics.event("song-identification-start")
+        captureTask = Task { [weak self] in
+            guard let self else { return }
+            let result = await identifier.identify()
+            guard account == ticket, operation == attempt, !Task.isCancelled else { return }
+            // result() is a single match. End capture before disk or catalog work.
+            identifier.cancel(); timeoutTask?.cancel(); timeoutTask = nil
+            await receive(result, discovered: Date())
+            guard account == ticket, operation == attempt else { return }
+            captureTask = nil
+        }
+        timeoutTask = Task { [weak self, deadline] in
+            do { try await deadline() } catch { return }
+            guard let self, self.account == ticket, self.operation == attempt, self.phase == .listening else { return }
+            self.stop(); self.phase = .timedOut
+        }
+    }
+    func stop() {
+        operation = UUID()
+        identifier.cancel(); captureTask?.cancel(); captureTask = nil
+        timeoutTask?.cancel(); timeoutTask = nil
+        if phase == .listening { phase = .cancelled }
+    }
+    func close() { stop(); presented = false }
+    func setForeground(_ active: Bool) {
+        foreground = active
+        if !active { stop(); retryTask?.cancel(); retryTask = nil; retrying = nil }
+    }
+    func retryPending(_ id: UUID? = nil) {
+        guard foreground, scope != nil, retryTask == nil, phase != .listening else { return }
+        let queued = pending.filter { id == nil ? !$0.noMatch : $0.id == id }
+        guard !queued.isEmpty else { return }
+        let ticket = account
+        retryTask = Task { [weak self] in
+            guard let self else { return }
+            defer { if account == ticket, !Task.isCancelled { retrying = nil; retryTask = nil } }
+            for item in queued {
+                guard account == ticket, !Task.isCancelled, foreground else { return }
+                guard snapshot.pending.contains(where: { $0.id == item.id }) else { continue }
+                retrying = item.id
+                let result = await identifier.retry(signature: item.signature)
+                guard account == ticket, !Task.isCancelled else { return }
+                // A user may delete a pending tag while its lookup is in flight.
+                guard snapshot.pending.contains(where: { $0.id == item.id }) else { continue }
+                switch result {
+                case .match(var song):
+                    song.discovered = item.discovered
+                    await receive(.match(song), discovered: item.discovered, replacing: item.id)
+                case .noMatch:
+                    if let index = snapshot.pending.firstIndex(where: { $0.id == item.id }) {
+                        snapshot.pending[index].noMatch = true; _ = await persist()
+                        if phase == .pending(item.id) { phase = .noMatch }
+                    }
+                default: break // Keep a recoverable signature. No new recording.
+                }
+            }
+        }
+    }
+    func removeSong(_ id: String) async {
+        snapshot.songs.removeAll { $0.id == id }; _ = await persist()
+    }
+    func removePending(_ id: UUID) async {
+        snapshot.pending.removeAll { $0.id == id }; _ = await persist()
+    }
+    func saveMatchAgain(_ song: TaggedSong) async { await receive(.match(song), discovered: song.discovered) }
+    func addToShazam(_ song: TaggedSong) async {
+        guard scope != nil, song.valid, !shazamSaving.contains(song.id), !shazamSaved.contains(song.id) else { return }
+        let ticket = account
+        shazamSaving.insert(song.id); shazamError = nil
+        defer { if account == ticket { shazamSaving.remove(song.id) } }
+        do {
+            try await identifier.addToShazam(song)
+            guard account == ticket, !Task.isCancelled else { return }
+            shazamSaved.insert(song.id)
+        } catch {
+            guard account == ticket, !Task.isCancelled else { return }
+            shazamError = "Couldn’t add this song to your Shazam library. Try again later."
+        }
+    }
+    private func receive(_ result: SongIdentificationResult, discovered: Date, replacing pendingID: UUID? = nil) async {
+        let ticket = account, attempt = operation
+        switch result {
+        case .match(var song):
+            guard song.valid else { phase = .failed; return }
+            song.discovered = discovered
+            let previous = snapshot
+            snapshot.songs.removeAll { $0.id == song.id }; snapshot.songs.insert(song, at: 0)
+            if let pendingID { snapshot.pending.removeAll { $0.id == pendingID } }
+            let writeRevision = revision + 1
+            let saved = await persist()
+            guard account == ticket else { return }
+            if !saved, revision <= writeRevision { snapshot = previous }
+            if operation == attempt, pendingID == nil || pendingID.map({ phase == .pending($0) }) == true { phase = .match(song, saved: saved) }
+            PlaybackDiagnostics.event("song-identification-result kind=match saved=\(saved)")
+        case .failed(let signature):
+            if let signature, !signature.isEmpty, signature.count <= TaggedSongsFiles.maximumSignatureBytes,
+               snapshot.pending.count < TaggedSongsFiles.maximumPending {
+                let pending = PendingSongTag(id: UUID(), discovered: discovered, signature: signature)
+                snapshot.pending.insert(pending, at: 0)
+                let saved = await persist()
+                guard account == ticket else { return }
+                if saved { if operation == attempt { phase = .pending(pending.id) } }
+                else { snapshot.pending.removeAll { $0.id == pending.id }; if operation == attempt { phase = .failed } }
+            } else {
+                phase = .failed
+                if signature != nil, snapshot.pending.count >= TaggedSongsFiles.maximumPending {
+                    storageError = "You have 20 songs waiting to be identified. Retry or remove a pending tag to make room."
+                }
+            }
+            PlaybackDiagnostics.event("song-identification-result kind=deferred")
+        case .noMatch: phase = .noMatch
+        case .microphoneDenied: phase = .microphoneDenied
+        case .cancelled: phase = .cancelled
+        }
+    }
+    @discardableResult private func persist() async -> Bool {
+        guard let scope, readable else { return false }
+        revision += 1
+        let ticket = account
+        do {
+            let saved = try await files.save(snapshot, scope: scope, revision: revision)
+            guard account == ticket else { return false }
+            if saved { storageError = nil }
+            return saved
+        } catch {
+            guard account == ticket else { return false }
+            storageError = "Couldn’t save Tagged songs on this device. Free some space and try again."
+            return false
+        }
+    }
+}

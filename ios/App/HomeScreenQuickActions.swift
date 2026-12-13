@@ -6,6 +6,7 @@ import CryptoKit
 enum HomeScreenQuickAction: String, Sendable {
     case music = "com.robnets.arrify.resume-music"
     case audiobook = "com.robnets.arrify.resume-audiobook"
+    case identify = "com.robnets.arrify.identify-song"
 }
 
 enum HomeScreenQuickActionContext {
@@ -36,6 +37,7 @@ enum HomeScreenQuickActionContext {
     }
     private var authentication: UUID?
     private var ready = false
+    private var identificationReady = false
     private var restorationComplete = false
     private var executor: Executor?
     private var report: (@MainActor (String) -> Void)?
@@ -45,7 +47,7 @@ enum HomeScreenQuickActionContext {
     var hasPendingAction: Bool { pending != nil || active != nil }
 
     func bind(authentication: UUID, executor: @escaping Executor, report: @escaping @MainActor (String) -> Void) {
-        if let current = self.authentication, current != authentication { cancel(); ready = false; restorationComplete = false }
+        if let current = self.authentication, current != authentication { cancel(); ready = false; identificationReady = false; restorationComplete = false }
         self.authentication = authentication; self.executor = executor; self.report = report
         if pending?.authentication == nil { pending?.authentication = authentication }
     }
@@ -63,22 +65,28 @@ enum HomeScreenQuickActionContext {
         if let completion { delivery.completions.append(completion) }
         pending = delivery
         if restorationComplete, !ready {
-            cancel(); report?("Sign in to resume your music or audiobook.")
+            cancel(); report?(action == .identify ? "Sign in to identify and save songs." : "Sign in to resume your music or audiobook.")
         } else { drain() }
         return true
     }
     func restored(authentication: UUID, signedIn: Bool) {
         guard self.authentication == authentication else { return }
-        ready = signedIn; restorationComplete = true
+        ready = signedIn; identificationReady = signedIn; restorationComplete = true
         if signedIn { drain() }
         else {
-            let requested = pending != nil || active != nil
+            let requested = pending?.action ?? active?.action
             cancel()
-            if requested { report?("Sign in to resume your music or audiobook.") }
+            if let requested { report?(requested == .identify ? "Sign in to identify and save songs." : "Sign in to resume your music or audiobook.") }
         }
     }
+    /// Identification needs locally restored identity, not music-cache or book
+    /// warming. Music/book shortcuts retain their existing restoration fence.
+    func canIdentify(authentication: UUID) {
+        guard self.authentication == authentication else { return }
+        identificationReady = true; drain()
+    }
     func authenticationChanged(_ generation: UUID) {
-        cancel(); authentication = generation; ready = false; restorationComplete = false
+        cancel(); authentication = generation; ready = false; identificationReady = false; restorationComplete = false
     }
     func userPlaybackIntent() {
         // The shortcut's own explicit Resume is the same intent. A subsequent
@@ -92,8 +100,9 @@ enum HomeScreenQuickActionContext {
         active?.finish(false); active = nil
     }
     private func drain() {
-        guard ready, let authentication, let executor, let delivery = pending,
-              delivery.authentication == authentication else { return }
+        guard let authentication, let executor, let delivery = pending,
+              delivery.authentication == authentication,
+              ready || (delivery.action == .identify && identificationReady) else { return }
         pending = nil; active = delivery
         task = Task { [weak self] in
             let result = await HomeScreenQuickActionContext.$delivery.withValue(delivery.token) {

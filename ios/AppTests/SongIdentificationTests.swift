@@ -1,0 +1,217 @@
+import XCTest
+import ShazamKit
+import ArrifyCore
+@testable import Arrify
+
+@MainActor final class SongIdentificationTests: XCTestCase {
+    private let song = TaggedSong(id: "12345", title: "First Light", artist: "Arrify Studio", artworkURL: nil,
+        appleMusicURL: URL(string: "https://music.apple.com/us/song/12345"), shazamURL: URL(string: "https://www.shazam.com/track/12345"), discovered: Date())
+    private func fixture() async -> (SongIdentificationStore, IdentifierFixture, TaggedSongsFiles, URL) {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let files = TaggedSongsFiles(directory: directory), identifier = IdentifierFixture()
+        let store = SongIdentificationStore(identifier: identifier, files: files)
+        await store.configure(scope: "account-one")
+        return (store, identifier, files, directory)
+    }
+    private func wait(_ condition: () -> Bool) async throws {
+        for _ in 0..<300 {
+            if condition() { return }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTFail("Identification did not reach its expected state")
+    }
+    func testOrdinaryLaunchDoesNotRecordAndRepeatedIdentifyCoalesces() async throws {
+        let (store, identifier, _, directory) = await fixture()
+        defer { store.clear(); try? FileManager.default.removeItem(at: directory) }
+        XCTAssertEqual(identifier.captures, 0)
+        store.start(); store.start()
+        try await wait { identifier.captures == 1 }
+        XCTAssertTrue(store.presented); XCTAssertEqual(store.phase, .listening)
+        store.close(); identifier.finish(.cancelled)
+        await Task.yield()
+        XCTAssertFalse(store.presented); XCTAssertTrue(store.songs.isEmpty)
+    }
+    func testMatchStopsCaptureAndIsDurableWithoutLibraryOptInOrBackendCall() async throws {
+        let (store, identifier, files, directory) = await fixture()
+        defer { store.clear(); try? FileManager.default.removeItem(at: directory) }
+        store.start(); try await wait { identifier.captures == 1 }
+        let cancellations = identifier.cancellations
+        identifier.finish(.match(song))
+        try await wait { if case .match(_, saved: true) = store.phase { return true }; return false }
+        XCTAssertGreaterThan(identifier.cancellations, cancellations)
+        XCTAssertEqual(store.songs.map(\.id), [song.id]); XCTAssertEqual(identifier.libraryWrites, 0)
+        let durable = try await files.load(scope: "account-one")
+        XCTAssertEqual(durable.songs.map(\.id), [song.id])
+        store.start(); try await wait { identifier.captures == 2 }; identifier.finish(.match(song))
+        try await wait { if case .match(_, saved: true) = store.phase { return true }; return false }
+        XCTAssertEqual(store.songs.count, 1, "Tagging the same recording refreshes its discovery date")
+        await store.addToShazam(song)
+        XCTAssertEqual(identifier.libraryWrites, 1)
+        await store.addToShazam(song)
+        XCTAssertEqual(identifier.libraryWrites, 1, "Repeated taps must not duplicate the explicit write")
+    }
+    func testPendingSignatureSurvivesRelaunchAndRetryNeverStartsMicrophone() async throws {
+        let (store, identifier, files, directory) = await fixture()
+        defer { store.clear(); try? FileManager.default.removeItem(at: directory) }
+        store.start(); try await wait { identifier.captures == 1 }
+        identifier.finish(.failed(signature: Data([1, 2, 3])))
+        try await wait { store.pending.count == 1 && store.phase != .listening }
+        let pending = try XCTUnwrap(store.pending.first)
+        store.close()
+        let nextIdentifier = IdentifierFixture(), next = SongIdentificationStore(identifier: nextIdentifier, files: files)
+        await next.configure(scope: "account-one")
+        XCTAssertEqual(next.pending, [pending]); XCTAssertEqual(nextIdentifier.captures, 0)
+        nextIdentifier.retryResult = .match(song)
+        next.retryPending(pending.id)
+        try await wait { next.songs.count == 1 && next.pending.isEmpty }
+        XCTAssertEqual(nextIdentifier.captures, 0); XCTAssertEqual(nextIdentifier.retries, [pending.signature])
+        XCTAssertEqual(next.songs.first?.discovered, pending.discovered)
+        let durable = try await files.load(scope: "account-one")
+        XCTAssertEqual(durable.songs.count, 1); XCTAssertTrue(durable.pending.isEmpty)
+        next.clear()
+    }
+    func testLateCaptureCannotPublishAfterCancellationOrAccountSwitch() async throws {
+        let (store, identifier, files, directory) = await fixture()
+        defer { store.clear(); try? FileManager.default.removeItem(at: directory) }
+        store.start(); try await wait { identifier.captures == 1 }
+        store.close(); identifier.finish(.match(song))
+        await Task.yield(); await Task.yield()
+        XCTAssertTrue(store.songs.isEmpty)
+        store.start(); try await wait { identifier.captures == 2 }
+        await store.configure(scope: "account-two")
+        identifier.finish(.match(song)); await Task.yield(); await Task.yield()
+        XCTAssertTrue(store.songs.isEmpty)
+        let first = try await files.load(scope: "account-one"), second = try await files.load(scope: "account-two")
+        XCTAssertTrue(first.songs.isEmpty); XCTAssertTrue(second.songs.isEmpty)
+    }
+    func testBackgroundStopsMicrophoneAndForegroundDoesNotAutomaticallyRecord() async throws {
+        let (store, identifier, _, directory) = await fixture()
+        defer { store.clear(); try? FileManager.default.removeItem(at: directory) }
+        store.start(); try await wait { identifier.captures == 1 }
+        store.setForeground(false); identifier.finish(.cancelled)
+        XCTAssertEqual(store.phase, .cancelled)
+        store.setForeground(true); await Task.yield()
+        XCTAssertEqual(identifier.captures, 1)
+    }
+    func testCaptureDeadlineCancelsMicrophoneAndCannotAcceptLateMatch() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let identifier = IdentifierFixture(), deadline = IdentificationDeadline()
+        let store = SongIdentificationStore(identifier: identifier, files: TaggedSongsFiles(directory: directory), deadline: { await deadline.wait() })
+        defer { store.clear(); try? FileManager.default.removeItem(at: directory) }
+        await store.configure(scope: "one")
+        store.start(); try await wait { identifier.captures == 1 && deadline.waiting }
+        deadline.finish(); try await wait { store.phase == .timedOut }
+        identifier.finish(.match(song)); await Task.yield()
+        XCTAssertTrue(store.songs.isEmpty)
+    }
+    func testDeniedPermissionAndNoMatchDoNotCreateFakeTags() async throws {
+        let (store, identifier, _, directory) = await fixture()
+        defer { store.clear(); try? FileManager.default.removeItem(at: directory) }
+        for result in [SongIdentificationResult.microphoneDenied, .noMatch, .failed(signature: nil)] {
+            store.start(); try await wait { identifier.waiting }
+            identifier.finish(result); try await wait { store.phase != .listening }
+            XCTAssertTrue(store.songs.isEmpty); XCTAssertTrue(store.pending.isEmpty)
+        }
+    }
+    func testPendingCapacityDoesNotEvictExistingCapturesAndDoesNotClaimSaved() async throws {
+        let (store, identifier, _, directory) = await fixture()
+        defer { store.clear(); try? FileManager.default.removeItem(at: directory) }
+        for _ in 0..<TaggedSongsFiles.maximumPending {
+            store.start(); try await wait { identifier.waiting }
+            identifier.finish(.failed(signature: Data([1])))
+            try await wait { store.phase != .listening }
+        }
+        let before = store.pending
+        store.start(); try await wait { identifier.waiting }; identifier.finish(.failed(signature: Data([2])))
+        try await wait { store.phase == .failed }
+        XCTAssertEqual(store.pending, before); XCTAssertNotNil(store.storageError)
+    }
+    func testNoMatchPendingTagIsRetainedButNotAutomaticallyRetriedInALoop() async throws {
+        let (store, identifier, _, directory) = await fixture()
+        defer { store.clear(); try? FileManager.default.removeItem(at: directory) }
+        store.start(); try await wait { identifier.waiting }; identifier.finish(.failed(signature: Data([1])))
+        try await wait { store.pending.count == 1 && store.phase != .listening }
+        identifier.retryResult = .noMatch
+        store.retryPending(); try await wait { store.pending.first?.noMatch == true && store.retrying == nil }
+        store.retryPending(); await Task.yield()
+        XCTAssertEqual(identifier.retries.count, 1)
+        store.retryPending(store.pending[0].id); try await wait { identifier.retries.count == 2 }
+    }
+    func testUnreadableHistoryIsPreservedAndNewMatchDoesNotClaimToBeSaved() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let files = TaggedSongsFiles(directory: directory)
+        try await files.save(TaggedSongsSnapshot(songs: [song]), scope: "one", revision: 0)
+        let file = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil).first)
+        let corrupt = Data("unreadable history".utf8); try corrupt.write(to: file)
+        let identifier = IdentifierFixture(), store = SongIdentificationStore(identifier: identifier, files: files)
+        await store.configure(scope: "one")
+        XCTAssertNotNil(store.storageError)
+        store.start(); try await wait { identifier.waiting }; identifier.finish(.match(song))
+        try await wait { if case .match(_, saved: false) = store.phase { return true }; return false }
+        XCTAssertEqual(try Data(contentsOf: file), corrupt)
+        XCTAssertTrue(store.songs.isEmpty); store.clear()
+    }
+    func testDeletionRejectsAnOlderWriteAndDoesNotExposeRawAccountInFilename() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let files = TaggedSongsFiles(directory: directory), snapshot = TaggedSongsSnapshot(songs: [song])
+        try await files.save(snapshot, scope: "private-user@example.com", revision: 1)
+        let file = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil).first)
+        XCTAssertEqual(file.deletingPathExtension().lastPathComponent.count, 64)
+        XCTAssertFalse(file.lastPathComponent.contains("private"))
+        try await files.remove(scope: "private-user@example.com", revision: 3)
+        let accepted = try await files.save(snapshot, scope: "private-user@example.com", revision: 2)
+        XCTAssertFalse(accepted)
+        let restored = try await files.load(scope: "private-user@example.com")
+        XCTAssertTrue(restored.songs.isEmpty)
+    }
+    func testExplicitShazamFailureKeepsArrifyTagAndAllowsRetry() async throws {
+        let (store, identifier, _, directory) = await fixture()
+        defer { store.clear(); try? FileManager.default.removeItem(at: directory) }
+        store.start(); try await wait { identifier.waiting }; identifier.finish(.match(song))
+        try await wait { store.songs.count == 1 && store.phase != .listening }
+        identifier.failLibrary = true
+        await store.addToShazam(song)
+        XCTAssertNotNil(store.shazamError); XCTAssertEqual(store.songs.count, 1); XCTAssertTrue(store.shazamSaved.isEmpty)
+        identifier.failLibrary = false
+        await store.addToShazam(song)
+        XCTAssertNil(store.shazamError); XCTAssertTrue(store.shazamSaved.contains(song.id))
+    }
+    func testInvalidSavedSignatureIsRejectedWithoutMicrophoneOrNetwork() async {
+        let result = await ShazamSongIdentifier().retry(signature: Data([1, 2, 3]))
+        XCTAssertEqual(result, .noMatch)
+    }
+    func testCatalogMatchRequiresTitleAndArtistAndPreservesRecordingQualifiers() throws {
+        let data = Data(#"[{"id":1,"title":"FIRST LIGHT","artist":"Arrify Studio","album":"One"},{"id":2,"title":"First Light (Live)","artist":"Arrify Studio","album":"Two"},{"id":3,"title":"First Light","artist":"Cover Artist","album":"Three"}]"#.utf8)
+        let tracks = try JSONDecoder().decode([Track].self, from: data)
+        XCTAssertEqual(TaggedSongCatalog.candidates(for: song, in: tracks).map(\.id), [1])
+    }
+}
+
+@MainActor private final class IdentifierFixture: SongIdentifying {
+    private var continuation: CheckedContinuation<SongIdentificationResult, Never>?
+    var captures = 0, cancellations = 0, libraryWrites = 0
+    var retries: [Data] = []
+    var retryResult: SongIdentificationResult = .failed(signature: nil)
+    var failLibrary = false
+    var waiting: Bool { continuation != nil }
+    func identify() async -> SongIdentificationResult {
+        captures += 1
+        return await withCheckedContinuation { continuation = $0 }
+    }
+    func finish(_ result: SongIdentificationResult) { continuation?.resume(returning: result); continuation = nil }
+    func retry(signature: Data) async -> SongIdentificationResult { retries.append(signature); return retryResult }
+    func cancel() { cancellations += 1 } // Deliberately uncooperative to prove late-result fences.
+    func addToShazam(_ song: TaggedSong) async throws {
+        libraryWrites += 1
+        if failLibrary { throw URLError(.notConnectedToInternet) }
+    }
+}
+
+@MainActor private final class IdentificationDeadline {
+    private var continuation: CheckedContinuation<Void, Never>?
+    var waiting: Bool { continuation != nil }
+    func wait() async { await withCheckedContinuation { continuation = $0 } }
+    func finish() { continuation?.resume(); continuation = nil }
+}

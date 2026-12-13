@@ -123,12 +123,37 @@ import UIKit
         let invalid = await history.lastBook(scope: "first-account")
         XCTAssertNil(invalid, "Unreadable history must not select another account's book")
     }
-    func testHomeMenuExposesOnlyGenericMusicAndBookActions() throws {
+    func testHomeMenuExposesGenericIdentificationMusicAndBookActions() throws {
         let items = try XCTUnwrap(Bundle.main.infoDictionary?["UIApplicationShortcutItems"] as? [[String: Any]])
         XCTAssertEqual(items.compactMap { $0["UIApplicationShortcutItemType"] as? String },
-            [HomeScreenQuickAction.music.rawValue, HomeScreenQuickAction.audiobook.rawValue])
-        XCTAssertEqual(items.compactMap { $0["UIApplicationShortcutItemTitle"] as? String }, ["Resume Music", "Resume Audiobook"])
+            [HomeScreenQuickAction.identify.rawValue, HomeScreenQuickAction.music.rawValue, HomeScreenQuickAction.audiobook.rawValue])
+        XCTAssertEqual(items.compactMap { $0["UIApplicationShortcutItemTitle"] as? String }, ["Identify song", "Resume Music", "Resume Audiobook"])
         XCTAssertTrue(items.allSatisfy { $0["UIApplicationShortcutItemUserInfo"] == nil })
+    }
+    func testIdentifyStartsAfterLocalIdentityWhilePlaybackStillWaitsForCacheRestore() async throws {
+        let inbox = HomeScreenQuickActionInbox(), authentication = UUID()
+        var actions: [HomeScreenQuickAction] = []
+        inbox.receive(item(.identify))
+        inbox.bind(authentication: authentication, executor: { action, _ in actions.append(action); return true }, report: { _ in XCTFail("Unexpected sign-in error") })
+        inbox.canIdentify(authentication: authentication)
+        try await drain { actions == [.identify] }
+        inbox.receive(item(.music))
+        await Task.yield()
+        XCTAssertEqual(actions, [.identify], "Music must keep its cache restoration fence")
+        inbox.restored(authentication: authentication, signedIn: true)
+        try await drain { actions == [.identify, .music] }
+    }
+    func testIdentifyDoesNotUseAnOldAccountOrStartWhenSignedOut() async throws {
+        let inbox = HomeScreenQuickActionInbox(), first = UUID(), second = UUID()
+        var count = 0, messages: [String] = []
+        inbox.bind(authentication: first, executor: { _, _ in count += 1; return true }, report: { messages.append($0) })
+        inbox.receive(item(.identify))
+        inbox.authenticationChanged(second)
+        inbox.canIdentify(authentication: first)
+        inbox.restored(authentication: second, signedIn: false)
+        inbox.receive(item(.identify))
+        await Task.yield()
+        XCTAssertEqual(count, 0); XCTAssertEqual(messages, ["Sign in to identify and save songs."])
     }
 }
 
