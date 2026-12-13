@@ -143,7 +143,7 @@ struct MusicDownloadStatus {
             phase = .retrying; message = "Trying again automatically. Completed songs are saved."
         } else { phase = .queued; message = nil }
         return MusicDownloadStatus(phase: phase, ready: ready, total: collection.songs.count,
-                                  receivedBytes: received, totalBytes: total, message: message)
+                                  receivedBytes: received, totalBytes: total, message: errors[collection.id] ?? message)
     }
     func song(for media: MediaItem) -> DownloadedSong? {
         guard media.profile == "original", let revision = media.sourceRevision,
@@ -514,6 +514,7 @@ struct MusicDownloadStatus {
         switch error {
         case APIError.rejected(let value, _, _): status = value; kind = "http"
         case APIError.invalidResponse: status = 0; kind = "invalid-response"
+        case is DecodingError: status = 0; kind = "invalid-response"
         case APIError.invalidEndpoint: status = 0; kind = "invalid-endpoint"
         case APIError.signInRequired: status = 0; kind = "authentication"
         default: status = 0; kind = error is URLError ? "transport" : "local"

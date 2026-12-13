@@ -69,6 +69,23 @@ final class PerformanceDiagnosticTests: XCTestCase, @unchecked Sendable {
         let result = await archive.collect(); XCTAssertEqual(result.status, .empty)
         XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
     }
+    func testPermanentDownloadFailuresSurviveSanitizationWithoutCapabilities() {
+        let events = ["music-download-start bytes=1920044 resumed=false", "music-download-ready bytes=1920044",
+                      "music-download-failed stage=verification http=200 check=3",
+                      "music-download-failed stage=storage reason=space", "music-download-failed stage=manifest reason=source-changed"]
+            + ["collection", "selection", "manifest", "storage", "routing", "request", "transfer", "publication"].map {
+                "music-download-failed stage=\($0) kind=invalid-response http=0 code=4865"
+            }
+            + ["http", "invalid-response", "invalid-endpoint", "authentication", "transport", "local"].map {
+                "music-download-failed stage=transfer kind=\($0) http=503 code=-1001"
+            }
+        for event in events {
+            let raw = event + " title=private track_id=42 url=https://private.invalid grant=private.signature"
+            XCTAssertEqual(PlaybackDiagnosticSanitizer.event(raw), event)
+            XCTAssertEqual(PlaybackDiagnosticSanitizer.exportedLine(Substring("100 " + raw)), "100 " + event + "\n")
+        }
+        XCTAssertEqual(PlaybackDiagnosticSanitizer.event("music-download-failed stage=secret kind=secret check=secret"), "music-download-failed")
+    }
     func testCachedControlAndAuthenticationCooldownEvidenceRemainSanitized() {
         for event in ["cached-resume local playing=true cached=true op=4",
                       "auth-refresh-cancelled", "auth-refresh-deferred-network",

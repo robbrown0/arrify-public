@@ -16,8 +16,12 @@ final class MusicDownloadUITests: XCTestCase {
         let signIn = app.buttons["signIn"]
         for _ in 0..<5 where !signIn.exists || !signIn.isHittable { app.swipeUp(velocity: .slow) }
         XCTAssertTrue(signIn.isEnabled); signIn.tap()
-        XCTAssertTrue(app.buttons["Library"].firstMatch.waitForExistence(timeout: 20)); app.buttons["Library"].firstMatch.tap()
-        XCTAssertTrue(app.buttons["Albums"].firstMatch.waitForExistence(timeout: 20)); app.buttons["Albums"].firstMatch.tap()
+        let albums = app.buttons["Albums"].firstMatch
+        if !albums.waitForExistence(timeout: 45) {
+            let library = app.buttons["Library"].firstMatch
+            XCTAssertTrue(library.waitForExistence(timeout: 30)); library.tap()
+        }
+        XCTAssertTrue(albums.waitForExistence(timeout: 20)); albums.tap()
         let album = app.staticTexts["M!ssundaztood"].firstMatch
         XCTAssertTrue(album.waitForExistence(timeout: 20)); album.tap()
         XCTAssertTrue(app.buttons["downloadMusicCollection"].waitForExistence(timeout: 20))

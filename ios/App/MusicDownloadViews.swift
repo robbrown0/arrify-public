@@ -57,7 +57,7 @@ struct MusicDownloadsView: View {
             if model.musicDownloads.loading { ProgressView().frame(maxWidth: .infinity) }
             if model.musicDownloads.sortedCollections.isEmpty && !model.musicDownloads.loading {
                 ContentUnavailableView("No downloaded music", systemImage: "arrow.down.circle",
-                    description: Text("Open an album or playlist and tap Download."))
+                    description: Text("Choose Download from a song’s More menu, or download an album or playlist."))
                     .listRowSeparator(.hidden)
             }
             Section {
@@ -67,7 +67,7 @@ struct MusicDownloadsView: View {
                         MusicDownloadDetail(model: model, id: collection.id, placeholder: collection.item)
                     } label: {
                         HStack(spacing: 12) {
-                            RemoteCover(path: collection.item.artwork, title: collection.item.name, artwork: model.artwork)
+                            MusicDownloadArtwork(item: collection.item, artwork: model.artwork)
                                 .frame(width: 56, height: 56).clipShape(RoundedRectangle(cornerRadius: 8))
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(collection.item.name).font(.headline).lineLimit(2)
@@ -112,7 +112,7 @@ struct MusicDownloadDetail: View {
                 let status = model.musicDownloads.status(collection)
                 Section {
                     HStack(alignment: .center, spacing: 16) {
-                        RemoteCover(path: collection.item.artwork, title: collection.item.name, artwork: model.artwork)
+                        MusicDownloadArtwork(item: collection.item, artwork: model.artwork)
                             .frame(width: 80, height: 80).clipShape(RoundedRectangle(cornerRadius: 10))
                             .accessibilityIdentifier("musicDownloadArtwork")
                         VStack(alignment: .leading, spacing: 6) {
@@ -143,6 +143,7 @@ struct MusicDownloadDetail: View {
                             VStack(alignment: .leading, spacing: 4) {
                                 Label(status.title, systemImage: status.finished ? "checkmark.circle.fill" : "arrow.down.circle")
                                     .font(.headline).foregroundStyle(status.finished ? Color.green : Color.primary)
+                                    .accessibilityElement(children: .combine).accessibilityIdentifier("musicDownloadStatus")
                                 Text(status.finished ? "Available offline" : status.countLabel)
                                     .font(.subheadline).foregroundStyle(.secondary)
                             }
@@ -169,7 +170,6 @@ struct MusicDownloadDetail: View {
                             }
                         }
                     }.padding(16).background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 16))
-                        .accessibilityIdentifier("musicDownloadStatus")
                         .listRowInsets(EdgeInsets(top: 12, leading: 16, bottom: 16, trailing: 16))
                         .listRowSeparator(.hidden)
                 }
@@ -244,6 +244,21 @@ struct MusicDownloadDetail: View {
             }
         }.padding(.vertical, 8).accessibilityElement(children: .combine)
             .accessibilityIdentifier("musicDownloadSong-\(song.id)")
+    }
+}
+
+private struct MusicDownloadArtwork: View {
+    let item: LibraryEntry
+    let artwork: ArtworkStore
+    var body: some View {
+        Group {
+            if let path = item.artwork, !path.isEmpty {
+                RemoteCover(path: path, title: "", artwork: artwork)
+            } else {
+                Rectangle().fill(.white.opacity(0.08))
+                    .overlay { Image(systemName: "music.note").font(.title2).foregroundStyle(.secondary) }
+            }
+        }.aspectRatio(1, contentMode: .fit).accessibilityHidden(true)
     }
 }
 

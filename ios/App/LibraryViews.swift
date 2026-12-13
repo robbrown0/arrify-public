@@ -934,10 +934,13 @@ struct SongActionsMenu: View, Equatable {
             Button("Remove Download", role: .destructive) {
                 guard let selected = removingSongDownload else { return }
                 removingSongDownload = nil
-                Task { await model.musicDownloads.removeSong(selected.id) }
+                Task {
+                    await model.musicDownloads.removeSong(selected.id)
+                    songDownloadError = model.musicDownloads.errors[MusicDownloads.key(MusicDownloads.individualSource)]
+                }
             }
         } message: { Text("The song stays in your library. Downloaded albums or playlists can also keep it on this device. Current playback continues.") }
-        .alert("Couldn’t start download", isPresented: Binding(get: { songDownloadError != nil }, set: { if !$0 { songDownloadError = nil } })) {
+        .alert("Couldn’t update download", isPresented: Binding(get: { songDownloadError != nil }, set: { if !$0 { songDownloadError = nil } })) {
             Button("OK") { songDownloadError = nil }
         } message: { Text(songDownloadError ?? "Try again.") }
         .sheet(item: $playlistTrack) { selected in AddToPlaylistView(model: model, track: selected) }
