@@ -53,7 +53,7 @@ struct SongIdentificationView: View {
             Text("A match is saved automatically. The microphone stops after this attempt.").font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
         case .pending(let id):
             Text("Saved for later").font(.title.bold()).accessibilityIdentifier("songIdentificationPending")
-            Text("We captured a song signature, but couldn’t reach Shazam. Find it in Library → Tagged songs and retry when you’re connected.").multilineTextAlignment(.center).foregroundStyle(.secondary)
+            Text("We captured a song signature, but couldn’t complete the lookup. Find it in Library → Tagged songs and retry when you’re connected.").multilineTextAlignment(.center).foregroundStyle(.secondary)
             Button("Retry saved tag", systemImage: "arrow.clockwise") { store.retryPending(id) }.disabled(store.retrying != nil)
             if store.retrying == id { ProgressView("Identifying saved tag…") }
         case .microphoneDenied:
@@ -66,7 +66,7 @@ struct SongIdentificationView: View {
             retry
         case .failed:
             Text("Couldn’t identify this song").font(.title.bold())
-            Text("Check your connection and try again. No tag was saved from this attempt.").foregroundStyle(.secondary).multilineTextAlignment(.center)
+            Text("Shazam couldn’t complete this attempt. Please try again. No tag was saved.").foregroundStyle(.secondary).multilineTextAlignment(.center)
             retry
         case .timedOut:
             Text("Let’s try again").font(.title.bold())
@@ -126,7 +126,7 @@ struct TaggedSongsView: View {
                                         Text(song.discovered, style: .date).font(.caption).foregroundStyle(.secondary)
                                     }
                                 }
-                            }.accessibilityIdentifier("taggedSong-" + song.id)
+                            }.buttonStyle(.plain).accessibilityIdentifier("taggedSong-" + song.id)
                             if let url = song.appleMusicURL { AppleMusicSongLink(url: url, compact: true) }
                         }.swipeActions { Button("Remove", role: .destructive) { Task { await store.removeSong(song.id) } } }
                     }
@@ -233,6 +233,6 @@ private struct AppleMusicSongLink: View {
         Link(destination: url) {
             Image("ListenOnAppleMusic").resizable().scaledToFit().frame(width: compact ? 110 : 156)
                 .padding(5).frame(minHeight: 44)
-        }.accessibilityLabel("Listen on Apple Music").accessibilityIdentifier("tagAppleMusicLink")
+        }.buttonStyle(.plain).accessibilityLabel("Listen on Apple Music").accessibilityIdentifier("tagAppleMusicLink")
     }
 }

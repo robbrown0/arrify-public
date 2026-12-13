@@ -2,7 +2,13 @@
   "images": [
     {
       "filename": "listen-on-apple-music.png",
-      "idiom": "universal"
+      "idiom": "universal",
+      "scale": "1x"
+    },
+    {
+      "filename": "listen-on-apple-music@2x.png",
+      "idiom": "universal",
+      "scale": "2x"
     }
   ],
   "info": {
