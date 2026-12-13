@@ -46,7 +46,7 @@ final class SongIdentificationUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["identifiedSongTitle"].waitForExistence(timeout: 10))
         XCTAssertEqual(app.staticTexts["identifiedSongTitle"].label, "Just Like a Pill")
         XCTAssertEqual(app.descendants(matching: .any)["identifiedSongSaveStatus"].firstMatch.label, "Saved to Tagged songs")
-        XCTAssertTrue(app.links["tagAppleMusicLink"].exists)
+        XCTAssertTrue(app.descendants(matching: .any)["tagAppleMusicLink"].firstMatch.exists)
         capture("Song recognized and automatically saved", app)
         let shazam = app.buttons["addTagToShazamLibrary"]
         for _ in 0..<5 where !shazam.isHittable { app.swipeUp(velocity: .slow) }
@@ -73,7 +73,7 @@ final class SongIdentificationUITests: XCTestCase {
         let app = launch("denied")
         app.buttons["identifySong"].tap()
         XCTAssertTrue(app.staticTexts["Microphone access needed"].waitForExistence(timeout: 10))
-        XCTAssertTrue(app.links["Open Settings"].exists)
+        XCTAssertTrue(app.descendants(matching: .any)["Open Settings"].firstMatch.exists)
         XCTAssertFalse(app.staticTexts["identifiedSongSaveStatus"].exists)
         capture("Contextual microphone access guidance", app)
     }

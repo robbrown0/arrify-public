@@ -1,6 +1,7 @@
 import XCTest
 import ShazamKit
 import ArrifyCore
+@preconcurrency import AVFoundation
 @testable import Arrify
 
 @MainActor final class SongIdentificationTests: XCTestCase {
@@ -186,6 +187,33 @@ import ArrifyCore
         let data = Data(#"[{"id":1,"title":"FIRST LIGHT","artist":"Arrify Studio","album":"One"},{"id":2,"title":"First Light (Live)","artist":"Arrify Studio","album":"Two"},{"id":3,"title":"First Light","artist":"Cover Artist","album":"Three"}]"#.utf8)
         let tracks = try JSONDecoder().decode([Track].self, from: data)
         XCTAssertEqual(TaggedSongCatalog.candidates(for: song, in: tracks).map(\.id), [1])
+    }
+}
+
+extension PlaybackTransitionTests {
+    @MainActor func testIdentificationFlowPreservesCachedPlaybackWhenArrifyBackendIsUnavailable() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let (player, transport) = try await fixture(cachedNext: true, monitorNetwork: false)
+        let identifier = IdentifierFixture(), store = SongIdentificationStore(identifier: identifier, files: TaggedSongsFiles(directory: directory))
+        let model = AppModel(api: player.api, playback: player, quickActions: HomeScreenQuickActionInbox(), songIdentification: store)
+        defer { model.books.clear(); store.clear(); player.stop(); try? FileManager.default.removeItem(at: directory) }
+        await store.configure(scope: "local-account")
+        let item = try XCTUnwrap(player.player.currentItem)
+        XCTAssertTrue((item.asset as? AVURLAsset)?.url.isFileURL == true)
+        let requests = await transport.cachedSelectionRequests
+        let position = item.currentTime().seconds
+        await transport.setNetworkUnavailable(true)
+        model.songIdentification.start()
+        for _ in 0..<100 where !identifier.waiting { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertTrue(identifier.waiting)
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertTrue(player.player.currentItem === item); XCTAssertTrue(player.isPlaying)
+        XCTAssertGreaterThan(item.currentTime().seconds, position)
+        identifier.finish(.noMatch)
+        for _ in 0..<100 where store.phase == .listening { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertTrue(player.player.currentItem === item); XCTAssertTrue(player.isPlaying)
+        let after = await transport.cachedSelectionRequests
+        XCTAssertEqual(after, requests, "Identification must not issue a playback ownership command")
     }
 }
 
