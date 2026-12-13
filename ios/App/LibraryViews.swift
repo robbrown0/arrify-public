@@ -773,6 +773,7 @@ struct SongRow: View {
     private var artwork: ArtworkStore { model.artwork }
     private var favorites: FavoritesStore { model.favorites }
     @State private var showPopularity = false
+    @ScaledMetric(relativeTo: .title3) private var statusIconSize: CGFloat = 20
     let play: () -> Void
     var body: some View {
         HStack(spacing: 0) {
@@ -792,7 +793,10 @@ struct SongRow: View {
         if let popularity = track.popularity, popularity.doubloons > 0 {
             Button { showPopularity = true } label: {
                 Text(String(repeating: "🟡", count: min(3, max(0, popularity.doubloons))) + (popularity.rising == true ? " ↗" : ""))
-                    .font(.caption).frame(minHeight: 44)
+                    .font(.caption).frame(minWidth: 44, minHeight: 44, alignment: .trailing)
+                    // Match the inset on Like's leading side, including Dynamic Type.
+                    .padding(.trailing, max(8, (44 - statusIconSize) / 2))
+                    .contentShape(Rectangle())
             }.buttonStyle(.plain).accessibilityLabel("Popularity: \(popularity.doubloons) of 3. View sources")
         }
         MusicDownloadedBadge(ready: model.musicDownloads.isDownloaded(track.id))
