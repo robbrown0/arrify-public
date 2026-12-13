@@ -329,8 +329,10 @@ actor UITestTransport: HTTPTransport {
             value = "{\"item\":\(item),\"items\":\(songs),\"total\":2,\"revision\":\"fixture\",\"next_offset\":null}"
         } else if path.hasSuffix("catalog") {
             let text = parameter("q")
-            let matches = text.isEmpty || "pink".contains(text.lowercased())
             let kind = parameter("kind")
+            let identificationTitle = ProcessInfo.processInfo.environment["ARRIFY_UI_IDENTIFICATION"] != nil && kind.isEmpty
+                && ["just like a pill", "try"].contains(text.lowercased())
+            let matches = text.isEmpty || "pink".contains(text.lowercased()) || identificationTitle
             let artist = #"{"id":"bbbbbbbbbbbbbbbbbbbbbbbb","kind":"artists","name":"P!nk","subtitle":"","section":"","artwork":null,"track_count":2}"#
             let items = matches ? (kind == "albums" ? "[\(album)]" : kind == "artists" ? "[\(artist)]" : songs) : "[]"
             value = "{\"revision\":\"fixture\",\"items\":\(items),\"total\":\(matches ? 2 : 0),\"next_offset\":null}"

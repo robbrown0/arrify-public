@@ -50,6 +50,13 @@ final class SongIdentificationUITests: XCTestCase {
         XCTAssertEqual(app.staticTexts["identifiedSongTitle"].label, "Just Like a Pill")
         XCTAssertEqual(app.descendants(matching: .any)["identifiedSongSaveStatus"].firstMatch.label, "Saved to Tagged songs")
         XCTAssertTrue(app.descendants(matching: .any)["tagAppleMusicLink"].firstMatch.exists)
+        let librarySong = app.buttons["songRow-1"]
+        for _ in 0..<5 where !librarySong.isHittable { app.swipeUp(velocity: .slow) }
+        XCTAssertTrue(librarySong.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["More options for Just Like a Pill"].exists)
+        let like = app.buttons["Add to Liked songs: Just Like a Pill"]
+        XCTAssertTrue(like.exists); like.tap()
+        XCTAssertTrue(app.buttons["Remove from Liked songs: Just Like a Pill"].waitForExistence(timeout: 10))
         capture("Song recognized and automatically saved", app)
         let shazam = app.buttons["addTagToShazamLibrary"]
         for _ in 0..<5 where !shazam.isHittable { app.swipeUp(velocity: .slow) }
@@ -61,6 +68,10 @@ final class SongIdentificationUITests: XCTestCase {
         openTags(app)
         XCTAssertTrue(app.buttons["taggedSong-12345"].waitForExistence(timeout: 10))
         capture("Tagged songs library", app)
+        app.buttons["taggedSong-12345"].tap()
+        XCTAssertTrue(app.staticTexts["identifiedSongTitle"].waitForExistence(timeout: 10))
+        XCTAssertEqual(app.staticTexts["identifiedSongTitle"].label, "Just Like a Pill")
+        capture("Saved tag reopened from history", app)
     }
     @MainActor func testOfflineCaptureShowsSavedPendingTagWithoutClaimingRecognition() {
         let app = launch("pending")
