@@ -384,6 +384,17 @@ final class LaunchTests: XCTestCase {
 
     @MainActor func testAudiobookActionsUnreadAndFinishedStayConsistentAcrossShelves() {
         let app = openBookFixture(["ARRIFY_UI_STALE_BOOK_PROGRESS":"1"],arguments:["-audiobookListLayout","YES"])
+        @MainActor func chooseMenuAction(_ title: String) {
+            let action = app.buttons[title]
+            XCTAssertTrue(action.waitForExistence(timeout: 5), title)
+            // Native menu accessibility activation points can miss an item
+            // on iPad. Tap its visible center and require delivery before
+            // interacting with the shelf behind the popover.
+            XCTAssertFalse(action.frame.isEmpty)
+            action.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+            let closed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: action)
+            XCTAssertEqual(XCTWaiter.wait(for: [closed], timeout: 5), .completed, "The \(title) menu action must be delivered")
+        }
         app.buttons["Home"].firstMatch.tap()
         let homeBook = app.buttons["homeContinueBook-book-one"]
         XCTAssertTrue(homeBook.waitForExistence(timeout:10))
@@ -401,7 +412,7 @@ final class LaunchTests: XCTestCase {
         XCTAssertTrue(card.waitForExistence(timeout:15))
         app.buttons["continueBookActions-book-one"].tap()
         for title in ["Book details","Play next","Add to Up Next","Mark as unread","Mark as finished"] { XCTAssertTrue(app.buttons[title].waitForExistence(timeout:5),title) }
-        app.buttons["Book details"].tap()
+        chooseMenuAction("Book details")
         XCTAssertTrue(app.buttons["listenAudiobook"].waitForExistence(timeout:10))
         XCTAssertFalse(app.buttons["audiobookPlayPause"].exists,"Opening details must not start playback")
         XCTAssertTrue(app.buttons["detailBookActions"].exists)
@@ -411,11 +422,11 @@ final class LaunchTests: XCTestCase {
         XCTAssertTrue(row.waitForExistence(timeout:10))
         app.buttons["shelfBookActions-book-one"].tap()
         for title in ["Book details","Play next","Add to Up Next","Mark as unread","Mark as finished"] { XCTAssertTrue(app.buttons[title].waitForExistence(timeout:5),title) }
-        app.buttons["Book details"].tap()
+        chooseMenuAction("Book details")
         XCTAssertTrue(app.buttons["listenAudiobook"].waitForExistence(timeout:10))
         app.buttons["detailBookActions"].tap()
         XCTAssertTrue(app.buttons["Mark as finished"].waitForExistence(timeout:5))
-        app.buttons["Mark as unread"].tap()
+        chooseMenuAction("Mark as unread")
         let reset = XCTNSPredicateExpectation(predicate:NSPredicate(format:"label CONTAINS %@","Listen now"),object:app.buttons["listenAudiobook"])
         XCTAssertEqual(XCTWaiter.wait(for:[reset],timeout:15),.completed)
         app.navigationBars["Audiobook"].buttons.element(boundBy:0).tap()
@@ -427,7 +438,8 @@ final class LaunchTests: XCTestCase {
         app.buttons["audiobookFilter-all"].tap()
         XCTAssertTrue(row.waitForExistence(timeout:10))
         XCTAssertFalse(card.exists,"Unread must leave Continue listening too")
-        app.buttons["shelfBookActions-book-one"].tap(); app.buttons["Mark as finished"].tap()
+        app.buttons["shelfBookActions-book-one"].tap(); chooseMenuAction("Mark as finished")
+        XCTAssertTrue(row.staticTexts["Finished"].waitForExistence(timeout: 10), "Wait for the reading-status action before switching shelves")
         app.buttons["audiobookFilter-finished"].tap()
         XCTAssertTrue(row.waitForExistence(timeout:10))
         XCTAssertTrue(row.staticTexts["Finished"].exists)
