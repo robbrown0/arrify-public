@@ -1,6 +1,6 @@
 # Song identification — build 83 preparation
 
-Use public ShazamKit to identify music from Home → Identify song or the Home Screen app-icon menu. Invoking either action starts a single attempt immediately after local account restoration. Resume Music and Resume Audiobook retain their existing cache/ownership checks. No Arrify server change is required for recognition or tag history.
+Use public ShazamKit to identify music from Home → Identify song or the Home Screen app-icon menu. Invoking either action starts a single attempt immediately after local account restoration. Resume Music and Resume Audiobook retain their existing cache/ownership checks. Recognition itself needs no Arrify server change. The account-sync follow-up adds the matched-history API described in [account sync and voice search](account-tags-voice-search.md).
 
 The result is automatically saved to Library → Tagged songs in newest-first order, scoped to the current Arrify account on this device. Identifying the same recording refreshes its discovery date. The app does not copy a recognized song into its music downloads. Only exact normalized title-and-artist catalog matches expose Arrify playback, Like and playlist controls; users can search manually for other versions. A catalog timeout cannot prevent saving the recognition result.
 
