@@ -1456,12 +1456,27 @@ extension LaunchTests {
         XCTAssertTrue(app.buttons["playCollection"].waitForExistence(timeout: 15))
         let list = app.collectionViews.firstMatch
         let last = app.buttons["songRow-180"]
+        let lastOptions = app.buttons["More options for Final playlist song"]
+        // Xcode can fail to calculate an activation point for a recycled
+        // SwiftUI song button while the final page settles. Verify the whole
+        // row's visible bounds and its native menu target instead; this test
+        // must not select another song just to inspect the retained position.
+        @MainActor func finalRowIsVisible() -> Bool {
+            guard last.exists, lastOptions.exists else { return false }
+            let viewport = list.frame.insetBy(dx: 0, dy: 8)
+            return !last.frame.isEmpty && viewport.contains(last.frame)
+                && viewport.contains(lastOptions.frame)
+        }
         for _ in 0..<55 {
-            if last.exists && last.isHittable { break }
+            if finalRowIsVisible() { break }
             list.swipeUp(velocity: .fast)
         }
-        XCTAssertTrue(last.isHittable, "A revision change during a large repeated-song playlist must not restart pagination")
+        XCTAssertTrue(finalRowIsVisible(), "A revision change during a large repeated-song playlist must not restart pagination")
+        XCTAssertTrue(lastOptions.isHittable, "The final playlist row must expose its native actions")
         let before = last.frame.minY
+        let shot = XCTAttachment(screenshot: app.screenshot())
+        shot.name = "Final repeated-playlist row remains visible and interactive"
+        shot.lifetime = .keepAlways; add(shot)
         let deadline = Date().timeIntervalSince1970 + 31
         let elapsed = XCTNSPredicateExpectation(predicate:NSPredicate { _,_ in Date().timeIntervalSince1970 >= deadline },object:nil)
         let expand = app.buttons["expandPlayer"]
@@ -1469,7 +1484,8 @@ extension LaunchTests {
         XCTAssertTrue(app.buttons["Close player"].waitForExistence(timeout: 10))
         XCTAssertEqual(XCTWaiter.wait(for:[elapsed], timeout:35), .completed)
         app.buttons["Close player"].tap()
-        XCTAssertTrue(last.isHittable, "Returning after thirty seconds must retain the large playlist window")
+        XCTAssertTrue(finalRowIsVisible(), "Returning after thirty seconds must retain the large playlist window")
+        XCTAssertTrue(lastOptions.isHittable, "Returning from the player must retain the final row's native actions")
         XCTAssertEqual(last.frame.minY,before,accuracy:3)
     }
     @MainActor func testBrowseCategoryLoadsFurtherPagesOnlyWhenScrolledIntoView() {
