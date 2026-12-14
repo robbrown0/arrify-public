@@ -272,7 +272,17 @@ import ArrifyCore
         guard let remote, let scope else { return }
         while !snapshot.mutations.isEmpty {
             try checkSync(ticket, generation)
-            let batch = Array(snapshot.mutations.prefix(20)), ids = Set(batch.map(\.id))
+            // The HTTP JSON envelope is 128 KB. A tag can contain several long
+            // artwork/store URLs, so a count-only batch could never be sent.
+            let encoder = JSONEncoder(); encoder.keyEncodingStrategy = .convertToSnakeCase
+            var batch: [TaggedSongMutation] = [], bytes = 256
+            for mutation in snapshot.mutations.prefix(20) {
+                let size = try encoder.encode(mutation).count + 1
+                guard bytes + size <= 120_000 else { break }
+                batch.append(mutation); bytes += size
+            }
+            guard !batch.isEmpty else { throw APIError.invalidResponse }
+            let ids = Set(batch.map(\.id))
             let result = try await remote.upload(batch, deviceId: snapshot.syncDeviceId, scope: scope)
             try checkSync(ticket, generation)
             guard Set(result.acknowledged) == ids, result.acknowledged.count == ids.count else { throw APIError.invalidResponse }

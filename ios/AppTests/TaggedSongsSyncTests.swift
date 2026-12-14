@@ -76,6 +76,22 @@ import ArrifyCore
         let after = try FileManager.default.attributesOfItem(atPath: file.path)[.modificationDate] as? Date
         XCTAssertEqual(before, after)
     }
+    func testLargeValidMetadataIsSplitBelowTheHTTPBodyLimit() async throws {
+        let backend = TagAccountFixture(), directory = root(), current = store(backend, root: directory)
+        defer { current.clear(); try? FileManager.default.removeItem(at: directory) }
+        await backend.setOffline(true); await current.configure(scope: "account-A")
+        let path = String(repeating: "a", count: 3900)
+        for id in 1000..<1020 {
+            let large = TaggedSong(id: String(id), title: String(repeating: "T", count: 2000), artist: String(repeating: "A", count: 2000),
+                artworkURL: URL(string: "https://images.example.invalid/" + path), appleMusicURL: URL(string: "https://music.apple.com/" + path),
+                shazamURL: URL(string: "https://www.shazam.com/" + path), discovered: Date())
+            XCTAssertTrue(large.valid); await current.saveMatchAgain(large)
+        }
+        await current.syncNow(); await backend.setOffline(false); await current.syncNow()
+        let records = await backend.records("account-A"), maximum = await backend.maximumUploadBytes, batches = await backend.uploadBatches
+        XCTAssertEqual(records.count, 20); XCTAssertLessThanOrEqual(maximum, 128_000); XCTAssertGreaterThan(batches, 1)
+        XCTAssertTrue(current.snapshot.mutations.isEmpty)
+    }
 }
 
 @MainActor private final class SyncIdentifier: SongIdentifying {
@@ -89,6 +105,7 @@ private actor TagAccountFixture: TaggedSongsSyncing {
     private var deleted: [String: Set<String>] = [:]
     private var watermarks: [String: Int] = [:]
     private var revision = 0
+    private(set) var maximumUploadBytes = 0, uploadBatches = 0
     private var offline = false, hold = false
     private var held: CheckedContinuation<Void, Never>?
     var waiting: Bool { held != nil }
@@ -98,6 +115,10 @@ private actor TagAccountFixture: TaggedSongsSyncing {
     func records(_ scope: String) -> [AccountTaggedSong] { Array(values[scope, default: [:]].values) }
     func upload(_ mutations: [TaggedSongMutation], deviceId: UUID, scope: String) async throws -> TaggedSongsAcknowledgement {
         if offline { throw URLError(.notConnectedToInternet) }
+        struct Input: Encodable { let deviceId: UUID; let mutations: [TaggedSongMutation] }
+        let encoder = JSONEncoder(); encoder.keyEncodingStrategy = .convertToSnakeCase
+        maximumUploadBytes = max(maximumUploadBytes, try encoder.encode(Input(deviceId: deviceId, mutations: mutations)).count)
+        uploadBatches += 1
         let device = scope + deviceId.uuidString
         for change in mutations where change.sequence > watermarks[device, default: 0] {
             if change.kind == "delete" { values[scope, default: [:]][change.shazamId] = nil; deleted[scope, default: []].insert(change.shazamId) }
