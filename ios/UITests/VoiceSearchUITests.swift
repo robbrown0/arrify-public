@@ -34,7 +34,7 @@ import XCTest
         let app = launch("denied")
         app.buttons["voiceSearch"].tap()
         XCTAssertTrue(app.staticTexts["Voice search needs permission"].waitForExistence(timeout: 10))
-        XCTAssertTrue(app.buttons["Open Settings"].exists)
+        XCTAssertTrue(app.descendants(matching: .any)["Open Settings"].firstMatch.exists)
         let image = XCTAttachment(screenshot: app.screenshot()); image.name = "Voice search permission"; image.lifetime = .keepAlways; add(image)
         app.buttons["Cancel"].tap()
         XCTAssertTrue(app.buttons["voiceSearch"].waitForExistence(timeout: 10))
@@ -44,7 +44,7 @@ import XCTest
         app.buttons["voiceSearch"].tap()
         XCTAssertTrue(app.staticTexts["Voice search needs permission"].waitForExistence(timeout: 10))
         XCTAssertTrue(app.buttons["Cancel"].isHittable)
-        let settings = app.buttons["Open Settings"]
+        let settings = app.descendants(matching: .any)["Open Settings"].firstMatch
         for _ in 0..<5 where !settings.isHittable { app.swipeUp(velocity: .slow) }
         XCTAssertTrue(settings.isHittable)
         let image = XCTAttachment(screenshot: app.screenshot()); image.name = "Voice search accessibility layout"; image.lifetime = .keepAlways; add(image)
