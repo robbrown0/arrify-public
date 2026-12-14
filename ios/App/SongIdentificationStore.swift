@@ -311,8 +311,9 @@ import ArrifyCore
                 let updated = merged.values.sorted { $0.discovered == $1.discovered ? $0.id < $1.id : $0.discovered > $1.discovered }
                 guard updated != previous else { return }
                 snapshot.songs = updated
+                let writeRevision = revision + 1
                 guard await persist() else {
-                    if account == ticket, syncGeneration == generation { snapshot.songs = previous }
+                    if account == ticket, syncGeneration == generation, revision <= writeRevision { snapshot.songs = previous }
                     throw APIError.invalidResponse
                 }
                 try checkSync(ticket, generation)

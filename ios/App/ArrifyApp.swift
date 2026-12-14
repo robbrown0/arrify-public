@@ -231,6 +231,10 @@ import AVKit
     /// Siri shares the same authenticated model used by phone and CarPlay.
     /// Never resolve a private catalog through an extension or take over a
     /// different device in response to a generic transport/timer command.
+    func resumeSiriCurrentMedia() async throws {
+        if restoring || !signedIn { await restore() }
+        try await performSiri(books.active || books.preparing ? .resumeAudiobook : .resumeMusic)
+    }
     func performSiri(_ request: SiriPlaybackRequest) async throws {
         siriTask?.cancel()
         let delivery = UUID()

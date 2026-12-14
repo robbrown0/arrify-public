@@ -10,6 +10,7 @@ final class SiriMediaIntentHandler: NSObject, INPlayMediaIntentHandling, @unchec
         var identifiers: [String] = []
         var query = ""
         var audiobook = false
+        var resumeCurrent = true
         var shuffled = false
         var supported = true
         init(identifiers: [String] = [], query: String = "", audiobook: Bool = false, shuffled: Bool = false, supported: Bool = true) {
@@ -20,9 +21,10 @@ final class SiriMediaIntentHandler: NSObject, INPlayMediaIntentHandling, @unchec
             shuffled = intent.playShuffled == true
             let search = intent.mediaSearch
             audiobook = search?.mediaType == .audioBook
-            let name = search?.mediaName ?? intent.mediaItems?.first?.title ?? ""
-            let artist = search?.artistName ?? ""
-            let kind: String
+            resumeCurrent = search == nil || search?.mediaType == .unknown
+            var name = search?.mediaName ?? intent.mediaItems?.first?.title ?? ""
+            var artist = search?.artistName ?? ""
+            var kind: String
             switch search?.mediaType {
             case .song: kind = "song"
             case .album: kind = "album"
@@ -32,15 +34,22 @@ final class SiriMediaIntentHandler: NSObject, INPlayMediaIntentHandling, @unchec
             case .audioBook: kind = "audiobook"
             default: kind = ""
             }
+            if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if kind == "album" { name = search?.albumName ?? "" }
+                else if !artist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    kind = "artist"; name = artist; artist = ""
+                }
+            }
             if !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 query = [kind, name, artist].filter { !$0.isEmpty }.joined(separator: " ")
             }
-            supported = identifiers.count <= 1 && [.unknown, .now].contains(intent.playbackQueueLocation)
+            supported = (intent.mediaItems?.count ?? 0) <= 1 && [.unknown, .now].contains(intent.playbackQueueLocation)
                 && [.unknown, .none].contains(intent.playbackRepeatMode)
                 && (intent.playbackSpeed == nil || intent.playbackSpeed == 1)
+                && (search?.genreNames?.isEmpty ?? true) && (search?.moodNames?.isEmpty ?? true)
         }
     }
-    enum Selection: Sendable { case content(SiriContentReference, shuffle: Bool), resumeMusic, resumeAudiobook }
+    enum Selection: Sendable { case content(SiriContentReference, shuffle: Bool), resumeCurrent, resumeMusic, resumeAudiobook }
     typealias Search = @Sendable (String) async throws -> [SiriContentReference]
     typealias Resolve = @Sendable (String) async throws -> SiriContentReference?
     typealias Play = @Sendable (Selection) async throws -> Void
@@ -63,6 +72,7 @@ final class SiriMediaIntentHandler: NSObject, INPlayMediaIntentHandling, @unchec
             guard let model else { throw SiriPlaybackError.signIn }
             switch selection {
             case .content(let reference, let shuffle): try await model.performSiri(.playNamed(reference, shuffle: shuffle))
+            case .resumeCurrent: try await model.resumeSiriCurrentMedia()
             case .resumeMusic: try await model.performSiri(.resumeMusic)
             case .resumeAudiobook: try await model.performSiri(.resumeAudiobook)
             }
@@ -97,7 +107,7 @@ final class SiriMediaIntentHandler: NSObject, INPlayMediaIntentHandling, @unchec
     func perform(_ request: Request) async throws {
         guard request.supported else { throw SiriPlaybackError.chooseMedia }
         if request.identifiers.isEmpty, request.query.isEmpty {
-            try await play(request.audiobook ? .resumeAudiobook : .resumeMusic)
+            try await play(request.audiobook ? .resumeAudiobook : request.resumeCurrent ? .resumeCurrent : .resumeMusic)
             return
         }
         let matches = try await candidates(for: request)

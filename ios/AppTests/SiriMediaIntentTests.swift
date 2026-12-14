@@ -1,9 +1,21 @@
 import XCTest
 import ArrifyCore
 @preconcurrency import CarPlay
+@preconcurrency import Intents
 @testable import Arrify
 
 final class SiriMediaIntentTests: XCTestCase {
+    func testSystemIntentMapsArtistAlbumAndOptionalPlaybackValuesWithoutLosingTheRequest() {
+        let artist = INPlayMediaIntent(playShuffled: true, playbackSpeed: 1, mediaSearch: INMediaSearch(mediaType: .artist, artistName: "U2"))
+        let request = SiriMediaIntentHandler.Request(artist)
+        XCTAssertEqual(request.query, "artist U2"); XCTAssertTrue(request.shuffled); XCTAssertTrue(request.supported)
+        let album = INPlayMediaIntent(mediaSearch: INMediaSearch(mediaType: .album, albumName: "The Joshua Tree", artistName: "U2"))
+        XCTAssertEqual(SiriMediaIntentHandler.Request(album).query, "album The Joshua Tree U2")
+        let generic = SiriMediaIntentHandler.Request(INPlayMediaIntent(resumePlayback: true))
+        XCTAssertTrue(generic.resumeCurrent); XCTAssertTrue(generic.query.isEmpty)
+        let unsupported = INPlayMediaIntent(mediaSearch: INMediaSearch(genreNames: ["Rock"]))
+        XCTAssertFalse(SiriMediaIntentHandler.Request(unsupported).supported)
+    }
     private func reference(_ id: Int, kind: SiriContentKind = .song) -> SiriContentReference {
         SiriContentReference(scope: String(repeating: "a", count: 64), kind: kind, contentId: String(id), title: "Song \(id)", subtitle: "Artist")!
     }
@@ -67,6 +79,7 @@ private actor MediaIntentFixture {
         switch selection {
         case .content(let content, let shuffle): played.append(content.id); shuffled = shuffle
         case .resumeMusic: played.append("resume-music")
+        case .resumeCurrent: played.append("resume-current")
         case .resumeAudiobook: played.append("resume-book")
         }
     }
