@@ -3,9 +3,10 @@ import ArrifyCore
 
 struct IdentifySongIcon: View {
     let model: AppModel
+    @ScaledMetric(relativeTo: .title2) private var iconSize: CGFloat = 32
     var body: some View {
         Button { model.songIdentification.start() } label: {
-            Image(systemName: "shazam.logo").font(.title2)
+            Image(systemName: "shazam.logo").font(.system(size: iconSize))
                 .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
         }.foregroundStyle(.green).buttonStyle(.plain).disabled(model.voiceSearch.carPlayConnected)
             .accessibilityIdentifier("identifySong")
