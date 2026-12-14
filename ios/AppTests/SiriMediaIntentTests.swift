@@ -9,7 +9,7 @@ final class SiriMediaIntentTests: XCTestCase {
         let artist = INPlayMediaIntent(playShuffled: true, playbackSpeed: 1, mediaSearch: INMediaSearch(mediaType: .artist, artistName: "U2"))
         let request = SiriMediaIntentHandler.Request(artist)
         XCTAssertEqual(request.query, "artist U2"); XCTAssertTrue(request.shuffled); XCTAssertTrue(request.supported)
-        let album = INPlayMediaIntent(mediaSearch: INMediaSearch(mediaType: .album, albumName: "The Joshua Tree", artistName: "U2"))
+        let album = INPlayMediaIntent(mediaSearch: INMediaSearch(mediaType: .album, artistName: "U2", albumName: "The Joshua Tree"))
         XCTAssertEqual(SiriMediaIntentHandler.Request(album).query, "album The Joshua Tree U2")
         let generic = SiriMediaIntentHandler.Request(INPlayMediaIntent(resumePlayback: true))
         XCTAssertTrue(generic.resumeCurrent); XCTAssertTrue(generic.query.isEmpty)
@@ -53,6 +53,7 @@ final class SiriMediaIntentTests: XCTestCase {
         let state = MediaIntentFixture()
         let handler = SiriMediaIntentHandler(search: { await state.search($0) }, resolve: { await state.resolve($0) }, play: { await state.play($0) })
         do { try await handler.perform(.init(query: "Song", supported: false)); XCTFail("Unsupported options must fail before playback") } catch {}
+        do { try await handler.perform(.init(shuffled: true)); XCTFail("Unnamed shuffle must not silently resume an unchanged queue") } catch {}
         let searches = await state.searches, played = await state.played
         XCTAssertTrue(searches.isEmpty); XCTAssertTrue(played.isEmpty)
     }

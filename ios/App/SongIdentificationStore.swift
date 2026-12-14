@@ -301,12 +301,12 @@ import ArrifyCore
         // restarts the read instead of showing an incomplete mixture of pages.
         for attempt in 0..<3 {
             do {
-                var offset = 0, revision: Int?, records: [TaggedSong] = []
+                var offset = 0, serverRevision: Int?, records: [TaggedSong] = []
                 repeat {
-                    let page = try await remote.page(scope: scope, offset: offset, revision: revision)
+                    let page = try await remote.page(scope: scope, offset: offset, revision: serverRevision)
                     try checkSync(ticket, generation)
-                    guard page.revision >= 0, revision == nil || revision == page.revision, page.entries.count <= 50 else { throw APIError.invalidResponse }
-                    revision = page.revision
+                    guard page.revision >= 0, serverRevision == nil || serverRevision == page.revision, page.entries.count <= 50 else { throw APIError.invalidResponse }
+                    serverRevision = page.revision
                     records += page.entries.map(TaggedSong.init)
                     guard records.count <= 10_000, records.allSatisfy(\.valid), Set(records.map(\.id)).count == records.count else { throw APIError.invalidResponse }
                     if let next = page.nextOffset {
@@ -325,9 +325,9 @@ import ArrifyCore
                 let updated = merged.values.sorted { $0.discovered == $1.discovered ? $0.id < $1.id : $0.discovered > $1.discovered }
                 guard updated != previous else { return }
                 snapshot.songs = updated
-                let writeRevision = revision + 1
+                let writeRevision = self.revision + 1
                 guard await persist() else {
-                    if account == ticket, syncGeneration == generation, revision <= writeRevision { snapshot.songs = previous }
+                    if account == ticket, syncGeneration == generation, self.revision <= writeRevision { snapshot.songs = previous }
                     throw APIError.invalidResponse
                 }
                 try checkSync(ticket, generation)

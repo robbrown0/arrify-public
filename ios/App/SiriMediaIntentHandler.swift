@@ -13,6 +13,7 @@ final class SiriMediaIntentHandler: NSObject, INPlayMediaIntentHandling, @unchec
         var resumeCurrent = true
         var shuffled = false
         var supported = true
+        var validPlayback: Bool { supported && (!shuffled || !identifiers.isEmpty || !query.isEmpty) }
         init(identifiers: [String] = [], query: String = "", audiobook: Bool = false, shuffled: Bool = false, supported: Bool = true) {
             self.identifiers = identifiers; self.query = query; self.audiobook = audiobook; self.shuffled = shuffled; self.supported = supported
         }
@@ -80,7 +81,7 @@ final class SiriMediaIntentHandler: NSObject, INPlayMediaIntentHandling, @unchec
         })
     }
     func candidates(for request: Request) async throws -> [SiriContentReference] {
-        guard request.supported else { throw SiriPlaybackError.chooseMedia }
+        guard request.validPlayback else { throw SiriPlaybackError.chooseMedia }
         if let identifier = request.identifiers.first {
             guard identifier.hasPrefix("arrify-v1."), let content = try await resolve(identifier) else { return [] }
             return [content]
@@ -96,7 +97,7 @@ final class SiriMediaIntentHandler: NSObject, INPlayMediaIntentHandling, @unchec
     }
     func resolveMediaItems(for intent: INPlayMediaIntent) async -> [INPlayMediaMediaItemResolutionResult] {
         let request = Request(intent)
-        guard request.supported else { return [.unsupported()] }
+        guard request.validPlayback else { return [.unsupported()] }
         if request.identifiers.isEmpty, request.query.isEmpty { return [.notRequired()] }
         do {
             let matches = try await candidates(for: request), items = matches.map(Self.mediaItem)
@@ -106,7 +107,7 @@ final class SiriMediaIntentHandler: NSObject, INPlayMediaIntentHandling, @unchec
         } catch { return [.unsupported()] }
     }
     func perform(_ request: Request) async throws {
-        guard request.supported else { throw SiriPlaybackError.chooseMedia }
+        guard request.validPlayback else { throw SiriPlaybackError.chooseMedia }
         if request.identifiers.isEmpty, request.query.isEmpty {
             try await play(request.audiobook ? .resumeAudiobook : request.resumeCurrent ? .resumeCurrent : .resumeMusic)
             return
