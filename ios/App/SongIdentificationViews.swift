@@ -123,12 +123,16 @@ struct TaggedSongsView: View {
     }
     var body: some View {
         List {
-            HStack {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .top, spacing: 12) {
+                    Text("Tagged songs").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
+                    Spacer(minLength: 0)
+                    IdentifySongIcon(model: model).padding(.top, 2)
+                }
                 Text(store.songs.count == 1 ? "1 song" : "\(store.songs.count) songs")
                     .font(.subheadline).foregroundStyle(.secondary).accessibilityIdentifier("taggedSongsCount")
-                Spacer()
-                IdentifySongIcon(model: model)
-            }.listRowSeparator(.hidden).listRowBackground(Color.clear)
+            }.listRowInsets(EdgeInsets(top: 8, leading: 20, bottom: 8, trailing: 20))
+                .listRowSeparator(.hidden).listRowBackground(Color.clear)
             if let error = store.storageError { Section { Text(error).font(.footnote).foregroundStyle(.orange) } }
             if let error = store.syncError {
                 Section {
@@ -177,7 +181,8 @@ struct TaggedSongsView: View {
                     }
                 }
             }
-        }.listStyle(.plain).navigationTitle("Tagged songs").scrollContentBackground(.hidden).background(Color.black)
+        }.listStyle(.plain).navigationTitle("").navigationBarTitleDisplayMode(.inline)
+            .scrollContentBackground(.hidden).background(Color.black)
             .accessibilityIdentifier("taggedSongsLibrary")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
