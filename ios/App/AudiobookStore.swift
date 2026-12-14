@@ -235,6 +235,15 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
     private(set) var manifest: AudiobookManifest?
     private(set) var position = 0.0
     private(set) var playing = false
+    func duckForVoiceSearch() -> @MainActor () -> Void {
+        let current = player, previous = player.volume
+        let reduced = min(previous, 0.12), shouldDuck = active && playing
+        if shouldDuck { current.volume = reduced }
+        return { [weak self, weak current] in
+            guard shouldDuck, let self, let current, self.player === current, current.volume == reduced else { return }
+            current.volume = previous
+        }
+    }
     private(set) var preparing = false
     @ObservationIgnored private var systemCommandGeneration=UUID()
     @ObservationIgnored lazy var systemSession: PlayerSystemSession = {

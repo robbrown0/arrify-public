@@ -16,6 +16,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 CAPABILITIES = (
     'com.apple.developer.carplay-audio',
+    'com.apple.developer.siri',
     'com.apple.developer.networking.multipath',
     'com.apple.developer.wireless-insights.service-predictions',
 )

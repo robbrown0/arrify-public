@@ -280,9 +280,9 @@ public actor APIClient {
         ].contains(path) || path.hasPrefix("/api/v1/discover/") || path.hasPrefix("/api/v1/browse/")
     }
     private func authorizedResponse(_ path: String, method: String = "GET", body: Data? = nil,
-                                    supporting: Bool? = nil) async throws -> HTTPResult {
+                                    supporting: Bool? = nil, expectedAccountScope: String? = nil) async throws -> HTTPResult {
         guard supporting ?? Self.isSupportingRead(path, method: method) else {
-            return try await performAuthorizedResponse(path, method: method, body: body)
+            return try await performAuthorizedResponse(path, method: method, body: body, expectedAccountScope: expectedAccountScope)
         }
         let epoch = generation
         while true {
@@ -295,7 +295,7 @@ public actor APIClient {
             }
             do {
                 defer { lease.finish() }
-                let operation = Task { try await self.performAuthorizedResponse(path, method: method, body: body, workLease: lease) }
+                let operation = Task { try await self.performAuthorizedResponse(path, method: method, body: body, workLease: lease, expectedAccountScope: expectedAccountScope) }
                 // Only idempotent reads may be replayed quietly after preemption.
                 // A manifest POST may wait before sending, but once sent it drains.
                 if method == "GET" { lease.setCancellation { operation.cancel() } }
@@ -313,7 +313,8 @@ public actor APIClient {
         }
     }
     private func performAuthorizedResponse(_ path: String, method: String, body: Data?,
-                                           workLease: SupportingWorkGate.Lease? = nil) async throws -> HTTPResult {
+                                           workLease: SupportingWorkGate.Lease? = nil, expectedAccountScope: String? = nil) async throws -> HTTPResult {
+        if let expectedAccountScope, musicCacheScope() != expectedAccountScope { throw CancellationError() }
         try workLease?.checkValid()
         let epoch = generation
         var saved = try await access()
@@ -418,6 +419,20 @@ public actor APIClient {
         try await call("/api/v1/discover/album?track=\(trackId)")
     }
     public func favorites() async throws -> FavoriteSongs { try await call("/api/v1/native/favorites") }
+    public func accountTaggedSongs(scope: String, offset: Int = 0, revision: Int? = nil) async throws -> AccountTaggedSongsPage {
+        var components = URLComponents(); components.path = "/api/v1/native/tagged-songs"
+        components.queryItems = [.init(name: "offset", value: String(offset))]
+        if let revision { components.queryItems?.append(.init(name: "revision", value: String(revision))) }
+        let response = try await authorizedResponse(components.string!, supporting: true, expectedAccountScope: scope)
+        return try Self.decode(response, as: AccountTaggedSongsPage.self)
+    }
+    public func synchronizeTaggedSongs(_ mutations: [TaggedSongMutation], deviceId: UUID, scope: String) async throws -> TaggedSongsAcknowledgement {
+        struct Input: Encodable { let mutations: [TaggedSongMutation]; let deviceId: UUID }
+        guard !mutations.isEmpty, mutations.count <= 20 else { throw APIError.invalidResponse }
+        let response = try await authorizedResponse("/api/v1/native/tagged-songs", method: "POST",
+            body: Self.encoder().encode(Input(mutations: mutations, deviceId: deviceId)), supporting: true, expectedAccountScope: scope)
+        return try Self.decode(response, as: TaggedSongsAcknowledgement.self)
+    }
     public func setFavorite(_ id: Int, liked: Bool) async throws -> FavoriteSongs {
         struct Input: Encodable { let trackId: Int; let liked: Bool }
         return try await call("/api/v1/native/favorites", method: "POST", body: Self.encoder().encode(Input(trackId: id, liked: liked)))

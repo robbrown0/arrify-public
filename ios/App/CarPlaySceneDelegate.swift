@@ -19,6 +19,8 @@ import UIKit
     init(model: AppModel) { self.model=model; super.init() }
 
     func templateApplicationScene(_ scene: CPTemplateApplicationScene, didConnect interfaceController: CPInterfaceController) {
+        model.voiceSearch.setCarPlayConnected(true)
+        model.songIdentification.setCarPlayConnected(true)
         invalidate(); connection=UUID(); roots=[]; scope=nil
         controller=interfaceController
         setRoot(messageTemplate("Opening Arrify…",detail:"Restoring your account."))
@@ -29,6 +31,8 @@ import UIKit
         }
     }
     func templateApplicationScene(_ scene: CPTemplateApplicationScene, didDisconnectInterfaceController interfaceController: CPInterfaceController) {
+        model.voiceSearch.setCarPlayConnected(false)
+        model.songIdentification.setCarPlayConnected(false)
         invalidate(); connection=UUID(); controller=nil; roots=[]; scope=nil
         Task { await AppRuntime.setCarPlayActive(false) }
         // Route loss follows the existing audio interruption/disconnection policy.
@@ -130,7 +134,8 @@ import UIKit
     static func makeTabs() -> [CPListTemplate] {
         zip(["Channels","Audiobooks","Playlists","Liked Songs"],
             ["antenna.radiowaves.left.and.right","book.closed","music.note.list","heart.fill"]).map { title,symbol in
-            let template=CPListTemplate(title:title == "Audiobooks" ? "Home":title,sections:[])
+            let assistant = CPAssistantCellConfiguration(position: .top, visibility: .always, assistantAction: .playMedia)
+            let template=CPListTemplate(title:title == "Audiobooks" ? "Home":title,sections:[],assistantCellConfiguration:assistant)
             template.tabTitle=title; template.tabImage=UIImage(systemName:symbol)
             template.emptyViewTitleVariants=["Loading…"]
             return template

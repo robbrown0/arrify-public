@@ -1,6 +1,7 @@
 import SwiftUI
 import ArrifyCore
 import CryptoKit
+@preconcurrency import Intents
 
 /// Explicit full-book downloads live separately from the temporary music cache.
 @MainActor @Observable final class AudiobookDownloads {
@@ -492,6 +493,16 @@ private final class BookDownloadDelegate: NSObject, URLSessionDownloadDelegate, 
     static func finish(_ id: String) { handlers.removeValue(forKey:id)?() }
 }
 @MainActor final class ArrifyApplicationDelegate: NSObject, UIApplicationDelegate {
+    private lazy var mediaIntentHandler = SiriMediaIntentHandler(model: AppRuntime.model)
+    func application(_ application: UIApplication, handlerFor intent: INIntent) -> Any? {
+        intent is INPlayMediaIntent ? mediaIntentHandler : nil
+    }
+    func application(_ application: UIApplication, handle intent: INIntent, completionHandler: @escaping (INIntentResponse) -> Void) {
+        guard let intent = intent as? INPlayMediaIntent else {
+            completionHandler(INPlayMediaIntentResponse(code: .failure, userActivity: nil)); return
+        }
+        Task { completionHandler(await mediaIntentHandler.handle(intent: intent)) }
+    }
     func application(_ application: UIApplication, configurationForConnecting connectingSceneSession: UISceneSession,
                      options: UIScene.ConnectionOptions) -> UISceneConfiguration {
         guard connectingSceneSession.role == .windowApplication else { return connectingSceneSession.configuration }

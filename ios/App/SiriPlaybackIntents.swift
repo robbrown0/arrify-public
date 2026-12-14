@@ -36,7 +36,7 @@ enum SiriNarrationSpeed: String, AppEnum {
 }
 enum SiriPlaybackRequest: Equatable, Sendable {
     case resumeMusic, resumeAudiobook, transport(SiriTransport), sleep(SiriSleepDuration), cancelSleep, speed(SiriNarrationSpeed), bookmark
-    case playNamed(SiriContentReference)
+    case playNamed(SiriContentReference, shuffle: Bool = false)
 }
 enum SiriPlaybackError: LocalizedError {
     case signIn, chooseMedia, localPlayback, bookOnly, musicOnly, reviewBook, playbackUnavailable, bookmarkUnavailable

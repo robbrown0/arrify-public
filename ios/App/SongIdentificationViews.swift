@@ -1,6 +1,19 @@
 import SwiftUI
 import ArrifyCore
 
+struct IdentifySongIcon: View {
+    let model: AppModel
+    var body: some View {
+        Button { model.songIdentification.start() } label: {
+            Image(systemName: "shazam.logo").font(.title2)
+                .frame(minWidth: 44, minHeight: 44)
+        }.foregroundStyle(.green).buttonStyle(.plain).disabled(model.voiceSearch.carPlayConnected)
+            .accessibilityIdentifier("identifySong")
+            .accessibilityLabel("Identify song")
+            .accessibilityHint("Listens briefly and saves a match to Tagged songs")
+    }
+}
+
 struct IdentifySongButton: View {
     let model: AppModel
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -18,7 +31,7 @@ struct IdentifySongButton: View {
                 if !typeSize.isAccessibilitySize { Image(systemName: "mic.fill").foregroundStyle(.green) }
             }.padding(18).frame(maxWidth: .infinity, alignment: .leading)
                 .background(Color.green.opacity(0.09), in: RoundedRectangle(cornerRadius: 20))
-        }.buttonStyle(.plain).accessibilityIdentifier("identifySong")
+        }.buttonStyle(.plain).disabled(model.voiceSearch.carPlayConnected).accessibilityIdentifier("identifySong")
             .accessibilityLabel("Identify song").accessibilityHint("Listens briefly and saves a match to Tagged songs")
     }
 }
@@ -99,6 +112,15 @@ struct TaggedSongsView: View {
         List {
             Section { IdentifySongButton(model: model).listRowInsets(EdgeInsets()).listRowBackground(Color.clear) }
             if let error = store.storageError { Section { Text(error).font(.footnote).foregroundStyle(.orange) } }
+            if let error = store.syncError {
+                Section {
+                    HStack {
+                        Text(error).font(.footnote).foregroundStyle(.secondary)
+                        Spacer(minLength: 8)
+                        Button("Retry") { store.refreshAccount() }.frame(minWidth: 44, minHeight: 44)
+                    }
+                }
+            }
             if !store.pending.isEmpty {
                 Section("Waiting to be identified") {
                     ForEach(store.pending) { pending in
@@ -140,10 +162,16 @@ struct TaggedSongsView: View {
                     }
                 }
             }
-            Section { Text("Tags are saved to this Arrify account on this device. Only a song signature is kept for pending tags, never a playable recording.").font(.footnote).foregroundStyle(.secondary) }
         }.navigationTitle("Tagged songs").scrollContentBackground(.hidden).background(Color.black)
             .accessibilityIdentifier("taggedSongsLibrary")
-            .task { store.retryPending() }
+            .refreshable { await store.syncNow() }
+            .task {
+                store.retryPending()
+                repeat {
+                    await store.syncNow()
+                    do { try await Task.sleep(for: .seconds(30)) } catch { return }
+                } while !Task.isCancelled
+            }
     }
 }
 

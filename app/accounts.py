@@ -72,6 +72,8 @@ class Accounts:
         if not duplicates:self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS profiles_unique_email ON profiles(lower(trim(email))) WHERE trim(email)<>''")
         from .native_auth import migrate
         migrate(self.db)
+        from .tagged_songs import migrate as migrate_tagged_songs
+        migrate_tagged_songs(self.db)
         self.db.execute('INSERT OR IGNORE INTO account_lifecycle VALUES(1,0)')
         self.db.execute('UPDATE account_lifecycle SET setup_complete=1 WHERE EXISTS(SELECT 1 FROM users WHERE admin=1 OR deleted_at>0)')
         from .account_deletion import restore
@@ -348,7 +350,7 @@ class Accounts:
                 if self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='guest_wifi_profiles'").fetchone():self.db.execute("DELETE FROM guest_wifi_profiles WHERE scope=?",('user:'+str(uid),))
                 for table in ('apple_music_links','apple_party_playback','apple_music_history','spotify_links','spotify_party_playback','spotify_music_history'):
                     if self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",(table,)).fetchone():self.db.execute('DELETE FROM '+table+' WHERE user_id=?',(uid,))
-                for table in ('sessions','favorites','personal_playlists','player','listening_status','history','search_history','preferences','profiles'):
+                for table in ('sessions','favorites','personal_playlists','player','listening_status','history','search_history','preferences','profiles','tagged_songs','tagged_song_state','tagged_song_devices'):
                     self.db.execute('DELETE FROM '+table+' WHERE user_id=?',(uid,))
                 for table in ('request_progress','request_events','request_notifications'):
                     if self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",(table,)).fetchone():self.db.execute('DELETE FROM '+table+' WHERE user_id=?',(uid,))

@@ -86,7 +86,7 @@ assert profile.get('aps-environment') == 'production', 'Provisioning profile is 
 assert app.get('application-identifier') == 'VW3VH2HPTV.com.robnets.arrify', 'Unexpected signed app identifier'
 assert app.get('com.apple.developer.carplay-audio') is True, 'Signed app is missing approved CarPlay Audio entitlement'
 assert profile.get('com.apple.developer.carplay-audio') is True, 'Distribution profile is missing approved CarPlay Audio entitlement'
-for key in ('com.apple.developer.networking.multipath', 'com.apple.developer.wireless-insights.service-predictions'):
+for key in ('com.apple.developer.siri', 'com.apple.developer.networking.multipath', 'com.apple.developer.wireless-insights.service-predictions'):
     assert app.get(key) is True, 'Signed app is missing required capability: ' + key
     assert profile.get(key) is True, 'Distribution profile is missing required capability: ' + key
 print('Verified production push entitlement in the signed app and provisioning profile.')

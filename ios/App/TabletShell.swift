@@ -75,6 +75,9 @@ struct TabletShell: View {
                         if !query.isEmpty {
                             Button { query = "" } label: { Image(systemName: "xmark.circle.fill").frame(width: 44, height: 44) }.accessibilityLabel("Clear search")
                         }
+                        VoiceSearchButton(model: model) { text in
+                            searching = false; query = text; searchRoot = UUID(); destination = "Search"
+                        }
                         Button { creatingPlaylist = true } label: {
                             if compact { Image(systemName: "plus").frame(width: 44, height: 44) }
                             else { Label("Create", systemImage: "plus").frame(minHeight: 44) }

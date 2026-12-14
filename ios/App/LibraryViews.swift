@@ -1169,6 +1169,8 @@ struct SearchScreen: View {
                 else { BrowserScreen(model: model, title: kind == "tracks" ? "Songs" : kind.capitalized, kind: kind, externalQuery: query, isGlobalSearch: true).id(kind) }
             }
             .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search your music")
+            .navigationTitle("Search").navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .topBarTrailing) { VoiceSearchButton(model: model) { query = $0 } } }
             .safeAreaInset(edge: .top) { SearchScopePicker(kind: $kind).padding().background(.bar) }
         }
         .onAppear { PlaybackDiagnostics.event("search-interface-appeared") }
@@ -1234,8 +1236,12 @@ struct HomeScreen: View {
         NavigationStack {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 32) {
-                    Text("On the record").font(.largeTitle.bold())
-                    IdentifySongButton(model: model)
+                    HStack(alignment: .center, spacing: 12) {
+                        Text("On the record").font(.largeTitle.bold())
+                        Spacer(minLength: 0)
+                        if UIDevice.current.userInterfaceIdiom != .pad { IdentifySongIcon(model: model) }
+                    }
+                    if UIDevice.current.userInterfaceIdiom == .pad { IdentifySongButton(model: model) }
                     if UIDevice.current.userInterfaceIdiom != .pad {
                         HStack(spacing: 20) {
                             NavigationLink("Songs") { BrowserScreen(model: model, title: "Songs", kind: "tracks") }
