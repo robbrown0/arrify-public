@@ -128,10 +128,18 @@ final class SongIdentificationUITests: XCTestCase {
         XCTAssertTrue(app.buttons["closeSongIdentification"].isHittable)
         app.buttons["closeSongIdentification"].tap(); openTags(app)
         let tag = app.buttons["taggedSong-12345"]
+        let library = app.descendants(matching: .any)["taggedSongsLibrary"].firstMatch
+        XCTAssertTrue(library.waitForExistence(timeout: 10))
+        // A large header can leave the first lazy card below the viewport.
+        // Reveal it in the list before requiring its accessibility element.
+        for _ in 0..<12 where !tag.exists || !tag.isHittable { library.swipeUp(velocity: .slow) }
         XCTAssertTrue(tag.waitForExistence(timeout: 10))
-        for _ in 0..<8 where !tag.isHittable { app.swipeUp(velocity: .slow) }
         XCTAssertTrue(tag.isHittable)
         assertMusicBadgeStaysBesideContent(app)
         capture("Tagged songs library accessibility", app)
+        let date = app.staticTexts["taggedSongDate-12345"]
+        for _ in 0..<8 where !date.isHittable { library.swipeUp(velocity: .slow) }
+        XCTAssertTrue(date.isHittable, "A long card's date remains reachable by scrolling its list")
+        capture("Tagged songs card metadata accessibility", app)
     }
 }
