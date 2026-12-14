@@ -6,7 +6,7 @@ struct IdentifySongIcon: View {
     var body: some View {
         Button { model.songIdentification.start() } label: {
             Image(systemName: "shazam.logo").font(.title2)
-                .frame(minWidth: 44, minHeight: 44)
+                .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
         }.foregroundStyle(.green).buttonStyle(.plain).disabled(model.voiceSearch.carPlayConnected)
             .accessibilityIdentifier("identifySong")
             .accessibilityLabel("Identify song")
@@ -124,10 +124,10 @@ struct TaggedSongsView: View {
     var body: some View {
         List {
             VStack(alignment: .leading, spacing: 4) {
-                HStack(alignment: .top, spacing: 12) {
+                HStack(alignment: .center, spacing: 12) {
                     Text("Tagged songs").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
                     Spacer(minLength: 0)
-                    IdentifySongIcon(model: model).padding(.top, 2)
+                    IdentifySongIcon(model: model)
                 }
                 Text(store.songs.count == 1 ? "1 song" : "\(store.songs.count) songs")
                     .font(.subheadline).foregroundStyle(.secondary).accessibilityIdentifier("taggedSongsCount")
