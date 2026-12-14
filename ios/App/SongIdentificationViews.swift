@@ -110,6 +110,7 @@ struct TaggedSongsView: View {
     let model: AppModel
     private var store: SongIdentificationStore { model.songIdentification }
     @AppStorage("taggedSongsNewestFirst") private var newestFirst = true
+    @State private var selectedSong: TaggedSong?
     private var months: [TaggedSongsMonth] {
         let calendar = Calendar.current
         let grouped = Dictionary(grouping: store.songs) { song in
@@ -170,21 +171,24 @@ struct TaggedSongsView: View {
                 ForEach(months) { month in
                     Section {
                         ForEach(month.songs) { song in
-                            TaggedSongCard(model: model, song: song)
+                            TaggedSongCard(model: model, song: song) { selectedSong = song }
                                 .listRowInsets(EdgeInsets(top: 6, leading: 20, bottom: 6, trailing: 20))
                                 .listRowSeparator(.hidden).listRowBackground(Color.clear)
                                 .swipeActions { Button("Remove", role: .destructive) { Task { await store.removeSong(song.id) } } }
                         }
                     } header: {
                         Text(month.date, format: .dateTime.month(.wide).year())
-                            .font(.title3.bold()).foregroundStyle(.primary).textCase(nil)
-                            .padding(.top, 20).padding(.bottom, 6).accessibilityAddTraits(.isHeader)
+                            .font(.title3.bold()).foregroundStyle(Color.primary).textCase(nil)
+                            .padding(.top, 8).padding(.bottom, 4).accessibilityAddTraits(.isHeader)
                     }
                 }
             }
         }.listStyle(.plain).navigationTitle("").navigationBarTitleDisplayMode(.inline)
             .scrollContentBackground(.hidden).background(Color.black)
             .accessibilityIdentifier("taggedSongsLibrary")
+            .navigationDestination(isPresented: Binding(get: { selectedSong != nil }, set: { if !$0 { selectedSong = nil } })) {
+                if let song = selectedSong { TaggedSongDetailView(model: model, song: song) }
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
@@ -218,36 +222,66 @@ private struct TaggedSongsMonth: Identifiable {
 private struct TaggedSongCard: View {
     let model: AppModel
     let song: TaggedSong
+    let open: () -> Void
     @Environment(\.dynamicTypeSize) private var typeSize
+    @ScaledMetric(relativeTo: .title3) private var menuIconSize: CGFloat = 20
     var body: some View {
-        HStack(alignment: .top, spacing: 4) {
-            NavigationLink { TaggedSongDetailView(model: model, song: song) } label: {
-                if typeSize.isAccessibilitySize {
-                    VStack(alignment: .leading, spacing: 14) { artwork; details }
-                } else {
-                    HStack(alignment: .center, spacing: 16) { artwork; details }
+        Group {
+            if typeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(alignment: .top) { artworkButton; Spacer(minLength: 12); more }
+                    titleButton
+                    date.lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+                    if let url = song.appleMusicURL {
+                        HStack { Spacer(minLength: 0); AppleMusicSongLink(url: url) }
+                    }
                 }
-            }.buttonStyle(.plain).accessibilityIdentifier("taggedSong-" + song.id)
-            Menu {
-                if let url = song.appleMusicURL { Link("Listen on Apple Music", destination: url) }
-                if let url = song.shazamURL ?? song.appleMusicURL { ShareLink(item: url) }
-                Button("Remove tag", role: .destructive) { Task { await model.songIdentification.removeSong(song.id) } }
-            } label: {
-                Image(systemName: "ellipsis").font(.title3).frame(minWidth: 44, minHeight: 44)
-            }.foregroundStyle(.secondary).accessibilityLabel("More options for \(song.title)")
-        }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                HStack(alignment: .center, spacing: 12) {
+                    artworkButton
+                    VStack(alignment: .leading, spacing: 0) {
+                        HStack(alignment: .top, spacing: 8) {
+                            titleButton
+                            more
+                        }
+                        HStack(spacing: 8) {
+                            date.lineLimit(1).truncationMode(.tail)
+                            Spacer(minLength: 0)
+                            if let url = song.appleMusicURL { AppleMusicSongLink(url: url, compact: true) }
+                        }.frame(minHeight: 44)
+                    }
+                }
+            }
+        }.padding(.horizontal, 14).padding(.vertical, 8).frame(maxWidth: .infinity, alignment: .leading)
             .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 22))
     }
-    private var artwork: some View {
-        TaggedSongArtwork(song: song).frame(width: 76, height: 76).clipShape(RoundedRectangle(cornerRadius: 12))
+    private var artworkButton: some View {
+        Button(action: open) {
+            TaggedSongArtwork(song: song).frame(width: 64, height: 64).clipShape(RoundedRectangle(cornerRadius: 10))
+        }.buttonStyle(.plain).accessibilityHidden(true)
     }
-    private var details: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text(song.title).font(.headline).foregroundStyle(.primary).lineLimit(typeSize.isAccessibilitySize ? nil : 2)
-            Text(song.artist).font(.subheadline).foregroundStyle(.secondary).lineLimit(typeSize.isAccessibilitySize ? nil : 2)
-            Text(song.discovered, format: .dateTime.month(.abbreviated).day().year().hour().minute())
-                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-        }.frame(maxWidth: .infinity, alignment: .leading)
+    private var titleButton: some View {
+        Button(action: open) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(song.title).font(.headline).foregroundStyle(.primary).lineLimit(typeSize.isAccessibilitySize ? nil : 2)
+                Text(song.artist).font(.subheadline).foregroundStyle(.secondary).lineLimit(typeSize.isAccessibilitySize ? nil : 1)
+            }.frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityIdentifier("taggedSong-" + song.id)
+            .accessibilityLabel("\(song.title) by \(song.artist)")
+    }
+    private var date: some View {
+        Text(song.discovered, format: .dateTime.weekday(.abbreviated).month(.abbreviated).day().year().hour().minute())
+            .font(.caption).foregroundStyle(.secondary)
+    }
+    private var more: some View {
+        Menu {
+            if let url = song.appleMusicURL { Link("Listen on Apple Music", destination: url) }
+            if let url = song.shazamURL ?? song.appleMusicURL { ShareLink(item: url) }
+            Button("Remove tag", role: .destructive) { Task { await model.songIdentification.removeSong(song.id) } }
+        } label: {
+            Image(systemName: "ellipsis").font(.system(size: menuIconSize))
+                .padding(8).frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+        }.foregroundStyle(.secondary).accessibilityLabel("More options for \(song.title)")
     }
 }
 
@@ -331,10 +365,13 @@ private struct TaggedSongDetailContent: View {
 private struct TaggedSongArtwork: View {
     let song: TaggedSong
     var body: some View {
-        AsyncImage(url: song.artworkURL) { phase in
-            if let image = phase.image { image.resizable().scaledToFit() }
-            else { Image(systemName: "music.note").resizable().scaledToFit().padding(18).foregroundStyle(.secondary).background(Color.white.opacity(0.05)) }
-        }.accessibilityHidden(true)
+        ZStack {
+            Color.white.opacity(0.05)
+            AsyncImage(url: song.artworkURL) { phase in
+                if let image = phase.image { image.resizable().scaledToFit() }
+                else { Image(systemName: "music.note").font(.system(size: 28)).foregroundStyle(.secondary) }
+            }
+        }.aspectRatio(1, contentMode: .fit).accessibilityHidden(true)
     }
 }
 
@@ -343,8 +380,8 @@ private struct AppleMusicSongLink: View {
     var compact = false
     var body: some View {
         Link(destination: url) {
-            Image("ListenOnAppleMusic").resizable().scaledToFit().frame(width: compact ? 110 : 156)
-                .padding(5).frame(minHeight: 44)
+            Image("ListenOnAppleMusic").resizable().scaledToFit().frame(width: compact ? 88 : 156)
+                .padding(compact ? 2 : 5).frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityLabel("Listen on Apple Music").accessibilityIdentifier("tagAppleMusicLink")
     }
 }

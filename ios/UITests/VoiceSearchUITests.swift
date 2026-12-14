@@ -31,6 +31,7 @@ import XCTest
         }, object: nil)
         XCTAssertEqual(XCTWaiter.wait(for: [query], timeout: 20), .completed)
         XCTAssertTrue((tablet.exists && tablet.isHittable) || (phone.exists && phone.isHittable))
+        XCTAssertTrue(app.buttons["songRow-1"].waitForExistence(timeout: 15), "The dictated query must reach the existing catalog results")
         let image = XCTAttachment(screenshot: app.screenshot()); image.name = "Voice search results"; image.lifetime = .keepAlways; add(image)
     }
     func testPermissionDenialOffersSettingsAndKeepsTypedSearchAvailable() {

@@ -2,10 +2,11 @@ import XCTest
 
 final class SongIdentificationUITests: XCTestCase {
     override func setUpWithError() throws { continueAfterFailure = false }
-    @MainActor private func launch(_ mode: String, largeText: Bool = false) -> XCUIApplication {
+    @MainActor private func launch(_ mode: String, largeText: Bool = false, taggedLayout: Bool = false) -> XCUIApplication {
         let app = XCUIApplication()
         app.launchEnvironment["ARRIFY_UI_TESTING"] = "1"
         app.launchEnvironment["ARRIFY_UI_IDENTIFICATION"] = mode
+        if taggedLayout { app.launchEnvironment["ARRIFY_UI_TAGGED_LAYOUT"] = "1" }
         app.launchArguments += ["-UIPreferredContentSizeCategoryName", largeText ? "UICTContentSizeCategoryAccessibilityXXXL" : "UICTContentSizeCategoryL"]
         app.launch()
         XCTAssertTrue(app.navigationBars["Arrify"].waitForExistence(timeout: 30))
@@ -44,7 +45,7 @@ final class SongIdentificationUITests: XCTestCase {
         XCTAssertFalse(app.staticTexts["songIdentificationListening"].exists)
     }
     @MainActor func testMatchIsAutomaticallySavedWithOptionalShazamAndLibraryActions() {
-        let app = launch("match")
+        let app = launch("match", taggedLayout: true)
         app.buttons["identifySong"].tap()
         XCTAssertTrue(app.staticTexts["identifiedSongTitle"].waitForExistence(timeout: 10))
         XCTAssertEqual(app.staticTexts["identifiedSongTitle"].label, "Just Like a Pill")
@@ -55,7 +56,10 @@ final class SongIdentificationUITests: XCTestCase {
         XCTAssertTrue(librarySong.waitForExistence(timeout: 10))
         XCTAssertTrue(app.buttons["More options for Just Like a Pill"].exists)
         let like = app.buttons["Add to Liked songs: Just Like a Pill"]
-        XCTAssertTrue(like.exists); like.tap()
+        XCTAssertTrue(like.exists)
+        let more = app.buttons["More options for Just Like a Pill"]
+        XCTAssertGreaterThanOrEqual(more.frame.minX - like.frame.maxX, 7.5, "Like and More must have separate, spaced tap targets")
+        like.tap()
         XCTAssertTrue(app.buttons["Remove from Liked songs: Just Like a Pill"].waitForExistence(timeout: 10))
         capture("Song recognized and automatically saved", app)
         let shazam = app.buttons["addTagToShazamLibrary"]
@@ -67,6 +71,9 @@ final class SongIdentificationUITests: XCTestCase {
         app.buttons["closeSongIdentification"].tap()
         openTags(app)
         XCTAssertTrue(app.buttons["taggedSong-12345"].waitForExistence(timeout: 10))
+        XCTAssertEqual(app.staticTexts["taggedSongsCount"].label, "6 songs")
+        XCTAssertTrue(app.buttons["taggedSong-90001"].exists, "Long titles need representative card coverage")
+        XCTAssertTrue(app.descendants(matching: .any)["tagAppleMusicLink"].firstMatch.exists)
         capture("Tagged songs library", app)
         app.buttons["taggedSong-12345"].tap()
         XCTAssertTrue(app.staticTexts["identifiedSongTitle"].waitForExistence(timeout: 10))
@@ -93,14 +100,27 @@ final class SongIdentificationUITests: XCTestCase {
         capture("Contextual microphone access guidance", app)
     }
     @MainActor func testIdentificationKeepsControlsReachableWithLargeText() {
-        let app = launch("match", largeText: true)
+        let app = launch("match", largeText: true, taggedLayout: true)
         app.buttons["identifySong"].tap()
         XCTAssertTrue(app.staticTexts["identifiedSongTitle"].waitForExistence(timeout: 10))
         capture("Identified song with accessibility text", app)
+        let like = app.buttons["Add to Liked songs: Just Like a Pill"]
+        let more = app.buttons["More options for Just Like a Pill"]
+        for _ in 0..<12 where !like.isHittable || !more.isHittable { app.swipeUp(velocity: .slow) }
+        XCTAssertTrue(like.isHittable); XCTAssertTrue(more.isHittable)
+        XCTAssertGreaterThanOrEqual(like.frame.width, 44); XCTAssertGreaterThanOrEqual(more.frame.width, 44)
+        XCTAssertGreaterThanOrEqual(more.frame.minX - like.frame.maxX, 7.5, "Large-text action targets must never touch or overlap")
+        capture("Song actions with accessibility text", app)
         let shazam = app.buttons["addTagToShazamLibrary"]
         for _ in 0..<12 where !shazam.isHittable { app.swipeUp(velocity: .slow) }
         XCTAssertTrue(shazam.isHittable)
         capture("Recognition actions with accessibility text", app)
         XCTAssertTrue(app.buttons["closeSongIdentification"].isHittable)
+        app.buttons["closeSongIdentification"].tap(); openTags(app)
+        let tag = app.buttons["taggedSong-12345"]
+        XCTAssertTrue(tag.waitForExistence(timeout: 10))
+        for _ in 0..<8 where !tag.isHittable { app.swipeUp(velocity: .slow) }
+        XCTAssertTrue(tag.isHittable)
+        capture("Tagged songs library accessibility", app)
     }
 }

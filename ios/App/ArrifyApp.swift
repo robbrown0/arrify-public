@@ -58,7 +58,9 @@ import AVKit
         #if DEBUG
         if ProcessInfo.processInfo.environment["ARRIFY_UI_TESTING"] == "1" {
             if let mode = ProcessInfo.processInfo.environment["ARRIFY_UI_IDENTIFICATION"] {
-                self.songIdentification = SongIdentificationStore(identifier: UITestSongIdentifier(mode: mode))
+                if ProcessInfo.processInfo.environment["ARRIFY_UI_TAGGED_LAYOUT"] == "1" {
+                    self.songIdentification = SongIdentificationStore(identifier: UITestSongIdentifier(mode: mode), files: UITestTaggedSongsFiles())
+                } else { self.songIdentification = SongIdentificationStore(identifier: UITestSongIdentifier(mode: mode)) }
             } else { self.songIdentification = SongIdentificationStore() }
         } else { self.songIdentification = SongIdentificationStore(remote: APITaggedSongsSync(api: api)) }
         #else
