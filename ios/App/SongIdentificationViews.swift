@@ -225,35 +225,46 @@ private struct TaggedSongCard: View {
     let open: () -> Void
     @Environment(\.dynamicTypeSize) private var typeSize
     @ScaledMetric(relativeTo: .title3) private var menuIconSize: CGFloat = 20
+    @ScaledMetric(relativeTo: .body) private var minimumTextWidth: CGFloat = 120
     var body: some View {
-        Group {
-            if typeSize.isAccessibilitySize {
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack(alignment: .top) { artworkButton; Spacer(minLength: 12); more }
-                    titleButton
-                    date.lineLimit(nil).fixedSize(horizontal: false, vertical: true)
-                    if let url = song.appleMusicURL {
-                        HStack { Spacer(minLength: 0); AppleMusicSongLink(url: url) }
+        ViewThatFits(in: .horizontal) {
+            // Large text can still use the horizontal card on a wide window.
+            // Keep both actions beside the metadata, without a badge-only row.
+            HStack(alignment: .center, spacing: 12) {
+                artworkButton
+                metadata.frame(minWidth: minimumTextWidth, idealWidth: minimumTextWidth, maxWidth: .infinity)
+                VStack(alignment: .trailing, spacing: 0) {
+                    more
+                    if song.appleMusicURL != nil {
+                        Spacer(minLength: 0)
+                        musicLink
                     }
-                }
-            } else {
+                }.frame(maxHeight: .infinity)
+            }.fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 12) {
                 HStack(alignment: .center, spacing: 12) {
                     artworkButton
-                    VStack(alignment: .leading, spacing: 0) {
-                        HStack(alignment: .top, spacing: 8) {
-                            titleButton
-                            more
-                        }
-                        HStack(spacing: 8) {
-                            date.lineLimit(1).truncationMode(.tail)
-                            Spacer(minLength: 0)
-                            if let url = song.appleMusicURL { AppleMusicSongLink(url: url, compact: true) }
-                        }.frame(minHeight: 44)
-                    }
+                    Spacer(minLength: 0)
+                    musicLink
+                    more
                 }
+                metadata
             }
         }.padding(.horizontal, 14).padding(.vertical, 8).frame(maxWidth: .infinity, alignment: .leading)
             .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 22))
+    }
+    private var metadata: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            titleButton
+            date.lineLimit(typeSize.isAccessibilitySize ? nil : 1)
+                .truncationMode(.tail).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+    @ViewBuilder private var musicLink: some View {
+        if let url = song.appleMusicURL {
+            AppleMusicSongLink(url: url, compact: true)
+                .accessibilityIdentifier("tagAppleMusicLink-" + song.id)
+        }
     }
     private var artworkButton: some View {
         Button(action: open) {
@@ -272,6 +283,7 @@ private struct TaggedSongCard: View {
     private var date: some View {
         Text(song.discovered, format: .dateTime.weekday(.abbreviated).month(.abbreviated).day().year().hour().minute())
             .font(.caption).foregroundStyle(.secondary)
+            .accessibilityIdentifier("taggedSongDate-" + song.id)
     }
     private var more: some View {
         Menu {

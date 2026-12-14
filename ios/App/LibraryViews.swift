@@ -119,6 +119,7 @@ struct LibraryHome: View {
                 Section { RefreshStatus(loading: model.library.loading, updated: model.library.updated, error: model.library.error) }
             }
             .scrollContentBackground(.hidden).background(Color.black)
+            .accessibilityIdentifier("libraryHome")
             .navigationTitle("Library")
             .toolbar { ToolbarItem(placement: .topBarLeading) {
                 if let image = model.brandIcon { Image(uiImage: image).resizable().scaledToFit().frame(width: 32, height: 32).clipShape(RoundedRectangle(cornerRadius: 7)).accessibilityLabel("Server icon") }

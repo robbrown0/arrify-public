@@ -30,9 +30,19 @@ final class SongIdentificationUITests: XCTestCase {
         let navigation = app.buttons["tabletNavigationMenu"]
         if navigation.exists, navigation.isHittable { navigation.tap(); app.buttons["Tagged songs"].firstMatch.tap(); return }
         app.buttons["Library"].firstMatch.tap()
+        let library = app.descendants(matching: .any)["libraryHome"].firstMatch
+        XCTAssertTrue(library.waitForExistence(timeout: 10))
         let link = app.buttons["taggedSongsLibraryLink"]
-        for _ in 0..<6 where !link.isHittable { app.swipeUp(velocity: .slow) }
-        XCTAssertTrue(link.exists); link.tap()
+        for _ in 0..<12 where !link.isHittable { library.swipeUp(velocity: .slow) }
+        XCTAssertTrue(link.isHittable); link.tap()
+    }
+    @MainActor private func assertMusicBadgeStaysBesideContent(_ app: XCUIApplication) {
+        let badge = app.descendants(matching: .any)["tagAppleMusicLink-12345"].firstMatch
+        let date = app.staticTexts["taggedSongDate-12345"]
+        XCTAssertTrue(badge.exists); XCTAssertTrue(date.exists)
+        XCTAssertGreaterThanOrEqual(badge.frame.width, 44)
+        XCTAssertGreaterThanOrEqual(badge.frame.height, 44)
+        XCTAssertLessThanOrEqual(badge.frame.midY, date.frame.maxY, "The badge belongs beside the card content, not in an extra row below its text")
     }
     @MainActor func testHomeIdentifyStartsImmediatelyAndCancelStopsTheAttempt() {
         let app = launch("listening")
@@ -73,7 +83,7 @@ final class SongIdentificationUITests: XCTestCase {
         XCTAssertTrue(app.buttons["taggedSong-12345"].waitForExistence(timeout: 10))
         XCTAssertEqual(app.staticTexts["taggedSongsCount"].label, "6 songs")
         XCTAssertTrue(app.buttons["taggedSong-90001"].exists, "Long titles need representative card coverage")
-        XCTAssertTrue(app.descendants(matching: .any)["tagAppleMusicLink"].firstMatch.exists)
+        assertMusicBadgeStaysBesideContent(app)
         capture("Tagged songs library", app)
         app.buttons["taggedSong-12345"].tap()
         XCTAssertTrue(app.staticTexts["identifiedSongTitle"].waitForExistence(timeout: 10))
@@ -121,6 +131,7 @@ final class SongIdentificationUITests: XCTestCase {
         XCTAssertTrue(tag.waitForExistence(timeout: 10))
         for _ in 0..<8 where !tag.isHittable { app.swipeUp(velocity: .slow) }
         XCTAssertTrue(tag.isHittable)
+        assertMusicBadgeStaysBesideContent(app)
         capture("Tagged songs library accessibility", app)
     }
 }
