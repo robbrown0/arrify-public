@@ -8,9 +8,12 @@ import XCTest
         app.launchEnvironment["ARRIFY_UI_VOICE_SEARCH"] = mode
         app.launchArguments += ["-UIPreferredContentSizeCategoryName", largeText ? "UICTContentSizeCategoryAccessibilityXXXL" : "UICTContentSizeCategoryL"]
         app.launch()
-        XCTAssertTrue(app.textFields["username"].waitForExistence(timeout: 30))
-        for _ in 0..<6 where !app.textFields["username"].isHittable { app.swipeUp(velocity: .slow) }
-        app.textFields["username"].tap(); app.textFields["username"].typeText("voice-search")
+        XCTAssertTrue(app.navigationBars["Arrify"].waitForExistence(timeout: 30))
+        let username = app.textFields["username"]
+        for _ in 0..<6 where !username.exists || !username.isHittable { app.swipeUp(velocity: .slow) }
+        XCTAssertTrue(username.waitForExistence(timeout: 10))
+        XCTAssertTrue(username.isHittable)
+        username.tap(); username.typeText("voice-search")
         app.secureTextFields["password"].tap(); app.secureTextFields["password"].typeText("fixture")
         for _ in 0..<6 where !app.buttons["signIn"].isHittable { app.swipeUp(velocity: .slow) }
         app.buttons["signIn"].tap()

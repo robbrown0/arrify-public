@@ -57,7 +57,7 @@ struct VoiceSearchView: View {
 /// Siri permission is separate from speech dictation. Ask only when the user
 /// chooses this action; opening Search or connecting CarPlay never prompts.
 struct SiriAuthorizationRow: View {
-    @State private var status = INPreferences.siriAuthorizationStatus()
+    @State private var status = Self.authorizationStatus()
     @State private var requesting = false
     @Environment(\.scenePhase) private var scenePhase
     var body: some View {
@@ -74,6 +74,9 @@ struct SiriAuthorizationRow: View {
                 } label: { Label("Use Arrify with Siri", systemImage: "waveform") }
                     .disabled(requesting).accessibilityIdentifier("enableSiri")
                 Text("Ask Siri to find and play music or audiobooks, including in CarPlay.").font(.footnote).foregroundStyle(.secondary)
+            } else if status == .restricted {
+                Label("Siri is unavailable on this device", systemImage: "waveform")
+                    .foregroundStyle(.secondary)
             } else {
                 if let url = URL(string: UIApplication.openSettingsURLString) {
                     Link(destination: url) { Label("Allow Siri in Settings", systemImage: "waveform") }
@@ -81,7 +84,18 @@ struct SiriAuthorizationRow: View {
                 Text("Siri access is turned off for Arrify.").font(.footnote).foregroundStyle(.secondary)
             }
         }.onChange(of: scenePhase) { _, phase in
-            if phase == .active { status = INPreferences.siriAuthorizationStatus() }
+            if phase == .active { status = Self.authorizationStatus() }
         }
+    }
+
+    private static func authorizationStatus() -> INSiriAuthorizationStatus {
+        #if targetEnvironment(simulator)
+        // CI simulator apps are unsigned. INPreferences raises an Objective-C
+        // exception without the Siri entitlement, including for this read.
+        // Signed device archives must still carry the required entitlement.
+        return .restricted
+        #else
+        return INPreferences.siriAuthorizationStatus()
+        #endif
     }
 }
