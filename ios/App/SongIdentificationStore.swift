@@ -22,7 +22,7 @@ import ArrifyCore
     var songs: [TaggedSong] { snapshot.songs.sorted { $0.discovered == $1.discovered ? $0.id < $1.id : $0.discovered > $1.discovered } }
     var pending: [PendingSongTag] { snapshot.pending.sorted { $0.discovered > $1.discovered } }
     private let identifier: any SongIdentifying
-    private let files: TaggedSongsFiles
+    private let files: any TaggedSongsStoring
     private let remote: (any TaggedSongsSyncing)?
     private let deadline: @MainActor () async throws -> Void
     private let uptime: @MainActor () -> TimeInterval
@@ -30,6 +30,7 @@ import ArrifyCore
     private var account = UUID()
     private var operation = UUID()
     private var revision = 0
+    private var durableSequence = 0
     private var readable = true
     private var foreground = true
     private var carPlayConnected = false
@@ -41,7 +42,7 @@ import ArrifyCore
     private var syncGeneration = UUID()
     private var syncAgain = false
 
-    init(identifier: any SongIdentifying = ShazamSongIdentifier(), files: TaggedSongsFiles = TaggedSongsFiles(), remote: (any TaggedSongsSyncing)? = nil,
+    init(identifier: any SongIdentifying = ShazamSongIdentifier(), files: any TaggedSongsStoring = TaggedSongsFiles(), remote: (any TaggedSongsSyncing)? = nil,
          deadline: @escaping @MainActor () async throws -> Void = { try await Task.sleep(for: .seconds(30)) },
          uptime: @escaping @MainActor () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
         self.identifier = identifier; self.files = files; self.remote = remote; self.deadline = deadline; self.uptime = uptime
@@ -54,6 +55,7 @@ import ArrifyCore
             let value = try await files.load(scope: scope)
             guard account == ticket else { return }
             snapshot = value
+            durableSequence = value.nextSequence
             if remote != nil, !snapshot.accountSyncInitialized {
                 for song in snapshot.songs { enqueue("import", id: song.id, song: song) }
                 snapshot.accountSyncInitialized = true
@@ -69,7 +71,7 @@ import ArrifyCore
     func clear() {
         stop(); retryTask?.cancel(); retryTask = nil; retrying = nil
         cancelSync(); syncError = nil
-        account = UUID(); scope = nil; snapshot = TaggedSongsSnapshot(); phase = .idle
+        account = UUID(); scope = nil; snapshot = TaggedSongsSnapshot(); durableSequence = 0; phase = .idle
         presented = false; readable = true; storageError = nil
         shazamSaving.removeAll(); shazamSaved.removeAll(); shazamError = nil
     }
@@ -276,12 +278,14 @@ import ArrifyCore
             // artwork/store URLs, so a count-only batch could never be sent.
             let encoder = JSONEncoder(); encoder.keyEncodingStrategy = .convertToSnakeCase
             var batch: [TaggedSongMutation] = [], bytes = 256
-            for mutation in snapshot.mutations.prefix(20) {
+            for mutation in snapshot.mutations.prefix(20) where mutation.sequence <= durableSequence {
                 let size = try encoder.encode(mutation).count + 1
                 guard bytes + size <= 120_000 else { break }
                 batch.append(mutation); bytes += size
             }
-            guard !batch.isEmpty else { throw APIError.invalidResponse }
+            // A foreground refresh can arrive while an unrelated local save is
+            // suspended. Its outbox entries must reach disk before any upload.
+            guard !batch.isEmpty else { return }
             let ids = Set(batch.map(\.id))
             let result = try await remote.upload(batch, deviceId: snapshot.syncDeviceId, scope: scope)
             try checkSync(ticket, generation)
@@ -334,11 +338,11 @@ import ArrifyCore
     @discardableResult private func persist() async -> Bool {
         guard let scope, readable else { return false }
         revision += 1
-        let ticket = account
+        let ticket = account, value = snapshot
         do {
-            let saved = try await files.save(snapshot, scope: scope, revision: revision)
+            let saved = try await files.save(value, scope: scope, revision: revision)
             guard account == ticket else { return false }
-            if saved { storageError = nil }
+            if saved { storageError = nil; durableSequence = max(durableSequence, value.nextSequence) }
             return saved
         } catch {
             guard account == ticket else { return false }

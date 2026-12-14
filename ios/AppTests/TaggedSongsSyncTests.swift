@@ -92,6 +92,44 @@ import ArrifyCore
         XCTAssertEqual(records.count, 20); XCTAssertLessThanOrEqual(maximum, 128_000); XCTAssertGreaterThan(batches, 1)
         XCTAssertTrue(current.snapshot.mutations.isEmpty)
     }
+    func testRefreshCannotUploadAnIntentWhileItsLocalSaveIsPendingOrFails() async throws {
+        let backend = TagAccountFixture(), directory = root(), files = HeldTagFiles(directory: directory)
+        let current = SongIdentificationStore(identifier: SyncIdentifier(), files: files, remote: backend)
+        defer { current.clear(); try? FileManager.default.removeItem(at: directory) }
+        await current.configure(scope: "account-A"); await current.syncNow()
+        await files.holdSaves()
+        let save = Task { await current.saveMatchAgain(song) }
+        for _ in 0..<200 { if await files.waiting { break }; try await Task.sleep(for: .milliseconds(5)) }
+        let pending = await files.waiting; XCTAssertTrue(pending)
+        current.refreshAccount()
+        for _ in 0..<200 { if !current.syncing { break }; try await Task.sleep(for: .milliseconds(5)) }
+        let server = await backend.records("account-A")
+        XCTAssertTrue(server.isEmpty, "An unsaved tag must never reach the server")
+        XCTAssertFalse(current.syncing)
+        await files.failPendingSaves(); await save.value
+        await current.syncNow()
+        let afterFailure = await backend.records("account-A")
+        XCTAssertTrue(afterFailure.isEmpty); XCTAssertTrue(current.songs.isEmpty)
+    }
+}
+
+private actor HeldTagFiles: TaggedSongsStoring {
+    private let files: TaggedSongsFiles
+    private var hold = false
+    private var continuations: [CheckedContinuation<Void, Error>] = []
+    init(directory: URL) { files = TaggedSongsFiles(directory: directory) }
+    var waiting: Bool { !continuations.isEmpty }
+    func holdSaves() { hold = true }
+    func failPendingSaves() {
+        hold = false; let pending = continuations; continuations = []
+        for continuation in pending { continuation.resume(throwing: CocoaError(.fileWriteOutOfSpace)) }
+    }
+    func load(scope: String) async throws -> TaggedSongsSnapshot { try await files.load(scope: scope) }
+    func save(_ snapshot: TaggedSongsSnapshot, scope: String, revision: Int) async throws -> Bool {
+        if hold { try await withCheckedThrowingContinuation { continuations.append($0) } }
+        return try await files.save(snapshot, scope: scope, revision: revision)
+    }
+    func remove(scope: String, revision: Int) async throws { try await files.remove(scope: scope, revision: revision) }
 }
 
 @MainActor private final class SyncIdentifier: SongIdentifying {

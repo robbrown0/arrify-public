@@ -51,7 +51,13 @@ struct TaggedSongsSnapshot: Codable, Equatable, Sendable {
 
 /// Serial, atomic, account-scoped storage. Revisions reject late writes after
 /// deletion; a capture cannot accidentally publish into a later signed-in account.
-actor TaggedSongsFiles {
+protocol TaggedSongsStoring: Sendable {
+    func load(scope: String) async throws -> TaggedSongsSnapshot
+    func save(_ snapshot: TaggedSongsSnapshot, scope: String, revision: Int) async throws -> Bool
+    func remove(scope: String, revision: Int) async throws
+}
+
+actor TaggedSongsFiles: TaggedSongsStoring {
     enum Failure: Error { case unreadable, full }
     static let maximumSignatureBytes = 1_048_576
     static let maximumPending = 20
