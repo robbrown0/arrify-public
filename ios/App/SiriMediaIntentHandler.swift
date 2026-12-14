@@ -40,6 +40,7 @@ final class SiriMediaIntentHandler: NSObject, INPlayMediaIntentHandling, @unchec
                     kind = "artist"; name = artist; artist = ""
                 }
             }
+            if kind == "artist" { artist = "" }
             if !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 query = [kind, name, artist].filter { !$0.isEmpty }.joined(separator: " ")
             }

@@ -32,6 +32,8 @@
 	<string>Use Siri and CarPlay to find and play music and audiobooks from your Arrify account.</string>
 	<key>INIntentsSupported</key>
 	<array><string>INPlayMediaIntent</string></array>
+	<key>INSupportedMediaCategories</key>
+	<array><string>INMediaCategoryMusic</string><string>INMediaCategoryAudiobooks</string></array>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Connect to your Arrify server and verify nearby Arrify devices for same-account Lock Screen controls.</string>
 	<key>NSBonjourServices</key>

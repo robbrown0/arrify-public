@@ -64,6 +64,7 @@ final class SiriMediaIntentTests: XCTestCase {
         }
         let supported = Bundle.main.object(forInfoDictionaryKey: "INIntentsSupported") as? [String]
         XCTAssertEqual(supported, ["INPlayMediaIntent"])
+        XCTAssertEqual(Bundle.main.object(forInfoDictionaryKey: "INSupportedMediaCategories") as? [String], ["INMediaCategoryMusic", "INMediaCategoryAudiobooks"])
     }
 }
 
