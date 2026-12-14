@@ -28,12 +28,12 @@ extension PlaybackTransitionTests {
         let item = try XCTUnwrap(player.player.currentItem)
         await transport.setNetworkUnavailable(true)
         player.setSleepTimer(.endOfSong)
-        NotificationCenter.default.post(name: AVPlayerItem.didPlayToEndTimeNotification, object: item)
+        try await postNaturalMusicEnd(player, item: item)
         for _ in 0..<100 where player.sleepTimer.isActive { await Task.yield() }
         XCTAssertFalse(player.sleepTimer.isActive)
         XCTAssertEqual(player.player.rate, 0)
         XCTAssertEqual(player.state?.currentTrackId, 1)
-        NotificationCenter.default.post(name: AVPlayerItem.didPlayToEndTimeNotification, object: item)
+        try await postNaturalMusicEnd(player, item: item)
         try await Task.sleep(for: .milliseconds(100))
         XCTAssertEqual(player.state?.currentTrackId, 1)
         XCTAssertTrue(player.player.currentItem === item)
@@ -43,7 +43,7 @@ extension PlaybackTransitionTests {
         defer { player.stop() }
         player.setSleepTimer(.minutes(90))
         let deadline = player.sleepTimer.deadline
-        NotificationCenter.default.post(name: AVPlayerItem.didPlayToEndTimeNotification, object: try XCTUnwrap(player.player.currentItem))
+        try await postNaturalMusicEnd(player, item: try XCTUnwrap(player.player.currentItem))
         for _ in 0..<200 where player.state?.currentTrackId != 2 { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertEqual(player.state?.currentTrackId, 2)
         XCTAssertEqual(player.sleepTimer.deadline, deadline)

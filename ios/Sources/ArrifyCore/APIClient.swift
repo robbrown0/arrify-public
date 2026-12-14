@@ -693,7 +693,7 @@ public actor APIClient {
     /// support gate using the ordinary bounded server window. The caller must
     /// retain ownership/token fences and download only its requested target.
     public func manifest(deviceId: String, epoch: Int, profile: String, retry: Bool = false, windowCount: Int = 4, currentOnly: Bool = false, forPlayback: Bool = false) async throws -> Manifest {
-        struct Input: Encodable { let deviceId: String; let ownerEpoch: Int; let profile: String; let retry: Bool; let windowCount: Int; let currentOnly: Bool }
+        struct Input: Encodable { let deviceId: String; let ownerEpoch: Int; let profile: String; let retry: Bool; let windowCount: Int; let currentOnly: Bool; let stableSourceRevisions = true }
         let response = try await authorizedResponse("/api/v1/native/playback/manifest", method: "POST",
             body: Self.encoder().encode(Input(deviceId: deviceId, ownerEpoch: epoch, profile: profile, retry: retry,
                 windowCount: forPlayback ? 4 : min(64, max(4, windowCount)), currentOnly: currentOnly)),

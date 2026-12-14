@@ -247,7 +247,7 @@ extension PlaybackTransitionTests {
         XCTAssertTrue(player.playbackProgressConfirmed)
         let ended = try XCTUnwrap(player.player.currentItem)
         player.player.pause()
-        NotificationCenter.default.post(name: AVPlayerItem.didPlayToEndTimeNotification, object: ended)
+        try await postNaturalMusicEnd(player, item: ended)
         XCTAssertFalse(player.showsPauseControl)
         let clock = ended.currentTime().seconds
         await transport.allowTransitionsImmediately(); await transport.releaseNext(); await older.value
@@ -407,7 +407,7 @@ extension PlaybackTransitionTests {
         XCTAssertNil(player.message)
         for id in 2...7 {
             if id.isMultiple(of: 2) { await player.send("next") }
-            else { NotificationCenter.default.post(name: AVPlayerItem.didPlayToEndTimeNotification, object: player.player.currentItem) }
+            else { try await postNaturalMusicEnd(player, item: player.player.currentItem) }
             for _ in 0..<500 where player.state?.currentTrackId != id || !player.playbackProgressConfirmed {
                 player.checkPlaybackProgress()
                 try await Task.sleep(for: .milliseconds(10))
@@ -867,7 +867,7 @@ extension PlaybackTransitionTests {
             let waiting = await probe.waiting, before = await probe.calls
             XCTAssertTrue(waiting)
             let oldItem = try XCTUnwrap(player.player.currentItem)
-            if automatic { NotificationCenter.default.post(name: AVPlayerItem.didPlayToEndTimeNotification, object: oldItem) }
+            if automatic { try await postNaturalMusicEnd(player, item: oldItem) }
             else { await player.send("next") }
             for _ in 0..<300 where player.state?.currentTrackId != 2 || !player.playbackProgressConfirmed {
                 try await Task.sleep(for: .milliseconds(10))

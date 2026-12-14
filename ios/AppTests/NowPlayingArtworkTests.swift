@@ -440,7 +440,7 @@ extension NowPlayingArtworkTests {
         let ended = try XCTUnwrap(coordinator.player.currentItem)
         // The server advances, but its response is lost. Retrying must reconcile
         // that committed play ID instead of sending another next command.
-        NotificationCenter.default.post(name: AVPlayerItem.didPlayToEndTimeNotification, object: ended)
+        try await postNaturalMusicEnd(coordinator, item: ended)
         for _ in 0..<150 where coordinator.state?.currentTrackId != 2 {
             try await Task.sleep(for: .milliseconds(20))
         }

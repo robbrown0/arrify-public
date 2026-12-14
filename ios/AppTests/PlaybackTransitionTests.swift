@@ -7,7 +7,81 @@ import CryptoKit
 @preconcurrency import MediaPlayer
 @testable import Arrify
 
+/// Existing transition tests synthesize EOF to avoid waiting three minutes per
+/// song. Put the real item at a valid end position before sending that event.
+@MainActor func postNaturalMusicEnd(_ coordinator: PlaybackCoordinator, item: AVPlayerItem?) async throws {
+    let item = try XCTUnwrap(item)
+    let duration = item.duration.seconds
+    if coordinator.player.currentItem === item, duration.isFinite, duration > 0 {
+        coordinator.player.pause()
+        let completed = await coordinator.player.seek(to: CMTime(seconds: max(0, duration - 1), preferredTimescale: 600),
+                                                      toleranceBefore: .zero, toleranceAfter: .zero)
+        XCTAssertTrue(completed)
+        XCTAssertGreaterThanOrEqual(item.currentTime().seconds, max(0, duration - 2))
+    }
+    NotificationCenter.default.post(name: AVPlayerItem.didPlayToEndTimeNotification, object: item)
+}
+
 final class PlaybackTransitionTests: XCTestCase {
+    func testMusicEndValidationPreservesToleranceAndUnknownDurationBehavior() {
+        XCTAssertTrue(MusicEndValidation.isPremature(position: 24, duration: 187.008))
+        XCTAssertFalse(MusicEndValidation.isPremature(position: 178.155, duration: 178.991))
+        XCTAssertFalse(MusicEndValidation.isPremature(position: 185, duration: 187))
+        XCTAssertFalse(MusicEndValidation.isPremature(position: 187, duration: 187))
+        XCTAssertFalse(MusicEndValidation.isPremature(position: 0.5, duration: 1))
+        XCTAssertFalse(MusicEndValidation.isPremature(position: 24, duration: .nan))
+        XCTAssertFalse(MusicEndValidation.isPremature(position: .nan, duration: 187))
+        XCTAssertFalse(MusicEndValidation.isPremature(position: 24, duration: .infinity))
+        XCTAssertFalse(MusicEndValidation.isPremature(position: 0, duration: 0))
+    }
+
+    @MainActor func testPrematureEndDuringRecoveryKeepsSongCursorAndSleepTimer() async throws {
+        let (player, transport) = try await fixture(cachedNext: true, monitorNetwork: false)
+        defer { player.stop(); Task { await transport.releaseMedia() } }
+        let original = try XCTUnwrap(player.player.currentItem)
+        player.player.pause()
+        await player.player.seek(to: CMTime(seconds: 24, preferredTimescale: 600))
+        player.setSleepTimer(.endOfSong)
+        player.cache.invalidate(1)
+        await transport.delayMedia()
+        player.recoverServerRoute()
+        for _ in 0..<200 { if await transport.mediaWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
+        let waiting = await transport.mediaWaiting
+        XCTAssertTrue(waiting)
+        XCTAssertTrue(player.recovering)
+        NotificationCenter.default.post(name: AVPlayerItem.didPlayToEndTimeNotification, object: original)
+        for _ in 0..<10 { await Task.yield() }
+        XCTAssertEqual(player.state?.currentTrackId, 1)
+        XCTAssertTrue(player.player.currentItem === original)
+        XCTAssertTrue(player.recovering, "Early EOF cannot cancel the active recovery")
+        XCTAssertTrue(player.sleepTimer.isActive, "An incomplete song cannot consume its sleep timer")
+        let commits = await transport.nextCommits
+        XCTAssertEqual(commits, 0)
+        await transport.releaseMedia()
+        for _ in 0..<1000 where player.recovering || !player.playbackProgressConfirmed { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertFalse(player.recovering)
+        XCTAssertTrue(player.playbackProgressConfirmed)
+        XCTAssertEqual(player.state?.currentTrackId, 1)
+        XCTAssertGreaterThanOrEqual(player.player.currentTime().seconds, 24)
+        XCTAssertTrue(player.sleepTimer.isActive)
+    }
+
+    @MainActor func testPrematureEndStartsRecoveryWithoutAdvancingCachedSuccessor() async throws {
+        let (player, transport) = try await fixture(cachedNext: true, monitorNetwork: false)
+        defer { player.stop() }
+        player.player.pause()
+        await player.player.seek(to: CMTime(seconds: 24, preferredTimescale: 600))
+        let original = try XCTUnwrap(player.player.currentItem)
+        NotificationCenter.default.post(name: AVPlayerItem.didPlayToEndTimeNotification, object: player.player.currentItem)
+        for _ in 0..<1000 where player.player.currentItem === original { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertFalse(player.player.currentItem === original, "Premature EOF must start same-song recovery")
+        for _ in 0..<1000 where !player.playbackProgressConfirmed || player.recovering { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(player.state?.currentTrackId, 1)
+        let commits = await transport.nextCommits
+        XCTAssertEqual(commits, 0)
+        XCTAssertTrue(player.playbackProgressConfirmed)
+        XCTAssertGreaterThanOrEqual(player.player.currentTime().seconds, 24)
+    }
     @MainActor func permanentDownloads(_ playback: PlaybackCoordinator) async throws -> (MusicDownloads, MusicDownloadCollection, URL) {
         let base = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         let scopeValue = await playback.api.musicCacheScope(), scope = try XCTUnwrap(scopeValue)
@@ -151,9 +225,9 @@ final class PlaybackTransitionTests: XCTestCase {
         defer { player.stop() }
         await transport.allowTransitionsImmediately()
         let retired = try XCTUnwrap(player.player.currentItem)
-        NotificationCenter.default.post(name: AVPlayerItem.didPlayToEndTimeNotification, object: retired)
+        try await postNaturalMusicEnd(player, item: retired)
         for _ in 0..<200 { if await transport.nextCommits == 1 { break }; try await Task.sleep(for: .milliseconds(10)) }
-        for _ in 0..<3 { NotificationCenter.default.post(name: AVPlayerItem.didPlayToEndTimeNotification, object: retired) }
+        for _ in 0..<3 { try await postNaturalMusicEnd(player, item: retired) }
         await player.reconcile()
         let commits = await transport.nextCommits
         XCTAssertEqual(commits, 1)
@@ -431,7 +505,7 @@ final class PlaybackTransitionTests: XCTestCase {
         let next = player.player.items()[1]
         await transport.failTransitions(true)
         player.player.pause()
-        NotificationCenter.default.post(name: AVPlayerItem.didPlayToEndTimeNotification, object: first)
+        try await postNaturalMusicEnd(player, item: first)
         for _ in 0..<100 where player.state?.currentTrackId != 2 { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertEqual(player.state?.currentTrackId, 2)
         XCTAssertTrue(player.player.currentItem === next)
@@ -497,7 +571,7 @@ final class PlaybackTransitionTests: XCTestCase {
         let first = try XCTUnwrap(player.player.currentItem)
         let next = player.player.items()[1]
         player.player.pause()
-        NotificationCenter.default.post(name: AVPlayerItem.didPlayToEndTimeNotification, object: first)
+        try await postNaturalMusicEnd(player, item: first)
         for _ in 0..<100 { if await transport.nextWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertTrue(player.player.currentItem === next,"The cached successor must be retained before its acknowledgement")
         await transport.releaseNext()
@@ -1345,7 +1419,7 @@ final class PlaybackTransitionTests: XCTestCase {
         let first = try XCTUnwrap(player.player.currentItem)
         let next = player.player.items()[1]
         player.player.pause()
-        NotificationCenter.default.post(name: AVPlayerItem.didPlayToEndTimeNotification, object: first)
+        try await postNaturalMusicEnd(player, item: first)
         for _ in 0..<500 { if await transport.nextWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
         session.hold = true
         await transport.releaseNext()
@@ -1555,7 +1629,7 @@ final class PlaybackTransitionTests: XCTestCase {
             return
         }
         player.player.pause()
-        NotificationCenter.default.post(name: AVPlayerItem.didPlayToEndTimeNotification, object: first)
+        try await postNaturalMusicEnd(player, item: first)
         for _ in 0..<100 { if await transport.nextWaiting { break }; try await Task.sleep(for: .milliseconds(10)) }
         let waiting = await transport.nextWaiting
         XCTAssertTrue(waiting)
@@ -1580,7 +1654,7 @@ final class PlaybackTransitionTests: XCTestCase {
         await transport.failTransitions(true)
         let first = try XCTUnwrap(player.player.currentItem)
         player.player.pause()
-        NotificationCenter.default.post(name: AVPlayerItem.didPlayToEndTimeNotification, object: first)
+        try await postNaturalMusicEnd(player, item: first)
         for _ in 0..<500 where player.message != "Could not confirm the next song. Tap Next to retry." {
             try await Task.sleep(for: .milliseconds(20))
         }
@@ -1603,7 +1677,7 @@ final class PlaybackTransitionTests: XCTestCase {
         await transport.failTransitions(true)
         let first = try XCTUnwrap(player.player.currentItem)
         player.player.pause()
-        NotificationCenter.default.post(name: AVPlayerItem.didPlayToEndTimeNotification, object: first)
+        try await postNaturalMusicEnd(player, item: first)
         for _ in 0..<500 where player.message != "Could not confirm the next song. Tap Next to retry." {
             try await Task.sleep(for: .milliseconds(20))
         }

@@ -594,7 +594,17 @@ struct PlaybackNetworkSnapshot: Sendable {
             // Record the accepted end before cancellation, so logs distinguish an
             // end causing recovery cancellation from cancellation causing an end.
             if let item = owner.player.currentItem {
-                PlaybackDiagnostics.event("item-ended position=\(item.currentTime().seconds) duration=\(item.duration.seconds) recovering=\(owner.recovering)")
+                let position = item.currentTime().seconds, duration = item.duration.seconds
+                // A truncated stream can emit EOF while a replacement is still
+                // recovering. It must not consume the queue or an end-of-song
+                // timer. Keep recovery on this occurrence and its saved cursor.
+                if MusicEndValidation.isPremature(position: position, duration: duration) {
+                    PlaybackDiagnostics.event("item-ended-premature position=\(position) duration=\(duration) recovering=\(owner.recovering)")
+                    _ = owner.playbackFailure(.prematureEnd, item: item)
+                    if !owner.recovering { owner.recoverServerRoute() }
+                    return
+                }
+                PlaybackDiagnostics.event("item-ended position=\(position) duration=\(duration) recovering=\(owner.recovering)")
             }
             if owner.checkSleepTimer(songEnded: true) { return }
             owner.cancelRecovery()
@@ -4207,10 +4217,19 @@ struct PlaybackTransferObservation {
     }
 }
 
+enum MusicEndValidation {
+    static func isPremature(position: Double, duration: Double) -> Bool {
+        // AVFoundation can end just before its reported duration (the observed
+        // normal EOF was 0.84 seconds early). Unknown durations retain the
+        // framework's ordinary EOF behavior instead of blocking a valid end.
+        position.isFinite && duration.isFinite && position >= 0 && duration > 0 && position < duration - 2
+    }
+}
+
 struct PlaybackFailure: Error {
     enum Reason: String, Sendable {
         case readinessTimeout = "readiness-timeout", itemFailed = "item-failed", itemNotReady = "item-not-ready"
-        case itemReplaced = "item-replaced", progressTimeout = "progress-timeout"
+        case itemReplaced = "item-replaced", progressTimeout = "progress-timeout", prematureEnd = "premature-end"
         case seekTimeout = "seek-timeout", seekFailed = "seek-failed"
         case manifestUnavailable = "manifest-unavailable", manifestExhausted = "manifest-exhausted"
         case preparationTimeout = "preparation-timeout"
