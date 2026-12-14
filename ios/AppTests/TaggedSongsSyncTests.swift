@@ -64,6 +64,18 @@ import ArrifyCore
         await backend.release(); await Task.yield()
         XCTAssertTrue(current.songs.isEmpty); XCTAssertNil(current.syncError)
     }
+    func testUnchangedRefreshDoesNotRewriteTheProtectedOfflineHistory() async throws {
+        let backend = TagAccountFixture(), directory = root(), current = store(backend, root: directory)
+        defer { current.clear(); try? FileManager.default.removeItem(at: directory) }
+        await current.configure(scope: "account-A"); await current.saveMatchAgain(song); await current.syncNow()
+        let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        let file = try XCTUnwrap(files.first { $0.pathExtension == "json" })
+        let before = try FileManager.default.attributesOfItem(atPath: file.path)[.modificationDate] as? Date
+        try await Task.sleep(for: .milliseconds(1100))
+        await current.syncNow()
+        let after = try FileManager.default.attributesOfItem(atPath: file.path)[.modificationDate] as? Date
+        XCTAssertEqual(before, after)
+    }
 }
 
 @MainActor private final class SyncIdentifier: SongIdentifying {

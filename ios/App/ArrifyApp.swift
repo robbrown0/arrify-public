@@ -139,7 +139,7 @@ import AVKit
             Task { await self?.recoverReads() }
         }
         RemoteControlRuntime.api = api
-        songIdentification.willCapture = { [weak voiceSearch] in voiceSearch?.cancel() }
+        self.songIdentification.willCapture = { [weak voiceSearch] in voiceSearch?.cancel() }
         voiceSearch.onCapture = { [weak playback, weak books] in
             let player = playback?.player
             let musicActive = playback?.controlsLocalOutput == true && (player?.rate ?? 0) > 0
@@ -771,6 +771,7 @@ struct SettingsView: View {
                     NavigationLink("Audio output diagnostics") { AudioRouteDiagnosticsView(playback: model.playback) }
                     #endif
                 }
+                Section("Siri") { SiriAuthorizationRow() }
                 Section("Lock Screen") {
                     Toggle("Automatic Lock Screen controls", isOn: Binding(get: { model.playback.remoteActivity.automatic }, set: { model.playback.remoteActivity.automatic = $0 }))
                     Text("Follow playback from another device on the same account while connected to Wi-Fi on the same local network. Open Arrify once to connect; iOS manages Lock Screen availability.").font(.footnote)

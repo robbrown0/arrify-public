@@ -5,7 +5,7 @@ import Observation
 
 enum VoiceSearchFailure: Error { case microphoneDenied, speechDenied, unavailable, carPlay }
 @MainActor protocol VoiceSearchCapturing: AnyObject {
-    func start(keepPlaybackActive: Bool, onText: @escaping @MainActor (String, Bool) -> Void) async throws
+    func start(willCapture: @escaping @MainActor () -> Bool, onText: @escaping @MainActor (String, Bool) -> Void) async throws
     func stop()
 }
 struct VoiceSearchPlaybackLease {
@@ -52,9 +52,12 @@ struct VoiceSearchPlaybackLease {
             do {
                 // Duck only this app's existing players, and restore their own
                 // gain after input. Hardware volume and remote outputs are untouched.
-                let playback = onCapture?()
-                restorePlayback = playback?.restore
-                try await capture.start(keepPlaybackActive: playback?.active == true) { [weak self] text, final in
+                try await capture.start(willCapture: { [weak self] in
+                    guard let self, self.generation == ticket else { return false }
+                    let playback = self.onCapture?()
+                    self.restorePlayback = playback?.restore
+                    return playback?.active == true
+                }) { [weak self] text, final in
                     guard let self, self.generation == ticket else { return }
                     self.receive(text, final: final, ticket: ticket)
                 }
@@ -99,21 +102,21 @@ struct VoiceSearchPlaybackLease {
         silence?.cancel(); silence = nil; deadline?.cancel(); deadline = nil
         restorePlayback?(); restorePlayback = nil
     }
-    func cancel() { endCapture(); deliver = nil; phase = .idle; presented = false }
+    func cancel() { endCapture(); deliver = nil; transcript = ""; phase = .idle; presented = false }
 }
 
 /// Owns the microphone only between Start and Stop. The session snapshot is
 /// restored only if no subsequent player/call has replaced this capture policy.
 @MainActor final class SystemVoiceSearchCapture: VoiceSearchCapturing {
+    private static let captureOptions: AVAudioSession.CategoryOptions = [.allowBluetooth, .allowAirPlay, .defaultToSpeaker, .mixWithOthers, .duckOthers]
     private var engine: AVAudioEngine?
     private var recognition: SFSpeechRecognitionTask?
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var generation = UUID()
     private var keepPlaybackActive = false
     private var sessionSnapshot: (AVAudioSession.Category, AVAudioSession.Mode, AVAudioSession.RouteSharingPolicy, AVAudioSession.CategoryOptions)?
-    func start(keepPlaybackActive: Bool, onText: @escaping @MainActor (String, Bool) -> Void) async throws {
+    func start(willCapture: @escaping @MainActor () -> Bool, onText: @escaping @MainActor (String, Bool) -> Void) async throws {
         stop(); let ticket = generation
-        self.keepPlaybackActive = keepPlaybackActive
         guard await AVAudioApplication.requestRecordPermission() else { throw VoiceSearchFailure.microphoneDenied }
         guard generation == ticket, !Task.isCancelled else { throw CancellationError() }
         let authorization = await withCheckedContinuation { continuation in
@@ -122,10 +125,12 @@ struct VoiceSearchPlaybackLease {
         guard authorization == .authorized else { throw VoiceSearchFailure.speechDenied }
         guard generation == ticket, !Task.isCancelled else { throw CancellationError() }
         guard let recognizer = SFSpeechRecognizer(locale: .current), recognizer.isAvailable else { throw VoiceSearchFailure.unavailable }
+        keepPlaybackActive = willCapture()
+        guard generation == ticket, !Task.isCancelled else { throw CancellationError() }
         let session = AVAudioSession.sharedInstance()
         sessionSnapshot = (session.category, session.mode, session.routeSharingPolicy, session.categoryOptions)
         do {
-            try session.setCategory(.playAndRecord, mode: .default, options: [.allowBluetooth, .allowAirPlay, .mixWithOthers, .duckOthers])
+            try session.setCategory(.playAndRecord, mode: .default, policy: .default, options: Self.captureOptions)
             try session.setActive(true)
             let engine = AVAudioEngine(), request = SFSpeechAudioBufferRecognitionRequest()
             request.shouldReportPartialResults = true
@@ -153,7 +158,7 @@ struct VoiceSearchPlaybackLease {
         if let previous = sessionSnapshot {
             sessionSnapshot = nil
             let session = AVAudioSession.sharedInstance()
-            if session.category == .playAndRecord, session.mode == .default {
+            if session.category == .playAndRecord, session.mode == .default, session.routeSharingPolicy == .default, session.categoryOptions == Self.captureOptions {
                 if !keepPlaybackActive { try? session.setActive(false, options: .notifyOthersOnDeactivation) }
                 try? session.setCategory(previous.0, mode: previous.1, policy: previous.2, options: previous.3)
                 if keepPlaybackActive { try? session.setActive(true) }
@@ -176,8 +181,9 @@ private final class VoiceSearchBufferSink: @unchecked Sendable {
     private let mode: String
     private var task: Task<Void, Never>?
     init(mode: String) { self.mode = mode }
-    func start(keepPlaybackActive: Bool, onText: @escaping @MainActor (String, Bool) -> Void) async throws {
+    func start(willCapture: @escaping @MainActor () -> Bool, onText: @escaping @MainActor (String, Bool) -> Void) async throws {
         if mode == "denied" { throw VoiceSearchFailure.speechDenied }
+        _ = willCapture()
         task = Task {
             do { try await Task.sleep(for: .seconds(1)) } catch { return }
             onText("Just Like a Pill", true)

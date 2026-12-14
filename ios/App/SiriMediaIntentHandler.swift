@@ -17,7 +17,7 @@ final class SiriMediaIntentHandler: NSObject, INPlayMediaIntentHandling, @unchec
         }
         init(_ intent: INPlayMediaIntent) {
             identifiers = (intent.mediaItems ?? []).compactMap(\.identifier)
-            shuffled = intent.playShuffled?.boolValue == true
+            shuffled = intent.playShuffled == true
             let search = intent.mediaSearch
             audiobook = search?.mediaType == .audioBook
             let name = search?.mediaName ?? intent.mediaItems?.first?.title ?? ""
@@ -37,7 +37,7 @@ final class SiriMediaIntentHandler: NSObject, INPlayMediaIntentHandling, @unchec
             }
             supported = identifiers.count <= 1 && [.unknown, .now].contains(intent.playbackQueueLocation)
                 && [.unknown, .none].contains(intent.playbackRepeatMode)
-                && (intent.playbackSpeed == nil || intent.playbackSpeed?.doubleValue == 1)
+                && (intent.playbackSpeed == nil || intent.playbackSpeed == 1)
         }
     }
     enum Selection: Sendable { case content(SiriContentReference, shuffle: Bool), resumeMusic, resumeAudiobook }

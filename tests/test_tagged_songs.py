@@ -106,3 +106,9 @@ class TaggedSongsTests(unittest.TestCase):
         for table in ('tagged_songs', 'tagged_song_state', 'tagged_song_devices'):
             self.assertEqual(self.accounts.db.execute('SELECT count(*) FROM ' + table + ' WHERE user_id=?', (self.uid,)).fetchone()[0], 0)
         with self.assertRaises(PermissionError): self.send(self.mutation())
+
+    def test_unchanged_reads_and_old_retries_do_not_write_the_database(self):
+        change = self.mutation(); self.send(change)
+        before = self.accounts.db.total_changes
+        tagged_songs.page(self.accounts, self.uid, '/tags'); self.send(change)
+        self.assertEqual(self.accounts.db.total_changes, before)

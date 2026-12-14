@@ -19,7 +19,7 @@ import ArrifyCore
     private(set) var shazamError: String?
     var presented = false
     var willCapture: (@MainActor () -> Void)?
-    var songs: [TaggedSong] { snapshot.songs.sorted { $0.discovered > $1.discovered } }
+    var songs: [TaggedSong] { snapshot.songs.sorted { $0.discovered == $1.discovered ? $0.id < $1.id : $0.discovered > $1.discovered } }
     var pending: [PendingSongTag] { snapshot.pending.sorted { $0.discovered > $1.discovered } }
     private let identifier: any SongIdentifying
     private let files: TaggedSongsFiles
@@ -308,7 +308,9 @@ import ArrifyCore
                     else if let song = mutation.song { merged[mutation.shazamId] = TaggedSong(song) }
                 }
                 let previous = snapshot.songs
-                snapshot.songs = Array(merged.values)
+                let updated = merged.values.sorted { $0.discovered == $1.discovered ? $0.id < $1.id : $0.discovered > $1.discovered }
+                guard updated != previous else { return }
+                snapshot.songs = updated
                 guard await persist() else {
                     if account == ticket, syncGeneration == generation { snapshot.songs = previous }
                     throw APIError.invalidResponse

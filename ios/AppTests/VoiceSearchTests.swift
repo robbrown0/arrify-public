@@ -52,14 +52,14 @@ import XCTest
         try await wait { store.phase == .noSpeech }
         XCTAssertFalse(capture.recording)
     }
-    func testPermissionFailureRestoresTheExistingPlayerGain() async throws {
+    func testPermissionFailureDoesNotChangeTheExistingPlayerGain() async throws {
         let capture = SearchCaptureFixture(); capture.failure = VoiceSearchFailure.speechDenied
         let store = VoiceSearchStore(capture: capture)
         var restored = 0
         store.onCapture = { VoiceSearchPlaybackLease(active: true, restore: { restored += 1 }) }
         store.start { _ in XCTFail("Denied input must not search") }
         try await wait { store.phase == .denied }
-        XCTAssertEqual(restored, 1); XCTAssertFalse(capture.recording)
+        XCTAssertEqual(restored, 0); XCTAssertFalse(capture.recording)
     }
     func testFinalServiceErrorRetainsTheAlreadyTranscribedUtterance() async throws {
         let capture = SearchCaptureFixture(), store = VoiceSearchStore(capture: capture)
@@ -74,9 +74,10 @@ import XCTest
     var starts = 0, recording = false, keptPlaybackActive = false
     var failure: Error?
     var receive: (@MainActor (String, Bool) -> Void)?
-    func start(keepPlaybackActive: Bool, onText: @escaping @MainActor (String, Bool) -> Void) async throws {
-        starts += 1; keptPlaybackActive = keepPlaybackActive
+    func start(willCapture: @escaping @MainActor () -> Bool, onText: @escaping @MainActor (String, Bool) -> Void) async throws {
+        starts += 1
         if let failure { throw failure }
+        keptPlaybackActive = willCapture()
         recording = true; receive = onText
     }
     func stop() { recording = false; receive = nil }

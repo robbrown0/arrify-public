@@ -1,4 +1,4 @@
-"""Account-owned recognition metadata, durable intent receipts and deletion markers.
+"""Account-owned recognition metadata, ordered retry watermarks and deletion markers.
 
 Imports never replace an existing record, including a deletion marker. Explicit
 tag/remove intents are serialized in server arrival order. Replaying an intent
@@ -138,8 +138,9 @@ def synchronize(accounts, uid, value, authorize):
                 # A durable per-device watermark makes even arbitrarily old
                 # retries harmless, without retaining an unbounded event log.
                 acknowledged.append(checked['operation_id'])
-        accounts.db.execute('INSERT INTO tagged_song_devices VALUES(?,?,?) ON CONFLICT(user_id,device_id) DO UPDATE SET sequence=excluded.sequence',
-                            (uid, device.lower(), watermark))
+        if current is None or watermark > current[0]:
+            accounts.db.execute('INSERT INTO tagged_song_devices VALUES(?,?,?) ON CONFLICT(user_id,device_id) DO UPDATE SET sequence=excluded.sequence',
+                                (uid, device.lower(), watermark))
         return {'acknowledged': acknowledged}
 
 

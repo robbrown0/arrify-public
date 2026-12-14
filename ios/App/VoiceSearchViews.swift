@@ -1,8 +1,9 @@
 import SwiftUI
+@preconcurrency import Intents
 
 struct VoiceSearchButton: View {
     let model: AppModel
-    let onQuery: (String) -> Void
+    let onQuery: @MainActor (String) -> Void
     var body: some View {
         Button { model.beginVoiceSearch(onQuery: onQuery) } label: {
             Image(systemName: "mic.fill").frame(minWidth: 44, minHeight: 44)
@@ -15,12 +16,13 @@ struct VoiceSearchButton: View {
 struct VoiceSearchView: View {
     let store: VoiceSearchStore
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var body: some View {
         NavigationStack {
             ScrollView {
             VStack(spacing: 24) {
                 Image(systemName: "waveform").font(.system(size: 56)).foregroundStyle(.green)
-                    .symbolEffect(.variableColor, options: .repeating, isActive: store.phase == .listening)
+                    .symbolEffect(.variableColor, options: .repeating, isActive: store.phase == .listening && !reduceMotion)
                     .accessibilityHidden(true)
                 switch store.phase {
                 case .preparing: ProgressView("Getting ready…")
@@ -49,5 +51,37 @@ struct VoiceSearchView: View {
                 .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { store.cancel() } } }
         }.preferredColorScheme(.dark).presentationDetents(typeSize.isAccessibilitySize ? [.large] : [.medium, .large]).presentationDragIndicator(.visible)
             .interactiveDismissDisabled(store.phase == .listening || store.phase == .preparing)
+    }
+}
+
+/// Siri permission is separate from speech dictation. Ask only when the user
+/// chooses this action; opening Search or connecting CarPlay never prompts.
+struct SiriAuthorizationRow: View {
+    @State private var status = INPreferences.siriAuthorizationStatus()
+    @State private var requesting = false
+    @Environment(\.scenePhase) private var scenePhase
+    var body: some View {
+        Group {
+            if status == .authorized {
+                Label("Use Arrify with Siri", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                Text("Try “Play my playlist in Arrify” or “Resume my audiobook in Arrify.”").font(.footnote).foregroundStyle(.secondary)
+            } else if status == .notDetermined {
+                Button {
+                    requesting = true
+                    INPreferences.requestSiriAuthorization { result in
+                        Task { @MainActor in status = result; requesting = false }
+                    }
+                } label: { Label("Use Arrify with Siri", systemImage: "waveform") }
+                    .disabled(requesting).accessibilityIdentifier("enableSiri")
+                Text("Ask Siri to find and play music or audiobooks, including in CarPlay.").font(.footnote).foregroundStyle(.secondary)
+            } else {
+                if let url = URL(string: UIApplication.openSettingsURLString) {
+                    Link(destination: url) { Label("Allow Siri in Settings", systemImage: "waveform") }
+                }
+                Text("Siri access is turned off for Arrify.").font(.footnote).foregroundStyle(.secondary)
+            }
+        }.onChange(of: scenePhase) { _, phase in
+            if phase == .active { status = INPreferences.siriAuthorizationStatus() }
+        }
     }
 }
