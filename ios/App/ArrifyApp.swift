@@ -10,6 +10,8 @@ import AVKit
     let artwork: ArtworkStore
     let books: AudiobookStore
     let musicDownloads: MusicDownloads
+    let songIdentification: SongIdentificationStore
+    var musicPlayerPresented = false
     let homeQuickActions: HomeScreenQuickActionInbox
     private let resumeHistory: HomeScreenResumeHistory
     private var resumeHistoryScope: String?
@@ -30,8 +32,18 @@ import AVKit
     private var signingOut=false
     init(api suppliedAPI: APIClient? = nil, playback suppliedPlayback: PlaybackCoordinator? = nil,
          books suppliedBooks: AudiobookStore? = nil, musicDownloads suppliedDownloads: MusicDownloads? = nil, quickActions: HomeScreenQuickActionInbox = .shared,
-         resumeHistory: HomeScreenResumeHistory = HomeScreenResumeHistory()) {
+         resumeHistory: HomeScreenResumeHistory = HomeScreenResumeHistory(), songIdentification: SongIdentificationStore? = nil) {
         homeQuickActions = quickActions; self.resumeHistory = resumeHistory
+        if let songIdentification { self.songIdentification = songIdentification }
+        else {
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["ARRIFY_UI_TESTING"] == "1", let mode = ProcessInfo.processInfo.environment["ARRIFY_UI_IDENTIFICATION"] {
+            self.songIdentification = SongIdentificationStore(identifier: UITestSongIdentifier(mode: mode))
+        } else { self.songIdentification = SongIdentificationStore() }
+        #else
+        self.songIdentification = SongIdentificationStore()
+        #endif
+        }
         if let suppliedAPI { api = suppliedAPI }
         else if let existing = RemoteControlRuntime.api { api = existing }
         else {
@@ -124,6 +136,11 @@ import AVKit
         let session = try? await api.sessionScope()
         guard ticket == authenticationGeneration, signedIn else { return }
         resumeHistoryScope = stable ?? session
+        if let scope = musicScope {
+            await songIdentification.configure(scope: scope)
+            guard ticket == authenticationGeneration, signedIn else { return }
+            homeQuickActions.canIdentify(authentication: ticket)
+        }
         // Locally restored credentials supply the account scope, or a narrower
         // legacy session-family scope that remains stable across token rotation.
         if let musicScope {
@@ -142,9 +159,14 @@ import AVKit
     }
     private func userPlaybackIntent() {
         homeQuickActions.userPlaybackIntent()
+        songIdentification.stop()
         if SiriPlaybackContext.delivery == nil { siriGeneration = UUID(); siriTask?.cancel() }
     }
     private func performHomeQuickAction(_ action: HomeScreenQuickAction, authentication ticket: UUID, reportsFailure: Bool = true) async -> Bool {
+        if action == .identify {
+            guard ticket == authenticationGeneration, signedIn, !Task.isCancelled else { return false }
+            return songIdentification.startFromQuickAction()
+        }
         guard ticket == authenticationGeneration, signedIn, !restoring, !Task.isCancelled else { return false }
         let succeeded: Bool
         switch action {
@@ -163,6 +185,7 @@ import AVKit
             if reportsFailure, !succeeded, ticket == authenticationGeneration, !Task.isCancelled {
                 quickActionMessage = books.message ?? "Choose an audiobook to start listening."
             }
+        case .identify: return false // Handled before optional playback restoration.
         }
         guard ticket == authenticationGeneration, signedIn, !Task.isCancelled else { return false }
         // Optional book/provider warming follows the explicit resume operation.
@@ -292,6 +315,7 @@ import AVKit
         guard event == "sign-in-required" else { return }
         authenticationGeneration=UUID(); homeQuickActions.authenticationChanged(authenticationGeneration); resumeHistoryScope = nil
         homeQuickActions.restored(authentication: authenticationGeneration, signedIn: false)
+        songIdentification.clear(); musicPlayerPresented = false
         books.clear(); playback.stop(); musicDownloads.clear(); library.clear(); favorites.clear(); artwork.clear()
         signedIn = false; error = "Your session has ended. Please sign in again."
         await playback.remoteActivity.stop()
@@ -349,6 +373,7 @@ import AVKit
         guard !signingOut else { return }
         authenticationGeneration=UUID(); let ticket=authenticationGeneration
         homeQuickActions.authenticationChanged(ticket); resumeHistoryScope = nil
+        songIdentification.clear(); musicPlayerPresented = false
         do {
             try await api.login(endpoint: endpoint, homeEndpoint: homeEndpoint, username: username, password: password, deviceName: UIDevice.current.model)
             guard ticket==authenticationGeneration else { return }
@@ -394,6 +419,8 @@ import AVKit
         await RemoteControlDiagnostics.clear()
         await resumeHistoryWrite?.value
         if let scope = resumeHistoryScope { await resumeHistory.remove(scope: scope) }
+        do { try await songIdentification.eraseAccountFiles() }
+        catch { self.error = "Your account was deleted, but Tagged songs could not be removed from this device." }
         await logout()
         accountDeleted = true
     }
@@ -402,6 +429,7 @@ import AVKit
         signingOut=true; authenticationGeneration=UUID(); signedIn=false; restoring=true
         homeQuickActions.authenticationChanged(authenticationGeneration); resumeHistoryScope = nil
         quickActionMessage = nil
+        songIdentification.clear(); musicPlayerPresented = false
         defer {
             signingOut=false; restoring=false
             homeQuickActions.restored(authentication: authenticationGeneration, signedIn: false)
@@ -437,6 +465,15 @@ import AVKit
                 else { SignInView(model: model) }
             }
             .tint(.green).preferredColorScheme(.dark)
+            .fullScreenCover(isPresented: Binding(get: { model.songIdentification.presented || model.musicPlayerPresented || model.books.presented }, set: { visible in
+                if !visible { model.songIdentification.close(); model.musicPlayerPresented = false; model.books.presented = false }
+            })) {
+                Group {
+                    if model.songIdentification.presented { SongIdentificationView(model: model) }
+                    else if model.books.presented { AudiobookPlayer(model: model) }
+                    else { NowPlayingView(model: model) }
+                }.tint(.green).preferredColorScheme(.dark)
+            }
             .alert("Account deleted", isPresented: $model.accountDeleted) {
                 Button("OK", role: .cancel) {}
             } message: { Text("Your account and personal data have been deleted. You are signed out on all devices.") }
@@ -444,6 +481,7 @@ import AVKit
                 Button("OK", role: .cancel) { model.quickActionMessage = nil }
             } message: { Text(model.quickActionMessage ?? "") }
             .task {
+                model.songIdentification.setForeground(scenePhase == .active)
                 PlaybackDiagnostics.event("launch build=" + (Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "unknown"))
                 PlaybackDiagnostics.configure(active: scenePhase == .active)
                 await AppRuntime.setPhoneActive(scenePhase == .active)
@@ -456,7 +494,12 @@ import AVKit
             .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name.NSProcessInfoPowerStateDidChange)) { _ in model.playback.resilience.refresh() }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in PerformanceDiagnostics.memoryWarning() }
             .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)) { _ in PerformanceDiagnostics.update(diagnosticContext) }
+            .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { note in
+                if (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt) == AVAudioSession.InterruptionType.began.rawValue { model.songIdentification.stop() }
+            }
             .onChange(of: scenePhase) {
+                if scenePhase == .background { model.songIdentification.setForeground(false) }
+                if scenePhase == .active { model.songIdentification.setForeground(true) }
                 if scenePhase != .active { model.playback.checkpointMusicForBackground() }
                 if scenePhase == .active { model.playback.remoteActivity.foregroundEntered() }
                 Task { await AppRuntime.setPhoneActive(scenePhase == .active) }
@@ -526,15 +569,14 @@ struct SignInView: View {
 struct MainView: View {
     @Bindable var model: AppModel
     @Environment(\.scenePhase) private var scenePhase
-    @State private var showPlayer = false
     @State private var selectedTab = "Home"
     @State private var libraryRoot = UUID()
     var body: some View {
         ZStack {
             if UIDevice.current.userInterfaceIdiom == .pad {
-                TabletShell(model: model) { showPlayer = true }
+                TabletShell(model: model) { model.musicPlayerPresented = true }
             } else { tabs }
-        }.onChange(of: showPlayer) { PlaybackDiagnostics.record("player-presented=\(showPlayer)") }.onOpenURL { url in if url.scheme == "arrify", url.host == "player" { if model.books.active { model.books.presented = true } else { showPlayer = true } } }
+        }.onChange(of: model.musicPlayerPresented) { PlaybackDiagnostics.record("player-presented=\(model.musicPlayerPresented)") }.onOpenURL { url in if url.scheme == "arrify", url.host == "player" { if model.books.active { model.books.presented = true } else { model.musicPlayerPresented = true } } }
         .onChange(of: selectedTab) { old, new in
             if old == "Search" { PlaybackDiagnostics.event("search-tab-left") }
             if new == "Search" { PlaybackDiagnostics.event("search-tab-entered") }
@@ -561,9 +603,6 @@ struct MainView: View {
                 guard !Task.isCancelled, scenePhase == .active else { return }
                 await model.recoverReads(); attempt += 1
             }
-        }.fullScreenCover(isPresented: Binding(get:{ showPlayer || model.books.presented }, set:{ visible in showPlayer = visible; if !visible { model.books.presented = false } })) {
-            if model.books.presented { AudiobookPlayer(model:model) }
-            else { NowPlayingView(model:model) }
         }
     }
     private var tabs: some View {
@@ -591,7 +630,7 @@ struct MainView: View {
         }
     }
     private var phoneFooter: PhonePlaybackFooter {
-        PhonePlaybackFooter(model: model, openPlayer: { showPlayer = true }, browseMusic: {
+        PhonePlaybackFooter(model: model, openPlayer: { model.musicPlayerPresented = true }, browseMusic: {
             libraryRoot = UUID(); selectedTab = "Library"
         })
     }

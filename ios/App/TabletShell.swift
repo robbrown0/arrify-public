@@ -40,6 +40,7 @@ struct TabletShell: View {
                         navigation("Library", "books.vertical")
                         navigation("Liked songs", "checkmark.circle.fill")
                         navigation("Playlists", "music.note.list")
+                        navigation("Tagged songs", "shazam.logo")
                         navigation("Moods", "circle.lefthalf.filled")
                         if model.books.visible { navigation("Audiobooks", "book.closed") }
                         navigation("Channels", "antenna.radiowaves.left.and.right")
@@ -54,7 +55,7 @@ struct TabletShell: View {
                     HStack(spacing: 12) {
                         if compact {
                             Menu {
-                                ForEach(["Home", "Browse", "Songs", "Albums", "Artists", "Library", "Liked songs", "Playlists", "Moods", "Channels", "Settings"], id: \.self) { title in
+                                ForEach(["Home", "Browse", "Songs", "Albums", "Artists", "Library", "Liked songs", "Playlists", "Tagged songs", "Moods", "Channels", "Settings"], id: \.self) { title in
                                     navigation(title, "")
                                 }
                                 if model.books.visible { navigation("Audiobooks", "") }
@@ -163,6 +164,7 @@ struct TabletShell: View {
                 case "Audiobooks": AudiobookShelf(model:model)
                 case "Channels": CollectionScreen(model: model, section: "channels", title: "Channels")
                 case "Playlists": PlaylistLibraryView(model: model)
+                case "Tagged songs": TaggedSongsView(model: model)
                 default:
                     if let item = model.library.overview?.items.first(where: { $0.identity == destination }) { DetailScreen(model: model, entry: item) }
                 }

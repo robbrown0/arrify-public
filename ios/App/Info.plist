@@ -24,6 +24,8 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Identify a song playing around you and save it to Tagged songs. Arrify listens only when you tap Identify song.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Connect to your Arrify server and verify nearby Arrify devices for same-account Lock Screen controls.</string>
 	<key>NSBonjourServices</key>
@@ -51,6 +53,14 @@
 	</dict>
 	<key>UIApplicationShortcutItems</key>
 	<array>
+		<dict>
+			<key>UIApplicationShortcutItemType</key>
+			<string>com.robnets.arrify.identify-song</string>
+			<key>UIApplicationShortcutItemTitle</key>
+			<string>Identify song</string>
+			<key>UIApplicationShortcutItemIconSymbolName</key>
+			<string>shazam.logo</string>
+		</dict>
 		<dict>
 			<key>UIApplicationShortcutItemType</key>
 			<string>com.robnets.arrify.resume-music</string>

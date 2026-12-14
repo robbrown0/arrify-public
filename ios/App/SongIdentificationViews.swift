@@ -1,0 +1,246 @@
+import SwiftUI
+import ArrifyCore
+
+struct IdentifySongButton: View {
+    let model: AppModel
+    @Environment(\.dynamicTypeSize) private var typeSize
+    var body: some View {
+        Button { model.songIdentification.start() } label: {
+            HStack(spacing: 16) {
+                Image(systemName: "shazam.logo").font(.system(size: 32)).foregroundStyle(.green)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Identify song").font(.headline).foregroundStyle(.primary)
+                    if !typeSize.isAccessibilitySize {
+                        Text("Hear something you like? Tag it here.").font(.subheadline).foregroundStyle(.secondary)
+                    }
+                }
+                Spacer(minLength: 0)
+                if !typeSize.isAccessibilitySize { Image(systemName: "mic.fill").foregroundStyle(.green) }
+            }.padding(18).frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.green.opacity(0.09), in: RoundedRectangle(cornerRadius: 20))
+        }.buttonStyle(.plain).accessibilityIdentifier("identifySong")
+            .accessibilityLabel("Identify song").accessibilityHint("Listens briefly and saves a match to Tagged songs")
+    }
+}
+
+struct SongIdentificationView: View {
+    let model: AppModel
+    private var store: SongIdentificationStore { model.songIdentification }
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 28) {
+                    switch store.phase {
+                    case .match(let song, let saved):
+                        TaggedSongDetailContent(model: model, song: song, saved: saved)
+                        Button("Identify another song", systemImage: "shazam.logo") { store.start() }.buttonStyle(.bordered)
+                    default:
+                        Image(systemName: "shazam.logo")
+                            .font(.system(size: 80)).foregroundStyle(.green)
+                            .symbolEffect(.pulse, options: .repeating, isActive: store.phase == .listening)
+                            .accessibilityHidden(true).padding(.top, 36)
+                        status
+                    }
+                    if let error = store.storageError { Text(error).font(.footnote).foregroundStyle(.orange).multilineTextAlignment(.center) }
+                }.frame(maxWidth: 620).padding(24).frame(maxWidth: .infinity)
+            }.background(Color.black).navigationTitle("Identify song").navigationBarTitleDisplayMode(.inline)
+                .toolbar { ToolbarItem(placement: .cancellationAction) { Button(store.phase == .listening ? "Cancel" : "Done") { store.close() }.accessibilityIdentifier("closeSongIdentification") } }
+        }.preferredColorScheme(.dark).interactiveDismissDisabled(store.phase == .listening)
+    }
+    @ViewBuilder private var status: some View {
+        switch store.phase {
+        case .listening:
+            Text("Listening…").font(.largeTitle.bold()).accessibilityIdentifier("songIdentificationListening")
+            Text("Keep your device close to the music.").foregroundStyle(.secondary)
+            ProgressView().accessibilityLabel("Identifying song")
+            Text("A match is saved automatically. The microphone stops after this attempt.").font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
+        case .pending(let id):
+            Text("Saved for later").font(.title.bold()).accessibilityIdentifier("songIdentificationPending")
+            Text("We captured a song signature, but couldn’t complete the lookup. Find it in Library → Tagged songs and retry when you’re connected.").multilineTextAlignment(.center).foregroundStyle(.secondary)
+            Button("Retry saved tag", systemImage: "arrow.clockwise") { store.retryPending(id) }.disabled(store.retrying != nil)
+            if store.retrying == id { ProgressView("Identifying saved tag…") }
+        case .microphoneDenied:
+            Text("Microphone access needed").font(.title.bold())
+            Text("Allow microphone access in Settings to identify music around you.").foregroundStyle(.secondary).multilineTextAlignment(.center)
+            if let url = URL(string: UIApplication.openSettingsURLString) { Link("Open Settings", destination: url).buttonStyle(.borderedProminent) }
+            identifyAgain.buttonStyle(.bordered)
+        case .noMatch:
+            Text("No song found").font(.title.bold())
+            Text("Try again closer to the music. Some recordings may not be in Shazam’s catalog.").foregroundStyle(.secondary).multilineTextAlignment(.center)
+            retry
+        case .failed:
+            Text("Couldn’t identify this song").font(.title.bold())
+            Text("Shazam couldn’t complete this attempt. Please try again. No tag was saved.").foregroundStyle(.secondary).multilineTextAlignment(.center)
+            retry
+        case .timedOut:
+            Text("Let’s try again").font(.title.bold())
+            Text("The attempt took too long, so we stopped listening.").foregroundStyle(.secondary).multilineTextAlignment(.center)
+            retry
+        case .idle, .cancelled:
+            Text("Ready when you are").font(.title.bold())
+            Text("Tap to identify music playing around you.").foregroundStyle(.secondary).multilineTextAlignment(.center)
+            retry
+        case .match: EmptyView()
+        }
+    }
+    private var retry: some View {
+        identifyAgain.buttonStyle(.borderedProminent)
+    }
+    private var identifyAgain: some View {
+        Button("Identify song", systemImage: "shazam.logo") { store.start() }.controlSize(.large)
+            .accessibilityIdentifier("retrySongIdentification")
+    }
+}
+
+struct TaggedSongsView: View {
+    let model: AppModel
+    private var store: SongIdentificationStore { model.songIdentification }
+    var body: some View {
+        List {
+            Section { IdentifySongButton(model: model).listRowInsets(EdgeInsets()).listRowBackground(Color.clear) }
+            if let error = store.storageError { Section { Text(error).font(.footnote).foregroundStyle(.orange) } }
+            if !store.pending.isEmpty {
+                Section("Waiting to be identified") {
+                    ForEach(store.pending) { pending in
+                        HStack(spacing: 12) {
+                            Image(systemName: "waveform").foregroundStyle(.green).frame(width: 44, height: 44).accessibilityHidden(true)
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text(pending.noMatch ? "No match found" : "Saved tag").font(.headline)
+                                Text(pending.discovered, format: .dateTime.month(.abbreviated).day().hour().minute()).font(.caption).foregroundStyle(.secondary)
+                                if store.retrying == pending.id { ProgressView("Identifying…") }
+                                else { Text(pending.noMatch ? "Try again or remove this tag." : "Ready to retry when you’re connected.").font(.footnote).foregroundStyle(.secondary) }
+                            }
+                            Spacer(minLength: 0)
+                            Button("Retry", systemImage: "arrow.clockwise") { store.retryPending(pending.id) }
+                                .labelStyle(.iconOnly).frame(minWidth: 44, minHeight: 44).disabled(store.retrying != nil)
+                                .accessibilityLabel("Retry saved tag from \(pending.discovered.formatted())")
+                        }.swipeActions { Button("Remove", role: .destructive) { Task { await store.removePending(pending.id) } } }
+                    }
+                }
+            }
+            if store.songs.isEmpty, store.pending.isEmpty {
+                ContentUnavailableView("Your discoveries, kept here", systemImage: "shazam.logo", description: Text("Identify a song and it will be saved automatically. Come back when you have time to listen."))
+                    .listRowBackground(Color.clear)
+            } else if !store.songs.isEmpty {
+                Section("Tagged songs") {
+                    ForEach(store.songs) { song in
+                        HStack(spacing: 12) {
+                            NavigationLink { TaggedSongDetailView(model: model, song: song) } label: {
+                                HStack(spacing: 12) {
+                                    TaggedSongArtwork(song: song).frame(width: 56, height: 56).clipShape(RoundedRectangle(cornerRadius: 8))
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(song.title).font(.headline)
+                                        Text(song.artist).font(.subheadline).foregroundStyle(.secondary)
+                                        Text(song.discovered, style: .date).font(.caption).foregroundStyle(.secondary)
+                                    }
+                                }
+                            }.buttonStyle(.plain).accessibilityIdentifier("taggedSong-" + song.id)
+                            if let url = song.appleMusicURL { AppleMusicSongLink(url: url, compact: true) }
+                        }.swipeActions { Button("Remove", role: .destructive) { Task { await store.removeSong(song.id) } } }
+                    }
+                }
+            }
+            Section { Text("Tags are saved to this Arrify account on this device. Only a song signature is kept for pending tags, never a playable recording.").font(.footnote).foregroundStyle(.secondary) }
+        }.navigationTitle("Tagged songs").scrollContentBackground(.hidden).background(Color.black)
+            .accessibilityIdentifier("taggedSongsLibrary")
+            .task { store.retryPending() }
+    }
+}
+
+private struct TaggedSongDetailView: View {
+    let model: AppModel
+    let song: TaggedSong
+    var body: some View {
+        ScrollView { TaggedSongDetailContent(model: model, song: song).frame(maxWidth: 620).padding(24).frame(maxWidth: .infinity) }
+            .background(Color.black).navigationTitle("Tagged song").navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+private struct TaggedSongDetailContent: View {
+    let model: AppModel
+    let song: TaggedSong
+    var saved = true
+    @State private var tracks: [Track] = []
+    @State private var loading = false
+    @State private var lookupError = false
+    @State private var lookupAttempt = 0
+    var body: some View {
+        VStack(spacing: 20) {
+            TaggedSongArtwork(song: song).frame(maxWidth: 280).aspectRatio(1, contentMode: .fit).clipShape(RoundedRectangle(cornerRadius: 20))
+            VStack(spacing: 8) {
+                Text(song.title).font(.title.bold()).multilineTextAlignment(.center).accessibilityIdentifier("identifiedSongTitle")
+                Text(song.artist).font(.title3).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                Label(saved ? "Saved to Tagged songs" : "Identified · Not saved", systemImage: saved ? "checkmark.circle.fill" : "exclamationmark.circle")
+                    .font(.subheadline).foregroundStyle(saved ? Color.green : .orange)
+                    .accessibilityIdentifier("identifiedSongSaveStatus")
+                Text(song.discovered, format: .dateTime.month(.abbreviated).day().hour().minute()).font(.caption).foregroundStyle(.secondary)
+                if !saved { Button("Try saving again") { Task { await model.songIdentification.saveMatchAgain(song) } } }
+            }
+            if let url = song.appleMusicURL { AppleMusicSongLink(url: url) }
+            VStack(alignment: .leading, spacing: 12) {
+                Text("In your Arrify library").font(.headline)
+                if loading { ProgressView("Looking for this song…") }
+                else if !tracks.isEmpty {
+                    ForEach(tracks) { track in
+                        SongRow(track: track, model: model) { Task { await model.playback.play(track, in: tracks) } }
+                    }
+                } else if lookupError {
+                    Text(saved ? "Your library is unavailable. Your tag is saved for later." : "Your library is unavailable. Try the lookup again later.").font(.subheadline).foregroundStyle(.secondary)
+                    Button("Retry library lookup") { lookupAttempt += 1 }
+                } else {
+                    Text("No exact match found. You can search your library for other versions.").font(.subheadline).foregroundStyle(.secondary)
+                }
+                NavigationLink {
+                    BrowserScreen(model: model, title: "Songs", kind: "tracks", externalQuery: song.title)
+                } label: { Label("Search your library", systemImage: "magnifyingglass") }
+            }.padding(18).frame(maxWidth: .infinity, alignment: .leading).background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 18))
+            VStack(spacing: 12) {
+                if model.songIdentification.shazamSaved.contains(song.id) {
+                    Label("Added to Shazam library", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                } else {
+                    Button("Add to Shazam library", systemImage: "shazam.logo") { Task { await model.songIdentification.addToShazam(song) } }
+                        .disabled(model.songIdentification.shazamSaving.contains(song.id)).buttonStyle(.bordered)
+                        .accessibilityIdentifier("addTagToShazamLibrary")
+                    if model.songIdentification.shazamSaving.contains(song.id) { ProgressView("Adding…") }
+                }
+                Text("Optional: also save this song to your Shazam/iCloud library. Arrify saves tags here without this step.").font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                if let error = model.songIdentification.shazamError { Text(error).font(.footnote).foregroundStyle(.orange) }
+                if let url = song.shazamURL { Link("View on Shazam", destination: url).font(.footnote) }
+            }
+        }.task(id: "\(song.id)-\(lookupAttempt)") {
+            loading = true; lookupError = false; tracks = []
+            defer { if !Task.isCancelled { loading = false } }
+            do {
+                var offset = 0, revision: String?
+                for _ in 0..<10 {
+                    let page = try await model.api.catalog(query: song.title, offset: offset, revision: revision)
+                    guard !Task.isCancelled else { return }
+                    tracks.append(contentsOf: TaggedSongCatalog.candidates(for: song, in: page.items).filter { candidate in !tracks.contains { $0.id == candidate.id } })
+                    guard let next = page.nextOffset, next > offset else { break }
+                    revision = page.revision; offset = next
+                }
+            } catch { if !Task.isCancelled { lookupError = true } }
+        }
+    }
+}
+
+private struct TaggedSongArtwork: View {
+    let song: TaggedSong
+    var body: some View {
+        AsyncImage(url: song.artworkURL) { phase in
+            if let image = phase.image { image.resizable().scaledToFit() }
+            else { Image(systemName: "music.note").resizable().scaledToFit().padding(18).foregroundStyle(.secondary).background(Color.white.opacity(0.05)) }
+        }.accessibilityHidden(true)
+    }
+}
+
+private struct AppleMusicSongLink: View {
+    let url: URL
+    var compact = false
+    var body: some View {
+        Link(destination: url) {
+            Image("ListenOnAppleMusic").resizable().scaledToFit().frame(width: compact ? 110 : 156)
+                .padding(5).frame(minHeight: 44)
+        }.buttonStyle(.plain).accessibilityLabel("Listen on Apple Music").accessibilityIdentifier("tagAppleMusicLink")
+    }
+}

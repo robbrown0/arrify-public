@@ -17,6 +17,10 @@ final class MusicDownloadUITests: XCTestCase {
         for _ in 0..<5 where !signIn.exists || !signIn.isHittable { app.swipeUp(velocity: .slow) }
         XCTAssertTrue(signIn.isEnabled); signIn.tap()
         // Finish the initial Home refresh before opening its native menu.
+        let home = app.scrollViews["homeContent"]
+        XCTAssertTrue(home.waitForExistence(timeout: 30))
+        // Home's quick actions and larger text can put this rail below the fold.
+        for _ in 0..<6 where !app.buttons["recentlyPlayedAll"].exists { home.swipeUp(velocity: .slow) }
         XCTAssertTrue(app.buttons["recentlyPlayedAll"].waitForExistence(timeout: 30))
         // Large accessibility text collapses the iPad sidebar into Navigation.
         let navigation = app.buttons["tabletNavigationMenu"]

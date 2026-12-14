@@ -1,0 +1,106 @@
+import XCTest
+
+final class SongIdentificationUITests: XCTestCase {
+    override func setUpWithError() throws { continueAfterFailure = false }
+    @MainActor private func launch(_ mode: String, largeText: Bool = false) -> XCUIApplication {
+        let app = XCUIApplication()
+        app.launchEnvironment["ARRIFY_UI_TESTING"] = "1"
+        app.launchEnvironment["ARRIFY_UI_IDENTIFICATION"] = mode
+        app.launchArguments += ["-UIPreferredContentSizeCategoryName", largeText ? "UICTContentSizeCategoryAccessibilityXXXL" : "UICTContentSizeCategoryL"]
+        app.launch()
+        XCTAssertTrue(app.navigationBars["Arrify"].waitForExistence(timeout: 30))
+        let address = app.textFields["serverAddress"]
+        for _ in 0..<6 where !address.exists || !address.isHittable { app.swipeUp(velocity: .slow) }
+        XCTAssertTrue(address.waitForExistence(timeout: 10))
+        for _ in 0..<6 where !app.textFields["username"].isHittable { app.swipeUp(velocity: .slow) }
+        app.textFields["username"].tap(); app.textFields["username"].typeText("tag" + UUID().uuidString.prefix(8))
+        app.secureTextFields["password"].tap(); app.secureTextFields["password"].typeText("fixture")
+        for _ in 0..<5 where !app.buttons["signIn"].isHittable { app.swipeUp(velocity: .slow) }
+        app.buttons["signIn"].tap()
+        XCTAssertTrue(app.buttons["identifySong"].waitForExistence(timeout: 30))
+        return app
+    }
+    @MainActor private func capture(_ title: String, _ app: XCUIApplication) {
+        let shot = XCTAttachment(screenshot: app.screenshot()); shot.name = title; shot.lifetime = .keepAlways; add(shot)
+    }
+    @MainActor private func openTags(_ app: XCUIApplication) {
+        let sidebar = app.buttons["Tagged songs"].firstMatch
+        if sidebar.exists, sidebar.isHittable { sidebar.tap(); return }
+        let navigation = app.buttons["tabletNavigationMenu"]
+        if navigation.exists, navigation.isHittable { navigation.tap(); app.buttons["Tagged songs"].firstMatch.tap(); return }
+        app.buttons["Library"].firstMatch.tap()
+        let link = app.buttons["taggedSongsLibraryLink"]
+        for _ in 0..<6 where !link.isHittable { app.swipeUp(velocity: .slow) }
+        XCTAssertTrue(link.exists); link.tap()
+    }
+    @MainActor func testHomeIdentifyStartsImmediatelyAndCancelStopsTheAttempt() {
+        let app = launch("listening")
+        capture("Identify song on Home", app)
+        app.buttons["identifySong"].tap()
+        XCTAssertTrue(app.staticTexts["songIdentificationListening"].waitForExistence(timeout: 10))
+        capture("Listening with explicit Cancel", app)
+        app.buttons["closeSongIdentification"].tap()
+        XCTAssertTrue(app.buttons["identifySong"].waitForExistence(timeout: 10))
+        XCTAssertFalse(app.staticTexts["songIdentificationListening"].exists)
+    }
+    @MainActor func testMatchIsAutomaticallySavedWithOptionalShazamAndLibraryActions() {
+        let app = launch("match")
+        app.buttons["identifySong"].tap()
+        XCTAssertTrue(app.staticTexts["identifiedSongTitle"].waitForExistence(timeout: 10))
+        XCTAssertEqual(app.staticTexts["identifiedSongTitle"].label, "Just Like a Pill")
+        XCTAssertEqual(app.descendants(matching: .any)["identifiedSongSaveStatus"].firstMatch.label, "Saved to Tagged songs")
+        XCTAssertTrue(app.descendants(matching: .any)["tagAppleMusicLink"].firstMatch.exists)
+        let librarySong = app.buttons["songRow-1"]
+        for _ in 0..<5 where !librarySong.isHittable { app.swipeUp(velocity: .slow) }
+        XCTAssertTrue(librarySong.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["More options for Just Like a Pill"].exists)
+        let like = app.buttons["Add to Liked songs: Just Like a Pill"]
+        XCTAssertTrue(like.exists); like.tap()
+        XCTAssertTrue(app.buttons["Remove from Liked songs: Just Like a Pill"].waitForExistence(timeout: 10))
+        capture("Song recognized and automatically saved", app)
+        let shazam = app.buttons["addTagToShazamLibrary"]
+        for _ in 0..<5 where !shazam.isHittable { app.swipeUp(velocity: .slow) }
+        XCTAssertTrue(shazam.exists)
+        XCTAssertFalse(app.staticTexts["Added to Shazam library"].exists, "Shazam/iCloud saving must be opt-in")
+        shazam.tap()
+        XCTAssertTrue(app.staticTexts["Added to Shazam library"].waitForExistence(timeout: 10))
+        app.buttons["closeSongIdentification"].tap()
+        openTags(app)
+        XCTAssertTrue(app.buttons["taggedSong-12345"].waitForExistence(timeout: 10))
+        capture("Tagged songs library", app)
+        app.buttons["taggedSong-12345"].tap()
+        XCTAssertTrue(app.staticTexts["identifiedSongTitle"].waitForExistence(timeout: 10))
+        XCTAssertEqual(app.staticTexts["identifiedSongTitle"].label, "Just Like a Pill")
+        capture("Saved tag reopened from history", app)
+    }
+    @MainActor func testOfflineCaptureShowsSavedPendingTagWithoutClaimingRecognition() {
+        let app = launch("pending")
+        app.buttons["identifySong"].tap()
+        XCTAssertTrue(app.staticTexts["songIdentificationPending"].waitForExistence(timeout: 10))
+        XCTAssertFalse(app.staticTexts["identifiedSongTitle"].exists)
+        capture("Song signature saved for later retry", app)
+        app.buttons["closeSongIdentification"].tap(); openTags(app)
+        XCTAssertTrue(app.staticTexts["Saved tag"].waitForExistence(timeout: 10))
+        capture("Pending tag retained in library", app)
+    }
+    @MainActor func testMicrophoneDenialOffersSettingsWithoutAnEmptySavedTag() {
+        let app = launch("denied")
+        app.buttons["identifySong"].tap()
+        XCTAssertTrue(app.staticTexts["Microphone access needed"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.descendants(matching: .any)["Open Settings"].firstMatch.exists)
+        XCTAssertTrue(app.buttons["retrySongIdentification"].exists)
+        XCTAssertFalse(app.staticTexts["identifiedSongSaveStatus"].exists)
+        capture("Contextual microphone access guidance", app)
+    }
+    @MainActor func testIdentificationKeepsControlsReachableWithLargeText() {
+        let app = launch("match", largeText: true)
+        app.buttons["identifySong"].tap()
+        XCTAssertTrue(app.staticTexts["identifiedSongTitle"].waitForExistence(timeout: 10))
+        capture("Identified song with accessibility text", app)
+        let shazam = app.buttons["addTagToShazamLibrary"]
+        for _ in 0..<12 where !shazam.isHittable { app.swipeUp(velocity: .slow) }
+        XCTAssertTrue(shazam.isHittable)
+        capture("Recognition actions with accessibility text", app)
+        XCTAssertTrue(app.buttons["closeSongIdentification"].isHittable)
+    }
+}

@@ -82,6 +82,7 @@ struct LibraryHome: View {
                     NavigationLink { BrowserScreen(model: model, title: "Artists", kind: "artists") } label: { Label("Artists", systemImage: "music.mic") }
                     NavigationLink { PlaylistLibraryView(model: model) } label: { Label("Playlists", systemImage: "music.note.list") }
                     NavigationLink { MusicDownloadsView(model: model) } label: { Label("Downloads", systemImage: "arrow.down.circle") }.accessibilityIdentifier("musicDownloadsLibrary")
+                    NavigationLink { TaggedSongsView(model: model) } label: { Label("Tagged songs", systemImage: "shazam.logo") }.accessibilityIdentifier("taggedSongsLibraryLink")
                     if model.books.visible { NavigationLink { AudiobookShelf(model:model) } label: { Label("Audiobooks", systemImage:"book.closed") } }
                     NavigationLink { MoodScreen(model: model) } label: { Label("Moods", systemImage: "circle.lefthalf.filled") }
                 }.font(.title3).listRowBackground(Color.white.opacity(0.04))
@@ -772,6 +773,7 @@ struct SongRow: View {
     private var artwork: ArtworkStore { model.artwork }
     private var favorites: FavoritesStore { model.favorites }
     @State private var showPopularity = false
+    @ScaledMetric(relativeTo: .title3) private var statusIconSize: CGFloat = 20
     let play: () -> Void
     var body: some View {
         HStack(spacing: 0) {
@@ -791,7 +793,10 @@ struct SongRow: View {
         if let popularity = track.popularity, popularity.doubloons > 0 {
             Button { showPopularity = true } label: {
                 Text(String(repeating: "🟡", count: min(3, max(0, popularity.doubloons))) + (popularity.rising == true ? " ↗" : ""))
-                    .font(.caption).frame(minHeight: 44)
+                    .font(.caption).frame(minWidth: 44, minHeight: 44, alignment: .trailing)
+                    // Match the inset on Like's leading side, including Dynamic Type.
+                    .padding(.trailing, max(8, (44 - statusIconSize) / 2))
+                    .contentShape(Rectangle())
             }.buttonStyle(.plain).accessibilityLabel("Popularity: \(popularity.doubloons) of 3. View sources")
         }
         MusicDownloadedBadge(ready: model.musicDownloads.isDownloaded(track.id))
@@ -1230,6 +1235,7 @@ struct HomeScreen: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 32) {
                     Text("On the record").font(.largeTitle.bold())
+                    IdentifySongButton(model: model)
                     if UIDevice.current.userInterfaceIdiom != .pad {
                         HStack(spacing: 20) {
                             NavigationLink("Songs") { BrowserScreen(model: model, title: "Songs", kind: "tracks") }

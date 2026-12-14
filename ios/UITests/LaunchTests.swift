@@ -384,6 +384,17 @@ final class LaunchTests: XCTestCase {
 
     @MainActor func testAudiobookActionsUnreadAndFinishedStayConsistentAcrossShelves() {
         let app = openBookFixture(["ARRIFY_UI_STALE_BOOK_PROGRESS":"1"],arguments:["-audiobookListLayout","YES"])
+        @MainActor func chooseMenuAction(_ title: String) {
+            let action = app.buttons[title]
+            XCTAssertTrue(action.waitForExistence(timeout: 5), title)
+            // Native menu accessibility activation points can miss an item
+            // on iPad. Tap its visible center and require delivery before
+            // interacting with the shelf behind the popover.
+            XCTAssertFalse(action.frame.isEmpty)
+            action.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+            let closed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: action)
+            XCTAssertEqual(XCTWaiter.wait(for: [closed], timeout: 5), .completed, "The \(title) menu action must be delivered")
+        }
         app.buttons["Home"].firstMatch.tap()
         let homeBook = app.buttons["homeContinueBook-book-one"]
         XCTAssertTrue(homeBook.waitForExistence(timeout:10))
@@ -401,7 +412,7 @@ final class LaunchTests: XCTestCase {
         XCTAssertTrue(card.waitForExistence(timeout:15))
         app.buttons["continueBookActions-book-one"].tap()
         for title in ["Book details","Play next","Add to Up Next","Mark as unread","Mark as finished"] { XCTAssertTrue(app.buttons[title].waitForExistence(timeout:5),title) }
-        app.buttons["Book details"].tap()
+        chooseMenuAction("Book details")
         XCTAssertTrue(app.buttons["listenAudiobook"].waitForExistence(timeout:10))
         XCTAssertFalse(app.buttons["audiobookPlayPause"].exists,"Opening details must not start playback")
         XCTAssertTrue(app.buttons["detailBookActions"].exists)
@@ -411,11 +422,11 @@ final class LaunchTests: XCTestCase {
         XCTAssertTrue(row.waitForExistence(timeout:10))
         app.buttons["shelfBookActions-book-one"].tap()
         for title in ["Book details","Play next","Add to Up Next","Mark as unread","Mark as finished"] { XCTAssertTrue(app.buttons[title].waitForExistence(timeout:5),title) }
-        app.buttons["Book details"].tap()
+        chooseMenuAction("Book details")
         XCTAssertTrue(app.buttons["listenAudiobook"].waitForExistence(timeout:10))
         app.buttons["detailBookActions"].tap()
         XCTAssertTrue(app.buttons["Mark as finished"].waitForExistence(timeout:5))
-        app.buttons["Mark as unread"].tap()
+        chooseMenuAction("Mark as unread")
         let reset = XCTNSPredicateExpectation(predicate:NSPredicate(format:"label CONTAINS %@","Listen now"),object:app.buttons["listenAudiobook"])
         XCTAssertEqual(XCTWaiter.wait(for:[reset],timeout:15),.completed)
         app.navigationBars["Audiobook"].buttons.element(boundBy:0).tap()
@@ -427,7 +438,8 @@ final class LaunchTests: XCTestCase {
         app.buttons["audiobookFilter-all"].tap()
         XCTAssertTrue(row.waitForExistence(timeout:10))
         XCTAssertFalse(card.exists,"Unread must leave Continue listening too")
-        app.buttons["shelfBookActions-book-one"].tap(); app.buttons["Mark as finished"].tap()
+        app.buttons["shelfBookActions-book-one"].tap(); chooseMenuAction("Mark as finished")
+        XCTAssertTrue(row.staticTexts["Finished"].waitForExistence(timeout: 10), "Wait for the reading-status action before switching shelves")
         app.buttons["audiobookFilter-finished"].tap()
         XCTAssertTrue(row.waitForExistence(timeout:10))
         XCTAssertTrue(row.staticTexts["Finished"].exists)
@@ -1456,12 +1468,27 @@ extension LaunchTests {
         XCTAssertTrue(app.buttons["playCollection"].waitForExistence(timeout: 15))
         let list = app.collectionViews.firstMatch
         let last = app.buttons["songRow-180"]
+        let lastOptions = app.buttons["More options for Final playlist song"]
+        // Xcode can fail to calculate an activation point for a recycled
+        // SwiftUI song button while the final page settles. Verify the whole
+        // row's visible bounds and its native menu target instead; this test
+        // must not select another song just to inspect the retained position.
+        @MainActor func finalRowIsVisible() -> Bool {
+            guard last.exists, lastOptions.exists else { return false }
+            let viewport = list.frame.insetBy(dx: 0, dy: 8)
+            return !last.frame.isEmpty && viewport.contains(last.frame)
+                && viewport.contains(lastOptions.frame)
+        }
         for _ in 0..<55 {
-            if last.exists && last.isHittable { break }
+            if finalRowIsVisible() { break }
             list.swipeUp(velocity: .fast)
         }
-        XCTAssertTrue(last.isHittable, "A revision change during a large repeated-song playlist must not restart pagination")
+        XCTAssertTrue(finalRowIsVisible(), "A revision change during a large repeated-song playlist must not restart pagination")
+        XCTAssertTrue(lastOptions.isHittable, "The final playlist row must expose its native actions")
         let before = last.frame.minY
+        let shot = XCTAttachment(screenshot: app.screenshot())
+        shot.name = "Final repeated-playlist row remains visible and interactive"
+        shot.lifetime = .keepAlways; add(shot)
         let deadline = Date().timeIntervalSince1970 + 31
         let elapsed = XCTNSPredicateExpectation(predicate:NSPredicate { _,_ in Date().timeIntervalSince1970 >= deadline },object:nil)
         let expand = app.buttons["expandPlayer"]
@@ -1469,7 +1496,8 @@ extension LaunchTests {
         XCTAssertTrue(app.buttons["Close player"].waitForExistence(timeout: 10))
         XCTAssertEqual(XCTWaiter.wait(for:[elapsed], timeout:35), .completed)
         app.buttons["Close player"].tap()
-        XCTAssertTrue(last.isHittable, "Returning after thirty seconds must retain the large playlist window")
+        XCTAssertTrue(finalRowIsVisible(), "Returning after thirty seconds must retain the large playlist window")
+        XCTAssertTrue(lastOptions.isHittable, "Returning from the player must retain the final row's native actions")
         XCTAssertEqual(last.frame.minY,before,accuracy:3)
     }
     @MainActor func testBrowseCategoryLoadsFurtherPagesOnlyWhenScrolledIntoView() {
