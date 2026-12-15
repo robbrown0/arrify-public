@@ -44,6 +44,13 @@ extension PlaybackTransitionTests {
                 AVLinearPCMIsFloatKey: false, AVLinearPCMIsNonInterleaved: false])
             try writer.write(from: buffer)
         }
+        let dryFile = try AVAudioFile(forReading: input)
+        let dry = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: dryFile.processingFormat, frameCapacity: AVAudioFrameCount(dryFile.length)))
+        try dryFile.read(into: dry)
+        let dryValues = UnsafeBufferPointer(start: try XCTUnwrap(dry.floatChannelData?[0]), count: Int(dry.frameLength))
+        let dryRMS = sqrt(dryValues.reduce(0) { $0 + Double($1 * $1) } / Double(dryValues.count))
+        print("SIGNAL dryFile frames=\(dry.frameLength) rms=\(dryRMS)")
+        XCTAssertEqual(dryRMS, 0.1 / sqrt(2), accuracy: 0.001)
         let original = try Data(contentsOf: input), source = String(repeating: "a", count: 64)
         let transport = LoudnessSignalTransport(), api = APIClient(transport: transport, store: UITestStore())
         try await api.login(endpoint: "https://fixture.invalid", username: "fixture", password: "fixture", deviceName: "Test")
@@ -69,6 +76,9 @@ extension PlaybackTransitionTests {
         var samples: [Float] = []
         while let sample = output.copyNextSampleBuffer() {
             guard let data = CMSampleBufferGetDataBuffer(sample) else { continue }
+            if samples.isEmpty, let description = CMSampleBufferGetFormatDescription(sample), let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(description) {
+                print("SIGNAL readerFormat \(asbd.pointee) ready=\(CMSampleBufferDataIsReady(sample))")
+            }
             let length = CMBlockBufferGetDataLength(data)
             var block = [Float](repeating: 0, count: length / MemoryLayout<Float>.size)
             let status = block.withUnsafeMutableBytes { CMBlockBufferCopyDataBytes(data, atOffset: 0, dataLength: length, destination: $0.baseAddress!) }
@@ -78,6 +88,7 @@ extension PlaybackTransitionTests {
         XCTAssertGreaterThan(samples.count, 40000)
         let settled = samples.dropFirst(4800)
         let rms = sqrt(settled.reduce(0) { $0 + Double($1*$1) } / Double(max(1, settled.count)))
+        print("SIGNAL mixed frames=\(samples.count) rms=\(rms) status=\(reader.status.rawValue)")
         XCTAssertEqual(rms, 0.1 / sqrt(2) * pow(10, -6 / 20), accuracy: 0.001)
         XCTAssertEqual(try Data(contentsOf: input), original)
     }

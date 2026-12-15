@@ -24,6 +24,7 @@ final class NativeAudioTap {
             prepare: { tap, _, pointer in
                 let state = Unmanaged<NativeAudioTapState>.fromOpaque(MTAudioProcessingTapGetStorage(tap)).takeUnretainedValue()
                 let format = pointer.pointee
+                print("SIGNAL tapPrepare \(format)")
                 state.supported = format.mFormatID == kAudioFormatLinearPCM && format.mBitsPerChannel == 32 &&
                     format.mFormatFlags & kAudioFormatFlagIsFloat != 0 && format.mFormatFlags & kAudioFormatFlagIsPacked != 0 &&
                     format.mFormatFlags & kAudioFormatFlagIsBigEndian == 0 && (1...8).contains(format.mChannelsPerFrame)
@@ -31,6 +32,7 @@ final class NativeAudioTap {
             },
             unprepare: { tap in
                 let state = Unmanaged<NativeAudioTapState>.fromOpaque(MTAudioProcessingTapGetStorage(tap)).takeUnretainedValue()
+                print("SIGNAL tapUnprepare")
                 state.supported = false; state.kernel.reset()
             },
             process: { tap, count, flags, buffers, framesOut, flagsOut in
@@ -44,7 +46,11 @@ final class NativeAudioTap {
                     let channels = buffer.mNumberChannels
                     guard channels > 0, let bytes = buffer.mData else { continue }
                     let frames = min(framesOut.pointee, Int(buffer.mDataByteSize) / (MemoryLayout<Float>.size * Int(channels)))
-                    state.kernel.process(bytes.assumingMemoryBound(to: Float.self), frames: frames, channels: channels, channelOffset: offset)
+                    let samples = bytes.assumingMemoryBound(to: Float.self), n = frames * Int(channels)
+                    let before = UnsafeBufferPointer(start: samples, count: n).reduce(0.0) { $0 + Double($1 * $1) }
+                    state.kernel.process(samples, frames: frames, channels: channels, channelOffset: offset)
+                    let after = UnsafeBufferPointer(start: samples, count: n).reduce(0.0) { $0 + Double($1 * $1) }
+                    print("SIGNAL tapBlock frames=\(frames) bytes=\(buffer.mDataByteSize) before=\(before) after=\(after) flags=\(flags) flagsOut=\(flagsOut.pointee)")
                     offset += channels
                 }
             })
