@@ -40,7 +40,25 @@ final class SongIdentificationUITests: XCTestCase {
         let sidebar = app.buttons["Tagged songs"].firstMatch
         if sidebar.exists, sidebar.isHittable { sidebar.tap(); return }
         let navigation = app.buttons["tabletNavigationMenu"]
-        if navigation.exists, navigation.isHittable { navigation.tap(); app.buttons["Tagged songs"].firstMatch.tap(); return }
+        if navigation.exists, navigation.isHittable {
+            navigation.tap()
+            let menu = app.collectionViews.containing(.button, identifier: "Tagged songs").firstMatch
+            let tagged = menu.buttons["Tagged songs"].firstMatch
+            XCTAssertTrue(menu.waitForExistence(timeout: 10))
+            // At accessibility sizes the native menu scrolls inside a popover.
+            // Its collection reports its full content height, so keep gestures
+            // near the top instead of asking XCTest to scroll an offscreen row.
+            let origin = menu.coordinate(withNormalizedOffset: .zero)
+            let distance = min(300, app.windows.firstMatch.frame.height * 0.2)
+            for _ in 0..<12 where !tagged.isHittable {
+                let start = origin.withOffset(CGVector(dx: menu.frame.width / 2, dy: distance))
+                let end = origin.withOffset(CGVector(dx: menu.frame.width / 2, dy: distance / 3))
+                start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.2)
+            }
+            XCTAssertTrue(tagged.isHittable)
+            tagged.tap()
+            return
+        }
         app.buttons["Library"].firstMatch.tap()
         let library = app.descendants(matching: .any)["libraryHome"].firstMatch
         XCTAssertTrue(library.waitForExistence(timeout: 10))
