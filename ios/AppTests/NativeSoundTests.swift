@@ -31,6 +31,12 @@ extension PlaybackTransitionTests {
 
 @MainActor final class NativeLoudnessSignalTests: XCTestCase {
     func testSourceBoundGainReachesDecodedAudioWithoutRewritingTheFile() async throws {
+        try await readSignal(retainItem: false)
+    }
+    func testRetainedOwnerSourceBoundGain() async throws {
+        try await readSignal(retainItem: true)
+    }
+    private func readSignal(retainItem: Bool) async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -67,6 +73,10 @@ extension PlaybackTransitionTests {
         sound.prepare(item, media: media)
         for _ in 0..<500 where item.audioMix == nil || sound.analyzing { try await Task.sleep(for: .milliseconds(10)) }
         let mix = try XCTUnwrap(item.audioMix)
+        let owner = retainItem ? item : nil
+        defer { withExtendedLifetime(owner) {} }
+        weak var weakOwner = item
+        print("SIGNAL lifetime retain=\(retainItem)")
         let tracks = try await item.asset.loadTracks(withMediaType: .audio)
         let reader = try AVAssetReader(asset: item.asset)
         let output = AVAssetReaderAudioMixOutput(audioTracks: tracks, audioSettings: [AVFormatIDKey: kAudioFormatLinearPCM,
@@ -79,6 +89,7 @@ extension PlaybackTransitionTests {
             if samples.isEmpty, let description = CMSampleBufferGetFormatDescription(sample), let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(description) {
                 print("SIGNAL readerFormat \(asbd.pointee) ready=\(CMSampleBufferDataIsReady(sample))")
             }
+            if weakOwner == nil { print("SIGNAL OWNER_RELEASED") }
             let length = CMBlockBufferGetDataLength(data)
             var block = [Float](repeating: 0, count: length / MemoryLayout<Float>.size)
             let status = block.withUnsafeMutableBytes { CMBlockBufferCopyDataBytes(data, atOffset: 0, dataLength: length, destination: $0.baseAddress!) }
@@ -88,6 +99,7 @@ extension PlaybackTransitionTests {
         XCTAssertGreaterThan(samples.count, 40000)
         let settled = samples.dropFirst(4800)
         let rms = sqrt(settled.reduce(0) { $0 + Double($1*$1) } / Double(max(1, settled.count)))
+        print("SIGNAL ownerAlive=\(weakOwner != nil) retained=\(retainItem)")
         print("SIGNAL mixed frames=\(samples.count) rms=\(rms) status=\(reader.status.rawValue)")
         XCTAssertEqual(rms, 0.1 / sqrt(2) * pow(10, -6 / 20), accuracy: 0.001)
         XCTAssertEqual(try Data(contentsOf: input), original)
