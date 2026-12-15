@@ -2,6 +2,7 @@ import XCTest
 import ArrifyCore
 @preconcurrency import AVFoundation
 import CoreMedia
+import Synchronization
 @testable import Arrify
 
 extension PlaybackTransitionTests {
@@ -34,16 +35,8 @@ extension PlaybackTransitionTests {
         let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
-        let input = root.appending(path: "tone.wav"), rate = 48000.0
-        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: rate, channels: 1))
-        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 48000)); buffer.frameLength = 48000
-        for frame in 0..<48000 { buffer.floatChannelData![0][frame] = Float(sin(Double(frame)*2*Double.pi*1000/rate)*0.1) }
-        try autoreleasepool {
-            let writer = try AVAudioFile(forWriting: input, settings: [AVFormatIDKey: kAudioFormatLinearPCM,
-                AVSampleRateKey: rate, AVNumberOfChannelsKey: 1, AVLinearPCMBitDepthKey: 16,
-                AVLinearPCMIsFloatKey: false, AVLinearPCMIsNonInterleaved: false])
-            try writer.write(from: buffer)
-        }
+        let input = root.appending(path: "tone.wav")
+        try writeTone(to: input)
         let original = try Data(contentsOf: input), source = String(repeating: "a", count: 64)
         let transport = LoudnessSignalTransport(), api = APIClient(transport: transport, store: UITestStore())
         try await api.login(endpoint: "https://fixture.invalid", username: "fixture", password: "fixture", deviceName: "Test")
@@ -51,6 +44,12 @@ extension PlaybackTransitionTests {
         defer { defaults.removePersistentDomain(forName: suite) }
         let sound = NativeSoundController(api: api, defaults: defaults, root: root.appending(path: "levels"))
         defer { sound.stop() }
+        // Measure the production AVPlayer render path. Borrowing its tap/mix
+        // for an offline reader can yield early EOS and zero-filled input.
+        let probe = RenderedSignalProbe()
+        sound.renderObserverForTesting = { samples, channels, offset, rate in
+            probe.append(samples, channels: channels, offset: offset, rate: rate)
+        }
         await sound.configure()
         var preferences = NativeSoundPreferences(); preferences.normalization = .track; sound.set(preferences)
         let item = AVPlayerItem(url: input), decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
@@ -59,27 +58,68 @@ extension PlaybackTransitionTests {
         """.utf8))
         sound.prepare(item, media: media)
         for _ in 0..<500 where item.audioMix == nil || sound.analyzing { try await Task.sleep(for: .milliseconds(10)) }
-        let mix = try XCTUnwrap(item.audioMix)
-        let tracks = try await item.asset.loadTracks(withMediaType: .audio)
-        let reader = try AVAssetReader(asset: item.asset)
-        let output = AVAssetReaderAudioMixOutput(audioTracks: tracks, audioSettings: [AVFormatIDKey: kAudioFormatLinearPCM,
-            AVLinearPCMIsFloatKey: true, AVLinearPCMBitDepthKey: 32, AVLinearPCMIsNonInterleaved: false])
-        output.audioMix = mix; reader.add(output)
-        XCTAssertTrue(reader.startReading())
-        var samples: [Float] = []
-        while let sample = output.copyNextSampleBuffer() {
-            guard let data = CMSampleBufferGetDataBuffer(sample) else { continue }
-            let length = CMBlockBufferGetDataLength(data)
-            var block = [Float](repeating: 0, count: length / MemoryLayout<Float>.size)
-            let status = block.withUnsafeMutableBytes { CMBlockBufferCopyDataBytes(data, atOffset: 0, dataLength: length, destination: $0.baseAddress!) }
-            XCTAssertEqual(status, noErr); samples += block
+        XCTAssertNotNil(item.audioMix)
+        XCTAssertFalse(sound.analyzing)
+        let session = AVAudioSession.sharedInstance()
+        let previousCategory = session.category, previousMode = session.mode
+        let previousPolicy = session.routeSharingPolicy, previousOptions = session.categoryOptions
+        defer {
+            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+            try? session.setCategory(previousCategory, mode: previousMode, policy: previousPolicy, options: previousOptions)
         }
-        XCTAssertEqual(reader.status, .completed)
-        XCTAssertGreaterThan(samples.count, 40000)
-        let settled = samples.dropFirst(4800)
-        let rms = sqrt(settled.reduce(0) { $0 + Double($1*$1) } / Double(max(1, settled.count)))
+        try session.setCategory(.playback, mode: .default, policy: .longFormAudio)
+        try session.setActive(true)
+        let player = AVPlayer(playerItem: item)
+        defer { player.pause(); player.replaceCurrentItem(with: nil) }
+        player.play()
+        for _ in 0..<1500 where !probe.ready { try await Task.sleep(for: .milliseconds(10)) }
+        let signal = try XCTUnwrap(probe.signal, "The actual player must render the complete one-second source")
+        let settled = signal.samples.dropFirst(Int(signal.rate * 0.1))
+        let rms = sqrt(settled.reduce(0) { $0 + Double($1 * $1) } / Double(settled.count))
+        print("SIGNAL LIVE frames=\(signal.samples.count) rate=\(signal.rate) rms=\(rms)")
         XCTAssertEqual(rms, 0.1 / sqrt(2) * pow(10, -6 / 20), accuracy: 0.001)
         XCTAssertEqual(try Data(contentsOf: input), original)
+    }
+
+    private func writeTone(to input: URL) throws {
+        let rate = 48000.0
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: rate, channels: 1))
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 48000)); buffer.frameLength = 48000
+        for frame in 0..<48000 { buffer.floatChannelData![0][frame] = Float(sin(Double(frame) * 2 * Double.pi * 1000 / rate) * 0.1) }
+        try autoreleasepool {
+            let writer = try AVAudioFile(forWriting: input, settings: [AVFormatIDKey: kAudioFormatLinearPCM,
+                AVSampleRateKey: rate, AVNumberOfChannelsKey: 1, AVLinearPCMBitDepthKey: 16,
+                AVLinearPCMIsFloatKey: false, AVLinearPCMIsNonInterleaved: false])
+            try writer.write(from: buffer)
+        }
+    }
+
+}
+
+/// One render producer writes preallocated storage. A release/acquire flag makes
+/// its complete, immutable snapshot visible to the test without render locks.
+private final class RenderedSignalProbe: @unchecked Sendable {
+    private let completed = Atomic<Int>(0)
+    private let storage = UnsafeMutablePointer<Float>.allocate(capacity: 384000)
+    private var written = 0
+    private var target = 0
+    private var sampleRate: Double = 0
+    init() { storage.initialize(repeating: 0, count: 384000) }
+    deinit { storage.deinitialize(count: 384000); storage.deallocate() }
+    var ready: Bool { completed.load(ordering: .acquiring) > 0 }
+    var signal: (samples: [Float], rate: Double)? {
+        let count = completed.load(ordering: .acquiring)
+        guard count > 0 else { return nil }
+        return (Array(UnsafeBufferPointer(start: storage, count: count)), sampleRate)
+    }
+    func append(_ samples: UnsafeBufferPointer<Float>, channels: UInt32, offset: UInt32, rate: Double) {
+        guard offset == 0, channels > 0, rate.isFinite, (8000...384000).contains(rate) else { return }
+        if target == 0 { sampleRate = rate; target = Int(rate.rounded()) }
+        guard rate == sampleRate, written < target else { return }
+        let count = min(samples.count / Int(channels), target - written)
+        for frame in 0..<count { storage[written + frame] = samples[frame * Int(channels)] }
+        written += count
+        if written == target { completed.store(written, ordering: .releasing) }
     }
 }
 
