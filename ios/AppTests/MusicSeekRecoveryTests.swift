@@ -27,6 +27,8 @@ import ArrifyCore
         let before = player.player.currentTime().seconds, origin = UUID()
         XCTAssertTrue(player.beginFastForward(origin: origin))
         try await wait { player.player.currentTime().seconds > before + 1 }
+        await player.reconcile(report: false)
+        XCTAssertTrue(player.fastForwarding, "An unchanged paused snapshot must not end the local hold")
         XCTAssertEqual(player.player.rate, 0)
         let end = player.endFastForward(origin: origin); await end?.value
         try await wait { await transport.seekCommands.count == 1 }
@@ -54,11 +56,12 @@ import ArrifyCore
         XCTAssertTrue(player.beginFastForward(origin: first))
         XCTAssertTrue(player.beginFastForward(origin: second))
         XCTAssertNil(player.endFastForward(origin: first)); XCTAssertTrue(player.fastForwarding)
-        player.systemFastForward(begin: true, timestamp: 100)
-        player.systemFastForward(begin: false, timestamp: 99)
+        let timestamp = ProcessInfo.processInfo.systemUptime + 1
+        player.systemFastForward(begin: true, timestamp: timestamp)
+        player.systemFastForward(begin: false, timestamp: timestamp - 1)
         XCTAssertTrue(player.fastForwarding)
         player.handleAudioSessionLifecycle(.inactive(.system))
-        player.systemFastForward(begin: false, timestamp: 101)
+        player.systemFastForward(begin: false, timestamp: timestamp + 1)
         XCTAssertFalse(player.fastForwarding); XCTAssertEqual(player.player.rate, 0)
     }
     func testSystemLikedStateFollowsSameFavoritesAndRetiresOnBookHandoff() async throws {
@@ -77,6 +80,20 @@ import ArrifyCore
         XCTAssertFalse(player.systemSession.commands.likeCommand.isActive)
         player.suspendForAudiobook(); player.refreshSystemFavorite()
         XCTAssertFalse(player.systemSession.commands.likeCommand.isEnabled)
+    }
+    func testHeldCachedPlaybackRemainsLocalDuringNetworkLoss() async throws {
+        let (player, transport, file) = try await fixture()
+        defer { player.stop(); try? FileManager.default.removeItem(at: file) }
+        let item = try XCTUnwrap(player.player.currentItem), origin = UUID()
+        let before = item.currentTime().seconds
+        await transport.setNetworkUnavailable(true)
+        XCTAssertTrue(player.beginFastForward(origin: origin))
+        try await Task.sleep(for: .milliseconds(700))
+        XCTAssertGreaterThan(item.currentTime().seconds, before)
+        XCTAssertTrue(player.player.currentItem === item); XCTAssertEqual(player.currentTrackID, 1)
+        let end = player.endFastForward(origin: origin); await end?.value
+        XCTAssertFalse(player.fastForwarding); XCTAssertEqual(player.player.rate, 1)
+        XCTAssertTrue(player.player.currentItem === item)
     }
     private func fixture(audio: any PlaybackAudioSession = UITestAudioSession(),
                          seek: @escaping @MainActor (AVPlayer, Double) async -> Bool = { player, target in

@@ -419,13 +419,15 @@ struct PlaybackNetworkSnapshot: Sendable {
         let control: Int
         let intent: UUID
         let wasPlaying: Bool
-        let serverIntent: Int?
+        let serverPlaying: Bool
         let serverSeek: Int?
     }
     private var fastForwardHold: FastForwardHold?
     @ObservationIgnored private var fastForwardTask: Task<Void, Never>?
     private let systemFastForwardOrigin = UUID()
     private var lastSystemSeekTimestamp = -Double.infinity
+    private var systemSeekNotBefore = ProcessInfo.processInfo.systemUptime
+    private var systemSeekPublicationKey: String?
     @ObservationIgnored weak var favorites: FavoritesStore?
     private var favoriteSystemBinding: String?
     func refreshSystemFavorite() {
@@ -464,7 +466,7 @@ struct PlaybackNetworkSnapshot: Sendable {
     private func fastForwardMatches(_ hold: FastForwardHold) -> Bool {
         sessionGeneration == hold.session && authorizationRevision == hold.authorization &&
         controlRevision == hold.control && explicitPlaybackIntent == hold.intent &&
-        (hold.serverIntent == nil || state?.intent == hold.serverIntent) &&
+        currentPlayingIntent == hold.serverPlaying &&
         (hold.serverSeek == nil || state?.seekIntent == hold.serverSeek) &&
         player === hold.player && player.currentItem === hold.item && loadedKey == hold.key && canFastForward
     }
@@ -478,11 +480,10 @@ struct PlaybackNetworkSnapshot: Sendable {
         guard canFastForward, let item = player.currentItem, let key = loadedKey else { return false }
         onUserPlaybackIntent?()
         guard canFastForward else { return false }
-        cancelSoundTransition()
         let hold = FastForwardHold(origin: origin, player: player, item: item, key: key,
             session: sessionGeneration, authorization: authorizationRevision, control: controlRevision,
             intent: explicitPlaybackIntent, wasPlaying: player.rate > 0 && currentPlayingIntent,
-            serverIntent: downloadedQueue == nil ? state?.intent : nil, serverSeek: downloadedQueue == nil ? state?.seekIntent : nil)
+            serverPlaying: currentPlayingIntent, serverSeek: downloadedQueue == nil ? state?.seekIntent : nil)
         fastForwardHold = hold
         if hold.wasPlaying { player.rate = 2 }
         publishNowPlaying()
@@ -531,7 +532,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         } else { player.pause() }
     }
     func systemFastForward(begin: Bool, timestamp: TimeInterval) {
-        guard timestamp.isFinite, timestamp >= lastSystemSeekTimestamp else { return }
+        guard timestamp.isFinite, timestamp >= systemSeekNotBefore, timestamp >= lastSystemSeekTimestamp else { return }
         lastSystemSeekTimestamp = timestamp
         if begin { _ = beginFastForward(origin: systemFastForwardOrigin) }
         else { endFastForward(origin: systemFastForwardOrigin) }
@@ -4270,6 +4271,10 @@ struct PlaybackNetworkSnapshot: Sendable {
         item.externalMetadata = ReceiverMetadata.make(track: track, artwork: receiverArtwork)
     }
     private func publishNowPlaying() {
+        let seekPublication = "\(sessionGeneration):\(authorizationRevision):\(controlRevision):\(loadedKey ?? "none")"
+        if systemSeekPublicationKey != seekPublication {
+            systemSeekPublicationKey = seekPublication; systemSeekNotBefore = ProcessInfo.processInfo.systemUptime
+        }
         refreshSystemFavorite()
         systemSession.commands.seekForwardCommand.isEnabled = canFastForward
         guard !externalOutput else { return }
