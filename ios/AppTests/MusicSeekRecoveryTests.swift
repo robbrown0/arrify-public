@@ -4,6 +4,80 @@ import ArrifyCore
 @testable import Arrify
 
 @MainActor final class MusicSeekRecoveryTests: XCTestCase {
+    func testHeldNextChangesLocalRateAndSendsOnlyOneFinalSeekWithoutSkipping() async throws {
+        let (player, transport, file) = try await fixture()
+        defer { player.stop(); try? FileManager.default.removeItem(at: file) }
+        let id = player.currentTrackID, play = player.state?.playId, item = player.player.currentItem
+        let origin = UUID()
+        XCTAssertTrue(player.beginFastForward(origin: origin)); XCTAssertEqual(player.player.rate, 2)
+        try await Task.sleep(for: .milliseconds(700))
+        let during = await transport.seekCommands
+        XCTAssertTrue(during.isEmpty, "A hold must not flood the server with intermediate seeks")
+        let end = player.endFastForward(origin: origin); await end?.value
+        try await wait { await transport.seekCommands.count == 1 }
+        XCTAssertFalse(player.fastForwarding)
+        XCTAssertEqual(player.currentTrackID, id); XCTAssertEqual(player.state?.playId, play)
+        XCTAssertTrue(player.player.currentItem === item)
+        try await wait { player.player.rate == 1 }
+    }
+    func testPausedHoldMovesLocalPlayheadAndRemainsPausedAfterRelease() async throws {
+        let (player, transport, file) = try await fixture()
+        defer { player.stop(); try? FileManager.default.removeItem(at: file) }
+        await player.send("pause")
+        let before = player.player.currentTime().seconds, origin = UUID()
+        XCTAssertTrue(player.beginFastForward(origin: origin))
+        try await wait { player.player.currentTime().seconds > before + 1 }
+        XCTAssertEqual(player.player.rate, 0)
+        let end = player.endFastForward(origin: origin); await end?.value
+        try await wait { await transport.seekCommands.count == 1 }
+        XCTAssertEqual(player.player.rate, 0); XCTAssertFalse(player.showsPauseControl)
+        XCTAssertEqual(player.currentTrackID, 1)
+    }
+    func testCallAndOwnershipLossRetireHoldWithoutResumingOrSeekingReplacement() async throws {
+        for interrupted in [true, false] {
+            let (player, transport, file) = try await fixture()
+            defer { player.stop(); try? FileManager.default.removeItem(at: file) }
+            let origin = UUID()
+            XCTAssertTrue(player.beginFastForward(origin: origin))
+            if interrupted { player.handleAudioSessionLifecycle(.inactive(.system)) }
+            else { await transport.setOwner("other-device"); await player.reconcile(report: false) }
+            try await wait { !player.fastForwarding }
+            XCTAssertNil(player.endFastForward(origin: origin))
+            let seeks = await transport.seekCommands
+            XCTAssertTrue(seeks.isEmpty); XCTAssertEqual(player.player.rate, 0)
+        }
+    }
+    func testOldPressAndOutOfOrderSystemEndCannotStopNewHold() async throws {
+        let (player, _, file) = try await fixture()
+        defer { player.stop(); try? FileManager.default.removeItem(at: file) }
+        let first = UUID(), second = UUID()
+        XCTAssertTrue(player.beginFastForward(origin: first))
+        XCTAssertTrue(player.beginFastForward(origin: second))
+        XCTAssertNil(player.endFastForward(origin: first)); XCTAssertTrue(player.fastForwarding)
+        player.systemFastForward(begin: true, timestamp: 100)
+        player.systemFastForward(begin: false, timestamp: 99)
+        XCTAssertTrue(player.fastForwarding)
+        player.handleAudioSessionLifecycle(.inactive(.system))
+        player.systemFastForward(begin: false, timestamp: 101)
+        XCTAssertFalse(player.fastForwarding); XCTAssertEqual(player.player.rate, 0)
+    }
+    func testSystemLikedStateFollowsSameFavoritesAndRetiresOnBookHandoff() async throws {
+        let (player, _, file) = try await fixture()
+        defer { player.stop(); try? FileManager.default.removeItem(at: file) }
+        let favorites = FavoritesStore(api: player.api)
+        player.favorites = favorites
+        favorites.onChange = { [weak player] in player?.refreshSystemFavorite() }
+        player.refreshSystemFavorite()
+        XCTAssertTrue(player.systemSession.commands.likeCommand.isEnabled)
+        await favorites.set(1, liked: true)
+        XCTAssertTrue(player.systemSession.commands.likeCommand.isActive)
+        await favorites.set(1, liked: true)
+        XCTAssertTrue(player.systemSession.commands.likeCommand.isActive, "Repeated positive feedback must not unlike a song")
+        await favorites.set(1, liked: false)
+        XCTAssertFalse(player.systemSession.commands.likeCommand.isActive)
+        player.suspendForAudiobook(); player.refreshSystemFavorite()
+        XCTAssertFalse(player.systemSession.commands.likeCommand.isEnabled)
+    }
     private func fixture(audio: any PlaybackAudioSession = UITestAudioSession(),
                          seek: @escaping @MainActor (AVPlayer, Double) async -> Bool = { player, target in
                              await player.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)

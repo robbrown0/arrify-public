@@ -55,9 +55,7 @@ struct MiniPlayerView: View {
                         Image(systemName: playback.showsPauseControl ? "pause.fill" : "play.fill")
                             .font(.system(size: 21, weight: .semibold)).frame(width: 44, height: 44).overlay { PlaybackProgressRing(progress: playback.progress).padding(3) }
                     }.accessibilityLabel(playback.showsPauseControl ? "Pause" : "Play")
-                    Button { Task { await playback.send("next") } } label: {
-                        Image(systemName: "forward.end.fill").opacity(playback.skipPending ? 0 : 1).overlay { if playback.skipPending { ProgressView().tint(.green) } }.font(.system(size: 19)).frame(width: 44, height: 44)
-                    }.accessibilityLabel(playback.skipPending ? "Skipping" : "Next song").disabled(playback.skipPending)
+                    NextSongControl(playback: playback)
                 }.padding(.horizontal, 10).padding(.vertical, 8)
             }.foregroundStyle(.white)
         }
@@ -212,9 +210,7 @@ struct NowPlayingView: View {
                     }.frame(width: 68, height: 68).padding(5).overlay { PlaybackProgressRing(progress: playback.progress) }
                 }.accessibilityLabel(playback.showsPauseControl ? "Pause" : "Play").accessibilityIdentifier("expandedPlayPause")
                 Spacer(minLength: 4)
-                Button { Task { await playback.send("next") } } label: {
-                    Image(systemName: "forward.end.fill").opacity(playback.skipPending ? 0 : 1).overlay { if playback.skipPending { ProgressView().tint(.green) } }.font(.system(size: 27)).frame(width: 44, height: 44)
-                }.accessibilityLabel(playback.skipPending ? "Skipping" : "Next song").disabled(playback.skipPending)
+                NextSongControl(playback: playback, pointSize: 27)
                 Spacer(minLength: 4)
                 Button { Task { await playback.cycleRepeat() } } label: {
                     Image(systemName: playback.repeatMode == "one" ? "repeat.1" : "repeat")
@@ -484,7 +480,7 @@ struct TabletPlayerBar: View {
                         Button { Task { await playback.send(playback.showsPauseControl ? "pause" : "resume") } } label: {
                             Image(systemName: playback.showsPauseControl ? "pause.fill" : "play.fill").font(.title2).frame(width: 48, height: 48).background(.white.opacity(0.08), in: Circle()).padding(4).overlay { PlaybackProgressRing(progress: playback.progress) }
                         }.accessibilityLabel(playback.showsPauseControl ? "Pause" : "Play")
-                        Button { Task { await playback.send("next") } } label: { Image(systemName: "forward.end.fill").opacity(playback.skipPending ? 0 : 1).overlay { if playback.skipPending { ProgressView().tint(.green) } }.frame(width: 44, height: 44) }.accessibilityLabel(playback.skipPending ? "Skipping" : "Next song").disabled(playback.skipPending)
+                        NextSongControl(playback: playback, pointSize: 20)
                     }
                 }.frame(width: 180)
                 HStack(spacing: 12) {

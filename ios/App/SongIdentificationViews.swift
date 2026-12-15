@@ -3,10 +3,11 @@ import ArrifyCore
 
 struct IdentifySongIcon: View {
     let model: AppModel
+    var inToolbar = false
     @ScaledMetric(relativeTo: .title2) private var iconSize: CGFloat = 32
     var body: some View {
         Button { model.songIdentification.start() } label: {
-            Image(systemName: "shazam.logo").font(.system(size: iconSize))
+            Image(systemName: "shazam.logo").font(.system(size: inToolbar ? min(iconSize, 32) : iconSize))
                 .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
         }.foregroundStyle(.green).buttonStyle(.plain).disabled(model.voiceSearch.carPlayConnected)
             .accessibilityIdentifier("identifySong")
@@ -129,7 +130,15 @@ struct TaggedSongsView: View {
                 HStack(alignment: .center, spacing: 12) {
                     Text("Tagged songs").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
                     Spacer(minLength: 0)
-                    IdentifySongIcon(model: model)
+                    Button { newestFirst.toggle() } label: {
+                        Image(systemName: newestFirst ? "arrow.down" : "arrow.up")
+                            .font(.title2).frame(minWidth: 44, minHeight: 44)
+                            .background(.regularMaterial, in: Circle())
+                    }.buttonStyle(.plain).foregroundStyle(.green)
+                        .accessibilityLabel("Sort tagged songs")
+                        .accessibilityValue(newestFirst ? "Newest first" : "Oldest first")
+                        .accessibilityHint(newestFirst ? "Switches to oldest first" : "Switches to newest first")
+                        .accessibilityIdentifier("sortTaggedSongs")
                 }
                 Text(store.songs.count == 1 ? "1 song" : "\(store.songs.count) songs")
                     .font(.subheadline).foregroundStyle(.secondary).accessibilityIdentifier("taggedSongsCount")
@@ -190,15 +199,7 @@ struct TaggedSongsView: View {
             }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Menu {
-                        Picker("Sort tagged songs", selection: $newestFirst) {
-                            Text("Newest first").tag(true)
-                            Text("Oldest first").tag(false)
-                        }
-                    } label: {
-                        Image(systemName: "arrow.up.arrow.down").frame(minWidth: 44, minHeight: 44)
-                    }.foregroundStyle(.green).accessibilityLabel("Sort tagged songs")
-                        .accessibilityIdentifier("sortTaggedSongs")
+                    IdentifySongIcon(model: model, inToolbar: true)
                 }
             }
             .refreshable { await store.syncNow() }

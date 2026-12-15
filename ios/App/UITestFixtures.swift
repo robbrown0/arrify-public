@@ -295,7 +295,10 @@ actor UITestTransport: HTTPTransport {
         } else if path.hasSuffix("/local-presence") {
             return HTTPResult(status: 403, data: Data(#"{"error":{"code":"local_network_required","message":"The playing device is not available for local verification."}}"#.utf8))
         } else if path.hasSuffix("capabilities") {
-            value = #"{"server_id":"fixture","features":["rotating_refresh","refresh_recovery_v1","native_media_manifest_v1","native_catalog_v1","native_playback_v1","native_library_v1"]}"#
+            let server = ProcessInfo.processInfo.environment["ARRIFY_UI_SHARING"] == "1" ? String(repeating: "a", count: 32) : "fixture"
+            value = #"{"server_id":"\#(server)","features":["rotating_refresh","refresh_recovery_v1","native_media_manifest_v1","native_catalog_v1","native_playback_v1","native_library_v1"]}"#
+        } else if path.hasSuffix("/song-shares") {
+            value = #"{"url":"https://fixture.invalid/s/\#(String(repeating: "a", count: 32))/\#(String(repeating: "B", count: 43))","title":"Just Like a Pill","artist":"P!nk"}"#
         } else if path.hasSuffix("sessions") || path.hasSuffix("refresh") {
             value = #"{"access_token":"fixture","refresh_token":"fixture","expires_in":900,"refresh_expires_in":3600,"session_id":"\#(sessionID)"}"#
         } else if path.hasSuffix("/favorites") {

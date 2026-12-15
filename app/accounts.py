@@ -74,6 +74,8 @@ class Accounts:
         migrate(self.db)
         from .tagged_songs import migrate as migrate_tagged_songs
         migrate_tagged_songs(self.db)
+        from .song_shares import migrate as migrate_song_shares
+        migrate_song_shares(self.db)
         self.db.execute('INSERT OR IGNORE INTO account_lifecycle VALUES(1,0)')
         self.db.execute('UPDATE account_lifecycle SET setup_complete=1 WHERE EXISTS(SELECT 1 FROM users WHERE admin=1 OR deleted_at>0)')
         from .account_deletion import restore

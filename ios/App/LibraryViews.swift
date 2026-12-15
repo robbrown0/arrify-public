@@ -923,6 +923,9 @@ struct SongActionsMenu: View, Equatable {
     @State private var showSleepTimer = false
     @State private var removingSongDownload: Track?
     @State private var songDownloadError: String?
+    @State private var preparingShare = false
+    @State private var songShare: SongSharePresentation?
+    @State private var shareError: String?
     private var buttonWidth: CGFloat {
         let configuration = UIImage.SymbolConfiguration(pointSize: controlIconSize, weight: .regular)
         return max(44, (UIImage(systemName: "ellipsis", withConfiguration: configuration)?.size.width ?? controlIconSize) + 16)
@@ -940,7 +943,22 @@ struct SongActionsMenu: View, Equatable {
                 Task { await favorites.toggle(selected.id) }
             }
             if favorites.pending.contains(selected.id) { like.attributes = .disabled }
+            let share = action("Share song", "square.and.arrow.up") {
+                guard !preparingShare else { return }
+                preparingShare = true
+                Task {
+                    defer { preparingShare = false }
+                    do {
+                        let link = try await model.api.createSongShare(trackId: selected.id)
+                        let cover = (model.playback.currentTrackID == selected.id ? model.playback.artwork : nil)
+                            ?? selected.artwork.flatMap { model.artwork.cachedImage($0, pixels: 384) ?? model.artwork.cachedImage($0, pixels: 512) }
+                        songShare = SongSharePresentation(share: link, cover: cover)
+                    } catch { shareError = error.localizedDescription }
+                }
+            }
+            if preparingShare { share.attributes = .disabled }
             var actions: [UIMenuElement] = [like,
+                share,
                 action("Add to playlist", "music.note.list") { playlistTrack = selected },
                 action("Add to queue", "text.badge.plus") { Task { await model.playback.send("queue", ids: [selected.id]) } },
                 action("Go to song radio", "dot.radiowaves.left.and.right") {
@@ -991,6 +1009,10 @@ struct SongActionsMenu: View, Equatable {
             Button("OK") { songDownloadError = nil }
         } message: { Text(songDownloadError ?? "Try again.") }
         .sheet(item: $playlistTrack) { selected in AddToPlaylistView(model: model, track: selected) }
+        .sheet(item: $songShare) { value in SongShareSheet(presentation: value) }
+        .alert("Couldn’t share song", isPresented: Binding(get: { shareError != nil }, set: { if !$0 { shareError = nil } })) {
+            Button("OK") { shareError = nil }
+        } message: { Text(shareError ?? "Try again.") }
         .sheet(isPresented: $showQueue) { UpNextView(playback: model.playback) }
         .sheet(isPresented: $showSleepTimer) {
             PlaybackOptionsSheet(title: "Sleep timer", selected: model.playback.sleepTimer.selection,

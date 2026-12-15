@@ -374,6 +374,25 @@ public actor APIClient {
     public func connectionAddresses() -> (publicAddress: String, homeAddress: String?)? {
         credential.map { ($0.endpoint, $0.homeEndpoint) }
     }
+    public func createSongShare(trackId: Int) async throws -> SongShare {
+        struct Input: Encodable { let trackId: Int }
+        let share: SongShare = try await call("/api/v1/native/song-shares", method: "POST", body: Self.encoder().encode(Input(trackId: trackId)))
+        guard let saved = credential, let link = SongShareLink(url: share.url),
+              link.serverId == saved.serverId, share.url.scheme == "https",
+              let endpoint = URL(string: saved.endpoint), share.url.host == endpoint.host,
+              (share.url.port ?? 443) == (endpoint.port ?? 443) else { throw APIError.invalidEndpoint }
+        return share
+    }
+    public func resolveSongShare(_ link: SongShareLink) async throws -> Track {
+        guard let saved = credential else { throw APIError.signInRequired }
+        guard link.serverId == saved.serverId else {
+            throw APIError.rejected(status: 409, code: "different_server", message: "Sign in to the server this song was shared from.")
+        }
+        struct Input: Encodable { let serverId: String; let token: String }
+        let result: SharedSong = try await call("/api/v1/native/song-shares/resolve", method: "POST",
+            body: Self.encoder().encode(Input(serverId: link.serverId, token: link.token)))
+        return result.track
+    }
     public func networkChanged() async {
         guard !Task.isCancelled else { return }
         retryAfter = .distantPast

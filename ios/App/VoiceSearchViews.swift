@@ -68,8 +68,9 @@ struct SiriAuthorizationRow: View {
             } else if status == .notDetermined {
                 Button {
                     requesting = true
-                    INPreferences.requestSiriAuthorization { result in
-                        Task { @MainActor in status = result; requesting = false }
+                    Task { @MainActor in
+                        status = await VoiceSearchCallbacks.siriAuthorization()
+                        requesting = false
                     }
                 } label: { Label("Use Arrify with Siri", systemImage: "waveform") }
                     .disabled(requesting).accessibilityIdentifier("enableSiri")

@@ -31,6 +31,9 @@ import AVKit
     private var siriGeneration = UUID()
     private var siriTask: Task<Void, Error>?
     private var signingOut=false
+    private var pendingSongLink: SongShareLink?
+    private var songLinkGeneration = UUID()
+    private var songLinkTask: Task<Void, Never>?
     init(api suppliedAPI: APIClient? = nil, playback suppliedPlayback: PlaybackCoordinator? = nil,
          books suppliedBooks: AudiobookStore? = nil, musicDownloads suppliedDownloads: MusicDownloads? = nil, quickActions: HomeScreenQuickActionInbox = .shared,
          resumeHistory: HomeScreenResumeHistory = HomeScreenResumeHistory(), songIdentification: SongIdentificationStore? = nil) {
@@ -98,6 +101,8 @@ import AVKit
         #endif
         }
         favorites = FavoritesStore(api: api)
+        playback.favorites = favorites
+        favorites.onChange = { [weak playback] in playback?.refreshSystemFavorite() }
         library = LibraryStore(api: api)
         artwork = playback.artworkStore
         if let suppliedBooks { books = suppliedBooks }
@@ -188,6 +193,10 @@ import AVKit
         }
     }
     private func userPlaybackIntent() {
+        if SongShareContext.delivery != songLinkGeneration {
+            songLinkGeneration = UUID(); pendingSongLink = nil
+            songLinkTask?.cancel(); songLinkTask = nil
+        }
         voiceSearch.cancel()
         homeQuickActions.userPlaybackIntent()
         songIdentification.stop()
@@ -439,6 +448,39 @@ import AVKit
             }
         }
     }
+    func receiveSongLink(_ url: URL) {
+        guard let link = SongShareLink(url: url) else { return }
+        userPlaybackIntent()
+        pendingSongLink = link
+        if !signedIn { error = "Sign in to listen to this shared song." }
+        openPendingSongLink()
+    }
+    func openPendingSongLink() {
+        guard signedIn, !restoring, let link = pendingSongLink else { return }
+        pendingSongLink = nil
+        let delivery = songLinkGeneration, authentication = authenticationGeneration
+        songLinkTask = Task { [weak self] in
+            guard let self else { return }
+            await SongShareContext.$delivery.withValue(delivery) {
+                do {
+                    let song = try await api.resolveSongShare(link)
+                    guard !Task.isCancelled, authentication == authenticationGeneration,
+                          delivery == songLinkGeneration, signedIn else { return }
+                    guard !playback.hasOtherOutput else {
+                        quickActionMessage = "Music is playing on another device. Choose Play here in Arrify before opening this song."; return
+                    }
+                    voiceSearch.cancel(); songIdentification.stop()
+                    await playback.send("play", ids: [song.id])
+                    guard !Task.isCancelled, authentication == authenticationGeneration, delivery == songLinkGeneration else { return }
+                    if playback.showsPauseControl || playback.busy { musicPlayerPresented = true }
+                    else { quickActionMessage = playback.message ?? "This shared song couldn’t start. Try again." }
+                } catch {
+                    guard !Task.isCancelled, authentication == authenticationGeneration, delivery == songLinkGeneration else { return }
+                    quickActionMessage = error.localizedDescription
+                }
+            }
+        }
+    }
     func refreshBranding() async {
         let scope = await api.artworkCacheScope()
         let result = await artwork.refreshBranding()
@@ -506,6 +548,17 @@ import AVKit
                 else { SignInView(model: model) }
             }
             .tint(.green).preferredColorScheme(.dark)
+            .onOpenURL { url in
+                if url.scheme == "arrify", url.host == "player" {
+                    if model.books.active { model.books.presented = true } else { model.musicPlayerPresented = true }
+                } else { model.receiveSongLink(url) }
+            }
+            .onContinueUserActivity(NSUserActivityTypeBrowsingWeb) { activity in
+                if let url = activity.webpageURL { model.receiveSongLink(url) }
+            }
+            .onChange(of: model.signedIn && !model.restoring) {
+                if model.signedIn && !model.restoring { model.openPendingSongLink() }
+            }
             .fullScreenCover(isPresented: Binding(get: { model.songIdentification.presented || model.musicPlayerPresented || model.books.presented }, set: { visible in
                 if !visible { model.songIdentification.close(); model.musicPlayerPresented = false; model.books.presented = false }
             })) {
@@ -620,7 +673,7 @@ struct MainView: View {
             if UIDevice.current.userInterfaceIdiom == .pad {
                 TabletShell(model: model) { model.musicPlayerPresented = true }
             } else { tabs }
-        }.onChange(of: model.musicPlayerPresented) { PlaybackDiagnostics.record("player-presented=\(model.musicPlayerPresented)") }.onOpenURL { url in if url.scheme == "arrify", url.host == "player" { if model.books.active { model.books.presented = true } else { model.musicPlayerPresented = true } } }
+        }.onChange(of: model.musicPlayerPresented) { PlaybackDiagnostics.record("player-presented=\(model.musicPlayerPresented)") }
         .onChange(of: selectedTab) { old, new in
             if old == "Search" { PlaybackDiagnostics.event("search-tab-left") }
             if new == "Search" { PlaybackDiagnostics.event("search-tab-entered") }

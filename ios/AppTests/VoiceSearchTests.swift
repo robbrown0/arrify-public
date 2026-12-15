@@ -1,6 +1,7 @@
 import XCTest
 @preconcurrency import Speech
 @preconcurrency import AVFoundation
+@preconcurrency import Intents
 @testable import Arrify
 
 @MainActor final class VoiceSearchTests: XCTestCase {
@@ -85,6 +86,12 @@ import XCTest
             DispatchQueue.global(qos: .userInitiated).async { callback(.denied) }
         }
         XCTAssertEqual(status, .denied)
+    }
+    func testSiriAuthorizationUsesTheSameSafeFrameworkQueueBoundary() async {
+        let status = await VoiceSearchCallbacks.siriAuthorization { callback in
+            DispatchQueue.global(qos: .userInitiated).async { callback(.authorized) }
+        }
+        XCTAssertEqual(status, .authorized)
     }
     func testRealAudioTapCallbackStaysOnItsFrameworkQueue() async throws {
         let probe = VoiceCallbackProbe()

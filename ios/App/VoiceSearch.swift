@@ -2,6 +2,7 @@ import Foundation
 import Observation
 @preconcurrency import Speech
 @preconcurrency import AVFoundation
+@preconcurrency import Intents
 
 enum VoiceSearchFailure: Error { case microphoneDenied, speechDenied, unavailable, carPlay }
 @MainActor protocol VoiceSearchCapturing: AnyObject {
@@ -21,6 +22,16 @@ struct VoiceSearchRecognitionUpdate: Sendable {
 /// Speech and audio callbacks are delivered on framework queues. Construct them
 /// outside the UI actor and move only immutable recognition values back to it.
 enum VoiceSearchCallbacks {
+    nonisolated static func siriAuthorization(
+        using authorize: @Sendable (@escaping @Sendable (INSiriAuthorizationStatus) -> Void) -> Void = {
+            INPreferences.requestSiriAuthorization($0)
+        }
+    ) async -> INSiriAuthorizationStatus {
+        await withCheckedContinuation { continuation in
+            authorize { @Sendable status in continuation.resume(returning: status) }
+        }
+    }
+
     nonisolated static func authorization(
         using authorize: @Sendable (@escaping @Sendable (SFSpeechRecognizerAuthorizationStatus) -> Void) -> Void = {
             SFSpeechRecognizer.requestAuthorization($0)
