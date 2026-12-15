@@ -255,7 +255,7 @@ jobs:
             ONLY_TESTS=(-only-testing:ArrifyAppTests -only-testing:ArrifyUITests/LaunchTests/testHomePullRefreshRecoversSavedSongsWithoutVisitingLikedSongs -only-testing:ArrifyUITests/LaunchTests/testHomeScrollPositionSurvivesFullScreenPlayerDismissal -only-testing:ArrifyUITests/LaunchTests/testHomeRecoversBriefFailureAndPlayerCanRetrySavedSongs -only-testing:ArrifyUITests/LaunchTests/testAudiobookShelfRecoversAndKeepsKnownBooksDuringOutage)
           fi
           if [ "$NAVIGATION_ONLY" = "true" ]; then
-            ONLY_TESTS=(-only-testing:ArrifyUITests/LaunchTests/testBrowseCategoriesChartsAndRequests -only-testing:ArrifyUITests/LaunchTests/testEmptyPlayerAndSingleTapAlbumActions -only-testing:ArrifyUITests/LaunchTests/testArtistsSelectDistinctItemsAndVisiblePageRetry)
+            ONLY_TESTS=(-only-testing:ArrifyUITests/LaunchTests/testBrowseCategoriesChartsAndRequests -only-testing:ArrifyUITests/LaunchTests/testEmptyPlayerAndSingleTapAlbumActions -only-testing:ArrifyUITests/LaunchTests/testSongsInitialFailureAndVisiblePageRetry -only-testing:ArrifyUITests/LaunchTests/testAlbumsSelectDistinctItemsAndVisiblePageRetry -only-testing:ArrifyUITests/LaunchTests/testArtistsSelectDistinctItemsAndVisiblePageRetry)
           fi
           if [ "$CARPLAY_ONLY" = "true" ]; then
             ONLY_TESTS=(-only-testing:ArrifyAppTests/CarPlayPresentationTests -only-testing:ArrifyAppTests/AudioActivationTests -only-testing:ArrifyAppTests/AudiobookSessionTests -only-testing:ArrifyAppTests/SystemMediaControlTests)

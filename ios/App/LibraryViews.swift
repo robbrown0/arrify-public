@@ -829,6 +829,9 @@ struct SongRow: View {
                 Spacer(minLength: 0)
             }.frame(minHeight: 48).contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityLabel("Play \(track.title) by \(track.artist)")
+            // Use this button's bounds rather than a recycled artwork or text
+            // descendant when assistive technologies resolve a list-row tap.
+            .accessibilityActivationPoint(UnitPoint.center)
             .accessibilityValue([playbackStatus?.rawValue, model.musicDownloads.isDownloaded(track.id) ? "Downloaded" : nil].compactMap { $0 }.joined(separator: ", "))
             .accessibilityIdentifier("songRow-\(track.id)")
     }
