@@ -50,7 +50,7 @@ final class SongIdentificationUITests: XCTestCase {
             // near the top instead of asking XCTest to scroll an offscreen row.
             let origin = menu.coordinate(withNormalizedOffset: .zero)
             let distance = min(300, app.windows.firstMatch.frame.height * 0.2)
-            for _ in 0..<12 where !tagged.isHittable {
+            for _ in 0..<12 where !tagged.isHittable || tagged.frame.midY > menu.frame.minY + distance {
                 let start = origin.withOffset(CGVector(dx: menu.frame.width / 2, dy: distance))
                 let end = origin.withOffset(CGVector(dx: menu.frame.width / 2, dy: distance / 3))
                 start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.2)
