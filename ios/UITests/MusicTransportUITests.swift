@@ -37,13 +37,19 @@ import XCTest
     func testSongMenuPresentsNativeShareSheetWithSongAndArtist() {
         let app = launch()
         app.buttons["expandPlayer"].tap()
-        let more = app.buttons["More options for Just Like a Pill"].firstMatch
+        let player = app.scrollViews["fullScreenPlayer"].firstMatch
+        XCTAssertTrue(player.waitForExistence(timeout: 10))
+        let more = player.buttons["More options for Just Like a Pill"].firstMatch
         XCTAssertTrue(more.waitForExistence(timeout: 10)); more.tap()
         XCTAssertTrue(app.buttons["Share song"].waitForExistence(timeout: 10)); app.buttons["Share song"].tap()
-        XCTAssertTrue(app.buttons["Copy"].waitForExistence(timeout: 20))
-        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Just Like a Pill")).firstMatch.exists)
+        // The system chooser exposes Copy as a collection cell and its caption
+        // as an accessibility container on this runtime, rather than buttons/text.
+        let copy = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Copy")).firstMatch
+        XCTAssertTrue(copy.waitForExistence(timeout: 20))
+        XCTAssertTrue(app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Just Like a Pill — P!nk")).firstMatch.exists)
         let screenshot = XCTAttachment(screenshot: app.screenshot()); screenshot.name = "Arrify native song sharing"; screenshot.lifetime = .keepAlways; add(screenshot)
-        app.buttons["Copy"].tap()
+        copy.tap()
+        XCTAssertTrue(app.buttons["Close player"].waitForExistence(timeout: 10))
     }
     func testIncomingSongLinkUsesRecipientAccountForWarmAndSignedOutLaunch() {
         let app = launch()
