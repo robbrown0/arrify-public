@@ -45,4 +45,12 @@ import XCTest
         let screenshot = XCTAttachment(screenshot: app.screenshot()); screenshot.name = "Arrify native song sharing"; screenshot.lifetime = .keepAlways; add(screenshot)
         app.buttons["Copy"].tap()
     }
+    func testIncomingSongLinkResolvesInSignedInAccountAndOpensPlayer() {
+        let app = launch()
+        let url = URL(string: "arrify://song/\(String(repeating: "a", count: 32))/\(String(repeating: "B", count: 43))")!
+        app.open(url)
+        XCTAssertTrue(app.buttons["Close player"].waitForExistence(timeout: 20))
+        XCTAssertTrue(app.staticTexts["Try"].firstMatch.waitForExistence(timeout: 20))
+        let screenshot = XCTAttachment(screenshot: app.screenshot()); screenshot.name = "Shared song opens in recipient account"; screenshot.lifetime = .keepAlways; add(screenshot)
+    }
 }

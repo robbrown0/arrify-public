@@ -297,6 +297,8 @@ actor UITestTransport: HTTPTransport {
         } else if path.hasSuffix("capabilities") {
             let server = ProcessInfo.processInfo.environment["ARRIFY_UI_SHARING"] == "1" ? String(repeating: "a", count: 32) : "fixture"
             value = #"{"server_id":"\#(server)","features":["rotating_refresh","refresh_recovery_v1","native_media_manifest_v1","native_catalog_v1","native_playback_v1","native_library_v1"]}"#
+        } else if path.hasSuffix("/song-shares/resolve") {
+            value = #"{"track":{"id":2,"title":"Try","artist":"P!nk","album":"The Truth About Love"}}"#
         } else if path.hasSuffix("/song-shares") {
             value = #"{"url":"https://fixture.invalid/s/\#(String(repeating: "a", count: 32))/\#(String(repeating: "B", count: 43))","title":"Just Like a Pill","artist":"P!nk"}"#
         } else if path.hasSuffix("sessions") || path.hasSuffix("refresh") {

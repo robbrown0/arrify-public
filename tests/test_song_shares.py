@@ -1,6 +1,8 @@
 import http.client
 import json
 import unittest
+import os
+from unittest.mock import patch
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 import test_native_http as fixtures
@@ -92,6 +94,14 @@ class SongShareHTTPTests(unittest.TestCase):
         for value in ('http://192.168.1.2','https://user:password@music.example','https://music.example/path','https://music.example#secret'):
             self.server.public_origin=value
             self.assertEqual(self.call('/api/v1/native/song-shares',{'track_id':1},token)[0],503)
+
+    def test_association_keeps_party_links_and_includes_song_links_for_configured_app(self):
+        with patch.dict(os.environ,{'ARRIFY_IOS_APP_IDS':'VW3VH2HPTV.com.robnets.arrify,invalid-app'}):
+            code,body,_=self.raw('/.well-known/apple-app-site-association')
+        self.assertEqual(code,200)
+        details=json.loads(body)['applinks']['details']
+        self.assertEqual(details[0]['appIDs'],['VW3VH2HPTV.com.robnets.arrify'])
+        self.assertEqual(details[0]['components'],[{'/':'/party/join'},{'/':'/s/*'}])
 
 
 if __name__ == '__main__':unittest.main()

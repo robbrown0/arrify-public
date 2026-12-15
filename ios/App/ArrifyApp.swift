@@ -406,7 +406,7 @@ import AVKit
                 restoring=false
                 playback.start()
                 Task { [weak self] in await self?.musicDownloads.configure() }
-                if !homeQuickActions.hasPendingAction {
+                if !homeQuickActions.hasPendingAction, pendingSongLink == nil, songLinkTask == nil {
                     Task { [weak self] in
                         guard let self, self.authenticationGeneration==ticket, self.signedIn else { return }
                         await self.books.restore()
@@ -435,7 +435,7 @@ import AVKit
             homeQuickActions.restored(authentication: ticket, signedIn: true)
             playback.start()
             Task { [weak self] in await self?.musicDownloads.configure() }
-            if !homeQuickActions.hasPendingAction {
+            if !homeQuickActions.hasPendingAction, pendingSongLink == nil, songLinkTask == nil {
                 Task { [weak self] in
                     guard let self, self.authenticationGeneration==ticket, self.signedIn else { return }
                     await self.books.restore()
@@ -461,6 +461,7 @@ import AVKit
         let delivery = songLinkGeneration, authentication = authenticationGeneration
         songLinkTask = Task { [weak self] in
             guard let self else { return }
+            defer { if delivery == songLinkGeneration { songLinkTask = nil } }
             await SongShareContext.$delivery.withValue(delivery) {
                 do {
                     let song = try await api.resolveSongShare(link)
@@ -510,6 +511,7 @@ import AVKit
     func logout() async {
         guard !signingOut else { return }
         signingOut=true; authenticationGeneration=UUID(); signedIn=false; restoring=true
+        songLinkGeneration = UUID(); pendingSongLink = nil; songLinkTask?.cancel(); songLinkTask = nil
         homeQuickActions.authenticationChanged(authenticationGeneration); resumeHistoryScope = nil
         quickActionMessage = nil
         songIdentification.clear(); voiceSearch.cancel(); musicPlayerPresented = false
@@ -552,9 +554,6 @@ import AVKit
                 if url.scheme == "arrify", url.host == "player" {
                     if model.books.active { model.books.presented = true } else { model.musicPlayerPresented = true }
                 } else { model.receiveSongLink(url) }
-            }
-            .onContinueUserActivity(NSUserActivityTypeBrowsingWeb) { activity in
-                if let url = activity.webpageURL { model.receiveSongLink(url) }
             }
             .onChange(of: model.signedIn && !model.restoring) {
                 if model.signedIn && !model.restoring { model.openPendingSongLink() }
