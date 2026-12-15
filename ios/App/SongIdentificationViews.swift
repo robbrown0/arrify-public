@@ -1,6 +1,20 @@
 import SwiftUI
 import ArrifyCore
 
+struct IdentifySongIcon: View {
+    let model: AppModel
+    @ScaledMetric(relativeTo: .title2) private var iconSize: CGFloat = 32
+    var body: some View {
+        Button { model.songIdentification.start() } label: {
+            Image(systemName: "shazam.logo").font(.system(size: iconSize))
+                .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+        }.foregroundStyle(.green).buttonStyle(.plain).disabled(model.voiceSearch.carPlayConnected)
+            .accessibilityIdentifier("identifySong")
+            .accessibilityLabel("Identify song")
+            .accessibilityHint("Listens briefly and saves a match to Tagged songs")
+    }
+}
+
 struct IdentifySongButton: View {
     let model: AppModel
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -18,7 +32,7 @@ struct IdentifySongButton: View {
                 if !typeSize.isAccessibilitySize { Image(systemName: "mic.fill").foregroundStyle(.green) }
             }.padding(18).frame(maxWidth: .infinity, alignment: .leading)
                 .background(Color.green.opacity(0.09), in: RoundedRectangle(cornerRadius: 20))
-        }.buttonStyle(.plain).accessibilityIdentifier("identifySong")
+        }.buttonStyle(.plain).disabled(model.voiceSearch.carPlayConnected).accessibilityIdentifier("identifySong")
             .accessibilityLabel("Identify song").accessibilityHint("Listens briefly and saves a match to Tagged songs")
     }
 }
@@ -95,10 +109,42 @@ struct SongIdentificationView: View {
 struct TaggedSongsView: View {
     let model: AppModel
     private var store: SongIdentificationStore { model.songIdentification }
+    @AppStorage("taggedSongsNewestFirst") private var newestFirst = true
+    @State private var selectedSong: TaggedSong?
+    private var months: [TaggedSongsMonth] {
+        let calendar = Calendar.current
+        let grouped = Dictionary(grouping: store.songs) { song in
+            calendar.dateInterval(of: .month, for: song.discovered)?.start ?? calendar.startOfDay(for: song.discovered)
+        }
+        return grouped.keys.sorted { newestFirst ? $0 > $1 : $0 < $1 }.map { date in
+            TaggedSongsMonth(date: date, songs: (grouped[date] ?? []).sorted {
+                if $0.discovered == $1.discovered { return $0.id < $1.id }
+                return newestFirst ? $0.discovered > $1.discovered : $0.discovered < $1.discovered
+            })
+        }
+    }
     var body: some View {
         List {
-            Section { IdentifySongButton(model: model).listRowInsets(EdgeInsets()).listRowBackground(Color.clear) }
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .center, spacing: 12) {
+                    Text("Tagged songs").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
+                    Spacer(minLength: 0)
+                    IdentifySongIcon(model: model)
+                }
+                Text(store.songs.count == 1 ? "1 song" : "\(store.songs.count) songs")
+                    .font(.subheadline).foregroundStyle(.secondary).accessibilityIdentifier("taggedSongsCount")
+            }.listRowInsets(EdgeInsets(top: 8, leading: 20, bottom: 8, trailing: 20))
+                .listRowSeparator(.hidden).listRowBackground(Color.clear)
             if let error = store.storageError { Section { Text(error).font(.footnote).foregroundStyle(.orange) } }
+            if let error = store.syncError {
+                Section {
+                    HStack {
+                        Text(error).font(.footnote).foregroundStyle(.secondary)
+                        Spacer(minLength: 8)
+                        Button("Retry") { store.refreshAccount() }.frame(minWidth: 44, minHeight: 44)
+                    }
+                }
+            }
             if !store.pending.isEmpty {
                 Section("Waiting to be identified") {
                     ForEach(store.pending) { pending in
@@ -122,28 +168,131 @@ struct TaggedSongsView: View {
                 ContentUnavailableView("Your discoveries, kept here", systemImage: "shazam.logo", description: Text("Identify a song and it will be saved automatically. Come back when you have time to listen."))
                     .listRowBackground(Color.clear)
             } else if !store.songs.isEmpty {
-                Section("Tagged songs") {
-                    ForEach(store.songs) { song in
-                        HStack(spacing: 12) {
-                            NavigationLink { TaggedSongDetailView(model: model, song: song) } label: {
-                                HStack(spacing: 12) {
-                                    TaggedSongArtwork(song: song).frame(width: 56, height: 56).clipShape(RoundedRectangle(cornerRadius: 8))
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        Text(song.title).font(.headline)
-                                        Text(song.artist).font(.subheadline).foregroundStyle(.secondary)
-                                        Text(song.discovered, style: .date).font(.caption).foregroundStyle(.secondary)
-                                    }
-                                }
-                            }.buttonStyle(.plain).accessibilityIdentifier("taggedSong-" + song.id)
-                            if let url = song.appleMusicURL { AppleMusicSongLink(url: url, compact: true) }
-                        }.swipeActions { Button("Remove", role: .destructive) { Task { await store.removeSong(song.id) } } }
+                ForEach(months) { month in
+                    Text(month.date, format: .dateTime.month(.wide).year())
+                        .font(.title3.bold()).foregroundStyle(Color.primary)
+                        .accessibilityAddTraits(.isHeader)
+                        .listRowInsets(EdgeInsets(top: 24, leading: 20, bottom: 8, trailing: 20))
+                        .listRowSeparator(.hidden).listRowBackground(Color.clear)
+                    ForEach(month.songs) { song in
+                        TaggedSongCard(model: model, song: song) { selectedSong = song }
+                            .listRowInsets(EdgeInsets(top: 6, leading: 20, bottom: 6, trailing: 20))
+                            .listRowSeparator(.hidden).listRowBackground(Color.clear)
+                            .swipeActions { Button("Remove", role: .destructive) { Task { await store.removeSong(song.id) } } }
                     }
                 }
             }
-            Section { Text("Tags are saved to this Arrify account on this device. Only a song signature is kept for pending tags, never a playable recording.").font(.footnote).foregroundStyle(.secondary) }
-        }.navigationTitle("Tagged songs").scrollContentBackground(.hidden).background(Color.black)
+        }.listStyle(.plain).navigationTitle("").navigationBarTitleDisplayMode(.inline)
+            .scrollContentBackground(.hidden).background(Color.black)
             .accessibilityIdentifier("taggedSongsLibrary")
-            .task { store.retryPending() }
+            .navigationDestination(isPresented: Binding(get: { selectedSong != nil }, set: { if !$0 { selectedSong = nil } })) {
+                if let song = selectedSong { TaggedSongDetailView(model: model, song: song) }
+            }
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        Picker("Sort tagged songs", selection: $newestFirst) {
+                            Text("Newest first").tag(true)
+                            Text("Oldest first").tag(false)
+                        }
+                    } label: {
+                        Image(systemName: "arrow.up.arrow.down").frame(minWidth: 44, minHeight: 44)
+                    }.foregroundStyle(.green).accessibilityLabel("Sort tagged songs")
+                        .accessibilityIdentifier("sortTaggedSongs")
+                }
+            }
+            .refreshable { await store.syncNow() }
+            .task {
+                store.retryPending()
+                repeat {
+                    await store.syncNow()
+                    do { try await Task.sleep(for: .seconds(30)) } catch { return }
+                } while !Task.isCancelled
+            }
+    }
+}
+
+private struct TaggedSongsMonth: Identifiable {
+    let date: Date
+    let songs: [TaggedSong]
+    var id: Date { date }
+}
+
+private struct TaggedSongCard: View {
+    let model: AppModel
+    let song: TaggedSong
+    let open: () -> Void
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @ScaledMetric(relativeTo: .title3) private var menuIconSize: CGFloat = 20
+    @ScaledMetric(relativeTo: .body) private var minimumTextWidth: CGFloat = 120
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            // Large text can still use the horizontal card on a wide window.
+            // Keep both actions beside the metadata, without a badge-only row.
+            HStack(alignment: .center, spacing: 12) {
+                artworkButton
+                metadata.frame(minWidth: minimumTextWidth, idealWidth: minimumTextWidth, maxWidth: .infinity)
+                VStack(alignment: .trailing, spacing: 0) {
+                    more
+                    if song.appleMusicURL != nil {
+                        Spacer(minLength: 0)
+                        musicLink
+                    }
+                }.frame(maxHeight: .infinity)
+            }.fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .center, spacing: 12) {
+                    artworkButton
+                    Spacer(minLength: 0)
+                    musicLink
+                    more
+                }
+                metadata
+            }
+        }.padding(.horizontal, 14).padding(.vertical, 8).frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 22))
+    }
+    private var metadata: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            titleButton
+            date.lineLimit(typeSize.isAccessibilitySize ? nil : 1)
+                .truncationMode(.tail).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+    @ViewBuilder private var musicLink: some View {
+        if let url = song.appleMusicURL {
+            AppleMusicSongLink(url: url, compact: true)
+                .accessibilityIdentifier("tagAppleMusicLink-" + song.id)
+        }
+    }
+    private var artworkButton: some View {
+        Button(action: open) {
+            TaggedSongArtwork(song: song).frame(width: 64, height: 64).clipShape(RoundedRectangle(cornerRadius: 10))
+        }.buttonStyle(.plain).accessibilityHidden(true)
+    }
+    private var titleButton: some View {
+        Button(action: open) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(song.title).font(.headline).foregroundStyle(.primary).lineLimit(typeSize.isAccessibilitySize ? nil : 2)
+                Text(song.artist).font(.subheadline).foregroundStyle(.secondary).lineLimit(typeSize.isAccessibilitySize ? nil : 1)
+            }.frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityIdentifier("taggedSong-" + song.id)
+            .accessibilityLabel("\(song.title) by \(song.artist)")
+    }
+    private var date: some View {
+        Text(song.discovered, format: .dateTime.weekday(.abbreviated).month(.abbreviated).day().year().hour().minute())
+            .font(.caption).foregroundStyle(.secondary)
+            .accessibilityIdentifier("taggedSongDate-" + song.id)
+    }
+    private var more: some View {
+        Menu {
+            if let url = song.appleMusicURL { Link("Listen on Apple Music", destination: url) }
+            if let url = song.shazamURL ?? song.appleMusicURL { ShareLink(item: url) }
+            Button("Remove tag", role: .destructive) { Task { await model.songIdentification.removeSong(song.id) } }
+        } label: {
+            Image(systemName: "ellipsis").font(.system(size: menuIconSize))
+                .padding(8).frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+        }.foregroundStyle(.secondary).accessibilityLabel("More options for \(song.title)")
     }
 }
 
@@ -227,10 +376,13 @@ private struct TaggedSongDetailContent: View {
 private struct TaggedSongArtwork: View {
     let song: TaggedSong
     var body: some View {
-        AsyncImage(url: song.artworkURL) { phase in
-            if let image = phase.image { image.resizable().scaledToFit() }
-            else { Image(systemName: "music.note").resizable().scaledToFit().padding(18).foregroundStyle(.secondary).background(Color.white.opacity(0.05)) }
-        }.accessibilityHidden(true)
+        ZStack {
+            Color.white.opacity(0.05)
+            AsyncImage(url: song.artworkURL) { phase in
+                if let image = phase.image { image.resizable().scaledToFit() }
+                else { Image(systemName: "music.note").font(.system(size: 28)).foregroundStyle(.secondary) }
+            }
+        }.aspectRatio(1, contentMode: .fit).accessibilityHidden(true)
     }
 }
 
@@ -239,8 +391,8 @@ private struct AppleMusicSongLink: View {
     var compact = false
     var body: some View {
         Link(destination: url) {
-            Image("ListenOnAppleMusic").resizable().scaledToFit().frame(width: compact ? 110 : 156)
-                .padding(5).frame(minHeight: 44)
+            Image("ListenOnAppleMusic").resizable().scaledToFit().frame(width: compact ? 88 : 156)
+                .padding(compact ? 2 : 5).frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityLabel("Listen on Apple Music").accessibilityIdentifier("tagAppleMusicLink")
     }
 }

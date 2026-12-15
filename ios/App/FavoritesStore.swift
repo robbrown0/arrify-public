@@ -78,8 +78,9 @@ struct FavoriteButton: View {
     var body: some View {
         Button { Task { await favorites.toggle(track.id) } } label: {
             Image(systemName: favorites.ids.contains(track.id) ? "checkmark.circle.fill" : "plus.circle")
-                .font(.title3).foregroundStyle(favorites.ids.contains(track.id) ? Color.green : Color.secondary)
+                .font(.system(size: iconSize)).foregroundStyle(favorites.ids.contains(track.id) ? Color.green : Color.secondary)
                 .frame(width: max(44, iconSize + 16), height: max(44, iconSize + 16))
+                .contentShape(Rectangle())
         }.buttonStyle(.plain).disabled(favorites.pending.contains(track.id))
             .accessibilityLabel("\(favorites.ids.contains(track.id) ? "Remove from" : "Add to") Liked songs: \(track.title)")
     }

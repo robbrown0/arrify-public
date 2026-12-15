@@ -11,6 +11,7 @@ import AVKit
     let books: AudiobookStore
     let musicDownloads: MusicDownloads
     let songIdentification: SongIdentificationStore
+    let voiceSearch: VoiceSearchStore
     var musicPlayerPresented = false
     let homeQuickActions: HomeScreenQuickActionInbox
     private let resumeHistory: HomeScreenResumeHistory
@@ -34,16 +35,13 @@ import AVKit
          books suppliedBooks: AudiobookStore? = nil, musicDownloads suppliedDownloads: MusicDownloads? = nil, quickActions: HomeScreenQuickActionInbox = .shared,
          resumeHistory: HomeScreenResumeHistory = HomeScreenResumeHistory(), songIdentification: SongIdentificationStore? = nil) {
         homeQuickActions = quickActions; self.resumeHistory = resumeHistory
-        if let songIdentification { self.songIdentification = songIdentification }
-        else {
         #if DEBUG
-        if ProcessInfo.processInfo.environment["ARRIFY_UI_TESTING"] == "1", let mode = ProcessInfo.processInfo.environment["ARRIFY_UI_IDENTIFICATION"] {
-            self.songIdentification = SongIdentificationStore(identifier: UITestSongIdentifier(mode: mode))
-        } else { self.songIdentification = SongIdentificationStore() }
+        if ProcessInfo.processInfo.environment["ARRIFY_UI_TESTING"] == "1", let mode = ProcessInfo.processInfo.environment["ARRIFY_UI_VOICE_SEARCH"] {
+            voiceSearch = VoiceSearchStore(capture: UITestVoiceSearchCapture(mode: mode))
+        } else { voiceSearch = VoiceSearchStore() }
         #else
-        self.songIdentification = SongIdentificationStore()
+        voiceSearch = VoiceSearchStore()
         #endif
-        }
         if let suppliedAPI { api = suppliedAPI }
         else if let existing = RemoteControlRuntime.api { api = existing }
         else {
@@ -53,6 +51,20 @@ import AVKit
         } else { api = APIClient(transport: SessionTransport(diagnostic: { PlaybackDiagnostics.writer.record($0) }, multipathEnabled: { NetworkResilienceSettings.current.multipath && !ProcessInfo.processInfo.isLowPowerModeEnabled }), store: KeychainStore()) }
         #else
         api = APIClient(transport: SessionTransport(diagnostic: { PlaybackDiagnostics.writer.record($0) }, multipathEnabled: { NetworkResilienceSettings.current.multipath && !ProcessInfo.processInfo.isLowPowerModeEnabled }), store: KeychainStore())
+        #endif
+        }
+        if let songIdentification { self.songIdentification = songIdentification }
+        else {
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["ARRIFY_UI_TESTING"] == "1" {
+            if let mode = ProcessInfo.processInfo.environment["ARRIFY_UI_IDENTIFICATION"] {
+                if ProcessInfo.processInfo.environment["ARRIFY_UI_TAGGED_LAYOUT"] == "1" {
+                    self.songIdentification = SongIdentificationStore(identifier: UITestSongIdentifier(mode: mode), files: UITestTaggedSongsFiles())
+                } else { self.songIdentification = SongIdentificationStore(identifier: UITestSongIdentifier(mode: mode)) }
+            } else { self.songIdentification = SongIdentificationStore() }
+        } else { self.songIdentification = SongIdentificationStore(remote: APITaggedSongsSync(api: api)) }
+        #else
+        self.songIdentification = SongIdentificationStore(remote: APITaggedSongsSync(api: api))
         #endif
         }
         if let suppliedDownloads { musicDownloads = suppliedDownloads }
@@ -129,6 +141,24 @@ import AVKit
             Task { await self?.recoverReads() }
         }
         RemoteControlRuntime.api = api
+        self.songIdentification.willCapture = { [weak voiceSearch] in voiceSearch?.cancel() }
+        voiceSearch.onCapture = { [weak playback, weak books] in
+            let player = playback?.player
+            let musicActive = playback?.controlsLocalOutput == true && (player?.rate ?? 0) > 0
+            let bookActive = books?.active == true && books?.playing == true
+            let volume = player?.volume ?? 1, reduced = min(volume, 0.12)
+            if musicActive { player?.volume = reduced }
+            let restoreBook = books?.duckForVoiceSearch()
+            return VoiceSearchPlaybackLease(active: musicActive || bookActive, restore: { [weak playback, weak player] in
+                if musicActive, let player, playback?.player === player, player.volume == reduced { player.volume = volume }
+                restoreBook?()
+            })
+        }
+    }
+    func beginVoiceSearch(onQuery: @escaping @MainActor (String) -> Void) {
+        guard signedIn else { return }
+        songIdentification.stop()
+        voiceSearch.start(deliver: onQuery)
     }
     private func configureResumeScope(authentication ticket: UUID) async {
         let stable = await api.artworkCacheScope()
@@ -158,6 +188,7 @@ import AVKit
         }
     }
     private func userPlaybackIntent() {
+        voiceSearch.cancel()
         homeQuickActions.userPlaybackIntent()
         songIdentification.stop()
         if SiriPlaybackContext.delivery == nil { siriGeneration = UUID(); siriTask?.cancel() }
@@ -165,6 +196,10 @@ import AVKit
     private func performHomeQuickAction(_ action: HomeScreenQuickAction, authentication ticket: UUID, reportsFailure: Bool = true) async -> Bool {
         if action == .identify {
             guard ticket == authenticationGeneration, signedIn, !Task.isCancelled else { return false }
+            if voiceSearch.carPlayConnected {
+                quickActionMessage = "Song identification is unavailable while CarPlay is connected."
+                return false
+            }
             return songIdentification.startFromQuickAction()
         }
         guard ticket == authenticationGeneration, signedIn, !restoring, !Task.isCancelled else { return false }
@@ -198,6 +233,10 @@ import AVKit
     /// Siri shares the same authenticated model used by phone and CarPlay.
     /// Never resolve a private catalog through an extension or take over a
     /// different device in response to a generic transport/timer command.
+    func resumeSiriCurrentMedia() async throws {
+        if restoring || !signedIn { await restore() }
+        try await performSiri(books.active || books.preparing ? .resumeAudiobook : .resumeMusic)
+    }
     func performSiri(_ request: SiriPlaybackRequest) async throws {
         siriTask?.cancel()
         let delivery = UUID()
@@ -218,7 +257,7 @@ import AVKit
         guard signedIn, !restoring else { throw SiriPlaybackError.signIn }
         try await SiriPlaybackContext.$delivery.withValue(delivery) {
             switch request {
-            case .playNamed(let selected):
+            case .playNamed(let selected, let shuffled):
                 guard let scope = await api.musicCacheScope(), selected.scope == SiriContentResolver.digest(scope) else { throw SiriPlaybackError.signIn }
                 let resolver = try await SiriContentResolver(api: api, downloadsRoot: musicDownloads.baseDirectory)
                 guard let content = try await resolver.resolve(selected.id) else { throw SiriPlaybackError.chooseMedia }
@@ -236,9 +275,9 @@ import AVKit
                     if content.kind == .song, let id = Int(content.contentId) {
                         if let collection = musicDownloads.sortedCollections.first(where: { $0.songs.contains { $0.id == id && musicDownloads.isReady($0) } }),
                            let song = collection.songs.first(where: { $0.id == id }) {
-                            await playback.playDownloaded(collection, startingKey: song.key)
+                            await playback.playDownloaded(collection, startingKey: song.key, shuffled: shuffled)
                         } else { await playback.send("play", ids: [id]) }
-                    } else if let source = content.source { await playback.play(source: source) }
+                    } else if let source = content.source { await playback.play(source: source, shuffle: shuffled) }
                     guard current(), playback.showsPauseControl || playback.busy else { throw SiriPlaybackError.playbackUnavailable }
                 }
             case .resumeMusic, .resumeAudiobook:
@@ -289,6 +328,7 @@ import AVKit
         }
     }
     func refreshHome() async {
+        songIdentification.refreshAccount()
         async let home: Void = library.refresh()
         async let savedSongs: Void = favorites.refresh()
         _ = await (home, savedSongs)
@@ -296,6 +336,7 @@ import AVKit
     }
     func recoverReads() async {
         guard signedIn else { return }
+        songIdentification.refreshAccount()
         async let home: Void = recoverLibrary()
         async let savedSongs: Void = recoverFavorites()
         _ = await (home, savedSongs)
@@ -315,7 +356,7 @@ import AVKit
         guard event == "sign-in-required" else { return }
         authenticationGeneration=UUID(); homeQuickActions.authenticationChanged(authenticationGeneration); resumeHistoryScope = nil
         homeQuickActions.restored(authentication: authenticationGeneration, signedIn: false)
-        songIdentification.clear(); musicPlayerPresented = false
+        songIdentification.clear(); voiceSearch.cancel(); musicPlayerPresented = false
         books.clear(); playback.stop(); musicDownloads.clear(); library.clear(); favorites.clear(); artwork.clear()
         signedIn = false; error = "Your session has ended. Please sign in again."
         await playback.remoteActivity.stop()
@@ -373,7 +414,7 @@ import AVKit
         guard !signingOut else { return }
         authenticationGeneration=UUID(); let ticket=authenticationGeneration
         homeQuickActions.authenticationChanged(ticket); resumeHistoryScope = nil
-        songIdentification.clear(); musicPlayerPresented = false
+        songIdentification.clear(); voiceSearch.cancel(); musicPlayerPresented = false
         do {
             try await api.login(endpoint: endpoint, homeEndpoint: homeEndpoint, username: username, password: password, deviceName: UIDevice.current.model)
             guard ticket==authenticationGeneration else { return }
@@ -429,7 +470,7 @@ import AVKit
         signingOut=true; authenticationGeneration=UUID(); signedIn=false; restoring=true
         homeQuickActions.authenticationChanged(authenticationGeneration); resumeHistoryScope = nil
         quickActionMessage = nil
-        songIdentification.clear(); musicPlayerPresented = false
+        songIdentification.clear(); voiceSearch.cancel(); musicPlayerPresented = false
         defer {
             signingOut=false; restoring=false
             homeQuickActions.restored(authentication: authenticationGeneration, signedIn: false)
@@ -474,6 +515,9 @@ import AVKit
                     else { NowPlayingView(model: model) }
                 }.tint(.green).preferredColorScheme(.dark)
             }
+            .sheet(isPresented: Binding(get: { model.voiceSearch.presented }, set: { if !$0 { model.voiceSearch.cancel() } })) {
+                VoiceSearchView(store: model.voiceSearch).tint(.green)
+            }
             .alert("Account deleted", isPresented: $model.accountDeleted) {
                 Button("OK", role: .cancel) {}
             } message: { Text("Your account and personal data have been deleted. You are signed out on all devices.") }
@@ -495,10 +539,10 @@ import AVKit
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in PerformanceDiagnostics.memoryWarning() }
             .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)) { _ in PerformanceDiagnostics.update(diagnosticContext) }
             .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { note in
-                if (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt) == AVAudioSession.InterruptionType.began.rawValue { model.songIdentification.stop() }
+                if (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt) == AVAudioSession.InterruptionType.began.rawValue { model.songIdentification.stop(); model.voiceSearch.cancel() }
             }
             .onChange(of: scenePhase) {
-                if scenePhase == .background { model.songIdentification.setForeground(false) }
+                if scenePhase == .background { model.songIdentification.setForeground(false); model.voiceSearch.cancel() }
                 if scenePhase == .active { model.songIdentification.setForeground(true) }
                 if scenePhase != .active { model.playback.checkpointMusicForBackground() }
                 if scenePhase == .active { model.playback.remoteActivity.foregroundEntered() }
@@ -733,6 +777,7 @@ struct SettingsView: View {
                     NavigationLink("Audio output diagnostics") { AudioRouteDiagnosticsView(playback: model.playback) }
                     #endif
                 }
+                Section("Siri") { SiriAuthorizationRow() }
                 Section("Lock Screen") {
                     Toggle("Automatic Lock Screen controls", isOn: Binding(get: { model.playback.remoteActivity.automatic }, set: { model.playback.remoteActivity.automatic = $0 }))
                     Text("Follow playback from another device on the same account while connected to Wi-Fi on the same local network. Open Arrify once to connect; iOS manages Lock Screen availability.").font(.footnote)

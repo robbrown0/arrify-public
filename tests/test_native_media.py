@@ -24,6 +24,37 @@ class NativeMediaHTTPTests(unittest.TestCase):
     call = fixtures.StreamGrantHTTPTests.call
     raw = fixtures.StreamGrantHTTPTests.raw
 
+    def test_stable_revision_opt_in_preserves_legacy_contract_and_survives_inode_churn(self):
+        _, legacy = self.manifest()
+        status, stable = self.manifest(stable_source_revisions=True)
+        self.assertEqual(status, 200)
+        old, new = legacy['items'][0], stable['items'][0]
+        self.assertEqual(new['legacy_source_revision'], old['source_revision'])
+        self.assertNotEqual(new['source_revision'], old['source_revision'])
+        # The source file has unchanged version metadata, but a network share
+        # now reports a different legacy inode fingerprint.
+        with patch('app.native_media.source_revision', return_value='0'*64):
+            self.assertEqual(self.raw(new['url'])[0], 200)
+            self.assertEqual(self.raw(old['url'])[0], 403)
+
+    def test_stable_revision_still_rejects_source_replacement_and_owner_change(self):
+        _, manifest = self.manifest(stable_source_revisions=True)
+        old = manifest['items'][0]
+        stat = self.audio.stat()
+        replacement = self.audio.with_suffix('.new'); replacement.write_bytes(b'x'*stat.st_size)
+        os.utime(replacement, ns=(stat.st_atime_ns, stat.st_mtime_ns)); replacement.replace(self.audio)
+        self.assertEqual(self.raw(old['url'])[0], 403)
+        _, fresh = self.manifest(stable_source_revisions=True)
+        self.assertNotEqual(old['source_revision'], fresh['items'][0]['source_revision'])
+        self.assertEqual(self.raw(fresh['items'][0]['url'])[0], 200)
+        self.cmd('takeover', device_id='b'*32)
+        self.assertEqual(self.raw(fresh['items'][0]['url'])[0], 403)
+
+    def test_stable_revision_hint_requires_boolean(self):
+        for value in (None, 1, 'true'):
+            with self.subTest(value=value):
+                self.assertEqual(self.manifest(stable_source_revisions=value)[0], 400)
+
     def setUp(self):
         fixtures.StreamGrantHTTPTests.setUp(self)
         self.s.render_cache = RenderCache(self.tmp.name)

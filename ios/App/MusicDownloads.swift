@@ -159,7 +159,7 @@ struct MusicDownloadStatus {
     }
     func song(for media: MediaItem) -> DownloadedSong? {
         guard media.profile == "original", let revision = media.sourceRevision,
-              let song = knownSongs[String(media.trackId) + "-" + revision],
+              let song = knownSongs[String(media.trackId) + "-" + revision] ?? media.legacySourceRevision.flatMap({ knownSongs[String(media.trackId) + "-" + $0] }),
               media.sizeBytes.map({ Int64($0) == song.sizeBytes }) ?? true else { return nil }
         return song
     }

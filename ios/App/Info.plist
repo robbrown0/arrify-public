@@ -25,7 +25,15 @@
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Identify a song playing around you and save it to Tagged songs. Arrify listens only when you tap Identify song.</string>
+	<string>Identify music or speak a search. Arrify listens only when you choose Identify song or Voice search.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Turn your spoken search into text. Your device may use Apple’s speech recognition service.</string>
+	<key>NSSiriUsageDescription</key>
+	<string>Use Siri and CarPlay to find and play music and audiobooks from your Arrify account.</string>
+	<key>INIntentsSupported</key>
+	<array><string>INPlayMediaIntent</string></array>
+	<key>INSupportedMediaCategories</key>
+	<array><string>INMediaCategoryMusic</string><string>INMediaCategoryAudiobooks</string></array>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Connect to your Arrify server and verify nearby Arrify devices for same-account Lock Screen controls.</string>
 	<key>NSBonjourServices</key>

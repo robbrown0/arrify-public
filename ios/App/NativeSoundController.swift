@@ -30,6 +30,9 @@ import ArrifyCore
     private var cacheURL: URL?
     private(set) var preferences = NativeSoundPreferences()
     private(set) var analyzing = false
+    #if DEBUG
+    var renderObserverForTesting: NativeAudioRenderObserver?
+    #endif
     var onChange: (() -> Void)?
     var onAccessFailure: ((Error) -> Void)?
     init(api: APIClient, defaults: UserDefaults = .standard,
@@ -124,6 +127,9 @@ import ArrifyCore
                 guard let track = try await item.asset.loadTracks(withMediaType: .audio).first else { return }
                 guard self.generation == ticket, self.records[key] === record, record.item === item,
                       self.preferences.needsAudioTap, !Task.isCancelled, let tap = NativeAudioTap() else { return }
+                #if DEBUG
+                tap.renderObserverForTesting = self.renderObserverForTesting
+                #endif
                 let parameters = AVMutableAudioMixInputParameters(track: track); parameters.audioTapProcessor = tap.tap
                 let mix = AVMutableAudioMix(); mix.inputParameters = [parameters]
                 record.tap = tap; record.mix = mix; item.audioMix = mix

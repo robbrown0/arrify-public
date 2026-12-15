@@ -5,14 +5,26 @@ import MediaPlayer
 
 struct EmptyPlayerView: View {
     let browse: () -> Void
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    @Environment(\.dynamicTypeSize) private var typeSize
     var body: some View {
-        HStack(spacing: 12) {
-            Image(systemName: "music.note").font(.title2).foregroundStyle(.secondary)
-                .frame(width: 40, height: 40).accessibilityHidden(true)
-            Text("Choose something to play").font(.subheadline)
-            Spacer(minLength: 8)
-            Button("Browse music", action: browse).font(.subheadline.weight(.semibold))
-                .frame(minHeight: 44).tint(.green)
+        Group {
+            if sizeClass == .compact && typeSize.isAccessibilitySize {
+                Button(action: browse) {
+                    Label("Browse music", systemImage: "music.note")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                }.tint(.green).accessibilityHint("Choose something to play")
+            } else {
+                HStack(spacing: 12) {
+                    Image(systemName: "music.note").font(.title2).foregroundStyle(.secondary)
+                        .frame(width: 40, height: 40).accessibilityHidden(true)
+                    Text("Choose something to play").font(.subheadline)
+                    Spacer(minLength: 8)
+                    Button("Browse music", action: browse).font(.subheadline.weight(.semibold))
+                        .frame(minHeight: 44).tint(.green)
+                }
+            }
         }.padding(.horizontal, 16).padding(.vertical, 8)
             .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20))
             .accessibilityIdentifier("emptyPlayer")

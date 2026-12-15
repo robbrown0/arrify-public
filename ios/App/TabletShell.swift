@@ -12,11 +12,13 @@ struct TabletShell: View {
     @State private var query = ""
     @State private var searchKind = "all"
     @State private var creatingPlaylist = false
+    @State private var showingNavigation = false
     @FocusState private var searching: Bool
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     var body: some View {
         GeometryReader { geometry in
         let compact = geometry.size.width < 700 || dynamicTypeSize.isAccessibilitySize
+        let navigationExpanded = dynamicTypeSize.isAccessibilitySize && showingNavigation
         VStack(spacing: 0) {
             HStack(spacing: 0) {
                 if !compact {
@@ -54,37 +56,56 @@ struct TabletShell: View {
                 VStack(spacing: 0) {
                     HStack(spacing: 12) {
                         if compact {
-                            Menu {
-                                ForEach(["Home", "Browse", "Songs", "Albums", "Artists", "Library", "Liked songs", "Playlists", "Tagged songs", "Moods", "Channels", "Settings"], id: \.self) { title in
-                                    navigation(title, "")
+                            if dynamicTypeSize.isAccessibilitySize {
+                                Button { searching = false; showingNavigation.toggle() } label: {
+                                    Image(systemName: "sidebar.left").frame(minWidth: 44, minHeight: 44)
                                 }
-                                if model.books.visible { navigation("Audiobooks", "") }
-                                ForEach(model.library.overview?.items.filter { $0.section == "personal" } ?? [], id: \.identity) { item in
-                                    navigation(item.name, "", key: item.identity)
-                                }
-                            } label: {
-                                Image(systemName: "sidebar.left").frame(width: 44, height: 44)
-                            }.accessibilityLabel("Navigation").accessibilityIdentifier("tabletNavigationMenu")
+                                .accessibilityLabel(showingNavigation ? "Hide navigation" : "Navigation")
+                                .accessibilityValue(showingNavigation ? "Expanded" : "Collapsed")
+                                .accessibilityIdentifier("tabletNavigationMenu")
+                            } else {
+                                Menu { navigationDestinations } label: {
+                                    Image(systemName: "sidebar.left").frame(minWidth: 44, minHeight: 44)
+                                }.accessibilityLabel("Navigation").accessibilityIdentifier("tabletNavigationMenu")
+                            }
                         }
                         Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                         TextField(searchKind == "all" ? (model.books.visible ? "Search music and audiobooks" : "Search your music") : "Search \(searchKind == "tracks" ? "songs" : searchKind)", text: $query).focused($searching)
                             .textInputAutocapitalization(.never).autocorrectionDisabled().submitLabel(.search)
                             .accessibilityIdentifier("tabletSearch")
-                            .simultaneousGesture(TapGesture().onEnded { searchRoot = UUID(); destination = "Search" })
-                            .onSubmit { searching = false; destination = "Search" }
+                            .simultaneousGesture(TapGesture().onEnded { showingNavigation = false; searchRoot = UUID(); destination = "Search" })
+                            .onSubmit { showingNavigation = false; searching = false; destination = "Search" }
                         if !query.isEmpty {
                             Button { query = "" } label: { Image(systemName: "xmark.circle.fill").frame(width: 44, height: 44) }.accessibilityLabel("Clear search")
+                        }
+                        VoiceSearchButton(model: model) { text in
+                            showingNavigation = false; searching = false; query = text; searchRoot = UUID(); destination = "Search"
                         }
                         Button { creatingPlaylist = true } label: {
                             if compact { Image(systemName: "plus").frame(width: 44, height: 44) }
                             else { Label("Create", systemImage: "plus").frame(minHeight: 44) }
                         }.accessibilityLabel("Create playlist")
                     }.padding(.horizontal, 16).padding(.vertical, 8).background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 12)).padding(16)
-                    if ["Search", "Songs", "Albums", "Artists"].contains(destination) {
+                    if !navigationExpanded && ["Search", "Songs", "Albums", "Artists"].contains(destination) {
                         SearchScopePicker(kind: Binding(get: { searchKind }, set: { searchKind = $0; searchRoot = UUID(); destination = "Search" }))
                             .padding(.horizontal, 16).padding(.bottom, 8)
                     }
-                    content.frame(maxWidth: .infinity, maxHeight: .infinity)
+                    ZStack {
+                        content
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .opacity(navigationExpanded ? 0 : 1)
+                            .allowsHitTesting(!navigationExpanded)
+                            .accessibilityHidden(navigationExpanded)
+                        if navigationExpanded {
+                            // Keep the destination mounted while the temporary
+                            // sidebar supplies a full-height, scrollable list.
+                            List {
+                                Section("Navigation") { navigationDestinations }
+                            }
+                            .listStyle(.sidebar)
+                            .accessibilityIdentifier("tabletNavigationList")
+                        }
+                    }.frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 // Keep navigation/scroll content from intercepting taps in the sidebar.
                 .contentShape(.interaction, Rectangle())
@@ -112,18 +133,28 @@ struct TabletShell: View {
             else if model.playback.track != nil {
                 TabletPlayerBar(playback: model.playback, expand: expandPlayer)
             } else {
-                EmptyPlayerView { searching = false; libraryRoot = UUID(); destination = "Library" }
+                EmptyPlayerView { showingNavigation = false; searching = false; libraryRoot = UUID(); destination = "Library" }
                     .padding(.horizontal, 16).padding(.vertical, 8)
             }
         }.background(Color.black)
-            .onChange(of: query) { if searching { destination = "Search" } }
-            .onChange(of: searching) { PlaybackDiagnostics.record("search-focused=\(searching)"); if searching { destination = "Search" } }
+            .onChange(of: query) { if searching { showingNavigation = false; destination = "Search" } }
+            .onChange(of: searching) { PlaybackDiagnostics.record("search-focused=\(searching)"); if searching { showingNavigation = false; destination = "Search" } }
             .sheet(isPresented: $creatingPlaylist) { CreatePlaylistView(model: model) }
+        }
+    }
+    @ViewBuilder private var navigationDestinations: some View {
+        ForEach(["Home", "Browse", "Songs", "Albums", "Artists", "Library", "Liked songs", "Playlists", "Tagged songs", "Moods", "Channels", "Settings"], id: \.self) { title in
+            navigation(title, "")
+        }
+        if model.books.visible { navigation("Audiobooks", "") }
+        ForEach(model.library.overview?.items.filter { $0.section == "personal" } ?? [], id: \.identity) { item in
+            navigation(item.name, "", key: item.identity)
         }
     }
     private func navigation(_ title: String, _ icon: String, key: String? = nil) -> some View {
         let value = key ?? title
         return Button {
+            showingNavigation = false
             searching = false
             if value == "Library" { libraryRoot = UUID() }
             if value == "Songs" { songsRoot = UUID() }

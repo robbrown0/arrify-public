@@ -4,6 +4,49 @@ import ArrifyCore
 @testable import Arrify
 
 @MainActor final class MusicCachePersistenceTests: XCTestCase {
+    func testExactLegacyCacheMigratesToStableVersionWithoutDownloadingAndSurvivesRelaunch() async throws {
+        let directory = try root(); defer { try? FileManager.default.removeItem(at: directory) }
+        let disk = MusicCachePersistence(root: directory), scope = "server/account-a"
+        let original = try media(), record = try await install(disk, scope: scope, media: original)
+        disk.save(.init(files: [record], playback: nil), scope: scope); await disk.waitForIdle()
+        let cache = AudioCache(persistence: disk)
+        _ = await cache.restorePersistence(scope: scope)
+        let url = try XCTUnwrap(cache.file(for: original))
+        var stable = try media(revision: "stable-v1"); stable.legacySourceRevision = original.sourceRevision
+        XCTAssertEqual(cache.file(for: stable), url)
+        let manifest = try JSONDecoder().decode(Manifest.self, from: Data("""
+            {"ownerEpoch":1,"queueRevision":1,"retryAfterSeconds":1,"items":[
+                {"trackId":1,"sourceRevision":"stable-v1","legacySourceRevision":"v1","profile":"original","state":"ready","sizeBytes":4}
+            ]}
+            """.utf8))
+        cache.rememberCoverage(manifest, state: try state(owner: "owner"))
+        await disk.waitForIdle()
+        let restarted = AudioCache(persistence: MusicCachePersistence(root: directory))
+        _ = await restarted.restorePersistence(scope: scope)
+        stable.legacySourceRevision = "inode-changed-again"
+        XCTAssertEqual(restarted.file(for: stable), url, "Migration must persist the stable version, not just permit one lookup")
+        XCTAssertEqual(restarted.completedMedia(1)?.sourceRevision, "stable-v1")
+        XCTAssertEqual(restarted.file(for: original), url, "An older offline checkpoint must still open the migrated local bytes")
+        XCTAssertEqual(try Data(contentsOf: url), Data([1,2,3,4]))
+    }
+
+    func testLegacyMigrationRequiresExactVersionSizeAndQuality() async throws {
+        let directory = try root(); defer { try? FileManager.default.removeItem(at: directory) }
+        let disk = MusicCachePersistence(root: directory), scope = "server/account-a"
+        let original = try media(), record = try await install(disk, scope: scope, media: original)
+        disk.save(.init(files: [record], playback: nil), scope: scope); await disk.waitForIdle()
+        let cache = AudioCache(persistence: disk); _ = await cache.restorePersistence(scope: scope)
+        var wrongVersion = try media(revision: "stable-v1"); wrongVersion.legacySourceRevision = "other"
+        XCTAssertNil(cache.file(for: wrongVersion))
+        var wrongSize = try media(bytes: 5, revision: "stable-v1"); wrongSize.legacySourceRevision = "v1"
+        XCTAssertNil(cache.file(for: wrongSize))
+        let wrongQuality = try JSONDecoder().decode(MediaItem.self, from: Data("""
+            {"trackId":1,"sourceRevision":"stable-v1","legacySourceRevision":"v1","profile":"aac","state":"ready","sizeBytes":4}
+            """.utf8))
+        XCTAssertNil(cache.file(for: wrongQuality))
+        XCTAssertNotNil(cache.file(for: original), "A mismatch must preserve the existing readable file")
+    }
+
     private func root() throws -> URL {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)

@@ -259,13 +259,15 @@ public struct MediaItem: Codable, Sendable {
     public let sizeBytes: Int?
     public let mimeType: String?
     public var durationSeconds: Double? = nil
+    public var legacySourceRevision: String? = nil
 
     /// Completed local bytes never require a persisted streaming capability.
     public func localCacheMetadata() -> Self {
         let localTrack = track.map { Track(id: $0.id, title: $0.title, artist: $0.artist, album: $0.album, artwork: nil) }
         return Self(track: localTrack, trackId: trackId, sourceRevision: sourceRevision,
                     profile: profile, state: "ready", url: nil, urlExpires: nil,
-                    sizeBytes: sizeBytes, mimeType: mimeType, durationSeconds: durationSeconds)
+                    sizeBytes: sizeBytes, mimeType: mimeType, durationSeconds: durationSeconds,
+                    legacySourceRevision: legacySourceRevision)
     }
 }
 public struct Manifest: Codable, Sendable {

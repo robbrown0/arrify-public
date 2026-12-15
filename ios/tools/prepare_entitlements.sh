@@ -23,6 +23,6 @@ codesign --display --entitlements - --xml "$APP_PATH" 2>/dev/null | python3 -c '
 import plistlib,sys
 value=plistlib.loads(sys.stdin.buffer.read())
 assert value.get("aps-environment") == "development", "Archive lost requested push entitlement"
-for key in ("com.apple.developer.carplay-audio", "com.apple.developer.networking.multipath", "com.apple.developer.wireless-insights.service-predictions"):
+for key in ("com.apple.developer.carplay-audio", "com.apple.developer.siri", "com.apple.developer.networking.multipath", "com.apple.developer.wireless-insights.service-predictions"):
     assert value.get(key) is True, "Archive lost requested capability: " + key
 '

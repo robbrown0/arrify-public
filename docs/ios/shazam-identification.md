@@ -1,6 +1,6 @@
 # Song identification — build 83 preparation
 
-Use public ShazamKit to identify music from Home → Identify song or the Home Screen app-icon menu. Invoking either action starts a single attempt immediately after local account restoration. Resume Music and Resume Audiobook retain their existing cache/ownership checks. No Arrify server change is required for recognition or tag history.
+Use public ShazamKit to identify music from Home → Identify song or the Home Screen app-icon menu. Invoking either action starts a single attempt immediately after local account restoration. Resume Music and Resume Audiobook retain their existing cache/ownership checks. Recognition itself needs no Arrify server change. The account-sync follow-up adds the matched-history API described in [account sync and voice search](account-tags-voice-search.md).
 
 The result is automatically saved to Library → Tagged songs in newest-first order, scoped to the current Arrify account on this device. Identifying the same recording refreshes its discovery date. The app does not copy a recognized song into its music downloads. Only exact normalized title-and-artist catalog matches expose Arrify playback, Like and playlist controls; users can search manually for other versions. A catalog timeout cannot prevent saving the recognition result.
 
@@ -15,7 +15,7 @@ The result is automatically saved to Library → Tagged songs in newest-first or
 
 ## Apple integration and identity
 
-Saving to Arrify is automatic. The separate **Add to Shazam library** action explicitly opts into adding that song through `SHLibrary.default.addItems`. The UI explains that this also stores the song in the user's Shazam/iCloud library. The initial Arrify history does not automatically read or import the user's cloud history. Default Arrify tags are local to each device.
+Saving to Arrify is automatic. The separate **Add to Shazam library** action explicitly opts into adding that song through `SHLibrary.default.addItems`. The UI explains that this also stores the song in the user's Shazam/iCloud library. Arrify history does not automatically read or import the user's cloud history. Build83 stored Arrify history locally; the account-sync follow-up migrates that history and synchronizes matched metadata across Arrify devices. Pending signatures remain device-only. See [account sync and voice search](account-tags-voice-search.md).
 
 Recognized songs with an Apple Music URL include a corresponding link using Apple's unmodified Listen on Apple Music badge, including history rows. Source badge: https://marketing.services.apple/mdsa/assets/storage/blobs/images/6408fe79bf4a430007e6828b/en-us-large@1x.png . Its approved usage is documented in the [Apple Music Identity Guidelines](https://marketing.services.apple/apple-music-identity-guidelines).
 

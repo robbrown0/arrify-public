@@ -20,7 +20,7 @@ from app.errors import CatalogError
 from .native_auth import NativeError
 
 
-from .media_identity import source_revision
+from .media_identity import source_revision, cache_source_revision
 from .media_type import original_mime
 from .native_library import track as track_metadata
 from tinytag import TinyTag, TinyTagException
@@ -119,8 +119,8 @@ class NativeMedia:
     def encode(value):
         return base64.urlsafe_b64encode(value).rstrip(b'=').decode('ascii')
 
-    def grant(self, uid, family, expires, tid, device, epoch, profile, revision, window_count=DEFAULT_WINDOW):
-        claims = {'v': 2, 'u': uid, 'f': family, 't': tid, 'd': device,
+    def grant(self, uid, family, expires, tid, device, epoch, profile, revision, window_count=DEFAULT_WINDOW, *, stable_revision=False):
+        claims = {'v': 3 if stable_revision else 2, 'u': uid, 'f': family, 't': tid, 'd': device,
                   'e': epoch, 'p': profile, 'r': revision, 'x': expires}
         # Existing links retain their four-item scope. The client cannot widen
         # this bound through URL parameters: the extended bound is signed.
@@ -139,7 +139,7 @@ class NativeMedia:
             expected = self.encode(hmac.digest(self.s.stream_grants.key, body.encode('ascii'), 'sha256'))
             if not hmac.compare_digest(signature, expected): raise ValueError()
             c = json.loads(base64.b64decode(body + '=' * (-len(body) % 4), altchars=b'-_', validate=True))
-            if c['v'] != 2 or c['t'] != tid or c['d'] != q['device_id'][0] or str(c['e']) != q['owner_epoch'][0]: raise ValueError()
+            if type(c['v']) is not int or c['v'] not in (2, 3) or c['t'] != tid or c['d'] != q['device_id'][0] or str(c['e']) != q['owner_epoch'][0]: raise ValueError()
             if c['p'] != q['profile'][0] or q['level'][0] != 'off': raise ValueError()
             if check_expiry and self.now() >= c['x']: raise ValueError()
             with self.a.lock:
@@ -152,7 +152,8 @@ class NativeMedia:
             work = getattr(self.s, 'playback_work', None)
             with work.admit('media' if window[0] == tid else 'background', c['u']) if work and check_expiry else nullcontext():
                 _, filename = self.s.library.music._track_file(tid)
-                if source_revision(filename, file_stat) != c['r']: raise ValueError()
+                revision = cache_source_revision if c['v'] == 3 else source_revision
+                if revision(filename, file_stat) != c['r']: raise ValueError()
             return {'id': c['u']}
         except (ValueError, TypeError, KeyError, UnicodeError, AttributeError, OverflowError, OSError, NativeError, CatalogError):
             raise PermissionError('Native playback link expired or is no longer authorized.') from None
@@ -214,6 +215,9 @@ class NativeMedia:
         profile = data.get('profile', 'original')
         window_count = data.get('window_count', self.DEFAULT_WINDOW)
         current_only = data.get('current_only', False)
+        stable_revision = data.get('stable_source_revisions', False)
+        if type(stable_revision) is not bool:
+            raise NativeError(400, 'invalid_request', 'Provide a Boolean source revision hint.')
         if type(current_only) is not bool:
             raise NativeError(400, 'invalid_request', 'Provide a Boolean current-only hint.')
         if not isinstance(device, str) or type(epoch) is not int or profile not in ('original', 'aac', 'mp3'):
@@ -263,7 +267,9 @@ class NativeMedia:
                 with observe_lookup(trace.mark_lookup):
                     row, filename = self.s.library.music._track_file(tid)
                 trace.mark('revision')
-                revision = source_revision(filename)
+                file_stat = os.stat(filename)
+                legacy_revision = source_revision(filename, file_stat)
+                revision = cache_source_revision(filename, file_stat) if stable_revision else legacy_revision
                 trace.mark('mime')
                 mime = original_mime(filename, row['mime_type']) if profile == 'original' else 'audio/mp4' if profile == 'aac' else 'audio/mpeg'
                 trace.mark('prepare')
@@ -275,16 +281,21 @@ class NativeMedia:
                 url = None
                 if state == 'ready':
                     trace.mark('grant')
-                    token = self.grant(uid, family['id'], expires, tid, device, epoch, profile, revision, window_count)
+                    token = self.grant(uid, family['id'], expires, tid, device, epoch, profile, revision, window_count,
+                                       stable_revision=stable_revision)
                     url = '/api/v1/stream/' + str(tid) + '?' + urlencode({'native_grant': token,
                         'device_id': device, 'owner_epoch': epoch, 'profile': profile, 'level': 'off'})
                 trace.mark('duration')
-                duration = self.duration(filename, revision)
+                duration = self.duration(filename, legacy_revision)
                 trace.mark('metadata')
                 items.append({'track_id': tid, 'source_revision': revision, 'profile': profile,
                     'state': state, 'duration_seconds': duration, 'mime_type': mime, 'size_bytes': size, 'url': url,
                     'url_expires': expires if url else None, 'range_supported': True,
                     'track': track_metadata({**dict(row), 'id': tid, 'artwork': '/api/v1/artwork/' + str(tid)})})
+                if stable_revision:
+                    # A current legacy fingerprint allows a new client to retain
+                    # an exactly matching completed cache during migration.
+                    items[-1]['legacy_source_revision'] = legacy_revision
             except (OSError, ValueError, CatalogError):
                 items.append({'track_id': tid, 'state': 'unavailable', 'source_revision': None,
                     'profile': profile, 'duration_seconds': None, 'mime_type': None, 'size_bytes': None,

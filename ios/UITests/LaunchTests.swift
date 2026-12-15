@@ -1743,6 +1743,10 @@ extension LaunchTests {
 
 extension LaunchTests {
     @MainActor func testSearchFirstFocusDuringLocalPlayback() {
+        // Two search/keyboard round trips during real AVPlayer playback can
+        // include several bounded 60-second XCTest animation-idle waits.
+        // Keep each interaction's short deadline; allow the whole sequence to finish.
+        executionTimeAllowance = 600
         checkSearchFirstFocus(remoteOwner: false)
     }
 

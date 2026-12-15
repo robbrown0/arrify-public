@@ -11,6 +11,10 @@ on:
         description: Native download progress, paused/completed layouts and verified local playback on both devices
         type: boolean
         default: false
+      identification_presentation_only:
+        description: Preview Tagged songs, action spacing and voice search on both devices; full release qualification remains separate
+        type: boolean
+        default: false
       playback_priority_only:
         description: Explicit Play priority, cached continuity, resumable deferrals and routing
         type: boolean
@@ -96,11 +100,11 @@ jobs:
   qualify:
     strategy:
       fail-fast: false
-      max-parallel: 4
+      max-parallel: 3
       matrix:
         device: ${{ fromJSON((inputs.ipad_only || inputs.volume_alignment_only) && '["iPad"]' || '["iPhone","iPad"]') }}
-        suite: ${{ fromJSON((inputs.queue_interaction_only || inputs.diagnostic_share_only || inputs.album_grid_only || inputs.book_ui_only || inputs.book_shelf_recovery_only) && '["ui"]' || (inputs.download_presentation_only || inputs.playback_priority_only || inputs.search_keyboard_only || inputs.remote_reliability_only || inputs.carplay_only || inputs.book_artwork_only || inputs.cache_recovery_only || inputs.music_startup_only || inputs.book_controls_only || inputs.book_paging_only || inputs.volume_alignment_only || inputs.navigation_refresh_only || inputs.read_recovery_only || inputs.audiobooks_only) && '["targeted"]' || '["app","ui"]') }}
-        shard: ${{ fromJSON((inputs.download_presentation_only || inputs.queue_interaction_only || inputs.playback_priority_only || inputs.search_keyboard_only || inputs.diagnostic_share_only || inputs.remote_reliability_only || inputs.carplay_only || inputs.book_artwork_only || inputs.album_grid_only || inputs.book_ui_only || inputs.book_shelf_recovery_only || inputs.cache_recovery_only || inputs.music_startup_only || inputs.book_controls_only || inputs.book_paging_only || inputs.volume_alignment_only || inputs.navigation_refresh_only || inputs.read_recovery_only || inputs.audiobooks_only) && '["all"]' || '["0","1"]') }}
+        suite: ${{ fromJSON((inputs.identification_presentation_only || inputs.queue_interaction_only || inputs.diagnostic_share_only || inputs.album_grid_only || inputs.book_ui_only || inputs.book_shelf_recovery_only) && '["ui"]' || (inputs.download_presentation_only || inputs.playback_priority_only || inputs.search_keyboard_only || inputs.remote_reliability_only || inputs.carplay_only || inputs.book_artwork_only || inputs.cache_recovery_only || inputs.music_startup_only || inputs.book_controls_only || inputs.book_paging_only || inputs.volume_alignment_only || inputs.navigation_refresh_only || inputs.read_recovery_only || inputs.audiobooks_only) && '["targeted"]' || '["app","ui"]') }}
+        shard: ${{ fromJSON((inputs.identification_presentation_only || inputs.download_presentation_only || inputs.queue_interaction_only || inputs.playback_priority_only || inputs.search_keyboard_only || inputs.diagnostic_share_only || inputs.remote_reliability_only || inputs.carplay_only || inputs.book_artwork_only || inputs.album_grid_only || inputs.book_ui_only || inputs.book_shelf_recovery_only || inputs.cache_recovery_only || inputs.music_startup_only || inputs.book_controls_only || inputs.book_paging_only || inputs.volume_alignment_only || inputs.navigation_refresh_only || inputs.read_recovery_only || inputs.audiobooks_only) && '["all"]' || '["0","1"]') }}
         exclude:
           - { suite: app, shard: '1' }
     runs-on: xcode-27
@@ -174,6 +178,7 @@ jobs:
           REMOTE_RELIABILITY_ONLY: ${{ inputs.remote_reliability_only }}
           DIAGNOSTIC_SHARE_ONLY: ${{ inputs.diagnostic_share_only }}
           DOWNLOAD_PRESENTATION_ONLY: ${{ inputs.download_presentation_only }}
+          IDENTIFICATION_PRESENTATION_ONLY: ${{ inputs.identification_presentation_only }}
           SEARCH_KEYBOARD_ONLY: ${{ inputs.search_keyboard_only }}
           PLAYBACK_PRIORITY_ONLY: ${{ inputs.playback_priority_only }}
         run: |
@@ -250,7 +255,7 @@ jobs:
             ONLY_TESTS=(-only-testing:ArrifyAppTests -only-testing:ArrifyUITests/LaunchTests/testHomePullRefreshRecoversSavedSongsWithoutVisitingLikedSongs -only-testing:ArrifyUITests/LaunchTests/testHomeScrollPositionSurvivesFullScreenPlayerDismissal -only-testing:ArrifyUITests/LaunchTests/testHomeRecoversBriefFailureAndPlayerCanRetrySavedSongs -only-testing:ArrifyUITests/LaunchTests/testAudiobookShelfRecoversAndKeepsKnownBooksDuringOutage)
           fi
           if [ "$NAVIGATION_ONLY" = "true" ]; then
-            ONLY_TESTS=(-only-testing:ArrifyUITests/LaunchTests/testBrowseCategoriesChartsAndRequests -only-testing:ArrifyUITests/LaunchTests/testEmptyPlayerAndSingleTapAlbumActions -only-testing:ArrifyUITests/LaunchTests/testArtistsSelectDistinctItemsAndVisiblePageRetry)
+            ONLY_TESTS=(-only-testing:ArrifyUITests/LaunchTests/testBrowseCategoriesChartsAndRequests -only-testing:ArrifyUITests/LaunchTests/testEmptyPlayerAndSingleTapAlbumActions -only-testing:ArrifyUITests/LaunchTests/testSongsInitialFailureAndVisiblePageRetry -only-testing:ArrifyUITests/LaunchTests/testAlbumsSelectDistinctItemsAndVisiblePageRetry -only-testing:ArrifyUITests/LaunchTests/testArtistsSelectDistinctItemsAndVisiblePageRetry)
           fi
           if [ "$CARPLAY_ONLY" = "true" ]; then
             ONLY_TESTS=(-only-testing:ArrifyAppTests/CarPlayPresentationTests -only-testing:ArrifyAppTests/AudioActivationTests -only-testing:ArrifyAppTests/AudiobookSessionTests -only-testing:ArrifyAppTests/SystemMediaControlTests)
@@ -263,6 +268,9 @@ jobs:
           fi
           if [ "$DOWNLOAD_PRESENTATION_ONLY" = "true" ]; then
             ONLY_TESTS=(-only-testing:ArrifyAppTests/MusicDownloadFilesTests -only-testing:ArrifyAppTests/PlaybackTransitionTests/testDownloadPresentationKeepsSavedFilesReadyAcrossPausePriorityAndAutomaticRetry -only-testing:ArrifyAppTests/PlaybackTransitionTests/testPermanentDownloadsPlayAndSkipMoreThanTwiceWithAllNetworkingBlocked -only-testing:ArrifyUITests/MusicDownloadUITests)
+          fi
+          if [ "$IDENTIFICATION_PRESENTATION_ONLY" = "true" ]; then
+            ONLY_TESTS=(-only-testing:ArrifyUITests/SongIdentificationUITests -only-testing:ArrifyUITests/VoiceSearchUITests)
           fi
           if [ "$SEARCH_KEYBOARD_ONLY" = "true" ]; then
             ONLY_TESTS=(-only-testing:ArrifyAppTests/PlaybackTransitionTests -only-testing:ArrifyAppTests/PlaybackDiagnosticsTests -only-testing:ArrifyAppTests/NetworkResilienceCacheTests -only-testing:ArrifyAppTests/CachePartialRetentionTests -only-testing:ArrifyAppTests/CacheResumptionTests -only-testing:ArrifyAppTests/MusicStartupRecoveryTests -only-testing:ArrifyUITests/LaunchTests/testSearchFirstFocusDuringLocalPlayback -only-testing:ArrifyUITests/LaunchTests/testSearchFirstFocusWithRemotePlaybackAndTakeover -only-testing:ArrifyUITests/LaunchTests/testLongTitlePlayerDismissalRestoresSearchResponsiveness -only-testing:ArrifyUITests/LaunchTests/testSearchPopularityAndSongOptions)

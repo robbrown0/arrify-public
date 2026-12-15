@@ -32,11 +32,32 @@ struct PendingSongTag: Codable, Identifiable, Equatable, Sendable {
 struct TaggedSongsSnapshot: Codable, Equatable, Sendable {
     var songs: [TaggedSong] = []
     var pending: [PendingSongTag] = []
+    var mutations: [TaggedSongMutation] = []
+    var accountSyncInitialized = false
+    var syncDeviceId = UUID()
+    var nextSequence = 0
+    init(songs: [TaggedSong] = [], pending: [PendingSongTag] = []) { self.songs = songs; self.pending = pending }
+    private enum CodingKeys: String, CodingKey { case songs, pending, mutations, accountSyncInitialized, syncDeviceId, nextSequence }
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        songs = try values.decode([TaggedSong].self, forKey: .songs)
+        pending = try values.decode([PendingSongTag].self, forKey: .pending)
+        mutations = try values.decodeIfPresent([TaggedSongMutation].self, forKey: .mutations) ?? []
+        accountSyncInitialized = try values.decodeIfPresent(Bool.self, forKey: .accountSyncInitialized) ?? false
+        syncDeviceId = try values.decodeIfPresent(UUID.self, forKey: .syncDeviceId) ?? UUID()
+        nextSequence = try values.decodeIfPresent(Int.self, forKey: .nextSequence) ?? 0
+    }
 }
 
 /// Serial, atomic, account-scoped storage. Revisions reject late writes after
 /// deletion; a capture cannot accidentally publish into a later signed-in account.
-actor TaggedSongsFiles {
+protocol TaggedSongsStoring: Sendable {
+    func load(scope: String) async throws -> TaggedSongsSnapshot
+    func save(_ snapshot: TaggedSongsSnapshot, scope: String, revision: Int) async throws -> Bool
+    func remove(scope: String, revision: Int) async throws
+}
+
+actor TaggedSongsFiles: TaggedSongsStoring {
     enum Failure: Error { case unreadable, full }
     static let maximumSignatureBytes = 1_048_576
     static let maximumPending = 20
@@ -54,7 +75,10 @@ actor TaggedSongsFiles {
         defer { try? handle.close() }
         guard let data = try handle.read(upToCount: 40_000_001), data.count <= 40_000_000,
               let value = try? JSONDecoder().decode(TaggedSongsSnapshot.self, from: data),
-              value.songs.count <= 10_000, value.songs.allSatisfy(\.valid),
+              value.songs.count <= 10_000, value.songs.allSatisfy(\.valid), value.mutations.count <= 10_000,
+              Set(value.mutations.map(\.id)).count == value.mutations.count, value.mutations.allSatisfy(\.valid),
+              (0...9_007_199_254_740_991).contains(value.nextSequence), value.mutations.map(\.sequence) == value.mutations.map(\.sequence).sorted(),
+              Set(value.mutations.map(\.sequence)).count == value.mutations.count, value.mutations.allSatisfy({ $0.sequence <= value.nextSequence }),
               Set(value.songs.map(\.id)).count == value.songs.count,
               value.pending.count <= Self.maximumPending,
               Set(value.pending.map(\.id)).count == value.pending.count,
@@ -64,13 +88,20 @@ actor TaggedSongsFiles {
     @discardableResult
     func save(_ snapshot: TaggedSongsSnapshot, scope: String, revision: Int) throws -> Bool {
         guard revision >= (revisions[scope] ?? 0) else { return false }
-        guard snapshot.songs.count <= 10_000, snapshot.songs.allSatisfy(\.valid),
+        guard snapshot.songs.count <= 10_000, snapshot.songs.allSatisfy(\.valid), snapshot.mutations.count <= 10_000, snapshot.mutations.allSatisfy(\.valid),
+              (0...9_007_199_254_740_991).contains(snapshot.nextSequence), snapshot.mutations.allSatisfy({ $0.sequence <= snapshot.nextSequence }),
+              Set(snapshot.mutations.map(\.sequence)).count == snapshot.mutations.count, snapshot.mutations.map(\.sequence) == snapshot.mutations.map(\.sequence).sorted(),
               snapshot.pending.count <= Self.maximumPending,
               snapshot.pending.allSatisfy({ !$0.signature.isEmpty && $0.signature.count <= Self.maximumSignatureBytes }) else { throw Failure.full }
         let data = try JSONEncoder().encode(snapshot)
         guard data.count <= 40_000_000 else { throw Failure.full }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
             attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
+        // Account metadata comes from the server. Keep local intent sequences
+        // device-only so restoring a backup cannot clone a sync device identity.
+        var folder = directory, resources = URLResourceValues()
+        resources.isExcludedFromBackup = true
+        try folder.setResourceValues(resources)
         try data.write(to: file(scope), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         revisions[scope] = revision
         return true
@@ -79,6 +110,25 @@ actor TaggedSongsFiles {
         revisions[scope] = max(revision, revisions[scope] ?? 0)
         let url = file(scope)
         if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
+    }
+}
+
+extension TaggedSong {
+    var accountRecord: AccountTaggedSong {
+        AccountTaggedSong(shazamId: id, title: title, artist: artist, artworkUrl: artworkURL,
+            appleMusicUrl: appleMusicURL, shazamUrl: shazamURL, discoveredAt: discovered.timeIntervalSince1970)
+    }
+    init(_ record: AccountTaggedSong) {
+        self.init(id: record.shazamId, title: record.title, artist: record.artist, artworkURL: record.artworkUrl,
+            appleMusicURL: record.appleMusicUrl, shazamURL: record.shazamUrl, discovered: Date(timeIntervalSince1970: record.discoveredAt))
+    }
+}
+
+extension TaggedSongMutation {
+    var valid: Bool {
+        guard sequence > 0, sequence <= 9_007_199_254_740_991, !shazamId.isEmpty, shazamId.utf8.count <= 128, shazamId.allSatisfy({ $0.isASCII && $0.isNumber }) else { return false }
+        if kind == "delete" { return song == nil }
+        return ["upsert", "import"].contains(kind) && song.map { $0.shazamId == shazamId && TaggedSong($0).valid } == true
     }
 }
 

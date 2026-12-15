@@ -119,6 +119,7 @@ struct LibraryHome: View {
                 Section { RefreshStatus(loading: model.library.loading, updated: model.library.updated, error: model.library.error) }
             }
             .scrollContentBackground(.hidden).background(Color.black)
+            .accessibilityIdentifier("libraryHome")
             .navigationTitle("Library")
             .toolbar { ToolbarItem(placement: .topBarLeading) {
                 if let image = model.brandIcon { Image(uiImage: image).resizable().scaledToFit().frame(width: 32, height: 32).clipShape(RoundedRectangle(cornerRadius: 7)).accessibilityLabel("Server icon") }
@@ -773,36 +774,29 @@ struct SongRow: View {
     private var artwork: ArtworkStore { model.artwork }
     private var favorites: FavoritesStore { model.favorites }
     @State private var showPopularity = false
+    @Environment(\.dynamicTypeSize) private var typeSize
     @ScaledMetric(relativeTo: .title3) private var statusIconSize: CGFloat = 20
     let play: () -> Void
     var body: some View {
-        HStack(spacing: 0) {
-        Button(action: play) {
-            HStack(spacing: 12) {
-                RemoteCover(path: track.artwork ?? "/api/v1/artwork/\(track.id)", title: "", artwork: artwork).frame(width: 44, height: 44).clipShape(RoundedRectangle(cornerRadius: 6))
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(track.title).foregroundStyle(playbackStatus == nil ? Color.primary : Color.green)
-                    Text(track.artist).font(.subheadline).foregroundStyle(.secondary)
-                    if let playbackStatus { TrackPlaybackLabel(status: playbackStatus) }
+        Group {
+            if typeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 12) {
+                    playButton
+                    popularityButton
+                    HStack(spacing: 8) {
+                        Spacer(minLength: 0)
+                        downloadedBadge
+                        likeAndMore
+                    }
                 }
-                Spacer(minLength: 0)
-            }.frame(minHeight: 48).contentShape(Rectangle())
-        }.buttonStyle(.plain).accessibilityLabel("Play \(track.title) by \(track.artist)")
-            .accessibilityValue([playbackStatus?.rawValue, model.musicDownloads.isDownloaded(track.id) ? "Downloaded" : nil].compactMap { $0 }.joined(separator: ", "))
-            .accessibilityIdentifier("songRow-\(track.id)")
-        if let popularity = track.popularity, popularity.doubloons > 0 {
-            Button { showPopularity = true } label: {
-                Text(String(repeating: "🟡", count: min(3, max(0, popularity.doubloons))) + (popularity.rising == true ? " ↗" : ""))
-                    .font(.caption).frame(minWidth: 44, minHeight: 44, alignment: .trailing)
-                    // Match the inset on Like's leading side, including Dynamic Type.
-                    .padding(.trailing, max(8, (44 - statusIconSize) / 2))
-                    .contentShape(Rectangle())
-            }.buttonStyle(.plain).accessibilityLabel("Popularity: \(popularity.doubloons) of 3. View sources")
-        }
-        MusicDownloadedBadge(ready: model.musicDownloads.isDownloaded(track.id))
-            .accessibilityIdentifier("downloadedSongBadge-\(track.id)")
-        FavoriteButton(favorites: favorites, track: track)
-        SongActionsMenu(track: track, model: model).equatable()
+            } else {
+                HStack(spacing: 0) {
+                    playButton
+                    popularityButton
+                    downloadedBadge
+                    likeAndMore
+                }
+            }
         }
         .background {
             if track.id == model.playback.state?.currentTrackId, let onScroll {
@@ -823,12 +817,52 @@ struct SongRow: View {
             }
         }
     }
+    private var playButton: some View {
+        Button(action: play) {
+            HStack(spacing: 12) {
+                RemoteCover(path: track.artwork ?? "/api/v1/artwork/\(track.id)", title: "", artwork: artwork).frame(width: 44, height: 44).clipShape(RoundedRectangle(cornerRadius: 6))
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(track.title).foregroundStyle(playbackStatus == nil ? Color.primary : Color.green)
+                    Text(track.artist).font(.subheadline).foregroundStyle(.secondary)
+                    if let playbackStatus { TrackPlaybackLabel(status: playbackStatus) }
+                }
+                Spacer(minLength: 0)
+            }.frame(minHeight: 48).contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityLabel("Play \(track.title) by \(track.artist)")
+            // Use this button's bounds rather than a recycled artwork or text
+            // descendant when assistive technologies resolve a list-row tap.
+            .accessibilityActivationPoint(UnitPoint.center)
+            .accessibilityValue([playbackStatus?.rawValue, model.musicDownloads.isDownloaded(track.id) ? "Downloaded" : nil].compactMap { $0 }.joined(separator: ", "))
+            .accessibilityIdentifier("songRow-\(track.id)")
+    }
+    @ViewBuilder private var popularityButton: some View {
+        if let popularity = track.popularity, popularity.doubloons > 0 {
+            Button { showPopularity = true } label: {
+                Text(String(repeating: "🟡", count: min(3, max(0, popularity.doubloons))) + (popularity.rising == true ? " ↗" : ""))
+                    .font(.caption).frame(minWidth: 44, minHeight: 44, alignment: .trailing)
+                    // Match the inset on Like's leading side, including Dynamic Type.
+                    .padding(.trailing, max(8, (44 - statusIconSize) / 2))
+                    .contentShape(Rectangle())
+            }.buttonStyle(.plain).accessibilityLabel("Popularity: \(popularity.doubloons) of 3. View sources")
+        }
+    }
+    private var downloadedBadge: some View {
+        MusicDownloadedBadge(ready: model.musicDownloads.isDownloaded(track.id))
+            .accessibilityIdentifier("downloadedSongBadge-\(track.id)")
+    }
+    private var likeAndMore: some View {
+        HStack(spacing: 8) {
+            FavoriteButton(favorites: favorites, track: track)
+            SongActionsMenu(track: track, model: model, controlIconSize: statusIconSize).equatable()
+        }
+    }
 }
 
 /// UIKit owns the presented menu and its scroll position. SwiftUI updates only
 /// the provider for the next opening, not UIButton.menu while it is onscreen.
 struct StableSongMenu: UIViewRepresentable {
     let label: String
+    var symbolSize: CGFloat = 20
     let actions: @MainActor () -> [UIMenuElement]
     @MainActor final class Coordinator {
         var actions: @MainActor () -> [UIMenuElement]
@@ -837,7 +871,10 @@ struct StableSongMenu: UIViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator(actions: actions) }
     func makeUIView(context: Context) -> UIButton {
         let button = UIButton(type: .system)
+        button.adjustsImageSizeForAccessibilityContentSizeCategory = false
+        button.setPreferredSymbolConfiguration(UIImage.SymbolConfiguration(pointSize: symbolSize, weight: .regular), forImageIn: .normal)
         button.setImage(UIImage(systemName: "ellipsis"), for: .normal)
+        button.clipsToBounds = true
         button.tintColor = .secondaryLabel
         button.showsMenuAsPrimaryAction = true
         let coordinator = context.coordinator
@@ -849,6 +886,7 @@ struct StableSongMenu: UIViewRepresentable {
     }
     func updateUIView(_ button: UIButton, context: Context) {
         context.coordinator.actions = actions
+        button.setPreferredSymbolConfiguration(UIImage.SymbolConfiguration(pointSize: symbolSize, weight: .regular), forImageIn: .normal)
         button.accessibilityLabel = label
     }
 }
@@ -871,11 +909,12 @@ struct SongActionsMenu: View, Equatable {
     // Playback ticks must not rebuild an open menu. Local presentation state
     // and observed favorites still invalidate this view normally.
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.track == rhs.track && lhs.model === rhs.model && lhs.includesSleepTimer == rhs.includesSleepTimer
+        lhs.track == rhs.track && lhs.model === rhs.model && lhs.includesSleepTimer == rhs.includesSleepTimer && lhs.controlIconSize == rhs.controlIconSize
     }
     let track: Track
     let model: AppModel
     var includesSleepTimer = false
+    var controlIconSize: CGFloat = 20
     private var favorites: FavoritesStore { model.favorites }
     @State private var playlistTrack: Track?
     @State private var showQueue = false
@@ -884,8 +923,12 @@ struct SongActionsMenu: View, Equatable {
     @State private var showSleepTimer = false
     @State private var removingSongDownload: Track?
     @State private var songDownloadError: String?
+    private var buttonWidth: CGFloat {
+        let configuration = UIImage.SymbolConfiguration(pointSize: controlIconSize, weight: .regular)
+        return max(44, (UIImage(systemName: "ellipsis", withConfiguration: configuration)?.size.width ?? controlIconSize) + 16)
+    }
     var body: some View {
-        StableSongMenu(label: "More options for \(track.title)") {
+        StableSongMenu(label: "More options for \(track.title)", symbolSize: controlIconSize) {
             // Evaluated once when the menu opens. Playback/metadata updates may
             // change the next menu, never the one the listener is scrolling.
             let selected = track
@@ -933,7 +976,7 @@ struct SongActionsMenu: View, Equatable {
                 actions.append(timerAction)
             }
             return actions
-        }.frame(width: 44, height: 44)
+        }.frame(width: buttonWidth, height: max(44, controlIconSize + 16))
         .confirmationDialog("Remove song download?", isPresented: Binding(get: { removingSongDownload != nil }, set: { if !$0 { removingSongDownload = nil } }), titleVisibility: .visible) {
             Button("Remove Download", role: .destructive) {
                 guard let selected = removingSongDownload else { return }
@@ -1169,6 +1212,8 @@ struct SearchScreen: View {
                 else { BrowserScreen(model: model, title: kind == "tracks" ? "Songs" : kind.capitalized, kind: kind, externalQuery: query, isGlobalSearch: true).id(kind) }
             }
             .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search your music")
+            .navigationTitle("Search").navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .topBarTrailing) { VoiceSearchButton(model: model) { query = $0 } } }
             .safeAreaInset(edge: .top) { SearchScopePicker(kind: $kind).padding().background(.bar) }
         }
         .onAppear { PlaybackDiagnostics.event("search-interface-appeared") }
@@ -1234,8 +1279,12 @@ struct HomeScreen: View {
         NavigationStack {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 32) {
-                    Text("On the record").font(.largeTitle.bold())
-                    IdentifySongButton(model: model)
+                    HStack(alignment: .center, spacing: 12) {
+                        Text("On the record").font(.largeTitle.bold())
+                        Spacer(minLength: 0)
+                        if UIDevice.current.userInterfaceIdiom != .pad { IdentifySongIcon(model: model) }
+                    }
+                    if UIDevice.current.userInterfaceIdiom == .pad { IdentifySongButton(model: model) }
                     if UIDevice.current.userInterfaceIdiom != .pad {
                         HStack(spacing: 20) {
                             NavigationLink("Songs") { BrowserScreen(model: model, title: "Songs", kind: "tracks") }

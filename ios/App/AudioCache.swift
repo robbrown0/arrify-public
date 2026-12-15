@@ -310,16 +310,36 @@ import ArrifyCore
     }
     private func updateCoverageMetadata(_ media: [MediaItem]) {
         coverageMetadata = coverageMetadata.filter { files[$0.key] != nil }
+        var migrated = false
         for var item in media.prefix(Self.maximumEntries) {
             if item.durationSeconds == nil, item.sourceRevision != nil,
                let previous = coverageMetadata[item.trackId], key(previous) == key(item),
                previous.sizeBytes == item.sizeBytes { item.durationSeconds = previous.durationSeconds }
             coverageMetadata[item.trackId] = item
+            if let entry = files[item.trackId], entry.key != key(item), matchesLegacy(entry, item),
+               lookup(item).url != nil {
+                files[item.trackId] = Entry(key: key(item), url: entry.url, bytes: entry.bytes, media: item.localCacheMetadata())
+                migrated = true
+            }
         }
+        if migrated { persistCompletedFiles() }
         coverageRevision = UUID()
         onStatusChange?()
     }
     private func key(_ item: MediaItem) -> String { "\(item.trackId):\(item.sourceRevision ?? ""):\(item.profile)" }
+    private func matchesLegacy(_ entry: Entry, _ item: MediaItem) -> Bool {
+        guard let revision = item.sourceRevision, !revision.isEmpty,
+              let legacy = item.legacySourceRevision, !legacy.isEmpty,
+              entry.media.profile == item.profile, item.sizeBytes == entry.bytes else { return false }
+        return entry.media.sourceRevision == legacy
+    }
+    private func matchesStoredLegacy(_ entry: Entry, _ item: MediaItem) -> Bool {
+        // A persisted playback checkpoint may still name the previous version
+        // scheme. Keep the server-proven alias with the canonical local receipt.
+        guard let legacy = entry.media.legacySourceRevision, !legacy.isEmpty,
+              entry.media.profile == item.profile, item.sizeBytes == entry.bytes else { return false }
+        return item.sourceRevision == legacy
+    }
     /// Representation metadata for completed bytes, including files retained
     /// across a short manifest refresh. Callers must separately establish the
     /// authorized current song/ordered queue; this never grants a new queue.
@@ -332,7 +352,7 @@ import ArrifyCore
     private func lookup(_ item: MediaItem) -> (url: URL?, reason: String?) {
         guard let entry = files[item.trackId] else { return (nil, lastMisses[item.trackId] ?? "not-cached") }
         guard entry.media.profile == item.profile else { return (nil, "quality-changed") }
-        guard entry.key == key(item) else { return (nil, "revision-changed") }
+        guard entry.key == key(item) || matchesLegacy(entry, item) || matchesStoredLegacy(entry, item) else { return (nil, "revision-changed") }
         guard let bytes = try? FileManager.default.attributesOfItem(atPath: entry.url.path)[.size] as? NSNumber else {
             return (nil, "file-missing")
         }
@@ -364,7 +384,18 @@ import ArrifyCore
     }
     func traceLookup(_ media: MediaItem?, purpose: String) {
         let reason = media.map { lookup($0).reason ?? "ready" } ?? "metadata-missing"
-        PlaybackDiagnostics.event("cache-lookup purpose=\(purpose) reason=\(reason)")
+        var detail = ""
+        if reason == "revision-changed", let media, let entry = files[media.trackId] {
+            // Bounded source fingerprints distinguish a source change from
+            // missing metadata without exposing songs or media addresses.
+            func fingerprint(_ revision: String?) -> String {
+                guard let revision, revision.count == 64,
+                      revision.allSatisfy({ "0123456789abcdef".contains($0) }) else { return "unknown" }
+                return String(revision.prefix(12))
+            }
+            detail = " cached-revision=\(fingerprint(entry.media.sourceRevision)) requested-revision=\(fingerprint(media.sourceRevision)) same-size=\(media.sizeBytes == entry.bytes)"
+        }
+        PlaybackDiagnostics.event("cache-lookup purpose=\(purpose) reason=\(reason)\(detail)")
     }
     /// Queue-aligned status is independent of the last scheduling pass. Never
     /// label the old fill window as Current/Next after an offline transition.
