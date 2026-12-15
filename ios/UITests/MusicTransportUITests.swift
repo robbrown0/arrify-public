@@ -45,12 +45,22 @@ import XCTest
         let screenshot = XCTAttachment(screenshot: app.screenshot()); screenshot.name = "Arrify native song sharing"; screenshot.lifetime = .keepAlways; add(screenshot)
         app.buttons["Copy"].tap()
     }
-    func testIncomingSongLinkResolvesInSignedInAccountAndOpensPlayer() {
+    func testIncomingSongLinkUsesRecipientAccountForWarmAndSignedOutLaunch() {
         let app = launch()
         let url = URL(string: "arrify://song/\(String(repeating: "a", count: 32))/\(String(repeating: "B", count: 43))")!
-        app.open(url)
+        // Opening through the OS preserves the already signed-in app. Calling
+        // app.open instead launches a fresh process with a new in-memory store.
+        XCUIDevice.shared.system.open(url)
         XCTAssertTrue(app.buttons["Close player"].waitForExistence(timeout: 20))
         XCTAssertTrue(app.staticTexts["Try"].firstMatch.waitForExistence(timeout: 20))
         let screenshot = XCTAttachment(screenshot: app.screenshot()); screenshot.name = "Shared song opens in recipient account"; screenshot.lifetime = .keepAlways; add(screenshot)
+        app.open(url)
+        XCTAssertTrue(app.textFields["username"].waitForExistence(timeout: 20))
+        app.textFields["username"].tap(); app.textFields["username"].typeText("listener")
+        app.secureTextFields["password"].tap(); app.secureTextFields["password"].typeText("fixture")
+        app.buttons["signIn"].tap()
+        XCTAssertTrue(app.buttons["Close player"].waitForExistence(timeout: 20))
+        XCTAssertTrue(app.staticTexts["Try"].firstMatch.waitForExistence(timeout: 20))
+        let afterSignIn = XCTAttachment(screenshot: app.screenshot()); afterSignIn.name = "Shared song waits for recipient sign in"; afterSignIn.lifetime = .keepAlways; add(afterSignIn)
     }
 }
