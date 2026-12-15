@@ -4,7 +4,7 @@ import Observation
 import UIKit
 
 /// CarPlay is another view of the existing app, never another playback engine.
-@MainActor final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPTabBarTemplateDelegate {
+@MainActor final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPTabBarTemplateDelegate, CPSearchTemplateDelegate {
     private let model: AppModel
     private weak var controller: CPInterfaceController?
     private var generation=UUID()
@@ -15,6 +15,8 @@ import UIKit
     private var connection=UUID()
     private var artworkTasks: [ObjectIdentifier:[UUID:Task<Void,Never>]] = [:]
     private var recentBooks: [Audiobook] = []
+    private var searchResults: CarPlaySearchResults?
+    private var presentSearchResultsWhenReady=false
     override init() { model=AppRuntime.model; super.init() }
     init(model: AppModel) { self.model=model; super.init() }
 
@@ -47,6 +49,8 @@ import UIKit
     }
     func sceneWillResignActive(_ scene: UIScene) { Task { await AppRuntime.setCarPlayActive(false) } }
     private func invalidate() {
+        presentSearchResultsWhenReady=false
+        searchResults?.cancel(); searchResults=nil
         generation=UUID(); reads.removeAll(); recentBooks=[]
         for values in artworkTasks.values { values.values.forEach { $0.cancel() } }; artworkTasks.removeAll()
         for task in tasks.values { task.cancel() }
@@ -132,16 +136,21 @@ import UIKit
         }
     }
     static func makeTabs() -> [CPListTemplate] {
-        zip(["Channels","Audiobooks","Playlists","Liked Songs"],
-            ["antenna.radiowaves.left.and.right","book.closed","music.note.list","heart.fill"]).map { title,symbol in
-            let assistant = CPAssistantCellConfiguration(position: .top, visibility: .always, assistantAction: .playMedia)
-            let template=CPListTemplate(title:title == "Audiobooks" ? "Home":title,sections:[],assistantCellConfiguration:assistant)
+        zip(["Channels","Audiobooks","Library","Search"],
+            ["antenna.radiowaves.left.and.right","book.closed","music.note.list","magnifyingglass"]).map { title,symbol in
+            let template=CPListTemplate(title:title == "Audiobooks" ? "Home":title,sections:[])
             template.tabTitle=title; template.tabImage=UIImage(systemName:symbol)
+            if title == "Search" {
+                template.tabTitle=nil; template.tabSystemItem = .search
+                template.assistantCellConfiguration=CPAssistantCellConfiguration(position:.top,visibility:.always,assistantAction:.playMedia)
+            }
             template.emptyViewTitleVariants=["Loading…"]
             return template
         }
     }
     func tabBarTemplate(_ tabBarTemplate: CPTabBarTemplate, didSelect selectedTemplate: CPTemplate) {
+        presentSearchResultsWhenReady=false
+        searchResults?.cancel(); searchResults=nil
         guard let template=selectedTemplate as? CPListTemplate else { return }
         run { await $0.loadRoot(template) }
     }
@@ -400,20 +409,103 @@ import UIKit
     private func loadRoot(_ template: CPListTemplate) async {
         let token=generation
         guard roots.contains(where:{ $0 === template }), await valid(token) else { return }
+        if template.tabSystemItem == .search { renderSearch(in:template); return }
         switch template.tabTitle ?? template.title {
-        case "Channels", "Playlists":
-            let read=beginRead(template)
-            await model.library.refresh()
-            guard await valid(token), reads[ObjectIdentifier(template)]==read else { return }
-            let entries=(model.library.overview?.items ?? []).filter {
-                template.tabTitle == "Channels" ? $0.kind == "channels" : $0.kind != "channels" && $0.section != "moods"
-            }
-            collections(entries,in:template,offset:0)
-        case "Liked Songs":
-            await tracks(LibrarySource(kind:"favorites",id:"liked"),in:template)
+        case "Channels": await loadCollections(in:template,channels:true)
+        case "Library":
+            render([
+                row("Liked Songs",symbol:"heart.fill") { owner in
+                    let list=CPListTemplate(title:"Liked Songs",sections:[])
+                    guard await owner.push(list) else { return }
+                    await owner.tracks(LibrarySource(kind:"favorites",id:"liked"),in:list)
+                },
+                row("Playlists",symbol:"music.note.list") { owner in
+                    let list=CPListTemplate(title:"Playlists",sections:[])
+                    guard await owner.push(list) else { return }
+                    await owner.loadCollections(in:list,channels:false)
+                }
+            ],in:template)
         case "Audiobooks":
             await bookHome(in:template)
         default: break
+        }
+    }
+    private func loadCollections(in template: CPListTemplate, channels: Bool) async {
+        let token=generation, read=beginRead(template)
+        await model.library.refresh()
+        guard await valid(token), reads[ObjectIdentifier(template)]==read else { return }
+        let entries=(model.library.overview?.items ?? []).filter {
+            channels ? $0.kind == "channels" : $0.kind != "channels" && $0.section != "moods"
+        }
+        collections(entries,in:template,offset:0)
+    }
+    private func renderSearch(in template: CPListTemplate) {
+        // Audio apps may use the native keyboard template starting in iOS27.
+        // Siri stays available in this screen on every supported iOS version.
+        if #available(iOS 27.0,*) {
+            render([row("Search music and audiobooks",symbol:"keyboard") { await $0.openKeyboardSearch() }],in:template)
+        } else { render([],in:template,empty:"Search with Siri") }
+    }
+    private func openKeyboardSearch() async {
+        guard #available(iOS 27.0,*) else { return }
+        let template=CPSearchTemplate(); template.delegate=self
+        presentSearchResultsWhenReady=false
+        searchResults?.cancel(); searchResults=nil
+        guard await push(template) else { return }
+        let token=generation
+        searchResults=CarPlaySearchResults(search:{ [weak self] query in
+            guard let self else { throw CancellationError() }
+            return try await SiriMediaIntentHandler(model:self.model).candidates(for:.init(query:query))
+        },valid:{ [weak self,weak template] in
+            guard let self, let template, self.controller?.topTemplate === template else { return false }
+            return await self.valid(token)
+        })
+    }
+    func searchTemplate(_ searchTemplate: CPSearchTemplate, updatedSearchText searchText: String,
+                        completionHandler: @escaping ([CPListItem]) -> Void) {
+        guard controller?.topTemplate === searchTemplate, let searchResults else { completionHandler([]); return }
+        presentSearchResultsWhenReady=false
+        searchResults.update(searchText) { [weak self,weak searchTemplate] items in
+            completionHandler(items)
+            if let searchTemplate { self?.presentSearchResultsIfRequested(searchTemplate) }
+        }
+    }
+    func searchTemplate(_ searchTemplate: CPSearchTemplate, selectedResult item: CPListItem,
+                        completionHandler: @escaping () -> Void) {
+        guard controller?.topTemplate === searchTemplate,
+              let content=searchResults?.selection(for:item) else { completionHandler(); return }
+        select({ await $0.playSearchResult(content) },token:generation,completion:completionHandler)
+    }
+    func searchTemplateSearchButtonPressed(_ searchTemplate: CPSearchTemplate) {
+        guard controller?.topTemplate === searchTemplate else { return }
+        presentSearchResultsWhenReady=true
+        presentSearchResultsIfRequested(searchTemplate)
+    }
+    private func presentSearchResultsIfRequested(_ template: CPSearchTemplate) {
+        guard presentSearchResultsWhenReady, controller?.topTemplate === template,
+              let searchResults, !searchResults.isPending else { return }
+        presentSearchResultsWhenReady=false
+        let rows=searchResults.items.map { item -> CPListItem in
+            guard let content=searchResults.selection(for:item) else {
+                let message=CPListItem(text:item.text,detailText:item.detailText); message.isEnabled=false; return message
+            }
+            return row(content.title,detail:content.detail) { await $0.playSearchResult(content) }
+        }
+        let list=CPListTemplate(title:"Search Results",sections:[])
+        render(rows,in:list,empty:"No matching music or audiobooks")
+        run { _ = await $0.push(list) }
+    }
+    private func playSearchResult(_ content: SiriContentReference) async {
+        let token=generation
+        do {
+            // Re-resolve the selected account-bound identifier and use the
+            // same ownership/cache/player path as an explicit Siri request.
+            try await model.performSiri(.playNamed(content))
+            guard await valid(token) else { return }
+            await showNowPlaying()
+        } catch {
+            guard await valid(token) else { return }
+            show("Couldn’t play selection",detail:(error as? SiriPlaybackError)?.errorDescription ?? "Try again, or choose another result.")
         }
     }
     func collectionEntries(_ entries: [LibraryEntry]) -> [ArtEntry] {
@@ -436,7 +528,7 @@ import UIKit
         var navigation:[CPListItem]=[]
         if offset>0 { navigation.append(row("Previous page",symbol:"chevron.left") { [weak template] owner in if let template { owner.collections(entries,in:template,offset:max(0,offset-count)) } }) }
         if end<entries.count { navigation.append(row("Next page",symbol:"chevron.right") { [weak template] owner in if let template { owner.collections(entries,in:template,offset:end) } }) }
-        if selected.isEmpty, model.library.error != nil { navigation.append(row("Couldn’t load library",detail:"Tap to retry",symbol:"arrow.clockwise") { [weak template] owner in if let template { await owner.loadRoot(template) } }) }
+        if selected.isEmpty, model.library.error != nil { navigation.append(row("Couldn’t load library",detail:"Tap to retry",symbol:"arrow.clockwise") { [weak template] owner in if let template { await owner.loadCollections(in:template,channels:template.tabTitle == "Channels") } }) }
         renderArtwork(values,in:template,heading:template.tabTitle ?? template.title,style:.tiles,navigation:navigation)
     }
     private func beginRead(_ template: CPListTemplate) -> UUID {
@@ -549,5 +641,75 @@ import UIKit
         if let message=model.books.message { show("Audiobook needs attention",detail:message) }
         else if model.books.active { await showNowPlaying() }
         else { show("Audiobook is opening",detail:"Check Now Playing in a moment. Playback has not been restarted.") }
+    }
+}
+
+/// Typeahead is read-only. Complete superseded callbacks immediately, ignore
+/// late responses and retain only selectable results for the current account.
+@MainActor final class CarPlaySearchResults {
+    typealias Completion = ([CPListItem]) -> Void
+    private struct Request { let id: UUID; let complete: Completion }
+    private let search: @MainActor (String) async throws -> [SiriContentReference]
+    private let valid: @MainActor () async -> Bool
+    private let debounce: @MainActor () async throws -> Void
+    private var request: Request?
+    private var task: Task<Void,Never>?
+    private var references: [String:SiriContentReference] = [:]
+    private(set) var items: [CPListItem] = []
+    var isPending: Bool { request != nil }
+    init(search: @escaping @MainActor (String) async throws -> [SiriContentReference],
+         valid: @escaping @MainActor () async -> Bool,
+         debounce: @escaping @MainActor () async throws -> Void = { try await Task.sleep(for:.milliseconds(300)) }) {
+        self.search=search; self.valid=valid; self.debounce=debounce
+    }
+    func selection(for item: CPListItem) -> SiriContentReference? {
+        guard let token=item.userInfo as? String else { return nil }
+        return references[token]
+    }
+    func cancel() {
+        let previous=request; request=nil
+        task?.cancel(); task=nil; items=[]; references=[:]
+        previous?.complete([])
+    }
+    func update(_ input: String, completion: @escaping Completion) {
+        let previous=request, previousTask=task, token=UUID()
+        request=Request(id:token,complete:completion); task=nil; items=[]; references=[:]
+        previousTask?.cancel(); previous?.complete([])
+        // A completion may itself trigger a newer query or disconnect.
+        guard request?.id == token else { return }
+        let query=String(input.trimmingCharacters(in:.whitespacesAndNewlines).prefix(160))
+        guard query.count>=2 else { finish([],token:token); return }
+        task=Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.debounce()
+                guard await self.current(token) else { self.finish([],token:token); return }
+                let values=try await self.search(query)
+                guard await self.current(token) else { self.finish([],token:token); return }
+                let limit=min(6,max(0,CPListTemplate.maximumItemCount))
+                let rows=Array(values.prefix(limit)).map { reference in
+                    let item=CPListItem(text:reference.title,detailText:reference.detail)
+                    let selection=UUID().uuidString
+                    item.userInfo=selection; self.references[selection]=reference
+                    return item
+                }
+                self.finish(rows,token:token)
+            } catch {
+                guard await self.current(token) else { self.finish([],token:token); return }
+                let row=CPListItem(text:"Couldn’t search",detailText:"Try again in a moment."); row.isEnabled=false
+                self.finish([row],token:token)
+            }
+        }
+    }
+    private func current(_ token: UUID) async -> Bool {
+        guard request?.id == token, !Task.isCancelled else { return false }
+        let allowed=await valid()
+        return allowed && request?.id == token && !Task.isCancelled
+    }
+    private func finish(_ rows: [CPListItem], token: UUID) {
+        guard let pending=request, pending.id == token else { return }
+        request=nil; task=nil; items=rows
+        if rows.isEmpty { references=[:] }
+        pending.complete(rows)
     }
 }

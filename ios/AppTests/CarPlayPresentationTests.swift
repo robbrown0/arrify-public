@@ -6,6 +6,120 @@ import UIKit
 @testable import Arrify
 
 final class CarPlayPresentationTests: XCTestCase {
+    @MainActor func testSearchSupersededQueryCompletesOnceAndCannotReplaceNewResults() async throws {
+        let fixture=HeldCarPlaySearch()
+        let search=CarPlaySearchResults(search:fixture.search,valid:{ true },debounce:{})
+        var first:[[CPListItem]]=[], second:[[CPListItem]]=[]
+        search.update("old") { first.append($0) }
+        await waitForQuery("old",in:fixture)
+        search.update("new") { second.append($0) }
+        XCTAssertEqual(first.count,1); XCTAssertTrue(first[0].isEmpty)
+        await waitForQuery("new",in:fixture)
+        let selected=try reference("new",id:2)
+        fixture.finish("new",with:[selected])
+        await waitForResults(search)
+        let item=try XCTUnwrap(search.items.first)
+        XCTAssertEqual(search.selection(for:item),selected)
+        fixture.finish("old",with:[try reference("old",id:1)])
+        await Task.yield()
+        XCTAssertEqual(first.count,1); XCTAssertEqual(second.count,1)
+        XCTAssertEqual(search.items.first?.text,"new")
+        XCTAssertEqual(search.selection(for:item),selected)
+    }
+    @MainActor func testClearingSearchSettlesCallbackAndRejectsLateResults() async throws {
+        let fixture=HeldCarPlaySearch()
+        let search=CarPlaySearchResults(search:fixture.search,valid:{ true },debounce:{})
+        var completed=0, cleared=0
+        search.update("held") { _ in completed+=1 }
+        await waitForQuery("held",in:fixture)
+        search.update("") { rows in cleared+=1; XCTAssertTrue(rows.isEmpty) }
+        XCTAssertEqual(completed,1); XCTAssertEqual(cleared,1)
+        fixture.finish("held",with:[try reference("held")])
+        await Task.yield()
+        XCTAssertTrue(search.items.isEmpty); XCTAssertFalse(search.isPending)
+        XCTAssertEqual(completed,1)
+    }
+    @MainActor func testSearchAccountChangeAndDisconnectDiscardPendingResults() async throws {
+        let fixture=HeldCarPlaySearch()
+        var valid=true, callbacks=0
+        let search=CarPlaySearchResults(search:fixture.search,valid:{ valid },debounce:{})
+        search.update("account") { rows in callbacks+=1; XCTAssertTrue(rows.isEmpty) }
+        await waitForQuery("account",in:fixture)
+        valid=false
+        fixture.finish("account",with:[try reference("account")])
+        await waitForResults(search)
+        XCTAssertEqual(callbacks,1); XCTAssertTrue(search.items.isEmpty)
+        valid=true
+        search.update("disconnect") { rows in callbacks+=1; XCTAssertTrue(rows.isEmpty) }
+        await waitForQuery("disconnect",in:fixture)
+        search.cancel()
+        XCTAssertEqual(callbacks,2)
+        fixture.finish("disconnect",with:[try reference("disconnect")])
+        await Task.yield()
+        XCTAssertEqual(callbacks,2); XCTAssertTrue(search.items.isEmpty)
+    }
+    @MainActor func testSearchDoesNotQueryForBlankOrOneCharacterInput() {
+        var reads=0, completions=0
+        let search=CarPlaySearchResults(search:{ _ in reads+=1; return [] },valid:{ true },debounce:{})
+        for text in [""," "," a "] {
+            search.update(text) { rows in completions+=1; XCTAssertTrue(rows.isEmpty) }
+        }
+        XCTAssertEqual(reads,0); XCTAssertEqual(completions,3)
+        XCTAssertFalse(search.isPending)
+    }
+    @MainActor func testSearchFailureIsExplicitAndCannotBeSelected() async {
+        let search=CarPlaySearchResults(search:{ _ in throw URLError(.notConnectedToInternet) },valid:{ true },debounce:{})
+        search.update("offline") { _ in }
+        await waitForResults(search)
+        XCTAssertEqual(search.items.count,1)
+        if let row=search.items.first {
+            XCTAssertFalse(row.isEnabled); XCTAssertEqual(row.text,"Couldn’t search")
+            XCTAssertNil(search.selection(for:row))
+        }
+    }
+    @MainActor func testSearchResultTokensAreBoundedAndExpireOnTheNextQuery() async throws {
+        let values=try (1...20).map { try reference("Song \($0)",id:$0) }
+        let search=CarPlaySearchResults(search:{ _ in values },valid:{ true },debounce:{})
+        search.update("song") { _ in }
+        await waitForResults(search)
+        XCTAssertEqual(search.items.count,min(6,CPListTemplate.maximumItemCount))
+        let original=try XCTUnwrap(search.items.first)
+        let copied=CPListItem(text:original.text,detailText:original.detailText); copied.userInfo=original.userInfo
+        XCTAssertEqual(search.selection(for:copied),values.first)
+        search.update("songs") { _ in }
+        await waitForResults(search)
+        XCTAssertNil(search.selection(for:original)); XCTAssertNil(search.selection(for:copied))
+        XCTAssertEqual(search.selection(for:try XCTUnwrap(search.items.first)),values.first)
+    }
+    @MainActor func testSearchCompletionReentrancyPreservesTheNewestRequest() async throws {
+        let fixture=HeldCarPlaySearch()
+        let search=CarPlaySearchResults(search:fixture.search,valid:{ true },debounce:{})
+        var replaced=0, newest=0
+        search.update("first") { _ in
+            search.update("newest") { _ in newest+=1 }
+        }
+        await waitForQuery("first",in:fixture)
+        search.update("replaced") { _ in replaced+=1 }
+        await waitForQuery("newest",in:fixture)
+        fixture.finish("newest",with:[try reference("newest")])
+        await waitForResults(search)
+        fixture.finish("first",with:[])
+        await Task.yield()
+        XCTAssertEqual(replaced,1); XCTAssertEqual(newest,1)
+        XCTAssertFalse(fixture.queries.contains("replaced"))
+        XCTAssertEqual(search.items.first?.text,"newest")
+    }
+    @MainActor private func reference(_ title: String, id: Int = 1) throws -> SiriContentReference {
+        try XCTUnwrap(SiriContentReference(scope:String(repeating:"a",count:64),kind:.song,contentId:String(id),title:title))
+    }
+    @MainActor private func waitForQuery(_ query: String, in fixture: HeldCarPlaySearch) async {
+        for _ in 0..<300 where fixture.pending[query] == nil { try? await Task.sleep(for:.milliseconds(10)) }
+        XCTAssertNotNil(fixture.pending[query])
+    }
+    @MainActor private func waitForResults(_ search: CarPlaySearchResults) async {
+        for _ in 0..<300 where search.isPending { try? await Task.sleep(for:.milliseconds(10)) }
+        XCTAssertFalse(search.isPending)
+    }
     @MainActor func testContinueListeningUsesCanonicalMembershipAndRetainsOnlyDirtyOfflineProgress() throws {
         func book(_ id: String, position: Double = 20, finished: Bool = false) throws -> Audiobook {
             let value:[String:Any]=["id":id,"libraryId":"books","title":id,"author":"Author",
@@ -115,7 +229,7 @@ final class CarPlayPresentationTests: XCTestCase {
         let player=model.playback.player, bookPlayer=try XCTUnwrap(model.books.systemSession.session.players.first)
         let scene=CarPlaySceneDelegate(model:model)
         let tabs=CarPlaySceneDelegate.makeTabs()
-        XCTAssertEqual(tabs.map(\.tabTitle),["Channels","Audiobooks","Playlists","Liked Songs"])
+        XCTAssertEqual(tabs.map(\.tabTitle),["Channels","Audiobooks","Library",nil])
         XCTAssertEqual(tabs[1].title,"Home")
         XCTAssertTrue(model.playback.player === player)
         XCTAssertTrue(model.books.systemSession.session.players.first === bookPlayer)
@@ -308,6 +422,16 @@ final class CarPlayPresentationTests: XCTestCase {
         activity.automatic=false
         XCTAssertEqual(activity.status,"Off")
     }
+}
+
+@MainActor private final class HeldCarPlaySearch {
+    var queries:[String]=[]
+    var pending:[String:CheckedContinuation<[SiriContentReference],any Error>]=[:]
+    func search(_ query: String) async throws -> [SiriContentReference] {
+        queries.append(query)
+        return try await withCheckedThrowingContinuation { pending[query]=$0 }
+    }
+    func finish(_ query: String, with values: [SiriContentReference]) { pending.removeValue(forKey:query)?.resume(returning:values) }
 }
 
 private actor HeldCarPlayCredentials: CredentialStore {

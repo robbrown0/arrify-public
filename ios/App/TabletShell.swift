@@ -54,38 +54,25 @@ struct TabletShell: View {
                 }.frame(width: 190).background(Color.white.opacity(0.025)).accessibilityIdentifier("tabletSidebar")
                 }
                 VStack(spacing: 0) {
-                    HStack(spacing: 12) {
+                    Group {
                         if compact {
-                            if dynamicTypeSize.isAccessibilitySize {
-                                Button { searching = false; showingNavigation.toggle() } label: {
-                                    Image(systemName: "sidebar.left").frame(minWidth: 44, minHeight: 44)
+                            VStack(spacing: 12) {
+                                HStack(spacing: 16) {
+                                    navigationControl
+                                    Spacer(minLength: 16)
+                                    createControl(compact: true)
                                 }
-                                .accessibilityLabel(showingNavigation ? "Hide navigation" : "Navigation")
-                                .accessibilityValue(showingNavigation ? "Expanded" : "Collapsed")
-                                .accessibilityIdentifier("tabletNavigationMenu")
-                            } else {
-                                Menu { navigationDestinations } label: {
-                                    Image(systemName: "sidebar.left").frame(minWidth: 44, minHeight: 44)
-                                }.accessibilityLabel("Navigation").accessibilityIdentifier("tabletNavigationMenu")
+                                searchField
+                            }
+                        } else {
+                            HStack(spacing: 16) {
+                                searchField
+                                createControl(compact: false)
                             }
                         }
-                        Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                        TextField(searchKind == "all" ? (model.books.visible ? "Search music and audiobooks" : "Search your music") : "Search \(searchKind == "tracks" ? "songs" : searchKind)", text: $query).focused($searching)
-                            .textInputAutocapitalization(.never).autocorrectionDisabled().submitLabel(.search)
-                            .accessibilityIdentifier("tabletSearch")
-                            .simultaneousGesture(TapGesture().onEnded { showingNavigation = false; searchRoot = UUID(); destination = "Search" })
-                            .onSubmit { showingNavigation = false; searching = false; destination = "Search" }
-                        if !query.isEmpty {
-                            Button { query = "" } label: { Image(systemName: "xmark.circle.fill").frame(width: 44, height: 44) }.accessibilityLabel("Clear search")
-                        }
-                        VoiceSearchButton(model: model) { text in
-                            showingNavigation = false; searching = false; query = text; searchRoot = UUID(); destination = "Search"
-                        }
-                        Button { creatingPlaylist = true } label: {
-                            if compact { Image(systemName: "plus").frame(width: 44, height: 44) }
-                            else { Label("Create", systemImage: "plus").frame(minHeight: 44) }
-                        }.accessibilityLabel("Create playlist")
-                    }.padding(.horizontal, 16).padding(.vertical, 8).background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 12)).padding(16)
+                    }.padding(16)
+                        .accessibilityElement(children: .contain)
+                        .accessibilityIdentifier("tabletSearchHeader")
                     if !navigationExpanded && ["Search", "Songs", "Albums", "Artists"].contains(destination) {
                         SearchScopePicker(kind: Binding(get: { searchKind }, set: { searchKind = $0; searchRoot = UUID(); destination = "Search" }))
                             .padding(.horizontal, 16).padding(.bottom, 8)
@@ -141,7 +128,64 @@ struct TabletShell: View {
             .onChange(of: searching) { PlaybackDiagnostics.record("search-focused=\(searching)"); if searching { showingNavigation = false; destination = "Search" } }
             .sheet(isPresented: $creatingPlaylist) { CreatePlaylistView(model: model) }
         }
+        #if DEBUG
+        .frame(width: layoutWidthForTesting)
+        #endif
     }
+    private var searchField: some View {
+        HStack(spacing: 12) {
+            if !dynamicTypeSize.isAccessibilitySize {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
+            }
+            TextField(searchKind == "all" ? (model.books.visible ? "Search music and audiobooks" : "Search your music") : "Search \(searchKind == "tracks" ? "songs" : searchKind)", text: $query).focused($searching)
+                .textInputAutocapitalization(.never).autocorrectionDisabled().submitLabel(.search)
+                .frame(minWidth: 44, minHeight: 44)
+                .accessibilityIdentifier("tabletSearch")
+                .simultaneousGesture(TapGesture().onEnded { showingNavigation = false; searchRoot = UUID(); destination = "Search" })
+                .onSubmit { showingNavigation = false; searching = false; destination = "Search" }
+            if !query.isEmpty {
+                Button { query = "" } label: {
+                    Image(systemName: "xmark.circle.fill").frame(minWidth: 44, minHeight: 44)
+                }.accessibilityLabel("Clear search")
+            }
+            VoiceSearchButton(model: model) { text in
+                showingNavigation = false; searching = false; query = text; searchRoot = UUID(); destination = "Search"
+            }
+        }.padding(.leading, 16).padding(.trailing, 8).padding(.vertical, 8)
+            .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
+    }
+    @ViewBuilder private var navigationControl: some View {
+        if dynamicTypeSize.isAccessibilitySize {
+            Button { searching = false; showingNavigation.toggle() } label: {
+                Image(systemName: "sidebar.left").frame(minWidth: 44, minHeight: 44)
+            }
+            .accessibilityLabel(showingNavigation ? "Hide navigation" : "Navigation")
+            .accessibilityValue(showingNavigation ? "Expanded" : "Collapsed")
+            .accessibilityIdentifier("tabletNavigationMenu")
+        } else {
+            Menu { navigationDestinations } label: {
+                Image(systemName: "sidebar.left").frame(minWidth: 44, minHeight: 44)
+            }.accessibilityLabel("Navigation").accessibilityIdentifier("tabletNavigationMenu")
+        }
+    }
+    private func createControl(compact: Bool) -> some View {
+        Button { creatingPlaylist = true } label: {
+            Group {
+                if compact { Image(systemName: "plus") }
+                else { Label("Create", systemImage: "plus") }
+            }.frame(minWidth: 44, minHeight: 44)
+        }.accessibilityLabel("Create playlist").accessibilityIdentifier("tabletCreatePlaylist")
+    }
+    #if DEBUG
+    /// Exercise the real compact header at Split View's minimum width in UI tests.
+    private var layoutWidthForTesting: CGFloat? {
+        let environment=ProcessInfo.processInfo.environment
+        guard environment["ARRIFY_UI_TESTING"] == "1",
+              let text=environment["ARRIFY_UI_TABLET_WIDTH"], let width=Double(text),
+              (320...1600).contains(width) else { return nil }
+        return CGFloat(width)
+    }
+    #endif
     @ViewBuilder private var navigationDestinations: some View {
         ForEach(["Home", "Browse", "Songs", "Albums", "Artists", "Library", "Liked songs", "Playlists", "Tagged songs", "Moods", "Channels", "Settings"], id: \.self) { title in
             navigation(title, "")

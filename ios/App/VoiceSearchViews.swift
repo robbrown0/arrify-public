@@ -39,7 +39,7 @@ struct VoiceSearchView: View {
                     if let url = URL(string: UIApplication.openSettingsURLString) { Link("Open Settings", destination: url).buttonStyle(.bordered) }
                 case .carPlay:
                     Text("Use Siri in CarPlay").font(.title2.bold())
-                    Text("Choose the Siri search row in Arrify, or ask Siri to play something in Arrify.").foregroundStyle(.secondary).multilineTextAlignment(.center)
+                    Text("Open Search in CarPlay and choose Siri, or ask Siri to play something in Arrify.").foregroundStyle(.secondary).multilineTextAlignment(.center)
                 case .unavailable, .noSpeech, .idle:
                     Text(store.phase == .unavailable ? "Voice search is unavailable" : "Didn’t catch that").font(.title2.bold())
                     Text("Try again, or type in the search field.").foregroundStyle(.secondary)

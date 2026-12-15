@@ -57,12 +57,15 @@ final class SiriMediaIntentTests: XCTestCase {
         let searches = await state.searches, played = await state.played
         XCTAssertTrue(searches.isEmpty); XCTAssertTrue(played.isEmpty)
     }
-    @MainActor func testEveryCarPlayRootOffersTheSystemMediaAssistant() {
-        for template in CarPlaySceneDelegate.makeTabs() {
-            XCTAssertEqual(template.assistantCellConfiguration?.assistantAction, .playMedia)
-            XCTAssertEqual(template.assistantCellConfiguration?.visibility, .always)
-            XCTAssertEqual(template.assistantCellConfiguration?.position, .top)
-        }
+    @MainActor func testCarPlaySearchKeepsTheSystemAssistantOutOfBrowsingTabs() throws {
+        let tabs=CarPlaySceneDelegate.makeTabs()
+        XCTAssertTrue(tabs.dropLast().allSatisfy { $0.assistantCellConfiguration == nil })
+        let search=try XCTUnwrap(tabs.last)
+        XCTAssertNil(search.tabTitle); XCTAssertNotNil(search.tabImage)
+        XCTAssertEqual(search.tabSystemItem,.search)
+        XCTAssertEqual(search.assistantCellConfiguration?.assistantAction,.playMedia)
+        XCTAssertEqual(search.assistantCellConfiguration?.visibility,.always)
+        XCTAssertEqual(search.assistantCellConfiguration?.position,.top)
         let supported = Bundle.main.object(forInfoDictionaryKey: "INIntentsSupported") as? [String]
         XCTAssertEqual(supported, ["INPlayMediaIntent"])
         XCTAssertEqual(Bundle.main.object(forInfoDictionaryKey: "INSupportedMediaCategories") as? [String], ["INMediaCategoryMusic", "INMediaCategoryAudiobooks"])

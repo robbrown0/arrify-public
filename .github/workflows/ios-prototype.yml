@@ -258,7 +258,7 @@ jobs:
             ONLY_TESTS=(-only-testing:ArrifyUITests/LaunchTests/testBrowseCategoriesChartsAndRequests -only-testing:ArrifyUITests/LaunchTests/testEmptyPlayerAndSingleTapAlbumActions -only-testing:ArrifyUITests/LaunchTests/testSongsInitialFailureAndVisiblePageRetry -only-testing:ArrifyUITests/LaunchTests/testAlbumsSelectDistinctItemsAndVisiblePageRetry -only-testing:ArrifyUITests/LaunchTests/testArtistsSelectDistinctItemsAndVisiblePageRetry)
           fi
           if [ "$CARPLAY_ONLY" = "true" ]; then
-            ONLY_TESTS=(-only-testing:ArrifyAppTests/CarPlayPresentationTests -only-testing:ArrifyAppTests/AudioActivationTests -only-testing:ArrifyAppTests/AudiobookSessionTests -only-testing:ArrifyAppTests/SystemMediaControlTests)
+            ONLY_TESTS=(-only-testing:ArrifyAppTests/CarPlayPresentationTests -only-testing:ArrifyAppTests/AudioActivationTests -only-testing:ArrifyAppTests/AudiobookSessionTests -only-testing:ArrifyAppTests/SystemMediaControlTests -only-testing:ArrifyAppTests/SiriMediaIntentTests -only-testing:ArrifyAppTests/SiriContentResolverTests -only-testing:ArrifyAppTests/SiriPlaybackTests)
           fi
           if [ "$REMOTE_RELIABILITY_ONLY" = "true" ]; then
             ONLY_TESTS=(-only-testing:ArrifyAppTests/RemotePresentationCompatibilityTests -only-testing:ArrifyAppTests/SystemMediaControlTests -only-testing:ArrifyAppTests/PlaybackDiagnosticsTests -only-testing:ArrifyAppTests/PlaybackTransitionTests -only-testing:ArrifyAppTests/NetworkResilienceCacheTests -only-testing:ArrifyUITests/PlaybackDiagnosticsUITests)
