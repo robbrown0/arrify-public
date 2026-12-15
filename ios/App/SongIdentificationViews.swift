@@ -169,17 +169,16 @@ struct TaggedSongsView: View {
                     .listRowBackground(Color.clear)
             } else if !store.songs.isEmpty {
                 ForEach(months) { month in
-                    Section {
-                        ForEach(month.songs) { song in
-                            TaggedSongCard(model: model, song: song) { selectedSong = song }
-                                .listRowInsets(EdgeInsets(top: 6, leading: 20, bottom: 6, trailing: 20))
-                                .listRowSeparator(.hidden).listRowBackground(Color.clear)
-                                .swipeActions { Button("Remove", role: .destructive) { Task { await store.removeSong(song.id) } } }
-                        }
-                    } header: {
-                        Text(month.date, format: .dateTime.month(.wide).year())
-                            .font(.title3.bold()).foregroundStyle(Color.primary).textCase(nil)
-                            .padding(.top, 8).padding(.bottom, 4).accessibilityAddTraits(.isHeader)
+                    Text(month.date, format: .dateTime.month(.wide).year())
+                        .font(.title3.bold()).foregroundStyle(Color.primary)
+                        .accessibilityAddTraits(.isHeader)
+                        .listRowInsets(EdgeInsets(top: 24, leading: 20, bottom: 8, trailing: 20))
+                        .listRowSeparator(.hidden).listRowBackground(Color.clear)
+                    ForEach(month.songs) { song in
+                        TaggedSongCard(model: model, song: song) { selectedSong = song }
+                            .listRowInsets(EdgeInsets(top: 6, leading: 20, bottom: 6, trailing: 20))
+                            .listRowSeparator(.hidden).listRowBackground(Color.clear)
+                            .swipeActions { Button("Remove", role: .destructive) { Task { await store.removeSong(song.id) } } }
                     }
                 }
             }

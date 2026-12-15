@@ -24,6 +24,18 @@ final class SongIdentificationUITests: XCTestCase {
     @MainActor private func capture(_ title: String, _ app: XCUIApplication) {
         let shot = XCTAttachment(screenshot: app.screenshot()); shot.name = title; shot.lifetime = .keepAlways; add(shot)
     }
+    @MainActor private func scrollOneStep(_ list: XCUIElement, down: Bool = false) {
+        let start = list.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: down ? 0.55 : 0.75))
+        let end = list.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: down ? 0.75 : 0.55))
+        // End with a held touch so inertia cannot carry a lazy card past us.
+        start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.2)
+    }
+    @MainActor private func fullyVisible(_ element: XCUIElement, in list: XCUIElement, app: XCUIApplication) -> Bool {
+        guard element.exists, element.isHittable else { return false }
+        let viewport = list.frame.intersection(app.windows.firstMatch.frame)
+        let top = max(viewport.minY, app.navigationBars.firstMatch.frame.maxY)
+        return element.frame.minY >= top && element.frame.maxY <= viewport.maxY
+    }
     @MainActor private func openTags(_ app: XCUIApplication) {
         let sidebar = app.buttons["Tagged songs"].firstMatch
         if sidebar.exists, sidebar.isHittable { sidebar.tap(); return }
@@ -33,7 +45,7 @@ final class SongIdentificationUITests: XCTestCase {
         let library = app.descendants(matching: .any)["libraryHome"].firstMatch
         XCTAssertTrue(library.waitForExistence(timeout: 10))
         let link = app.buttons["taggedSongsLibraryLink"]
-        for _ in 0..<12 where !link.isHittable { library.swipeUp(velocity: .slow) }
+        for _ in 0..<20 where !link.isHittable { scrollOneStep(library) }
         XCTAssertTrue(link.isHittable); link.tap()
     }
     @MainActor private func assertMusicBadgeStaysBesideContent(_ app: XCUIApplication) {
@@ -132,14 +144,17 @@ final class SongIdentificationUITests: XCTestCase {
         XCTAssertTrue(library.waitForExistence(timeout: 10))
         // A large header can leave the first lazy card below the viewport.
         // Reveal it in the list before requiring its accessibility element.
-        for _ in 0..<12 where !tag.exists || !tag.isHittable { library.swipeUp(velocity: .slow) }
+        for _ in 0..<20 where !tag.exists || !tag.isHittable { scrollOneStep(library) }
         XCTAssertTrue(tag.waitForExistence(timeout: 10))
         XCTAssertTrue(tag.isHittable)
         assertMusicBadgeStaysBesideContent(app)
         capture("Tagged songs library accessibility", app)
         let date = app.staticTexts["taggedSongDate-12345"]
-        for _ in 0..<8 where !date.isHittable { library.swipeUp(velocity: .slow) }
-        XCTAssertTrue(date.isHittable, "A long card's date remains reachable by scrolling its list")
+        for _ in 0..<20 where !fullyVisible(date, in: library, app: app) {
+            let above = date.exists && date.frame.minY < app.navigationBars.firstMatch.frame.maxY
+            scrollOneStep(library, down: above)
+        }
+        XCTAssertTrue(fullyVisible(date, in: library, app: app), "A long card's complete date remains visible within its list")
         capture("Tagged songs card metadata accessibility", app)
     }
 }
