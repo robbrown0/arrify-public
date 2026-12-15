@@ -270,7 +270,7 @@ jobs:
             ONLY_TESTS=(-only-testing:ArrifyAppTests/MusicDownloadFilesTests -only-testing:ArrifyAppTests/PlaybackTransitionTests/testDownloadPresentationKeepsSavedFilesReadyAcrossPausePriorityAndAutomaticRetry -only-testing:ArrifyAppTests/PlaybackTransitionTests/testPermanentDownloadsPlayAndSkipMoreThanTwiceWithAllNetworkingBlocked -only-testing:ArrifyUITests/MusicDownloadUITests)
           fi
           if [ "$IDENTIFICATION_PRESENTATION_ONLY" = "true" ]; then
-            ONLY_TESTS=(-only-testing:ArrifyUITests/SongIdentificationUITests -only-testing:ArrifyUITests/VoiceSearchUITests)
+            ONLY_TESTS=(-only-testing:ArrifyAppTests/VoiceSearchTests -only-testing:ArrifyUITests/SongIdentificationUITests -only-testing:ArrifyUITests/VoiceSearchUITests)
           fi
           if [ "$SEARCH_KEYBOARD_ONLY" = "true" ]; then
             ONLY_TESTS=(-only-testing:ArrifyAppTests/PlaybackTransitionTests -only-testing:ArrifyAppTests/PlaybackDiagnosticsTests -only-testing:ArrifyAppTests/NetworkResilienceCacheTests -only-testing:ArrifyAppTests/CachePartialRetentionTests -only-testing:ArrifyAppTests/CacheResumptionTests -only-testing:ArrifyAppTests/MusicStartupRecoveryTests -only-testing:ArrifyUITests/LaunchTests/testSearchFirstFocusDuringLocalPlayback -only-testing:ArrifyUITests/LaunchTests/testSearchFirstFocusWithRemotePlaybackAndTakeover -only-testing:ArrifyUITests/LaunchTests/testLongTitlePlayerDismissalRestoresSearchResponsiveness -only-testing:ArrifyUITests/LaunchTests/testSearchPopularityAndSongOptions)
