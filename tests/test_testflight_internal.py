@@ -40,6 +40,12 @@ class InternalDistributionTests(unittest.TestCase):
     def test_automatic_group_needs_no_manual_assignment(self):
         self.assertEqual(self.run_distribution(), [])
 
+    def test_notes_are_published_before_testing_state_is_polled(self):
+        order=[]
+        with patch.object(internal,'publish_internal_notes',side_effect=lambda *args:order.append('notes')), patch.object(internal,'wait_for_internal_testing',side_effect=lambda *args:order.append('wait')):
+            self.run_distribution(audience='APP_STORE_ELIGIBLE',requested='APP_STORE_ELIGIBLE')
+        self.assertEqual(order,['notes','wait'])
+
     def test_manual_assignment_never_touches_external_group(self):
         self.assertEqual(self.run_distribution(automatic=False), ['/v1/betaGroups/internal/relationships/builds'])
 

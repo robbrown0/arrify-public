@@ -12,10 +12,16 @@ struct SongSharePresentation: Identifiable {
 
 /// Share a single URL, with preview metadata supplied separately. Extra plain
 /// strings/images would become separate Messages attachments rather than a link.
-@MainActor final class SongShareItemSource: NSObject, UIActivityItemSource {
+final class SongShareItemSource: NSObject, UIActivityItemSource {
     let share: SongShare
-    let cover: UIImage?
-    init(share: SongShare, cover: UIImage?) { self.share = share; self.cover = cover }
+    private let coverData: Data?
+    private let iconData: Data?
+    @MainActor init(share: SongShare, cover: UIImage?) {
+        self.share = share
+        coverData = cover?.jpegData(compressionQuality: 0.9)
+        iconData = UIImage(named: "BrandLogo")?.pngData()
+        super.init()
+    }
     func activityViewControllerPlaceholderItem(_ controller: UIActivityViewController) -> Any { share.url }
     func activityViewController(_ controller: UIActivityViewController, itemForActivityType type: UIActivity.ActivityType?) -> Any? { share.url }
     func activityViewController(_ controller: UIActivityViewController, subjectForActivityType type: UIActivity.ActivityType?) -> String { share.previewTitle }
@@ -23,8 +29,8 @@ struct SongSharePresentation: Identifiable {
         let metadata = LPLinkMetadata()
         metadata.originalURL = share.url; metadata.url = share.url
         metadata.title = share.previewTitle
-        if let cover { metadata.imageProvider = NSItemProvider(object: cover) }
-        if let icon = UIImage(named: "BrandLogo") { metadata.iconProvider = NSItemProvider(object: icon) }
+        if let coverData { metadata.imageProvider = NSItemProvider(item: coverData as NSData, typeIdentifier: "public.jpeg") }
+        if let iconData { metadata.iconProvider = NSItemProvider(item: iconData as NSData, typeIdentifier: "public.png") }
         return metadata
     }
 }

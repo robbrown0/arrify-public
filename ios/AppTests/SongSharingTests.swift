@@ -17,5 +17,7 @@ import ArrifyCore
         XCTAssertEqual(metadata.title, "Enough to Leave — Billy Strings")
         XCTAssertEqual(metadata.url, share.url); XCTAssertEqual(metadata.originalURL, share.url)
         XCTAssertNotNil(metadata.imageProvider); XCTAssertNotNil(metadata.iconProvider)
+        XCTAssertTrue(metadata.imageProvider?.registeredTypeIdentifiers.contains("public.jpeg") == true)
+        XCTAssertTrue(metadata.iconProvider?.registeredTypeIdentifiers.contains("public.png") == true)
     }
 }
