@@ -12,7 +12,7 @@ on:
         type: boolean
         default: false
       music_transport_only:
-        description: Native song sharing, incoming links and held-Next UI regressions on both devices; full qualification remains separate
+        description: Current-song timer, native sharing, incoming links and held-Next UI regressions on both devices; full qualification remains separate
         type: boolean
         default: false
       download_presentation_only:
@@ -283,7 +283,7 @@ jobs:
             ONLY_TESTS=(-only-testing:ArrifyAppTests/VoiceSearchTests -only-testing:ArrifyUITests/SongIdentificationUITests -only-testing:ArrifyUITests/VoiceSearchUITests -only-testing:ArrifyUITests/LaunchTests/testSongRowsKeepMetadataReadableWithPopularityAndLargerText -only-testing:ArrifyUITests/LaunchTests/testCurrentTrackIsMarkedInListAndQueue -only-testing:ArrifyUITests/LaunchTests/testAudiobookAuthorSeriesNavigationAndBookNumbers)
           fi
           if [ "$MUSIC_TRANSPORT_ONLY" = "true" ]; then
-            ONLY_TESTS=(-only-testing:ArrifyUITests/MusicTransportUITests)
+            ONLY_TESTS=(-only-testing:ArrifyUITests/MusicTransportUITests -only-testing:ArrifyUITests/PlaybackOptionsUITests/testMusicSleepTimerHasPresetsCountdownAndCancellation)
           fi
           if [ "$MUSIC_CONTINUITY_ONLY" = "true" ]; then
             ONLY_TESTS=(-only-testing:ArrifyAppTests/SiriPlaybackRegistrationTests -only-testing:ArrifyUITests/PlaybackOptionsUITests/testMusicSleepTimerHasPresetsCountdownAndCancellation -only-testing:ArrifyUITests/LaunchTests/testSongRowsKeepMetadataReadableWithPopularityAndLargerText -only-testing:ArrifyUITests/LaunchTests/testAudiobookAuthorSeriesNavigationAndBookNumbers)

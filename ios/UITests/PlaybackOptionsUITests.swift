@@ -35,14 +35,17 @@ final class PlaybackOptionsUITests: XCTestCase {
         expectation(for: NSPredicate(format: "value == %@", "Now playing"), evaluatedWith: current)
         waitForExpectations(timeout: 20)
         XCTAssertTrue(app.buttons["expandPlayer"].waitForExistence(timeout: 15)); app.buttons["expandPlayer"].tap()
-        app.buttons["More options for Just Like a Pill"].tap()
+        let expanded = app.scrollViews["fullScreenPlayer"].firstMatch
+        XCTAssertTrue(expanded.waitForExistence(timeout: 10))
+        expanded.buttons["More options for Just Like a Pill"].firstMatch.tap()
         XCTAssertTrue(app.buttons["Sleep timer"].waitForExistence(timeout: 10)); app.buttons["Sleep timer"].tap()
         XCTAssertTrue(app.navigationBars["Sleep timer"].waitForExistence(timeout: 10))
         select("90", app: app)
-        XCTAssertTrue(app.descendants(matching: .any)["musicSleepTimerStatus"].firstMatch.waitForExistence(timeout: 10))
-        app.buttons["Close player"].tap()
+        XCTAssertTrue(expanded.descendants(matching: .any)["musicSleepTimerStatus"].firstMatch.waitForExistence(timeout: 10))
+        expanded.buttons["Close player"].firstMatch.tap()
         XCTAssertTrue(current.waitForExistence(timeout: 15))
-        let more = app.buttons["More options for Just Like a Pill"].firstMatch
+        let currentCell = app.collectionViews.cells.containing(.button, identifier: "songRow-1").firstMatch
+        let more = currentCell.buttons["More options for Just Like a Pill"].firstMatch
         let timer = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Sleep timer")).firstMatch
         for minutes in ["240", "300", "360"] {
             XCTAssertTrue(more.waitForExistence(timeout: 10)); more.tap()
