@@ -144,10 +144,24 @@ final class LaunchTests: XCTestCase {
         app.buttons["signIn"].tap()
         XCTAssertTrue(app.buttons["Library"].firstMatch.waitForExistence(timeout:20)); app.buttons["Library"].firstMatch.tap()
         XCTAssertTrue(app.buttons["Audiobooks"].firstMatch.waitForExistence(timeout:20)); app.buttons["Audiobooks"].firstMatch.tap()
-        XCTAssertTrue(app.buttons["audiobook-book-one"].waitForExistence(timeout:20))
+        let firstBook = app.buttons["audiobook-book-one"]
+        let initialShelf = app.scrollViews["audiobookShelfScroll"]
+        XCTAssertTrue(initialShelf.waitForExistence(timeout: 20))
+        for _ in 0..<4 where !firstBook.exists {
+            let start = initialShelf.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.75))
+            let end = initialShelf.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.45))
+            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.2)
+        }
+        XCTAssertTrue(firstBook.waitForExistence(timeout:20))
         XCTAssertFalse(app.buttons["Listening settings"].exists, "Audiobook preferences belong in Settings")
         let tabletSearch = app.textFields["tabletSearch"]
         let search = tabletSearch.exists ? tabletSearch : app.searchFields.firstMatch
+        let shelfScroll = app.scrollViews["audiobookShelfScroll"]
+        for _ in 0..<4 where !search.exists || !search.isHittable {
+            let start = shelfScroll.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.55))
+            let end = shelfScroll.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8))
+            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.2)
+        }
         XCTAssertTrue(search.waitForExistence(timeout: 10)); XCTAssertTrue(search.isHittable)
         XCTAssertGreaterThanOrEqual(search.frame.width, 200, "Books search must have a readable field instead of a narrow toolbar capsule")
         if tabletSearch.exists {
@@ -916,7 +930,18 @@ final class LaunchTests: XCTestCase {
             if category == "UICTContentSizeCategoryXXXL" { XCTAssertLessThanOrEqual(current.frame.height, 160) }
             let like = app.buttons["Add to Liked songs: Tom and Jerry"]
             let more = app.buttons["More options for Tom and Jerry"]
-            for _ in 0..<6 where !like.isHittable || !more.isHittable { app.swipeUp(velocity: .slow) }
+            for _ in 0..<8 where !like.isHittable || !more.isHittable {
+                let list = app.collectionViews.firstMatch
+                let footer = app.descendants(matching: .any)["phonePlaybackFooter"].firstMatch
+                let top = max(list.frame.minY, app.navigationBars.firstMatch.frame.maxY)
+                let bottom = min(list.frame.maxY, footer.exists ? footer.frame.minY : app.frame.maxY - 100)
+                XCTAssertGreaterThan(bottom - top, 60, "Compact controls must leave a usable browsing viewport")
+                let down = like.exists && like.frame.maxY < top
+                let x = list.frame.midX
+                let start = app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: x, dy: top + (bottom - top) * (down ? 0.3 : 0.75)))
+                let end = app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: x, dy: top + (bottom - top) * (down ? 0.75 : 0.3)))
+                start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.2)
+            }
             XCTAssertTrue(like.isHittable); XCTAssertTrue(more.isHittable)
             XCTAssertGreaterThanOrEqual(like.frame.width, 44); XCTAssertGreaterThanOrEqual(more.frame.width, 44)
             XCTAssertGreaterThanOrEqual(more.frame.minX - like.frame.maxX, 7.5)

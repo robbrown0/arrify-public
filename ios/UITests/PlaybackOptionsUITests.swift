@@ -20,7 +20,11 @@ final class PlaybackOptionsUITests: XCTestCase {
             if row.exists && row.isHittable { break }
             app.swipeUp()
         }
-        XCTAssertTrue(row.isHittable); row.tap()
+        XCTAssertTrue(row.isHittable)
+        if value == "360" {
+            let shot = XCTAttachment(screenshot: app.screenshot()); shot.name = "Music sleep timer with four five and six hour options"; shot.lifetime = .keepAlways; add(shot)
+        }
+        row.tap()
     }
     @MainActor func testMusicSleepTimerHasPresetsCountdownAndCancellation() {
         let app = login()
@@ -32,11 +36,19 @@ final class PlaybackOptionsUITests: XCTestCase {
         XCTAssertTrue(app.navigationBars["Sleep timer"].waitForExistence(timeout: 10))
         select("90", app: app)
         XCTAssertTrue(app.descendants(matching: .any)["musicSleepTimerStatus"].firstMatch.waitForExistence(timeout: 10))
-        app.buttons["More options for Just Like a Pill"].tap()
+        app.buttons["Close player"].tap()
+        XCTAssertTrue(app.buttons["Songs"].firstMatch.waitForExistence(timeout: 10)); app.buttons["Songs"].firstMatch.tap()
+        let more = app.buttons["More options for Just Like a Pill"].firstMatch
         let timer = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Sleep timer")).firstMatch
-        XCTAssertTrue(timer.waitForExistence(timeout: 10)); timer.tap()
+        for minutes in ["240", "300", "360"] {
+            XCTAssertTrue(more.waitForExistence(timeout: 10)); more.tap()
+            XCTAssertTrue(timer.waitForExistence(timeout: 10)); XCTAssertTrue(timer.isEnabled)
+            XCTAssertTrue(timer.label.contains("·"), "The playing row reflects its active timer")
+            timer.tap(); select(minutes, app: app)
+        }
+        more.tap(); XCTAssertTrue(timer.waitForExistence(timeout: 10)); timer.tap()
         select("off", app: app)
-        XCTAssertTrue(app.descendants(matching: .any)["musicSleepTimerStatus"].firstMatch.waitForNonExistence(timeout: 10))
+        more.tap(); XCTAssertTrue(timer.waitForExistence(timeout: 10)); XCTAssertEqual(timer.label, "Sleep timer")
     }
     @MainActor func testAudiobookPlayerUsesLabeledTimerAndSpeedSheets() {
         let app = login(books: true)

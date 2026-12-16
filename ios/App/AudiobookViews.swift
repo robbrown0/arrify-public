@@ -26,7 +26,7 @@ struct AudiobookShelf: View {
             if UIDevice.current.userInterfaceIdiom == .pad { shelfContent }
             else {
                 shelfContent.searchable(text: $shelf.query,
-                    placement: .navigationBarDrawer(displayMode: .always),
+                    placement: .navigationBarDrawer(displayMode: .automatic),
                     prompt: "Search books, authors, narrators")
             }
         }.preference(key: TabletAudiobookSearchPreference.self, value: true)
@@ -449,7 +449,7 @@ struct AudiobookPlayer: View {
             .sheet(isPresented:$reviewingPlace) { AudiobookPlaceReview(books:model.books) }
             .sheet(isPresented: $showingSleepTimer) {
                 PlaybackOptionsSheet(title: "Sleep timer", selected: model.books.sleepChoice == "chapter" ? "end" : model.books.sleepChoice,
-                                     options: PlaybackOption.sleepOptions(end: "End of chapter")) { value in
+                                     options: PlaybackOption.sleepOptions(end: "End of chapter", minutes: [30, 60, 90, 120, 150, 180])) { value in
                     model.books.setSleep(value == "end" ? "chapter" : value)
                 }
             }

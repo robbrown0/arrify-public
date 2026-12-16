@@ -751,7 +751,7 @@ enum TrackPlaybackStatus: String {
 extension PlaybackCoordinator {
     func rowStatus(for trackID: Int) -> TrackPlaybackStatus? {
         if selectingTrackID == trackID { return .preparing }
-        return TrackPlaybackStatus.resolve(trackID: trackID, currentTrackID: state?.currentTrackId,
+        return TrackPlaybackStatus.resolve(trackID: trackID, currentTrackID: currentTrackID,
             playing: hasOtherOutput ? state?.observed == "playing" && state?.playing == true : rowOutputIsPlaying,
             wantsPlayback: showsPauseControl)
     }
@@ -1003,7 +1003,7 @@ struct SongActionsMenu: View, Equatable {
                 actions.append(action("Go to album", "square.stack") { destination = LibraryEntry(id: id, kind: "albums", name: selected.album) })
             }
             actions.append(action("Browse original album", "square.stack") { originalAlbumTrack = selected })
-            if includesSleepTimer {
+            if includesSleepTimer || model.playback.currentTrackID == selected.id {
                 let playback = model.playback
                 let timer = playback.sleepTimer
                 let title = timer.isActive ? "Sleep timer · \(timer.remaining())" : "Sleep timer"

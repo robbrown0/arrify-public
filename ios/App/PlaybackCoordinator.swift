@@ -42,6 +42,7 @@ struct PlaybackNetworkSnapshot: Sendable {
     private var downloadedLoadTask: Task<Void, Never>?
     private var downloadedSyncTask: Task<Void, Never>?
     private var downloadedBase: PlaybackState?
+    private var downloadedStartSnapshot: PlaybackState?
     private var downloadedRecoveryUsed = false
     private var downloadedStableSince: TimeInterval?
     private var downloadedVersion = 0
@@ -546,6 +547,10 @@ struct PlaybackNetworkSnapshot: Sendable {
     private var watchdogTask: Task<Void, Never>?
     private var lastProgressTime = ProcessInfo.processInfo.systemUptime
     private var lastProgressPosition = 0.0
+    private var progressAnchorItem: ObjectIdentifier?
+    private var progressAnchorPosition = 0.0
+    private var progressAnchorTime = 0.0
+    private var latestSeekStartedAt = -Double.infinity
     private var progressVerifiedKey: String?
     private var mediaWindow: [Int: MediaItem] = [:]
     private struct PlaybackIdentity: Equatable {
@@ -711,6 +716,8 @@ struct PlaybackNetworkSnapshot: Sendable {
             }
         }
         observe(AVPlayerItem.didPlayToEndTimeNotification) { owner, note in
+            // An EOF queued before a newer seek must not finish that seek's song.
+            guard note.receivedAt >= owner.latestSeekStartedAt else { return }
             owner.adoptSoundTransitionIfNeeded()
             if owner.handlePreparedGaplessEnd(note.itemId) { return }
             if owner.downloadedQueue != nil {
@@ -725,7 +732,9 @@ struct PlaybackNetworkSnapshot: Sendable {
             // Record the accepted end before cancellation, so logs distinguish an
             // end causing recovery cancellation from cancellation causing an end.
             if let item = owner.player.currentItem {
-                let position = item.currentTime().seconds, duration = item.duration.seconds
+                let position = owner.confirmedPlaybackPosition(item,
+                    sample: note.position ?? item.currentTime().seconds, maximumAge: 2)
+                let duration = note.duration ?? item.duration.seconds
                 // A truncated stream can emit EOF while a replacement is still
                 // recovering. It must not consume the queue or an end-of-song
                 // timer. Keep recovery on this occurrence and its saved cursor.
@@ -957,7 +966,9 @@ struct PlaybackNetworkSnapshot: Sendable {
         // A queued timer callback can carry the preceding item's time. Read
         // both values from the current, identity-checked item at execution time.
         let sample = item.currentTime().seconds
-        if sample.isFinite, !recovering, resumeCheckpoint == nil { position = max(0, sample) }
+        if sample.isFinite, !recovering, resumeCheckpoint == nil {
+            position = max(0, sample); rememberProgress(item, sample: sample)
+        }
         let length = item.duration.seconds
         duration = length.isFinite ? max(0, length) : 0
         return true
@@ -987,6 +998,27 @@ struct PlaybackNetworkSnapshot: Sendable {
     private func resetProgressClock() {
         lastProgressTime = ProcessInfo.processInfo.systemUptime
         lastProgressPosition = player.currentTime().seconds.isFinite ? player.currentTime().seconds : position
+        progressAnchorItem = player.currentItem.map(ObjectIdentifier.init)
+        progressAnchorPosition = lastProgressPosition.isFinite ? max(0, lastProgressPosition) : 0
+        progressAnchorTime = lastProgressTime
+    }
+    private func rememberProgress(_ item: AVPlayerItem, sample: Double) {
+        guard sample.isFinite, sample >= 0 else { return }
+        let identity = ObjectIdentifier(item)
+        if progressAnchorItem != identity || sample >= progressAnchorPosition {
+            progressAnchorItem = identity; progressAnchorPosition = sample
+            progressAnchorTime = ProcessInfo.processInfo.systemUptime
+        }
+    }
+    private func confirmedPlaybackPosition(_ item: AVPlayerItem, sample: Double,
+                                           maximumAge: TimeInterval = .infinity) -> Double {
+        // AirPlay can report an older clock at EOF. Keep the same item's last
+        // confirmed position; explicit seeks and replacements reset this anchor.
+        let anchored = progressAnchorItem == ObjectIdentifier(item) &&
+            ProcessInfo.processInfo.systemUptime - progressAnchorTime <= maximumAge
+        let fallback = sample.isFinite && sample >= 0 ? sample : position
+        return [fallback, anchored ? progressAnchorPosition : .nan]
+            .filter { $0.isFinite && $0 >= 0 }.max() ?? 0
     }
     /// Wall-clock observation still runs when AVPlayer's media-time observer stops.
     func checkPlaybackProgress(now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
@@ -1040,6 +1072,7 @@ struct PlaybackNetworkSnapshot: Sendable {
               let item = player.currentItem else { resetProgressClock(); return }
         if item.status == .failed { recoverServerRoute(); return }
         let sample = player.currentTime().seconds
+        if resumeCheckpoint == nil { rememberProgress(item, sample: sample) }
         if let checkpoint = seekCheckpoint, checkpoint.key == loadedKey, checkpoint.item !== item {
             // An independent replacement owns playback now. Retire only the old
             // seek and its matching barrier; never pause/recover the new item.
@@ -2205,6 +2238,7 @@ struct PlaybackNetworkSnapshot: Sendable {
     private func beginLoadedSeek(state: PlaybackState, key: String) {
         guard let item = player.currentItem else { return }
         let target = max(0, state.seekTargetSeconds), token = UUID(), session = sessionGeneration
+        latestSeekStartedAt = ProcessInfo.processInfo.systemUptime
         seekGeneration = token; pendingSeekRecovery = false
         resumeCheckpoint = target; position = target; progressVerifiedKey = nil; playbackFailed = false; recoveryUsed = false
         seekCheckpoint = SeekCheckpoint(key: key, identity: PlaybackIdentity(state), target: target, item: item,
@@ -2387,8 +2421,8 @@ struct PlaybackNetworkSnapshot: Sendable {
         let key = loadedKey
         let recoveryIdentity = state.map(PlaybackIdentity.init)
         let recoverySession = sessionGeneration
-        let sample = player.currentTime().seconds
-        let resumePosition = resumeCheckpoint ?? (current.status != .failed && sample.isFinite ? max(0, sample) : position)
+        let sample = current.status == .failed ? .nan : player.currentTime().seconds
+        let resumePosition = resumeCheckpoint ?? confirmedPlaybackPosition(current, sample: sample)
         resumeCheckpoint = resumePosition
         let originalURL = (current.asset as? AVURLAsset)?.url
         seekGeneration = UUID(); seekTask?.cancel(); seekTask = nil; current.cancelPendingSeeks()
@@ -2539,7 +2573,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         let transfer = PlaybackTransferObservation(bytes: access?.numberOfBytesTransferred,
             transferDuration: access?.transferDuration, playhead: item?.currentTime().seconds ?? .nan,
             ranges: item?.loadedTimeRanges.prefix(32).map { $0.timeRangeValue } ?? [])
-        PlaybackDiagnostics.event("playback-boundary \(failure.fields) engine=\(player.status.rawValue) status=\(item?.status.rawValue ?? -1) time=\(player.timeControlStatus.rawValue) waiting=\(waiting) empty=\(item?.isPlaybackBufferEmpty ?? true) keep-up=\(item?.isPlaybackLikelyToKeepUp ?? false) airplay=\(audioSession.usesAirPlay) \(transfer.fields)")
+        PlaybackDiagnostics.event("playback-boundary \(failure.fields) engine=\(player.status.rawValue) status=\(item?.status.rawValue ?? -1) time=\(player.timeControlStatus.rawValue) waiting=\(waiting) empty=\(item?.isPlaybackBufferEmpty ?? true) keep-up=\(item?.isPlaybackLikelyToKeepUp ?? false) airplay=\(audioSession.usesAirPlay) cached=\((item?.asset as? AVURLAsset)?.url.isFileURL == true) position=\(item?.currentTime().seconds ?? .nan) duration=\(item?.duration.seconds ?? .nan) \(transfer.fields)")
         return failure
     }
     private func readyAndSeek(_ item: AVPlayerItem, position: Double) async throws {
@@ -3717,6 +3751,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         }
         let witnessed = !commandInFlight && !reconciling && cachedTransitions.isEmpty && cachedSyncTask == nil &&
             downloadedSyncTask == nil && !cachedReconcileRequired && !restoredCacheEligibility ? state : nil
+        let startSnapshot = state
         cancelRecovery(); cancelPreparation(); prepareTask = nil; activationTask?.cancel(); activationTask = nil
         resumeCheckpoint = nil; seekCheckpoint = nil; pendingSeekRecovery = false; preparationSeeking = false
         downloadedLoadTask?.cancel(); downloadedSyncTask?.cancel(); downloadedSyncTask = nil
@@ -3725,7 +3760,8 @@ struct PlaybackNetworkSnapshot: Sendable {
         cachedReconcileRequired = false; cachedResumeCandidate = nil; retireCachedControl(); invalidateMusicCheckpoint()
         aheadTask?.cancel(); aheadTask = nil; aheadGeneration = UUID(); cache.pausePrefetch()
         sleepTimer.cancel(); downloadedQueue = queue; downloadedVersion = 1; downloadedBoundVersion = -1
-        downloadedBase = witnessed; downloadedPending = nil; downloadedSyncConflict = false; downloadedSyncAfter = 0
+        downloadedBase = witnessed; downloadedStartSnapshot = startSnapshot
+        downloadedPending = nil; downloadedSyncConflict = false; downloadedSyncAfter = 0
         permission = PlaybackPermission(); downloadedInstalled[current.key] = current
         downloads.protect(queue.songs + Array(downloadedInstalled.values))
         Task { await remoteActivity.stop() }
@@ -3736,7 +3772,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         persistMusicCheckpoint(force: true)
         downloadedLoadGeneration = UUID(); downloadedLoadTask?.cancel(); downloadedLoadTask = nil
         if cancelSynchronization { downloadedSyncTask?.cancel() }
-        downloadedSyncTask = nil; downloadedPending = nil; downloadedBase = nil
+        downloadedSyncTask = nil; downloadedPending = nil; downloadedBase = nil; downloadedStartSnapshot = nil
         downloadedQueue = nil; downloadedBoundVersion = -1; downloadedSyncConflict = false; sleepTimer.cancel()
         if !retainInstalled { pauseMusicOutput(); player.removeAllItems(); downloadedInstalled = [:] }
         protectInstalledCache()
@@ -3901,6 +3937,7 @@ struct PlaybackNetworkSnapshot: Sendable {
             guard downloadedQueue?.id == id, sessionGeneration == session, controlRevision == revision,
                   authorizationRevision == authorization, !Task.isCancelled else { return }
             state = fresh; downloadedBase = fresh; downloadedPending = nil; downloadedSyncConflict = false
+            downloadedStartSnapshot = nil
             downloadedBoundVersion = -1; downloadedSyncAfter = 0
             await reconcileDownloadedMusic(report: true)
         } catch {
@@ -4004,6 +4041,7 @@ struct PlaybackNetworkSnapshot: Sendable {
                     let accepted = try await self.api.reconcileDownloadedPlayback(pending.request)
                     guard current() else { return }
                     self.downloadedBase = accepted; self.state = accepted; self.downloadedPending = nil
+                    self.downloadedStartSnapshot = nil
                     self.downloadedBoundVersion = pending.version; self.downloadedSyncConflict = false
                     self.downloadedSyncAfter = 0; followup = self.downloadedVersion != pending.version
                 } else if let base = self.downloadedBase, self.downloadedBoundVersion >= 0 {
@@ -4035,7 +4073,20 @@ struct PlaybackNetworkSnapshot: Sendable {
                     let fresh = try await self.api.state()
                     guard current() else { return }
                     self.state = fresh
-                    if self.downloadedBase == nil, fresh.ownerDeviceId != nil { self.downloadedSyncConflict = true }
+                    if self.downloadedBase == nil {
+                        let unchangedHere = fresh.ownerDeviceId == self.deviceId &&
+                            (self.downloadedStartSnapshot.map { self.downloadedStateMatches(fresh, $0) } ?? true)
+                        if !self.downloadedSyncConflict, fresh.ownerDeviceId == nil || unchangedHere {
+                            // Local files start immediately, even during a refresh.
+                            // Bind an unchanged owner on this phone with the usual
+                            // server precondition; never take over a different owner.
+                            self.downloadedBase = fresh; followup = true
+                            PlaybackDiagnostics.event("downloaded-sync-bootstrap local=\(unchangedHere)")
+                        } else {
+                            self.downloadedSyncConflict = true
+                            PlaybackDiagnostics.event("downloaded-sync-conflict reason=conflict local=\(fresh.ownerDeviceId == self.deviceId)")
+                        }
+                    }
                 }
                 let connection = await self.api.connection()
                 guard current() else { return }
@@ -4051,6 +4102,8 @@ struct PlaybackNetworkSnapshot: Sendable {
                         catch { if self.handlePlaybackAccessFailure(error) { return } }
                     }
                     self.downloadedBase = nil; self.downloadedPending = nil; self.downloadedBoundVersion = -1; self.downloadedSyncConflict = true
+                    self.downloadedStartSnapshot = nil
+                    PlaybackDiagnostics.event("downloaded-sync-conflict reason=http-409")
                 }
                 let unsupported: Bool
                 if case APIError.rejected(let status, _, _) = error { unsupported = [404, 405].contains(status) } else { unsupported = false }
@@ -4407,11 +4460,17 @@ private struct AudioNotice: Sendable {
     let itemId: ObjectIdentifier?
     let routeReason: UInt?
     let previousOutputs: [RoutePortDetails]?
+    let receivedAt: TimeInterval
+    let position: Double?
+    let duration: Double?
     init(_ note: Notification) {
+        receivedAt = ProcessInfo.processInfo.systemUptime
         let error = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? NSError
         // Never log localized descriptions, URLs or arbitrary userInfo.
         errorFields = DiagnosticError.fields(error)
         itemId = (note.object as? AVPlayerItem).map(ObjectIdentifier.init)
+        position = (note.object as? AVPlayerItem)?.currentTime().seconds
+        duration = (note.object as? AVPlayerItem)?.duration.seconds
         routeReason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
         previousOutputs = (note.userInfo?[AVAudioSessionRouteChangePreviousRouteKey] as? AVAudioSessionRouteDescription)?.outputs.map(RoutePortDetails.init)
     }

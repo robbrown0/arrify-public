@@ -128,6 +128,12 @@ final class PerformanceDiagnosticTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(PlaybackDiagnosticSanitizer.event("playback-boundary reason=private waiting=private keep-up=private airplay=private"), "playback-boundary")
         let advisory = "server-route-result stage=media-retry request=12 connected=true degraded=false local=true"
         XCTAssertEqual(PlaybackDiagnosticSanitizer.event(advisory), advisory)
+        for event in ["item-ended-premature position=170 duration=180 recovering=false",
+                      "playback-boundary reason=premature-end cached=false position=170 duration=180",
+                      "downloaded-sync-bootstrap local=true", "downloaded-sync-conflict reason=conflict local=false"] {
+            XCTAssertEqual(PlaybackDiagnosticSanitizer.event(event + " title=private-song endpoint=https://private.example token=secret"), event)
+            XCTAssertEqual(PlaybackDiagnosticSanitizer.exportedLine(Substring("1000 " + event)), "1000 " + event + "\n")
+        }
     }
 
     func testAudioSessionContextAndAppDeactivationSurviveSanitizedExport() {

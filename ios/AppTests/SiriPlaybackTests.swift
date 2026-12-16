@@ -34,6 +34,10 @@ extension PlaybackTransitionTests {
         await transport.setNetworkUnavailable(true)
         try await model.performSiri(.sleep(.twoAndHalf))
         XCTAssertEqual(player.sleepTimer.choice, .minutes(150))
+        for choice in [SiriSleepDuration.fourHours, .fiveHours, .sixHours] {
+            try await model.performSiri(.sleep(choice))
+            XCTAssertEqual(player.sleepTimer.choice, .minutes(choice.minutes))
+        }
         try await model.performSiri(.cancelSleep)
         XCTAssertFalse(player.sleepTimer.isActive)
         try await model.performSiri(.transport(.pause))
@@ -73,7 +77,7 @@ extension PlaybackTransitionTests {
 
 final class SiriPlaybackRegistrationTests: XCTestCase {
     func testShortcutParametersUseRequestedDurationsAndBoundedSpeeds() {
-        XCTAssertEqual(SiriSleepDuration.allCases.filter { $0 != .end }.map(\.minutes), [30, 60, 90, 120, 150, 180])
+        XCTAssertEqual(SiriSleepDuration.allCases.filter { $0 != .end }.map(\.minutes), [30, 60, 90, 120, 150, 180, 240, 300, 360])
         XCTAssertEqual(SiriNarrationSpeed.oneAndHalf.value, 1.5)
         XCTAssertTrue(SiriNarrationSpeed.allCases.allSatisfy { (0.5...3).contains($0.value) })
         XCTAssertEqual(ArrifyShortcuts.appShortcuts.count, 8)

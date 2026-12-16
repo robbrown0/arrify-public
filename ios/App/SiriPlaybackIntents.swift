@@ -15,11 +15,13 @@ enum SiriTransport: String, AppEnum {
     ]
 }
 enum SiriSleepDuration: String, AppEnum {
-    case thirty = "30", hour = "60", ninety = "90", twoHours = "120", twoAndHalf = "150", threeHours = "180", end
+    case thirty = "30", hour = "60", ninety = "90", twoHours = "120", twoAndHalf = "150", threeHours = "180",
+         fourHours = "240", fiveHours = "300", sixHours = "360", end
     static let typeDisplayRepresentation: TypeDisplayRepresentation = "Sleep timer duration"
     static let caseDisplayRepresentations: [Self: DisplayRepresentation] = [
         .thirty: "30 minutes", .hour: "1 hour", .ninety: "1.5 hours", .twoHours: "2 hours",
-        .twoAndHalf: "2.5 hours", .threeHours: "3 hours", .end: "End of song or chapter"
+        .twoAndHalf: "2.5 hours", .threeHours: "3 hours", .fourHours: "4 hours", .fiveHours: "5 hours",
+        .sixHours: "6 hours", .end: "End of song or chapter"
     ]
     var minutes: Int { Int(rawValue) ?? 0 }
 }
