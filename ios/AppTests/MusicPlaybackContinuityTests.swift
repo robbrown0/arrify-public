@@ -96,7 +96,13 @@ extension PlaybackTransitionTests {
         await player.playDownloaded(collection)
         let item = try XCTUnwrap(player.player.currentItem)
         XCTAssertTrue((item.asset as? AVURLAsset)?.url.isFileURL == true)
-        XCTAssertTrue(player.isPlaying, "A synchronization read must not block local file playback")
+        // AVPlayer starts asynchronously. Keep the server read held until the
+        // local file has actually progressed, rather than checking one tick early.
+        for _ in 0..<500 where !player.isPlaying || !player.playbackProgressConfirmed {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(player.isPlaying && player.playbackProgressConfirmed,
+                      "A synchronization read must not block local file playback")
         if change == "selection" { await transport.advanceExternally() }
         if change == "owner" { await transport.setOwner("other-device") }
         await transport.releaseStateRequests(); await refresh.value
