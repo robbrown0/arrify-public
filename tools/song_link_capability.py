@@ -15,7 +15,7 @@ def ensure(api):
     if len(exact) != 1 or exact[0]['attributes'].get('seedId') != TEAM or exact[0]['attributes'].get('platform') not in ('IOS','UNIVERSAL'):
         raise ValueError('Expected the existing Arrify iOS App ID and signing prefix')
     bundle = exact[0]['id']
-    values = api('/v1/bundleIds/' + bundle + '/bundleIdCapabilities?limit=200')
+    values = api('/v1/bundleIds/' + bundle + '/bundleIdCapabilities')
     if values.get('links', {}).get('next'):
         raise ValueError('Incomplete capability inventory')
     if any(row.get('attributes', {}).get('capabilityType') == 'ASSOCIATED_DOMAINS' for row in values['data']):

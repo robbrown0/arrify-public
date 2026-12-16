@@ -49,6 +49,24 @@ class VersionedExportTests(fixture.DistributionCapabilityTests):
 
 
 class ArchiveVersionTests(unittest.TestCase):
+    def test_preflight_uses_release_tooling_instead_of_the_pinned_app_helper(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            checkout = root/'qualified-app'; stale = checkout/'tools/song_link_capability.py'
+            current = root/'release-tooling/tools/song_link_capability.py'
+            for helper, code in [(stale, 38), (current, 37)]:
+                helper.parent.mkdir(parents=True, exist_ok=True)
+                helper.write_text("from pathlib import Path\nPath(__file__).with_suffix('.called').write_text('called')\nraise SystemExit(" + str(code) + ")\n")
+            script = current.with_name('testflight_archive.sh')
+            script.write_bytes(SCRIPT.read_bytes())
+            env = {**os.environ, 'ASC_KEY_ID':'fixture', 'ASC_ISSUER_ID':'fixture', 'ASC_PRIVATE_KEY':'fixture',
+                   'RUNNER_TEMP':temp, 'BUILD_NUMBER':'86', 'APP_VERSION':'0.4.1',
+                   'RELEASE_DIAGNOSTICS_REPOSITORY':'fixture/private', 'RELEASE_DIAGNOSTICS_TOKEN':'fixture'}
+            result = subprocess.run(['bash',str(script)], cwd=checkout, env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 37, result.stderr)
+            self.assertTrue(current.with_suffix('.called').is_file())
+            self.assertFalse(stale.with_suffix('.called').exists())
+
     def test_archive_checks_app_and_both_extensions_before_export(self):
         text = SCRIPT.read_text().split("<<'PYARCHIVEVERSION'\n", 1)[1].split('\nPYARCHIVEVERSION', 1)[0]
         audit = compile(text, 'testflight_archive.sh:PYARCHIVEVERSION', 'exec')
@@ -76,6 +94,7 @@ class ArchiveVersionTests(unittest.TestCase):
         # Compare all existing release logic, not selected security keywords.
         text = SCRIPT.read_text()
         text = text.replace('# Release tooling for an independently pinned, fully qualified app checkout.\n# Keep signing/retention guards aligned with ios/tools/testflight.sh.', '# Called only by the protected, manually dispatched TestFlight workflow.')
+        text = text.replace('python3 "$(dirname -- "${BASH_SOURCE[0]}")/song_link_capability.py"', 'python3 tools/song_link_capability.py')
         start = text.index(': "${APP_VERSION:')
         end = text.index(': "${RELEASE_DIAGNOSTICS_REPOSITORY:', start)
         text = text[:start] + text[end:]
