@@ -19,6 +19,7 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs, unquote
 from .build_info import identity as build_identity
 from .accounts import Accounts
+from .http_client import rate_limit_client
 from .avatars import Avatars
 from .branding import Branding
 from .diagnostics import Diagnostics
@@ -548,7 +549,7 @@ class Handler(BaseHTTPRequestHandler):
             if audiobooks_http.dispatch(self,path,data):return
         if party_http.public_post(self,path,data):return
         if path in ('/api/v1/auth/recovery-link','/api/v1/auth/recovery-check','/api/v1/auth/recover'):
-            a.rate_limit(('recovery',self.client_address[0]),12,900)
+            a.rate_limit(('recovery',rate_limit_client(self)),12,900)
             if not self.valid_origin():raise Error(403,'Invalid request origin.')
             if path.endswith('/recovery-link'):
                 if not self.setup_allowed():raise Error(403,'Start recovery from your local LAN.')
@@ -558,7 +559,7 @@ class Handler(BaseHTTPRequestHandler):
             result=a.finish_recovery(data.get('token'),data.get('password'))
             return self.json(result,extra={'Set-Cookie':self.cookie('',True)})
         if path in ('/api/v1/auth/register','/api/v1/auth/login','/api/v1/auth/token','/api/v1/auth/setup'):
-            a.rate_limit((self.client_address[0],path))
+            a.rate_limit((rate_limit_client(self),path))
             if path!='/api/v1/auth/token' and not self.valid_origin(): raise Error(403,'Invalid request origin.')
             if path.endswith('/setup'):
                 if not self.setup_allowed():raise Error(403,'Initial owner setup is available only from the local LAN.')
