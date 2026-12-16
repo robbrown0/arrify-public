@@ -360,13 +360,7 @@ private struct TaggedSongDetailContent: View {
                     Text(saved ? "Your library is unavailable. Your tag is saved for later." : "Your library is unavailable. Try the lookup again later.").font(.subheadline).foregroundStyle(.secondary)
                     Button("Retry library lookup") { lookupAttempt += 1 }
                 } else {
-                    Text("No exact match found. You can search your library for other versions.").font(.subheadline).foregroundStyle(.secondary)
-                }
-                NavigationLink {
-                    BrowserScreen(model: model, title: "Songs", kind: "tracks", externalQuery: song.title)
-                } label: {
-                    Label("Search your library", systemImage: "magnifyingglass")
-                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
+                    Text("No exact match in your Arrify library.").font(.subheadline).foregroundStyle(.secondary)
                 }
             }.frame(maxWidth: .infinity, alignment: .leading)
             VStack(spacing: 12) {
@@ -378,7 +372,6 @@ private struct TaggedSongDetailContent: View {
                         .accessibilityIdentifier("addTagToShazamLibrary")
                     if model.songIdentification.shazamSaving.contains(song.id) { ProgressView("Adding…") }
                 }
-                Text("Optional: also save this song to your Shazam/iCloud library. Arrify saves tags here without this step.").font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
                 if let error = model.songIdentification.shazamError { Text(error).font(.footnote).foregroundStyle(.orange) }
                 if let url = song.shazamURL { Link("View on Shazam", destination: url).font(.footnote) }
             }
