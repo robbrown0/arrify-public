@@ -13,7 +13,7 @@ class SongLinkCapabilityTests(unittest.TestCase):
             if path.startswith('/v1/bundleIds?'):
                 return {'data':[{'id':'existing','attributes':{'identifier':links.BUNDLE,'seedId':team,'platform':'IOS'}},
                     {'id':'extension','attributes':{'identifier':links.BUNDLE+'.remotemedia'}}]}
-            if path.endswith('/bundleIdCapabilities?limit=200'):
+            if path.endswith('/bundleIdCapabilities') and method == 'GET':
                 return {'data':[{'attributes':{'capabilityType':value}} for value in
                     (['SIRIKIT','PUSH_NOTIFICATIONS','ASSOCIATED_DOMAINS'] if enabled else ['SIRIKIT','PUSH_NOTIFICATIONS'])]}
             return {'data':payload['data']}
@@ -30,6 +30,17 @@ class SongLinkCapabilityTests(unittest.TestCase):
     def test_wrong_signing_prefix_never_mutates(self):
         calls,api=self.fixture(team='UNEXPECTED')
         with self.assertRaises(ValueError):links.ensure(api)
+        self.assertTrue(all(call[1]=='GET' for call in calls))
+
+    def test_partial_default_capability_inventory_cannot_enable_a_duplicate(self):
+        calls,base_api=self.fixture()
+        def api(path,method='GET',payload=None):
+            result=base_api(path,method,payload)
+            if path.endswith('/bundleIdCapabilities'):
+                result['links']={'next':'https://api.appstoreconnect.apple.com/next-capabilities'}
+            return result
+        with self.assertRaisesRegex(ValueError,'Incomplete capability inventory'):
+            links.ensure(api)
         self.assertTrue(all(call[1]=='GET' for call in calls))
 
 

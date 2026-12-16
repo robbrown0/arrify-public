@@ -13,7 +13,7 @@ umask 077
 : "${RELEASE_DIAGNOSTICS_REPOSITORY:?Missing private diagnostics destination}"
 : "${RELEASE_DIAGNOSTICS_TOKEN:?Missing scoped private diagnostics credential}"
 [[ "$BUILD_NUMBER" =~ ^[1-9][0-9]*$ ]] || { echo "Invalid build number" >&2; exit 1; }
-python3 tools/song_link_capability.py
+python3 "$(dirname -- "${BASH_SOURCE[0]}")/song_link_capability.py"
 SIGNING_DIR=$(mktemp -d "$RUNNER_TEMP/arrify-signing.XXXXXX")
 KEYCHAIN_PATH="$SIGNING_DIR/signing.keychain-db"
 KEYCHAIN_PASSWORD=$(openssl rand -hex 32)
