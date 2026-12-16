@@ -1,5 +1,6 @@
 """Public email flows; browser grants stay in a restricted HttpOnly cookie."""
 from http.cookies import SimpleCookie
+from .http_client import rate_limit_client
 
 def dispatch(handler, path, data):
     prefix='/api/v1/auth/email/'
@@ -7,7 +8,7 @@ def dispatch(handler, path, data):
     if not native and not path.startswith(prefix): return False
     from .server import Error
     a=handler.server.accounts
-    a.rate_limit(('email-http',handler.client_address[0]),20,900)
+    a.rate_limit(('email-http',rate_limit_client(handler)),20,900)
     if not native and not handler.valid_origin(): raise Error(403,'Invalid request origin.')
     service=a.account_email
     if not service: raise Error(503,'Account email is not configured. Contact the administrator.')

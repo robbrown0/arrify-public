@@ -9,6 +9,7 @@ from urllib.parse import urlparse
 from . import requests as acquisition
 from .parties import qr_svg
 from .party_sessions import PartyGone
+from .http_client import rate_limit_client
 
 
 # Slow provider calls may occupy only three HTTP workers, leaving controls free.
@@ -98,7 +99,7 @@ def public_get(h,path,q):
     match=re.fullmatch(r'/api/v1/party-(public|display)/([A-Za-z0-9_-]{32})(?:/(search|catalog|qr.svg|wifi.svg|events|artwork/[0-9]+))?',path)
     if not match:return False
     kind,token,action=match.groups();a=service.a
-    a.rate_limit(('party-invitation',h.client_address[0]),1200,60)
+    a.rate_limit(('party-invitation',rate_limit_client(h)),1200,60)
     with a.lock:p=service.row(token=token,display=kind=='display')
     if p['ended']:
         if action:raise PartyGone('ended')
@@ -182,11 +183,11 @@ def public_post(h,path,data):
     if not match:return False
     if not h.valid_origin():raise PermissionError('Invalid request origin.')
     token,action=match.groups();a=service.a
-    a.rate_limit(('party-invitation',h.client_address[0]),1200,60)
+    a.rate_limit(('party-invitation',rate_limit_client(h)),1200,60)
     with a.lock:p=service.row(token=token)
     secret=cookie_value(h,p)
     if action=='join':
-        a.rate_limit(('party-join',p['id'],h.client_address[0]),500,3600)
+        a.rate_limit(('party-join',p['id'],rate_limit_client(h)),500,3600)
         p,g,issued=service.join(token,data.get('name',''),secret)
         extra=None
         if issued:

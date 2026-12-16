@@ -26,6 +26,15 @@ Responses to reset requests do not disclose account existence. Frozen and delete
 accounts cannot obtain or redeem grants. Unknown and unverified addresses do not
 receive password reset messages.
 
+For deployments behind a reverse proxy, set `ARRIFY_TRUSTED_PROXIES` to its exact
+addresses or narrowly scoped CIDRs. IP-based abuse limits use `X-Forwarded-For`
+only when the actual TCP peer is trusted, and walk the chain from right to left
+until the first untrusted address. The edge proxy must replace untrusted incoming
+forwarding headers. Missing, malformed, duplicate or oversized forwarding headers
+fall back to the TCP peer. Without explicit proxy configuration, forwarding headers
+cannot change a client's rate-limit bucket. Owner setup and LAN recovery continue
+using the TCP peer directly; forwarding headers never grant LAN privileges.
+
 SMTP uses certificate-validated STARTTLS, a dedicated mailbox and a secret file.
 Set ARRIFY_SMTP_CONFIG to the container path of a private JSON file containing host,
 port, username, from_address, and password_file (the container path of the password).

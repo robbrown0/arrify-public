@@ -2,6 +2,7 @@
 import secrets
 import re
 from .native_auth import NativeError, NativeSessions
+from .http_client import rate_limit_client
 from .native_catalog import page as catalog_page
 from .native_playback import playback, snapshot, queue_page
 from . import native_library
@@ -32,7 +33,7 @@ def dispatch(handler, path, data=None):
                 result['media_leveling_modes'] = ['off']
                 result['native_prefetch_tracks'] = 3
         elif path == PREFIX + 'account/delete' and data is not None:
-            try:a.rate_limit(('account-delete', handler.client_address[0]), 5, 900)
+            try:a.rate_limit(('account-delete', rate_limit_client(handler)), 5, 900)
             except ValueError:raise NativeError(429, 'rate_limited', 'Too many attempts. Try again later.') from None
             token, kind = handler.token()
             authenticated = bool(token) and kind == 'native'
@@ -50,21 +51,21 @@ def dispatch(handler, path, data=None):
             from .account_deletion import finish_runtime_erasure
             finish_runtime_erasure(handler.server,uid)
         elif path == PREFIX + 'register' and data is not None:
-            try:a.rate_limit(('native-register', handler.client_address[0]), 5, 900)
+            try:a.rate_limit(('native-register', rate_limit_client(handler)), 5, 900)
             except ValueError:raise NativeError(429, 'rate_limited', 'Too many attempts. Try again later.') from None
             if not isinstance(data, dict) or set(data) != {'username', 'password', 'email'}:
                 raise NativeError(400, 'invalid_request', 'Provide a username, email and password.')
             try:result = a.register_public(data['username'], data['password'], data['email'])
             except ValueError as exc:raise NativeError(400, 'invalid_registration', str(exc)) from None
         elif path == PREFIX + 'server-proof'  and data is not None:
-            try:a.rate_limit(('server-proof', handler.client_address[0]), 120, 60)
+            try:a.rate_limit(('server-proof', rate_limit_client(handler)), 120, 60)
             except ValueError:raise NativeError(429, 'rate_limited', 'Retry shortly.') from None
             if not isinstance(data,dict) or set(data) != {'nonce'}:raise NativeError(400, 'invalid_request', 'Invalid server verification request.')
             from .server_identity import identity
             result = identity(a).proof(service.capabilities()['server_id'], data['nonce'])
         elif path in (PREFIX + 'sessions', PREFIX + 'refresh') and data is not None:
             try:
-                a.rate_limit(('native-auth', handler.client_address[0], path), 60 if path.endswith('refresh') else 12, 900)
+                a.rate_limit(('native-auth', rate_limit_client(handler), path), 60 if path.endswith('refresh') else 12, 900)
             except ValueError:
                 headers['Retry-After'] = '900'
                 raise NativeError(429, 'rate_limited', 'Too many attempts. Try again later.') from None
