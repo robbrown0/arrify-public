@@ -56,8 +56,8 @@ final class MusicSleepTimerTests: XCTestCase {
         XCTAssertFalse(timer.isActive)
     }
     func testRequestedPresetsAndHourLabels() {
-        XCTAssertEqual(MusicSleepTimer.presetMinutes, [30, 60, 90, 120, 150, 180])
+        XCTAssertEqual(MusicSleepTimer.presetMinutes, [30, 60, 90, 120, 150, 180, 240, 300, 360])
         XCTAssertEqual(MusicSleepTimer.presetMinutes.map(MusicSleepTimer.durationLabel),
-                       ["30 minutes", "1 hour", "1.5 hours", "2 hours", "2.5 hours", "3 hours"])
+                       ["30 minutes", "1 hour", "1.5 hours", "2 hours", "2.5 hours", "3 hours", "4 hours", "5 hours", "6 hours"])
     }
 }

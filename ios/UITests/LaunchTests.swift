@@ -144,7 +144,35 @@ final class LaunchTests: XCTestCase {
         app.buttons["signIn"].tap()
         XCTAssertTrue(app.buttons["Library"].firstMatch.waitForExistence(timeout:20)); app.buttons["Library"].firstMatch.tap()
         XCTAssertTrue(app.buttons["Audiobooks"].firstMatch.waitForExistence(timeout:20)); app.buttons["Audiobooks"].firstMatch.tap()
-        XCTAssertTrue(app.buttons["audiobook-book-one"].waitForExistence(timeout:20))
+        let firstBook = app.buttons["audiobook-book-one"]
+        let initialShelf = app.scrollViews["audiobookShelfScroll"]
+        XCTAssertTrue(initialShelf.waitForExistence(timeout: 20))
+        for _ in 0..<4 where !firstBook.exists {
+            let start = initialShelf.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.75))
+            let end = initialShelf.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.45))
+            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.2)
+        }
+        XCTAssertTrue(firstBook.waitForExistence(timeout:20))
+        XCTAssertFalse(app.buttons["Listening settings"].exists, "Audiobook preferences belong in Settings")
+        let tabletSearch = app.textFields["tabletSearch"]
+        let search = tabletSearch.exists ? tabletSearch : app.searchFields.firstMatch
+        let shelfScroll = app.scrollViews["audiobookShelfScroll"]
+        for _ in 0..<4 where !search.exists || !search.isHittable {
+            let start = shelfScroll.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.55))
+            let end = shelfScroll.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8))
+            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.2)
+        }
+        XCTAssertTrue(search.waitForExistence(timeout: 10)); XCTAssertTrue(search.isHittable)
+        XCTAssertGreaterThanOrEqual(search.frame.width, 200, "Books search must have a readable field instead of a narrow toolbar capsule")
+        if tabletSearch.exists {
+            XCTAssertEqual(app.searchFields.count, 0, "iPad must reuse its existing search header")
+            XCTAssertEqual(tabletSearch.label, "Search books, authors and narrators")
+        }
+        let shelf = XCTAttachment(screenshot: app.screenshot()); shelf.name = "Audiobooks with one aligned search and no duplicate settings"; shelf.lifetime = .keepAlways; add(shelf)
+        search.tap(); search.typeText("Anomaly\n")
+        XCTAssertTrue(app.segmentedControls["audiobookBrowseSections"].waitForExistence(timeout: 10), "Typing in the bookshelf must keep the audiobook search context")
+        XCTAssertEqual(search.value as? String, "Anomaly")
+        search.tap(); search.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 7) + "\n")
         let sections = app.segmentedControls["audiobookBrowseSections"]
         sections.buttons["Authors"].tap()
         XCTAssertTrue(app.buttons["A Writer"].waitForExistence(timeout:15)); app.buttons["A Writer"].tap()
@@ -867,6 +895,64 @@ final class LaunchTests: XCTestCase {
         XCTAssertTrue(app.buttons["Play queued Family Portrait"].exists)
         XCTAssertEqual(app.buttons["Play queued Just Like a Pill"].value as? String ?? "", "", "An upcoming duplicate must not be marked current")
         let queueShot = XCTAttachment(screenshot: app.screenshot()); queueShot.name = "Queue current track and context"; queueShot.lifetime = .keepAlways; add(queueShot)
+    }
+    @MainActor func testSongRowsKeepMetadataReadableWithPopularityAndLargerText() {
+        for category in ["UICTContentSizeCategoryL", "UICTContentSizeCategoryXXXL", "UICTContentSizeCategoryAccessibilityXXXL"] {
+            let app = XCUIApplication()
+            app.launchEnvironment["ARRIFY_UI_TESTING"] = "1"
+            app.launchEnvironment["ARRIFY_UI_ROW_PLAYBACK"] = "1"
+            app.launchEnvironment["ARRIFY_UI_ROW_LAYOUT"] = "1"
+            app.launchArguments += ["-UIPreferredContentSizeCategoryName", category]
+            app.launch()
+            XCTAssertTrue(app.navigationBars["Arrify"].waitForExistence(timeout: 30))
+            let username = app.textFields["username"]
+            for _ in 0..<6 where !username.exists || !username.isHittable { app.swipeUp(velocity: .slow) }
+            XCTAssertTrue(username.isHittable); username.tap(); username.typeText("row-layout")
+            let password = app.secureTextFields["password"]
+            for _ in 0..<6 where !password.isHittable { app.swipeUp(velocity: .slow) }
+            password.tap(); password.typeText("fixture")
+            for _ in 0..<6 where !app.buttons["signIn"].isHittable { app.swipeUp(velocity: .slow) }
+            app.buttons["signIn"].tap()
+            XCTAssertTrue(app.buttons["Library"].firstMatch.waitForExistence(timeout: 20) || app.buttons["tabletNavigationMenu"].waitForExistence(timeout: 5))
+            let songs = app.buttons["Songs"].firstMatch
+            if !songs.exists || !songs.isHittable {
+                let navigation = app.buttons["tabletNavigationMenu"]
+                if navigation.exists, navigation.isHittable { navigation.tap() }
+                else { app.buttons["Library"].firstMatch.tap() }
+            }
+            XCTAssertTrue(songs.waitForExistence(timeout: 10)); songs.tap()
+            let current = app.buttons["songRow-1"]
+            XCTAssertTrue(current.waitForExistence(timeout: 10))
+            XCTAssertEqual(current.label, "Play Tom and Jerry by John Mayer")
+            XCTAssertEqual(current.value as? String, "Now playing")
+            XCTAssertGreaterThanOrEqual(current.frame.width, 188, "Artwork and metadata must not collapse into a few letters per line")
+            if category == "UICTContentSizeCategoryL" { XCTAssertLessThanOrEqual(current.frame.height, 110) }
+            if category == "UICTContentSizeCategoryXXXL" { XCTAssertLessThanOrEqual(current.frame.height, 160) }
+            let like = app.buttons["Add to Liked songs: Tom and Jerry"]
+            let more = app.buttons["More options for Tom and Jerry"]
+            for _ in 0..<8 where !like.isHittable || !more.isHittable {
+                let list = app.collectionViews.firstMatch
+                let footer = app.descendants(matching: .any)["phonePlaybackFooter"].firstMatch
+                let top = max(list.frame.minY, app.navigationBars.firstMatch.frame.maxY)
+                let bottom = min(list.frame.maxY, footer.exists ? footer.frame.minY : app.frame.maxY - 100)
+                XCTAssertGreaterThan(bottom - top, 60, "Compact controls must leave a usable browsing viewport")
+                let down = like.exists && like.frame.maxY < top
+                let x = list.frame.midX
+                let start = app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: x, dy: top + (bottom - top) * (down ? 0.3 : 0.75)))
+                let end = app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: x, dy: top + (bottom - top) * (down ? 0.75 : 0.3)))
+                start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.2)
+            }
+            XCTAssertTrue(like.isHittable); XCTAssertTrue(more.isHittable)
+            XCTAssertGreaterThanOrEqual(like.frame.width, 44); XCTAssertGreaterThanOrEqual(more.frame.width, 44)
+            XCTAssertGreaterThanOrEqual(more.frame.minX - like.frame.maxX, 7.5)
+            XCTAssertTrue(app.buttons["Popularity: 3 of 3. View sources"].exists)
+            let shot = XCTAttachment(screenshot: app.screenshot())
+            shot.name = "Readable current song with three coins — \(category)"; shot.lifetime = .keepAlways; add(shot)
+            like.tap()
+            XCTAssertTrue(app.buttons["Remove from Liked songs: Tom and Jerry"].waitForExistence(timeout: 10))
+            XCTAssertEqual(current.value as? String, "Now playing", "Liking must not interrupt playback")
+            app.terminate()
+        }
     }
     @MainActor func testAccountDeletionRequiresConfirmationAndPassword() {
         let app = XCUIApplication()

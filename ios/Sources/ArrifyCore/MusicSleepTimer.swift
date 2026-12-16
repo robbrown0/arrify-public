@@ -6,7 +6,7 @@ public struct MusicSleepTimer: Equatable, Sendable {
     public enum Choice: Equatable, Sendable {
         case off, minutes(Int), endOfSong
     }
-    public static let presetMinutes = [30, 60, 90, 120, 150, 180]
+    public static let presetMinutes = [30, 60, 90, 120, 150, 180, 240, 300, 360]
     public static func durationLabel(_ minutes: Int) -> String {
         if minutes < 60 { return "\(minutes) minutes" }
         let hours = Double(minutes) / 60

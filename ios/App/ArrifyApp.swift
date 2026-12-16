@@ -801,6 +801,11 @@ private struct PhonePlaybackFooter: View {
             }
             }
         }.padding(.horizontal, 16).padding(.bottom, 8)
+            // Keep the compact controls from consuming the browsing viewport.
+            // The expanded player and primary content retain full Dynamic Type.
+            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("phonePlaybackFooter")
     }
 }
 

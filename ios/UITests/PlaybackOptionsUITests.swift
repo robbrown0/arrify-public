@@ -6,6 +6,7 @@ final class PlaybackOptionsUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchEnvironment["ARRIFY_UI_TESTING"] = "1"
         if books { app.launchEnvironment["ARRIFY_UI_AUDIOBOOKS"] = "1" }
+        else { app.launchEnvironment["ARRIFY_UI_SEARCH_LOCAL_PLAYBACK"] = "1" }
         app.launch()
         XCTAssertTrue(app.textFields["username"].waitForExistence(timeout: 20))
         app.textFields["username"].tap(); app.textFields["username"].typeText("listener")
@@ -20,23 +21,41 @@ final class PlaybackOptionsUITests: XCTestCase {
             if row.exists && row.isHittable { break }
             app.swipeUp()
         }
-        XCTAssertTrue(row.isHittable); row.tap()
+        XCTAssertTrue(row.isHittable)
+        if value == "360" {
+            let shot = XCTAttachment(screenshot: app.screenshot()); shot.name = "Music sleep timer with four five and six hour options"; shot.lifetime = .keepAlways; add(shot)
+        }
+        row.tap()
     }
     @MainActor func testMusicSleepTimerHasPresetsCountdownAndCancellation() {
         let app = login()
-        let recent = app.buttons["Play recently played song Just Like a Pill by P!nk"]
-        XCTAssertTrue(recent.waitForExistence(timeout: 15)); recent.tap()
+        XCTAssertTrue(app.buttons["Songs"].firstMatch.waitForExistence(timeout: 15)); app.buttons["Songs"].firstMatch.tap()
+        let current = app.buttons["songRow-1"]
+        XCTAssertTrue(current.waitForExistence(timeout: 15)); current.tap()
+        expectation(for: NSPredicate(format: "value == %@", "Now playing"), evaluatedWith: current)
+        waitForExpectations(timeout: 20)
         XCTAssertTrue(app.buttons["expandPlayer"].waitForExistence(timeout: 15)); app.buttons["expandPlayer"].tap()
-        app.buttons["More options for Just Like a Pill"].tap()
+        let expanded = app.scrollViews["fullScreenPlayer"].firstMatch
+        XCTAssertTrue(expanded.waitForExistence(timeout: 10))
+        expanded.buttons["More options for Just Like a Pill"].firstMatch.tap()
         XCTAssertTrue(app.buttons["Sleep timer"].waitForExistence(timeout: 10)); app.buttons["Sleep timer"].tap()
         XCTAssertTrue(app.navigationBars["Sleep timer"].waitForExistence(timeout: 10))
         select("90", app: app)
-        XCTAssertTrue(app.descendants(matching: .any)["musicSleepTimerStatus"].firstMatch.waitForExistence(timeout: 10))
-        app.buttons["More options for Just Like a Pill"].tap()
+        XCTAssertTrue(expanded.descendants(matching: .any)["musicSleepTimerStatus"].firstMatch.waitForExistence(timeout: 10))
+        expanded.buttons["Close player"].firstMatch.tap()
+        XCTAssertTrue(current.waitForExistence(timeout: 15))
+        let currentCell = app.collectionViews.cells.containing(.button, identifier: "songRow-1").firstMatch
+        let more = currentCell.buttons["More options for Just Like a Pill"].firstMatch
         let timer = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Sleep timer")).firstMatch
-        XCTAssertTrue(timer.waitForExistence(timeout: 10)); timer.tap()
+        for minutes in ["240", "300", "360"] {
+            XCTAssertTrue(more.waitForExistence(timeout: 10)); more.tap()
+            XCTAssertTrue(timer.waitForExistence(timeout: 10)); XCTAssertTrue(timer.isEnabled)
+            XCTAssertTrue(timer.label.contains("·"), "The playing row reflects its active timer")
+            timer.tap(); select(minutes, app: app)
+        }
+        more.tap(); XCTAssertTrue(timer.waitForExistence(timeout: 10)); timer.tap()
         select("off", app: app)
-        XCTAssertTrue(app.descendants(matching: .any)["musicSleepTimerStatus"].firstMatch.waitForNonExistence(timeout: 10))
+        more.tap(); XCTAssertTrue(timer.waitForExistence(timeout: 10)); XCTAssertEqual(timer.label, "Sleep timer")
     }
     @MainActor func testAudiobookPlayerUsesLabeledTimerAndSpeedSheets() {
         let app = login(books: true)

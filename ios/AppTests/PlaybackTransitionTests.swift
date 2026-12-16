@@ -2796,6 +2796,10 @@ actor CallResumeTransitionTransport: HTTPTransport {
     func releaseMetadata() { pendingMetadata?.resume(); pendingMetadata = nil }
     func advanceExternally() { current = 2; revision += 1 }
     private var owner = ""
+    private var handlesDownloadedReconciliation = false
+    private var downloadedReceipt: [String: Any]?
+    private(set) var downloadedRegistrationCount = 0
+    func enableDownloadedReconciliation() { handlesDownloadedReconciliation = true }
     private var size = 0
     private var current = 1
     private var windowSize = 2
@@ -2885,6 +2889,7 @@ actor CallResumeTransitionTransport: HTTPTransport {
             "seek_target_seconds": seekTargetSeconds, "seek_intent": current + seekCounter, "play_id": playOverride ?? current,
             "last_transition_id": lastTransition as Any? ?? NSNull(),
             "cached_playback_receipt": selectionReceipt as Any? ?? NSNull(),
+            "downloaded_playback_receipt": downloadedReceipt as Any? ?? NSNull(),
             "context": context.map { ["kind": $0.kind, "id": $0.id, "name": "Fixture collection"] } as Any? ?? NSNull(),
             "shuffle": shuffled,
             "upcoming_track_ids": upcoming ?? cachedQueue.map { Array($0.prefix(3)) } ?? (removeAcknowledgedUpcoming && nextCommits > 0 ? [] : current < windowSize ? Array((current + 1)...min(windowSize, rollingWindow ? current + 3 : windowSize)) : [])
@@ -2893,6 +2898,25 @@ actor CallResumeTransitionTransport: HTTPTransport {
     func send(_ request: URLRequest) async throws -> HTTPResult {
         if networkUnavailable { offlineRequests += 1; throw URLError(.notConnectedToInternet) }
         let path = request.url!.path
+        if handlesDownloadedReconciliation, path.hasSuffix("/native/music-downloads/playback"), request.httpMethod == "POST" {
+            let input = try JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as! [String: Any]
+            let expected = input["expected"] as! [String: Any]
+            let before = try JSONSerialization.jsonObject(with: state().data) as! [String: Any]
+            let keys = ["owner_device_id", "owner_epoch", "queue_revision", "current_track_id", "intent", "play_id", "playing"]
+            let matched = keys.allSatisfy { key in
+                guard let lhs = expected[key] as? NSObject, let rhs = before[key] as? NSObject else { return false }
+                return lhs.isEqual(rhs)
+            }
+            guard matched else { return HTTPResult(status: 409, data: Data(#"{"error":{"code":"playback_conflict","message":"Playback changed."}}"#.utf8)) }
+            let ids = input["ids"] as! [Int]
+            current = ids[0]; owner = input["device_id"] as! String; revision += 1
+            playing = input["playing"] as! Bool; positionSeconds = input["position_seconds"] as! Double
+            context = LibrarySource(kind: "downloads", id: input["collection_id"] as! String)
+            cachedQueue = Array(ids.dropFirst())
+            downloadedReceipt = ["id": input["operation_id"] as! String, "track_ids": ids]
+            downloadedRegistrationCount += 1
+            return try state()
+        }
         if path.hasPrefix("/api/v1/tracks/"), let id = Int(request.url!.lastPathComponent) { metadataRequestIds.insert(id) }
         if path.hasSuffix("/native/playback"), request.httpMethod != "POST" { stateRequests += 1 }
         if accountForbidden, path.hasSuffix("/native/playback") {

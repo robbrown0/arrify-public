@@ -4,8 +4,8 @@ import ArrifyCore
 struct PlaybackOption: Identifiable {
     let id: String
     let title: String
-    static func sleepOptions(end: String) -> [Self] {
-        MusicSleepTimer.presetMinutes.map { Self(id: String($0), title: MusicSleepTimer.durationLabel($0)) }
+    static func sleepOptions(end: String, minutes: [Int] = MusicSleepTimer.presetMinutes) -> [Self] {
+        minutes.map { Self(id: String($0), title: MusicSleepTimer.durationLabel($0)) }
             + [Self(id: "end", title: end), Self(id: "off", title: "Off")]
     }
     static let speeds = [0.5, 0.75, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3].map {

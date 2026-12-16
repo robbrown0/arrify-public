@@ -1,6 +1,12 @@
 import SwiftUI
 import ArrifyCore
 
+/// Nested bookshelf navigation uses the same persistent search as the sidebar.
+struct TabletAudiobookSearchPreference: PreferenceKey {
+    static var defaultValue: Bool { false }
+    static func reduce(value: inout Bool, nextValue: () -> Bool) { value = value || nextValue() }
+}
+
 /// iPad keeps navigation and search outside the scrolling content and keyboard layout.
 struct TabletShell: View {
     let model: AppModel
@@ -13,6 +19,7 @@ struct TabletShell: View {
     @State private var searchKind = "all"
     @State private var creatingPlaylist = false
     @State private var showingNavigation = false
+    @State private var audiobookSearchActive = false
     @FocusState private var searching: Bool
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     var body: some View {
@@ -124,32 +131,47 @@ struct TabletShell: View {
                     .padding(.horizontal, 16).padding(.vertical, 8)
             }
         }.background(Color.black)
-            .onChange(of: query) { if searching { showingNavigation = false; destination = "Search" } }
-            .onChange(of: searching) { PlaybackDiagnostics.record("search-focused=\(searching)"); if searching { showingNavigation = false; destination = "Search" } }
+            .onPreferenceChange(TabletAudiobookSearchPreference.self) { audiobookSearchActive = $0 }
+            .onChange(of: query) { if searching && !searchesAudiobooks { showingNavigation = false; destination = "Search" } }
+            .onChange(of: searching) { PlaybackDiagnostics.record("search-focused=\(searching)"); if searching && !searchesAudiobooks { showingNavigation = false; destination = "Search" } }
             .sheet(isPresented: $creatingPlaylist) { CreatePlaylistView(model: model) }
         }
         #if DEBUG
         .frame(width: layoutWidthForTesting)
         #endif
     }
+    private var searchesAudiobooks: Bool { destination == "Audiobooks" || audiobookSearchActive }
+    private var activeSearch: Binding<String> {
+        Binding(get: { searchesAudiobooks ? model.books.shelf.query : query },
+                set: { if searchesAudiobooks { model.books.shelf.query = $0 } else { query = $0 } })
+    }
+    private var searchPrompt: String {
+        if searchesAudiobooks { return "Search audiobooks" }
+        return searchKind == "all" ? (model.books.visible ? "Search music and audiobooks" : "Search your music") : "Search \(searchKind == "tracks" ? "songs" : searchKind)"
+    }
+    private func beginSearch() {
+        showingNavigation = false
+        if !searchesAudiobooks { searchRoot = UUID(); destination = "Search" }
+    }
     private var searchField: some View {
         HStack(spacing: 12) {
             if !dynamicTypeSize.isAccessibilitySize {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
             }
-            TextField(searchKind == "all" ? (model.books.visible ? "Search music and audiobooks" : "Search your music") : "Search \(searchKind == "tracks" ? "songs" : searchKind)", text: $query).focused($searching)
+            TextField(searchPrompt, text: activeSearch).focused($searching)
                 .textInputAutocapitalization(.never).autocorrectionDisabled().submitLabel(.search)
                 .frame(minWidth: 44, minHeight: 44)
                 .accessibilityIdentifier("tabletSearch")
-                .simultaneousGesture(TapGesture().onEnded { showingNavigation = false; searchRoot = UUID(); destination = "Search" })
-                .onSubmit { showingNavigation = false; searching = false; destination = "Search" }
-            if !query.isEmpty {
-                Button { query = "" } label: {
+                .accessibilityLabel(searchesAudiobooks ? "Search books, authors and narrators" : searchPrompt)
+                .simultaneousGesture(TapGesture().onEnded { beginSearch() })
+                .onSubmit { beginSearch(); searching = false }
+            if !activeSearch.wrappedValue.isEmpty {
+                Button { activeSearch.wrappedValue = "" } label: {
                     Image(systemName: "xmark.circle.fill").frame(minWidth: 44, minHeight: 44)
                 }.accessibilityLabel("Clear search")
             }
             VoiceSearchButton(model: model) { text in
-                showingNavigation = false; searching = false; query = text; searchRoot = UUID(); destination = "Search"
+                beginSearch(); searching = false; activeSearch.wrappedValue = text
             }
         }.padding(.leading, 16).padding(.trailing, 8).padding(.vertical, 8)
             .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
@@ -200,6 +222,7 @@ struct TabletShell: View {
         return Button {
             showingNavigation = false
             searching = false
+            audiobookSearchActive = false
             if value == "Library" { libraryRoot = UUID() }
             if value == "Songs" { songsRoot = UUID() }
             searchKind = ["Songs": "tracks", "Albums": "albums", "Artists": "artists"][value] ?? "all"

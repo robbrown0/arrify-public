@@ -751,7 +751,7 @@ enum TrackPlaybackStatus: String {
 extension PlaybackCoordinator {
     func rowStatus(for trackID: Int) -> TrackPlaybackStatus? {
         if selectingTrackID == trackID { return .preparing }
-        return TrackPlaybackStatus.resolve(trackID: trackID, currentTrackID: state?.currentTrackId,
+        return TrackPlaybackStatus.resolve(trackID: trackID, currentTrackID: currentTrackID,
             playing: hasOtherOutput ? state?.observed == "playing" && state?.playing == true : rowOutputIsPlaying,
             wantsPlayback: showsPauseControl)
     }
@@ -762,6 +762,7 @@ struct TrackPlaybackLabel: View {
     var body: some View {
         Label(status.rawValue, systemImage: status.symbol)
             .font(.caption.weight(.semibold)).foregroundStyle(.green)
+            .lineLimit(1)
             .accessibilityHidden(true)
     }
 }
@@ -776,6 +777,7 @@ struct SongRow: View {
     @State private var showPopularity = false
     @Environment(\.dynamicTypeSize) private var typeSize
     @ScaledMetric(relativeTo: .title3) private var statusIconSize: CGFloat = 20
+    @ScaledMetric(relativeTo: .body) private var minimumTextWidth: CGFloat = 132
     let play: () -> Void
     var body: some View {
         Group {
@@ -790,11 +792,24 @@ struct SongRow: View {
                     }
                 }
             } else {
-                HStack(spacing: 0) {
-                    playButton
-                    popularityButton
-                    downloadedBadge
-                    likeAndMore
+                // Keep song information readable before spending horizontal
+                // space on secondary controls, including larger regular text.
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 0) {
+                        playButton
+                        popularityButton
+                        downloadedBadge
+                        likeAndMore
+                    }
+                    VStack(alignment: .leading, spacing: 8) {
+                        playButton
+                        HStack(spacing: 8) {
+                            popularityButton
+                            Spacer(minLength: 8)
+                            downloadedBadge
+                            likeAndMore
+                        }
+                    }
                 }
             }
         }
@@ -823,10 +838,13 @@ struct SongRow: View {
                 RemoteCover(path: track.artwork ?? "/api/v1/artwork/\(track.id)", title: "", artwork: artwork).frame(width: 44, height: 44).clipShape(RoundedRectangle(cornerRadius: 6))
                 VStack(alignment: .leading, spacing: 4) {
                     Text(track.title).foregroundStyle(playbackStatus == nil ? Color.primary : Color.green)
+                        .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
                     Text(track.artist).font(.subheadline).foregroundStyle(.secondary)
+                        .lineLimit(typeSize.isAccessibilitySize ? nil : 1)
                     if let playbackStatus { TrackPlaybackLabel(status: playbackStatus) }
                 }
-                Spacer(minLength: 0)
+                .frame(minWidth: typeSize.isAccessibilitySize ? nil : minimumTextWidth,
+                       maxWidth: .infinity, alignment: .leading)
             }.frame(minHeight: 48).contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityLabel("Play \(track.title) by \(track.artist)")
             // Use this button's bounds rather than a recycled artwork or text
@@ -985,7 +1003,7 @@ struct SongActionsMenu: View, Equatable {
                 actions.append(action("Go to album", "square.stack") { destination = LibraryEntry(id: id, kind: "albums", name: selected.album) })
             }
             actions.append(action("Browse original album", "square.stack") { originalAlbumTrack = selected })
-            if includesSleepTimer {
+            if includesSleepTimer || model.playback.currentTrackID == selected.id {
                 let playback = model.playback
                 let timer = playback.sleepTimer
                 let title = timer.isActive ? "Sleep timer · \(timer.remaining())" : "Sleep timer"

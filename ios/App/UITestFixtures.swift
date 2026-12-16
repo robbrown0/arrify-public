@@ -403,9 +403,14 @@ actor UITestTransport: HTTPTransport {
                     .replacingOccurrences(of:"\"upcoming_track_ids\":[2]",with:"\"upcoming_track_ids\":\(largeQueueStart == 250 ? "[]" : "[\(largeQueueStart%12+1)]")")
             }
         }
-        let response = ProcessInfo.processInfo.environment["ARRIFY_UI_LONG_TITLE"] == "1"
+        var response = ProcessInfo.processInfo.environment["ARRIFY_UI_LONG_TITLE"] == "1"
             ? value.replacingOccurrences(of: "Just Like a Pill", with: "A Very Long Song Title That Wraps Onto Two Lines in the Expanded Player During Keyboard Restoration")
             : value
+        if ProcessInfo.processInfo.environment["ARRIFY_UI_ROW_LAYOUT"] == "1" {
+            response = response.replacingOccurrences(of: "Just Like a Pill", with: "Tom and Jerry")
+                .replacingOccurrences(of: "P!nk", with: "John Mayer")
+                .replacingOccurrences(of: "\"doubloons\":2", with: "\"doubloons\":3")
+        }
         return HTTPResult(status: 200, data: Data(response.utf8))
     }
 }

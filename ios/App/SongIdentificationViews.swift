@@ -131,7 +131,7 @@ struct TaggedSongsView: View {
                     Text("Tagged songs").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
                     Spacer(minLength: 0)
                     Button { newestFirst.toggle() } label: {
-                        Image(systemName: newestFirst ? "arrow.down" : "arrow.up")
+                        TaggedSongsSortIcon(newestFirst: newestFirst)
                             .font(.title2).frame(minWidth: 44, minHeight: 44)
                             .background(.regularMaterial, in: Circle())
                     }.buttonStyle(.plain).foregroundStyle(.green)
@@ -217,6 +217,26 @@ private struct TaggedSongsMonth: Identifiable {
     let date: Date
     let songs: [TaggedSong]
     var id: Date { date }
+}
+
+private struct TaggedSongsSortIcon: View {
+    let newestFirst: Bool
+    var body: some View {
+        // Retain the paired SF Symbol's geometry while tinting only its
+        // active half: up on the left, down on the right.
+        Image(systemName: "arrow.up.arrow.down").symbolRenderingMode(.monochrome)
+            .foregroundStyle(Color.secondary)
+            .overlay {
+                Image(systemName: "arrow.up.arrow.down").symbolRenderingMode(.monochrome)
+                    .foregroundStyle(.green)
+                    .mask {
+                        HStack(spacing: 0) {
+                            Color.white.opacity(newestFirst ? 0 : 1)
+                            Color.white.opacity(newestFirst ? 1 : 0)
+                        }
+                    }
+            }.accessibilityHidden(true)
+    }
 }
 
 private struct TaggedSongCard: View {
@@ -332,18 +352,17 @@ private struct TaggedSongDetailContent: View {
                 if loading { ProgressView("Looking for this song…") }
                 else if !tracks.isEmpty {
                     ForEach(tracks) { track in
-                        SongRow(track: track, model: model) { Task { await model.playback.play(track, in: tracks) } }
+                        IdentifiedLibrarySongCard(track: track, model: model) {
+                            Task { await model.playback.play(track, in: tracks) }
+                        }
                     }
                 } else if lookupError {
                     Text(saved ? "Your library is unavailable. Your tag is saved for later." : "Your library is unavailable. Try the lookup again later.").font(.subheadline).foregroundStyle(.secondary)
                     Button("Retry library lookup") { lookupAttempt += 1 }
                 } else {
-                    Text("No exact match found. You can search your library for other versions.").font(.subheadline).foregroundStyle(.secondary)
+                    Text("No exact match in your Arrify library.").font(.subheadline).foregroundStyle(.secondary)
                 }
-                NavigationLink {
-                    BrowserScreen(model: model, title: "Songs", kind: "tracks", externalQuery: song.title)
-                } label: { Label("Search your library", systemImage: "magnifyingglass") }
-            }.padding(18).frame(maxWidth: .infinity, alignment: .leading).background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 18))
+            }.frame(maxWidth: .infinity, alignment: .leading)
             VStack(spacing: 12) {
                 if model.songIdentification.shazamSaved.contains(song.id) {
                     Label("Added to Shazam library", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
@@ -353,7 +372,6 @@ private struct TaggedSongDetailContent: View {
                         .accessibilityIdentifier("addTagToShazamLibrary")
                     if model.songIdentification.shazamSaving.contains(song.id) { ProgressView("Adding…") }
                 }
-                Text("Optional: also save this song to your Shazam/iCloud library. Arrify saves tags here without this step.").font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
                 if let error = model.songIdentification.shazamError { Text(error).font(.footnote).foregroundStyle(.orange) }
                 if let url = song.shazamURL { Link("View on Shazam", destination: url).font(.footnote) }
             }
@@ -371,6 +389,71 @@ private struct TaggedSongDetailContent: View {
                 }
             } catch { if !Task.isCancelled { lookupError = true } }
         }
+    }
+}
+
+private struct IdentifiedLibrarySongCard: View {
+    let track: Track
+    let model: AppModel
+    let play: () -> Void
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @ScaledMetric(relativeTo: .body) private var minimumTextWidth: CGFloat = 120
+    @ScaledMetric(relativeTo: .title3) private var menuIconSize: CGFloat = 20
+    private var playbackStatus: TrackPlaybackStatus? { model.playback.rowStatus(for: track.id) }
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .top, spacing: 12) {
+                playButton {
+                    HStack(spacing: 12) {
+                        artwork
+                        metadata.frame(minWidth: minimumTextWidth, maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                actions
+            }.fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .top) {
+                    Button(action: play) { artwork }.buttonStyle(.plain).accessibilityHidden(true)
+                    Spacer(minLength: 8)
+                    actions
+                }
+                playButton { metadata }
+            }
+        }.padding(.horizontal, 14).padding(.vertical, 12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 22))
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("identifiedLibrarySong-\(track.id)")
+    }
+    private func playButton<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        Button(action: play) {
+            content().frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityIdentifier("songRow-\(track.id)")
+            .accessibilityLabel("Play \(track.title) by \(track.artist)")
+            .accessibilityValue([playbackStatus?.rawValue,
+                                 model.favorites.ids.contains(track.id) ? "Liked" : nil,
+                                 model.musicDownloads.isDownloaded(track.id) ? "Downloaded" : nil].compactMap { $0 }.joined(separator: ", "))
+    }
+    private var artwork: some View {
+        RemoteCover(path: track.artwork ?? "/api/v1/artwork/\(track.id)", title: "", artwork: model.artwork)
+            .frame(width: 64, height: 64).clipShape(RoundedRectangle(cornerRadius: 10))
+            .accessibilityHidden(true)
+    }
+    private var metadata: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(track.title).font(.headline).foregroundStyle(playbackStatus == nil ? Color.primary : .green)
+                .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
+            Text(track.artist).font(.subheadline).foregroundStyle(.secondary)
+                .lineLimit(typeSize.isAccessibilitySize ? nil : 1)
+            if let playbackStatus { TrackPlaybackLabel(status: playbackStatus) }
+            else if !track.album.isEmpty {
+                Text(track.album).font(.caption).foregroundStyle(.secondary)
+                    .lineLimit(typeSize.isAccessibilitySize ? nil : 1)
+            }
+        }.fixedSize(horizontal: false, vertical: true)
+    }
+    private var actions: some View {
+        SongActionsMenu(track: track, model: model, controlIconSize: min(menuIconSize, 24)).equatable()
     }
 }
 
