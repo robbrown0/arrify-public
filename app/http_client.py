@@ -6,6 +6,7 @@ setup and recovery must continue checking the actual TCP peer independently.
 from functools import lru_cache
 import ipaddress
 import os
+import ssl
 
 
 def address(value):
@@ -52,3 +53,19 @@ def rate_limit_client(handler):
             break
         current = candidate
     return str(current)
+
+
+def secure_transport(handler):
+    if isinstance(getattr(handler, 'connection', None), ssl.SSLSocket):
+        return True
+    try:
+        peer = address(handler.client_address[0])
+    except (AttributeError, IndexError, TypeError, ValueError):
+        return False
+    networks = trusted_networks(os.environ.get('ARRIFY_TRUSTED_PROXIES', ''))
+    if not any(peer in network for network in networks):
+        return False
+    headers = getattr(handler, 'headers', {})
+    if hasattr(headers, 'get_all') and len(headers.get_all('X-Forwarded-Proto', [])) != 1:
+        return False
+    return headers.get('X-Forwarded-Proto') == 'https'

@@ -19,7 +19,7 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs, unquote
 from .build_info import identity as build_identity
 from .accounts import Accounts
-from .http_client import rate_limit_client
+from .http_client import rate_limit_client, secure_transport
 from .avatars import Avatars
 from .branding import Branding
 from .diagnostics import Diagnostics
@@ -106,6 +106,8 @@ class ArrifyHTTPServer(ThreadingHTTPServer):
 
 class Handler(BaseHTTPRequestHandler):
     server_version='Arrify'
+    def version_string(self):
+        return self.server_version
     def setup(self):
         super().setup()
         self.connection.settimeout(30)
@@ -121,6 +123,8 @@ class Handler(BaseHTTPRequestHandler):
         if not any(key.lower()=='cache-control' for key in (extra or {})):
             self.send_header('Cache-Control','no-store')
         self.send_header('X-Content-Type-Options','nosniff')
+        if secure_transport(self):
+            self.send_header('Strict-Transport-Security','max-age=31536000')
         apple_enabled=getattr(getattr(self.server,'apple_music',None),'enabled',False)
         # MusicKit's cross-origin authorization handoff needs the referring site.
         # Reveal only the origin to Apple, never the Arrify path or query.

@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from app.accounts import Accounts
-from app.http_client import rate_limit_client
+from app.http_client import rate_limit_client, secure_transport
 from app.native_auth import NativeError
 from app.server import Handler
 
@@ -62,6 +62,19 @@ class ClientAddressTests(unittest.TestCase):
             self.assertEqual(rate_limit_client(h), '192.168.1.50')
             self.assertFalse(h.setup_allowed())
 
+    def test_https_marker_requires_a_trusted_peer_and_one_exact_value(self):
+        self.assertFalse(secure_transport(SimpleNamespace(headers={'X-Forwarded-Proto': 'https'})))
+        with patch.dict('os.environ', {'ARRIFY_TRUSTED_PROXIES': '10.67.67.1/32'}):
+            h = self.handler('10.67.67.1')
+            self.assertFalse(secure_transport(h))
+            h.headers['X-Forwarded-Proto'] = 'https'
+            self.assertTrue(secure_transport(h))
+            h.headers['X-Forwarded-Proto'] = 'http'
+            self.assertFalse(secure_transport(h))
+            other = self.handler('198.51.100.10')
+            other.headers['X-Forwarded-Proto'] = 'https'
+            self.assertFalse(secure_transport(other))
+
 
 class ProxyLoginRateLimitTests(unittest.TestCase):
     def setUp(self):
@@ -84,12 +97,14 @@ class ProxyLoginRateLimitTests(unittest.TestCase):
         self.server.server_close()
         self.thread.join()
 
-    def request_status(self, path, data, forwarded):
+    def request_status(self, path, data, forwarded, extra_headers=None):
         connection = http.client.HTTPConnection(*self.server.server_address, timeout=5)
         try:
             connection.request('POST', path, json.dumps(data),
-                               {'Content-Type': 'application/json', 'X-Forwarded-For': forwarded})
+                               {'Content-Type': 'application/json', 'X-Forwarded-For': forwarded,
+                                **(extra_headers or {})})
             response = connection.getresponse()
+            self.last_headers = dict(response.getheaders())
             response.read()
             return response.status
         finally:
@@ -128,3 +143,16 @@ class ProxyLoginRateLimitTests(unittest.TestCase):
                 {'refresh_token': 'invalid-fixture'}, '198.51.100.10'), 429)
             self.assertEqual(self.request_status('/api/v1/native/refresh',
                 {'refresh_token': 'valid-fixture'}, '198.51.100.20'), 200)
+
+    def test_hsts_is_sent_for_trusted_https_only_and_runtime_version_is_hidden(self):
+        with patch.dict('os.environ', {'ARRIFY_TRUSTED_PROXIES': '127.0.0.1/32'}):
+            self.assertEqual(self.login_status('198.51.100.10'), 200)
+            self.assertEqual(self.last_headers.get('Server'), 'Arrify')
+            self.assertNotIn('Strict-Transport-Security', self.last_headers)
+            self.assertEqual(self.request_status('/api/v1/native/sessions', {'device_name': 'fixture'},
+                '198.51.100.10', {'X-Forwarded-Proto': 'https'}), 200)
+            self.assertEqual(self.last_headers.get('Strict-Transport-Security'), 'max-age=31536000')
+        with patch.dict('os.environ', {'ARRIFY_TRUSTED_PROXIES': ''}):
+            self.assertEqual(self.request_status('/api/v1/native/sessions', {'device_name': 'fixture'},
+                '198.51.100.10', {'X-Forwarded-Proto': 'https'}), 200)
+            self.assertNotIn('Strict-Transport-Security', self.last_headers)
