@@ -32,6 +32,7 @@ class DistributionCapabilityTests(unittest.TestCase):
             'com.apple.developer.team-identifier':'VW3VH2HPTV',
             'aps-environment':'production',
             **{key:True for key in CAPABILITIES},
+            'com.apple.developer.associated-domains':['applinks:arrify.robnets.com'],
         }
         self.profile = {
             'Entitlements':copy.deepcopy(self.app),
@@ -84,6 +85,13 @@ class DistributionCapabilityTests(unittest.TestCase):
         with self.assertRaises(AssertionError): self.verify()
         self.setUp();self.profile['ProvisionedDevices']=['private-device']
         with self.assertRaises(AssertionError): self.verify()
+
+    def test_song_link_domain_must_be_signed_and_authorized_by_profile(self):
+        self.profile['Entitlements']['com.apple.developer.associated-domains']=['*'];self.verify()
+        self.app['com.apple.developer.associated-domains']=['applinks:unrelated.invalid']
+        with self.assertRaises(AssertionError):self.verify()
+        self.setUp();self.profile['Entitlements'].pop('com.apple.developer.associated-domains')
+        with self.assertRaises(AssertionError):self.verify()
 
     def test_requested_network_capabilities_are_app_only(self):
         app=plistlib.loads((ROOT/'App/Arrify.entitlements').read_bytes())

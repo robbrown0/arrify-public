@@ -12,6 +12,7 @@ import ArrifyCore
     private let retryWait: @MainActor (Double) async throws -> Void
     private var generation = UUID()
     private var revision = 0
+    @ObservationIgnored var onChange: (@MainActor () -> Void)?
     init(api: APIClient, retryWait: @escaping @MainActor (Double) async throws -> Void = ReadRecovery.wait) { self.api = api; self.retryWait = retryWait }
     func refresh() async {
         guard !refreshing else { return }
@@ -22,7 +23,7 @@ import ArrifyCore
         do {
             let result = try await ReadRecovery.load(wait: retryWait, valid: { self.generation == token && self.revision == version }) { try await self.api.favorites() }
             guard token == generation, version == revision, !Task.isCancelled else { return }
-            ids = Set(result.trackIds); error = nil; needsRecovery = false
+            ids = Set(result.trackIds); error = nil; needsRecovery = false; onChange?()
         } catch where RequestCancellation.matches(error) || Task.isCancelled {} catch {
             if token == generation, version == revision {
                 needsRecovery = ReadRecovery.delay(error, attempt: 0) != nil
@@ -32,10 +33,15 @@ import ArrifyCore
         }
     }
     func toggle(_ id: Int) async {
+        await set(id, liked: !ids.contains(id))
+    }
+    func set(_ id: Int, liked: Bool) async {
         guard !pending.contains(id) else { return }
-        let token = generation, liked = !ids.contains(id)
+        guard ids.contains(id) != liked else { return }
+        let token = generation
         pending.insert(id); revision += 1
-        defer { if token == generation { pending.remove(id) } }
+        onChange?()
+        defer { if token == generation { pending.remove(id); onChange?() } }
         do {
             _ = try await api.setFavorite(id, liked: liked)
             guard token == generation, !Task.isCancelled else { return }
@@ -44,7 +50,7 @@ import ArrifyCore
             revision += 1; error = nil
         } catch { if token == generation { self.error = "Couldn’t save this change. Please try again." } }
     }
-    func clear() { generation = UUID(); revision += 1; ids = []; pending = []; error = nil; needsRecovery = false; refreshing = false }
+    func clear() { generation = UUID(); revision += 1; ids = []; pending = []; error = nil; needsRecovery = false; refreshing = false; onChange?() }
 }
 
 struct FavoritesRefreshStatus: View {

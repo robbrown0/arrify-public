@@ -1611,6 +1611,7 @@ enum AudiobookRecoveryKind: Equatable { case position, edition }
         commands.changePlaybackRateCommand.isEnabled = true
         commands.changePlaybackRateCommand.supportedPlaybackRates = [0.5,0.75,1,1.25,1.5,1.75,2,2.5,3]
         commands.nextTrackCommand.isEnabled = false; commands.previousTrackCommand.isEnabled = false
+        commands.seekForwardCommand.isEnabled = false; commands.likeCommand.isEnabled = false
     }
     private func publish() {
         downloads.updatePlaybackPriority(book: active ? book : nil, position: position,

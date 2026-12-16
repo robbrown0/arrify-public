@@ -13,6 +13,7 @@ umask 077
 : "${RELEASE_DIAGNOSTICS_REPOSITORY:?Missing private diagnostics destination}"
 : "${RELEASE_DIAGNOSTICS_TOKEN:?Missing scoped private diagnostics credential}"
 [[ "$BUILD_NUMBER" =~ ^[1-9][0-9]*$ ]] || { echo "Invalid build number" >&2; exit 1; }
+python3 tools/song_link_capability.py
 SIGNING_DIR=$(mktemp -d "$RUNNER_TEMP/arrify-signing.XXXXXX")
 KEYCHAIN_PATH="$SIGNING_DIR/signing.keychain-db"
 KEYCHAIN_PASSWORD=$(openssl rand -hex 32)
@@ -112,6 +113,10 @@ for key in ('com.apple.developer.siri', 'com.apple.developer.networking.multipat
 print('Verified production push entitlement in the signed app and provisioning profile.')
 print('Verified CarPlay Audio entitlement in the signed app and distribution profile.')
 print('Verified Multipath and Wireless Insights entitlements in the signed app and distribution profile.')
+domain='applinks:arrify.robnets.com'
+assert app.get('com.apple.developer.associated-domains') == [domain], 'Unexpected signed song-link domains'
+assert any(value in ('*',domain) for value in profile.get('com.apple.developer.associated-domains',[])), 'Distribution profile does not authorize Arrify song links'
+print('Verified Arrify song-link domain in signed app and distribution profile.')
 PYVERIFY
 codesign --display --entitlements - --xml "$VERIFY_DIR/Payload/Arrify.app/Extensions/ArrifyRemoteMedia.appex" 2>/dev/null > "$SIGNING_DIR/remote-entitlements.plist"
 security cms -D -i "$VERIFY_DIR/Payload/Arrify.app/Extensions/ArrifyRemoteMedia.appex/embedded.mobileprovision" > "$SIGNING_DIR/remote-profile.plist"

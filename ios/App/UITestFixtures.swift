@@ -295,7 +295,17 @@ actor UITestTransport: HTTPTransport {
         } else if path.hasSuffix("/local-presence") {
             return HTTPResult(status: 403, data: Data(#"{"error":{"code":"local_network_required","message":"The playing device is not available for local verification."}}"#.utf8))
         } else if path.hasSuffix("capabilities") {
-            value = #"{"server_id":"fixture","features":["rotating_refresh","refresh_recovery_v1","native_media_manifest_v1","native_catalog_v1","native_playback_v1","native_library_v1"]}"#
+            let server = ProcessInfo.processInfo.environment["ARRIFY_UI_SHARING"] == "1" ? String(repeating: "a", count: 32) : "fixture"
+            value = #"{"server_id":"\#(server)","features":["rotating_refresh","refresh_recovery_v1","native_media_manifest_v1","native_catalog_v1","native_playback_v1","native_library_v1"]}"#
+        } else if path.hasSuffix("/song-shares/resolve") {
+            value = #"{"track":{"id":2,"title":"Try","artist":"P!nk","album":"The Truth About Love"}}"#
+        } else if path.hasSuffix("/song-shares") {
+            // Use the enrolled fixture origin, just as the real server does.
+            // The production client must keep rejecting cross-origin links.
+            var link = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)!
+            link.path = "/s/" + String(repeating: "a", count: 32) + "/" + String(repeating: "B", count: 43)
+            link.query = nil; link.fragment = nil
+            value = #"{"url":"\#(link.url!.absoluteString)","title":"Just Like a Pill","artist":"P!nk"}"#
         } else if path.hasSuffix("sessions") || path.hasSuffix("refresh") {
             value = #"{"access_token":"fixture","refresh_token":"fixture","expires_in":900,"refresh_expires_in":3600,"session_id":"\#(sessionID)"}"#
         } else if path.hasSuffix("/favorites") {
@@ -344,7 +354,9 @@ actor UITestTransport: HTTPTransport {
         } else if path.hasSuffix("/tracks/1") {
             value = #"{"track":{"id":1,"title":"Just Like a Pill","artist":"P!nk","album":"M!ssundaztood","artist_id":"bbbbbbbbbbbbbbbbbbbbbbbb","album_id":"aaaaaaaaaaaaaaaaaaaaaaaa"}}"#
         } else if path.hasSuffix("/tracks/2") {
-            value = #"{"track":{"id":2,"title":"Family Portrait","artist":"P!nk","album":"M!ssundaztood"}}"#
+            value = ProcessInfo.processInfo.environment["ARRIFY_UI_SHARING"] == "1"
+                ? #"{"track":{"id":2,"title":"Try","artist":"P!nk","album":"The Truth About Love"}}"#
+                : #"{"track":{"id":2,"title":"Family Portrait","artist":"P!nk","album":"M!ssundaztood"}}"#
         } else if path.hasSuffix("/playback/queue") {
             if ProcessInfo.processInfo.environment["ARRIFY_UI_ROW_PLAYBACK"] == "1" {
                 value = #"{"revision":1,"total":2,"items":[{"index":0,"track":{"id":1,"title":"Just Like a Pill","artist":"P!nk","album":"M!ssundaztood"}},{"index":1,"track":{"id":2,"title":"Family Portrait","artist":"P!nk","album":"M!ssundaztood"}}],"next_offset":null}"#
@@ -353,7 +365,8 @@ actor UITestTransport: HTTPTransport {
             }
         } else if path.hasSuffix("/manifest") {
             if ProcessInfo.processInfo.environment["ARRIFY_UI_SEARCH_LOCAL_PLAYBACK"] == "1" {
-                value = #"{"owner_epoch":1,"queue_revision":1,"retry_after_seconds":1,"items":[{"track_id":1,"profile":"original","state":"ready","size_bytes":1920044,"mime_type":"audio/wav","url":"/api/v1/stream/1","source_revision":"fixture","duration_seconds":120}]}"#
+                let id = ProcessInfo.processInfo.environment["ARRIFY_UI_SHARING"] == "1" ? currentTrack : 1
+                value = #"{"owner_epoch":1,"queue_revision":1,"retry_after_seconds":1,"items":[{"track_id":\#(id),"profile":"original","state":"ready","size_bytes":1920044,"mime_type":"audio/wav","url":"/api/v1/stream/\#(id)","source_revision":"fixture","duration_seconds":120}]}"#
             } else {
                 value = #"{"owner_epoch":1,"queue_revision":1,"retry_after_seconds":5,"items":[{"track_id":1,"profile":"original","state":"queued"}]}"#
             }
@@ -361,6 +374,12 @@ actor UITestTransport: HTTPTransport {
             if request.httpMethod == "POST", let data = request.httpBody,
                let body = try JSONSerialization.jsonObject(with: data) as? [String: Any] {
                 if ProcessInfo.processInfo.environment["ARRIFY_UI_LONG_LIST"] == "1", body["action"] as? String == "next" { currentTrack = 110 }
+                if ProcessInfo.processInfo.environment["ARRIFY_UI_SHARING"] == "1" {
+                    // This scenario selects a shared song and taps Next. The
+                    // generic one-song fixture deliberately never navigates.
+                    if body["action"] as? String == "play", let id = (body["ids"] as? [Int])?.first { currentTrack = id }
+                    if body["action"] as? String == "next" { currentTrack = min(2, currentTrack + 1) }
+                }
                 if body["action"] as? String == "play" {
                     shuffle = body["shuffle"] as? Bool ?? false
                     if var source = body["source"] as? [String:String] {

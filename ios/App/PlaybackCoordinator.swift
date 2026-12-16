@@ -399,7 +399,7 @@ struct PlaybackNetworkSnapshot: Sendable {
     private var pollTask: Task<Void, Never>?
     private var eventsTask: Task<Void, Never>?
     private(set) var reconciling = false
-    private var controlRevision = 0 { didSet { cancelSoundTransition() } }
+    private var controlRevision = 0 { didSet { cancelFastForward(); cancelSoundTransition() } }
     private var liveUpdatePending = false
     private var reportPending = false
     private var liveConnected = false
@@ -409,6 +409,134 @@ struct PlaybackNetworkSnapshot: Sendable {
     private var loadedProfile = "original" { didSet { requestCacheStatusRefresh() } }
     private var retryPreparation = false
     private var loadedKey: String?
+    private struct FastForwardHold {
+        let origin: UUID
+        let player: AVQueuePlayer
+        let item: AVPlayerItem
+        let key: String
+        let session: UUID
+        let authorization: Int
+        let control: Int
+        let intent: UUID
+        let wasPlaying: Bool
+        let serverPlaying: Bool
+        let serverSeek: Int?
+    }
+    private var fastForwardHold: FastForwardHold?
+    @ObservationIgnored private var fastForwardTask: Task<Void, Never>?
+    private let systemFastForwardOrigin = UUID()
+    private var lastSystemSeekTimestamp = -Double.infinity
+    private var systemSeekNotBefore = ProcessInfo.processInfo.systemUptime
+    private var systemSeekPublicationKey: String?
+    @ObservationIgnored weak var favorites: FavoritesStore?
+    private var favoriteSystemBinding: String?
+    func refreshSystemFavorite() {
+        let command = systemSession.commands.likeCommand
+        guard !externalOutput, controlsLocalOutput, permission.enabled, let id = currentTrackID, let favorites else {
+            command.isEnabled = false; command.isActive = false; return
+        }
+        let liked = favorites.ids.contains(id)
+        command.isActive = liked; command.isEnabled = !favorites.pending.contains(id)
+        command.localizedTitle = liked ? "Remove from Liked songs" : "Add to Liked songs"
+        command.localizedShortTitle = liked ? "Liked" : "Add"
+        let session = sessionGeneration, authorization = authorizationRevision
+        let binding = "\(session):\(authorization):\(id)"
+        guard binding != favoriteSystemBinding else { return }
+        favoriteSystemBinding = binding; command.removeTarget(nil)
+        command.addTarget { @Sendable [weak self] event in
+            guard let feedback = event as? MPFeedbackCommandEvent else { return .commandFailed }
+            let liked = !feedback.isNegative
+            Task { @MainActor in
+                guard let self, self.sessionGeneration == session, self.authorizationRevision == authorization,
+                      self.currentTrackID == id, self.controlsLocalOutput, !self.externalOutput, self.permission.enabled else { return }
+                await self.favorites?.set(id, liked: liked)
+                self.refreshSystemFavorite()
+            }
+            return .success
+        }
+    }
+    var fastForwarding: Bool { fastForwardHold != nil }
+    var canFastForward: Bool {
+        controlsLocalOutput && !externalOutput && permission.enabled && !permission.authorizationRevoked && !permission.interrupted && !permission.reconciling &&
+        !busy && !recovering && !preparationSeeking && !playbackFailed && !skipPending &&
+        (seekCheckpoint == nil || seekCheckpoint?.completed == true) && activationTask == nil &&
+        loadedKey != nil && loadedKey == desiredKey && loadedKey != completedKey &&
+        player.currentItem?.status == .readyToPlay && timeline.duration != nil
+    }
+    private func fastForwardMatches(_ hold: FastForwardHold) -> Bool {
+        sessionGeneration == hold.session && authorizationRevision == hold.authorization &&
+        controlRevision == hold.control && explicitPlaybackIntent == hold.intent &&
+        currentPlayingIntent == hold.serverPlaying &&
+        (hold.serverSeek == nil || state?.seekIntent == hold.serverSeek) &&
+        player === hold.player && player.currentItem === hold.item && loadedKey == hold.key && canFastForward
+    }
+    private var retainsPausedFastForward: Bool {
+        guard let hold = fastForwardHold, !hold.wasPlaying else { return false }
+        return fastForwardMatches(hold)
+    }
+    @discardableResult func beginFastForward(origin: UUID) -> Bool {
+        cancelFastForward()
+        adoptSoundTransitionIfNeeded(); cancelSoundTransition()
+        guard canFastForward, let item = player.currentItem, let key = loadedKey else { return false }
+        onUserPlaybackIntent?()
+        guard canFastForward else { return false }
+        let hold = FastForwardHold(origin: origin, player: player, item: item, key: key,
+            session: sessionGeneration, authorization: authorizationRevision, control: controlRevision,
+            intent: explicitPlaybackIntent, wasPlaying: player.rate > 0 && currentPlayingIntent,
+            serverPlaying: currentPlayingIntent, serverSeek: downloadedQueue == nil ? state?.seekIntent : nil)
+        fastForwardHold = hold
+        if hold.wasPlaying { player.rate = 2 }
+        publishNowPlaying()
+        fastForwardTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+                guard let self, self.fastForwardHold?.origin == origin else { return }
+                guard self.fastForwardMatches(hold) else { self.cancelFastForward(); return }
+                if !hold.wasPlaying {
+                    let sample = hold.item.currentTime().seconds
+                    guard sample.isFinite, let duration = self.timeline.duration else { self.cancelFastForward(); return }
+                    let target = min(max(0, duration - 0.05), max(0, sample) + 0.8)
+                    _ = await self.seekPlayer(hold.player, target)
+                    guard !Task.isCancelled, self.fastForwardHold?.origin == origin, self.fastForwardMatches(hold) else { return }
+                    self.updatePlaybackTimeline()
+                }
+            }
+        }
+        return true
+    }
+    /// Only the owner of this press may end it. A retired view/system event
+    /// cannot restore the rate or seek a replacement song/session.
+    @discardableResult func endFastForward(origin: UUID) -> Task<Void, Never>? {
+        guard let hold = fastForwardHold, hold.origin == origin else { return nil }
+        let matches = fastForwardMatches(hold)
+        cancelFastForward()
+        guard matches else { return nil }
+        let sample = hold.item.currentTime().seconds
+        guard sample.isFinite, sample >= 0 else { return nil }
+        updatePlaybackTimeline(); publishNowPlaying()
+        return Task { [weak self] in
+            guard let self, self.fastForwardMatches(hold), !Task.isCancelled else { return }
+            await self.send("seek", seek: sample)
+        }
+    }
+    private func cancelFastForward() {
+        guard let hold = fastForwardHold else { return }
+        fastForwardHold = nil; fastForwardTask?.cancel(); fastForwardTask = nil
+        hold.item.cancelPendingSeeks()
+        guard hold.player === player, hold.item === player.currentItem else { return }
+        // A call, Pause, or ownership loss may already have stopped the engine.
+        // Returning from a held press must never grant playback permission.
+        if hold.wasPlaying, player.rate > 0,
+           permission.allowsPlayback(ownsOutput: controlsLocalOutput, serverPlaying: currentPlayingIntent, mediaReady: loadedKey != nil) {
+            player.rate = 1
+        } else { player.pause() }
+    }
+    func systemFastForward(begin: Bool, timestamp: TimeInterval) {
+        guard timestamp.isFinite, timestamp >= systemSeekNotBefore, timestamp >= lastSystemSeekTimestamp else { return }
+        lastSystemSeekTimestamp = timestamp
+        if begin { _ = beginFastForward(origin: systemFastForwardOrigin) }
+        else { endFastForward(origin: systemFastForwardOrigin) }
+    }
     private var completedKey: String?
     private var routeRecoveryTask: Task<Void, Never>?
     private var recoveryGeneration = UUID()
@@ -468,7 +596,10 @@ struct PlaybackNetworkSnapshot: Sendable {
     private var permission = PlaybackPermission() {
         didSet {
             if permission.reconciling { invalidateMusicCheckpoint() }
-            if !permission.allowsPlayback(ownsOutput: controlsLocalOutput, serverPlaying: currentPlayingIntent, mediaReady: loadedKey != nil) { cancelSoundTransition() }
+            if !permission.allowsPlayback(ownsOutput: controlsLocalOutput, serverPlaying: currentPlayingIntent, mediaReady: loadedKey != nil) {
+                if !permission.enabled || permission.interrupted || permission.reconciling || fastForwardHold?.wasPlaying == true { cancelFastForward() }
+                cancelSoundTransition()
+            }
         }
     }
     private var commandInFlight = false
@@ -983,6 +1114,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         controlRevision += 1
         endPlaybackPriority()
         externalOutput = true; permission.userPause(); pauseMusicOutput()
+        refreshSystemFavorite(); systemSession.commands.seekForwardCommand.isEnabled = false
         cancelPreparation(); cancelRecovery(); activationTask?.cancel(); activationTask = nil
         if busy || preparationSeeking { desiredKey = nil; loadedKey = nil; busy = false; preparationSeeking = false }
         audioSession.invalidate()
@@ -1147,6 +1279,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         artworkTask?.cancel(); artworkTask = nil; artwork = nil; receiverArtwork = nil; systemArtwork = nil
         endedRetryAfter = nil
         loadedKey = nil; completedKey = nil; desiredKey = nil; state = nil; track = nil; position = 0; duration = 0; busy = false
+        refreshSystemFavorite(); systemSession.commands.seekForwardCommand.isEnabled = false
         systemSession.clear()
         nowPlayingGate = NowPlayingUpdateGate()
         activationTask?.cancel(); activationTask = nil; metadataTask?.cancel(); metadataTask = nil; metadataRequestedId = nil
@@ -1339,6 +1472,7 @@ struct PlaybackNetworkSnapshot: Sendable {
     }
     func send(_ action: String, ids: [Int]? = nil, seek: Double? = nil, automatic: Bool = false,
               source: LibrarySource? = nil, trackId: Int? = nil, shuffle: Bool? = nil, mode: String? = nil, index: Int? = nil, from: Int? = nil, to: Int? = nil, revision: Int? = nil, selection: UUID? = nil, expectedSource: LibrarySource? = nil, routeLoss: RouteLossPause? = nil) async {
+        cancelFastForward()
         adoptSoundTransitionIfNeeded(); cancelSoundTransition()
         if downloadedQueue != nil {
             if action == "play" { leaveDownloadedPlayback(retainInstalled: true) }
@@ -1905,6 +2039,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         let revision = controlRevision
         let previous = state
         mergeState(update)
+        if let hold = fastForwardHold, !fastForwardMatches(hold) { cancelFastForward() }
         guard let metadataState = state else { return }
         onPlaybackState?(metadataState)
         // Music polling still observes ownership, but must not clear a book's
@@ -1934,7 +2069,7 @@ struct PlaybackNetworkSnapshot: Sendable {
                 previous?.intent == metadataState.intent && incomingKey == loadedKey &&
                 seekCheckpoint?.identity == PlaybackIdentity(metadataState)
             if !unchangedPausedSeek { cancelRecovery() }
-            pauseMusicOutput()
+            if retainsPausedFastForward { player.pause() } else { pauseMusicOutput() }
             if !ownsOutput { cancelPreparation() }
         }
         if previous?.upcomingTrackIds != metadataState.upcomingTrackIds {
@@ -2060,7 +2195,8 @@ struct PlaybackNetworkSnapshot: Sendable {
         }
         if !state.playing {
             if !applyingSeek, seekCheckpoint == nil { cancelRecovery() }
-            pauseMusicOutput(); aheadTask?.cancel(); aheadTask = nil
+            if retainsPausedFastForward { player.pause() } else { pauseMusicOutput() }
+            aheadTask?.cancel(); aheadTask = nil
         } else { playIfAllowed() }
         synchronizeQueuedItems()
         if loadedKey != nil, state.playing { startReadAhead() }
@@ -3292,6 +3428,7 @@ struct PlaybackNetworkSnapshot: Sendable {
     var soundTransitionOverlapping: Bool { soundTail != nil }
 
     private func pauseMusicOutput() {
+        cancelFastForward()
         cancelSoundTransition()
         player.pause()
     }
@@ -3335,6 +3472,7 @@ struct PlaybackNetworkSnapshot: Sendable {
         if let stage = soundStage, !soundStageMatches(stage, advanced: stage.engine.currentItem === stage.next) { cancelSoundTransition() }
     }
     private func refreshSoundTransition() {
+        guard !fastForwarding else { return }
         validateSoundTransition()
         guard soundStage == nil, soundTail == nil, sound.preferences.transition != .off,
               ProcessInfo.processInfo.systemUptime >= nextSoundAttemptAfter,
@@ -4133,25 +4271,43 @@ struct PlaybackNetworkSnapshot: Sendable {
         item.externalMetadata = ReceiverMetadata.make(track: track, artwork: receiverArtwork)
     }
     private func publishNowPlaying() {
+        let seekPublication = "\(sessionGeneration):\(authorizationRevision):\(controlRevision):\(loadedKey ?? "none")"
+        if systemSeekPublicationKey != seekPublication {
+            systemSeekPublicationKey = seekPublication; systemSeekNotBefore = ProcessInfo.processInfo.systemUptime
+        }
+        refreshSystemFavorite()
+        systemSession.commands.seekForwardCommand.isEnabled = canFastForward
         guard !externalOutput else { return }
         guard controlsLocalOutput, permission.enabled, loadedKey != nil, let track else { return }
         let displayTimeline = timeline
         let occurrence = downloadedQueue?.occurrence.uuidString ?? String(state?.playId ?? 0)
         let signature = "\(track.id):\(artworkRevision):\(Int(displayTimeline.duration ?? 0)):\(occurrence)"
         guard nowPlayingGate.shouldPublish(signature: signature, position: position,
-                                          rate: isPlaying ? 1 : 0, now: ProcessInfo.processInfo.systemUptime) else { return }
+                                          rate: isPlaying ? Double(player.rate) : 0, now: ProcessInfo.processInfo.systemUptime) else { return }
         var info: [String: Any] = [MPMediaItemPropertyTitle: track.title,
             MPMediaItemPropertyArtist: track.artist, MPMediaItemPropertyAlbumTitle: track.album,
             MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
             MPNowPlayingInfoPropertyIsLiveStream: false,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: displayTimeline.position,
-            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0]
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? Double(player.rate) : 0.0]
         if let duration = displayTimeline.duration { info[MPMediaItemPropertyPlaybackDuration] = duration }
         if let systemArtwork { info[MPMediaItemPropertyArtwork] = systemArtwork }
         systemSession.publish(info, playing:isPlaying)
     }
     private func configureSystemControls() {
         let commands = systemSession.commands
+        favoriteSystemBinding = nil; commands.likeCommand.isEnabled = false
+        commands.seekForwardCommand.isEnabled = false
+        let seekSession = ObjectIdentifier(systemSession.session)
+        commands.seekForwardCommand.addTarget { @Sendable [weak self] event in
+            guard let seek = event as? MPSeekCommandEvent else { return .commandFailed }
+            let begin = seek.type == .beginSeeking, timestamp = seek.timestamp
+            Task { @MainActor in
+                guard let self, ObjectIdentifier(self.systemSession.session) == seekSession else { return }
+                self.systemFastForward(begin: begin, timestamp: timestamp)
+            }
+            return .success
+        }
         commands.playCommand.addTarget { @Sendable [weak self] _ in Task { @MainActor in await self?.systemCommand("resume") }; return .success }
         commands.pauseCommand.addTarget { @Sendable [weak self] _ in Task { @MainActor in await self?.systemCommand("pause") }; return .success }
         commands.togglePlayPauseCommand.addTarget { @Sendable [weak self] _ in

@@ -248,9 +248,11 @@ class Handler(BaseHTTPRequestHandler):
         if path=='/api/v1/setup':
             return self.json({'needed':a.needs_setup(),'allowed':self.setup_allowed()})
         if not path.startswith('/api/'):
+            from .song_shares import public_get as shared_song_get
+            if shared_song_get(self,path):return
             if path=='/.well-known/apple-app-site-association':
                 app_ids=[x.strip() for x in os.environ.get('ARRIFY_IOS_APP_IDS','').split(',') if re.fullmatch(r'[A-Z0-9]{10}\.[A-Za-z0-9.-]+',x.strip())]
-                return self.json({'applinks':{'details':[{'appIDs':app_ids,'components':[{'/':'/party/join'}]}] if app_ids else []}})
+                return self.json({'applinks':{'details':[{'appIDs':app_ids,'components':[{'/':'/party/join'},{'/':'/s/*'}]}] if app_ids else []}})
             assets={'/audiobooks.js':'audiobooks.js','/audiobook-core.js':'audiobook-core.js','/audiobooks.css':'audiobooks.css','/catalog-browser.js':'catalog-browser.js','/account-access.html':'account-access.html','/account-access.js':'account-access.js','/account-ui.js':'account-ui.js','/branding.js':'branding.js','/privacy':'privacy.html','/buffer-status.js':'buffer-status.js','/device-buffer-worker.js':'device-buffer-worker.js','/party':'party.html','/party-display':'party.html','/party-guest.js':'party-guest.js','/party-host.js':'party-host.js','/party.css':'party.css','/metadata.js':'metadata.js','/browse.js':'browse.js','/connections.js':'connections.js','/apple-music.js':'apple-music.js','/spotify.js':'spotify.js','/listening.js':'listening.js','/api.js':'api.js','/navigation.js':'navigation.js','/gapless.js':'gapless.js','/':'index.html','/app.js':'app.js','/player.js':'player.js','/playback.js':'playback.js','/install.js':'install.js','/sw.js':'sw.js','/offline.html':'offline.html','/manifest.webmanifest':'manifest.webmanifest','/style.css':'style.css','/brand.css':'brand.css','/recover':'recover.html','/recover.js':'recover.js','/output.js':'output.js','/timeline.js':'timeline.js'}
             if re.fullmatch(r'/assets/fonts/(outfit|dm-sans)-latin-wght-normal\.woff2',path):
                 return self.send(200,(WEB/path.lstrip('/')).read_bytes(),'font/woff2',{'Cache-Control':'public, max-age=86400'})
@@ -261,6 +263,7 @@ class Handler(BaseHTTPRequestHandler):
             if re.fullmatch(r'/assets/(arrify-(logos|mark|wordmark)\.jpg|icon-(192|512)\.png|apple-touch-icon\.png)',path):
                 return self.send(200,(WEB/path.lstrip('/')).read_bytes(),'image/jpeg' if path.endswith('.jpg') else 'image/png',{'Cache-Control':'public, max-age=86400'})
             if path=='/party/join':assets[path]='party.html'
+            assets['/song-share.css']='song-share.css'
             assets.update({'/manifest-ipad.webmanifest':'manifest-ipad.webmanifest','/pwa.js':'pwa.js','/pwa.css':'pwa.css','/party-import.js':'party-import.js','/guest-wifi.js':'guest-wifi.js','/party-display':'party-display.html','/party-tv.js':'party-tv.js'})
             if path not in assets: raise Error(404,'Not found.')
             filename=assets[path]
@@ -864,6 +867,7 @@ def main():
     lib=Library(DATA)
     server=ArrifyHTTPServer(('0.0.0.0',8080),Handler); server.daemon_threads=True
     server.accounts,server.library,server.player=accounts,lib,Player(accounts,lib)
+    server.public_origin=ORIGIN
     server.request_submissions=RequestSubmissions(accounts,acquisition.call)
     server.listening_events=ListeningEvents();server.event_slots=threading.BoundedSemaphore(8)
     server.listening=Listening(server.player,events=server.listening_events)

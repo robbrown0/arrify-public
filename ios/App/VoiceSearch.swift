@@ -2,6 +2,7 @@ import Foundation
 import Observation
 @preconcurrency import Speech
 @preconcurrency import AVFoundation
+@preconcurrency import Intents
 
 enum VoiceSearchFailure: Error { case microphoneDenied, speechDenied, unavailable, carPlay }
 @MainActor protocol VoiceSearchCapturing: AnyObject {
@@ -11,6 +12,50 @@ enum VoiceSearchFailure: Error { case microphoneDenied, speechDenied, unavailabl
 struct VoiceSearchPlaybackLease {
     let active: Bool
     let restore: @MainActor () -> Void
+}
+
+struct VoiceSearchRecognitionUpdate: Sendable {
+    let text: String
+    let final: Bool
+}
+
+/// Speech and audio callbacks are delivered on framework queues. Construct them
+/// outside the UI actor and move only immutable recognition values back to it.
+enum VoiceSearchCallbacks {
+    nonisolated static func siriAuthorization(
+        using authorize: @Sendable (@escaping @Sendable (INSiriAuthorizationStatus) -> Void) -> Void = {
+            INPreferences.requestSiriAuthorization($0)
+        }
+    ) async -> INSiriAuthorizationStatus {
+        await withCheckedContinuation { continuation in
+            authorize { @Sendable status in continuation.resume(returning: status) }
+        }
+    }
+
+    nonisolated static func authorization(
+        using authorize: @Sendable (@escaping @Sendable (SFSpeechRecognizerAuthorizationStatus) -> Void) -> Void = {
+            SFSpeechRecognizer.requestAuthorization($0)
+        }
+    ) async -> SFSpeechRecognizerAuthorizationStatus {
+        await withCheckedContinuation { continuation in
+            authorize { @Sendable status in continuation.resume(returning: status) }
+        }
+    }
+
+    nonisolated static func audioTap(
+        append: @escaping @Sendable (AVAudioPCMBuffer) -> Void
+    ) -> @Sendable (AVAudioPCMBuffer, AVAudioTime) -> Void {
+        { @Sendable buffer, _ in append(buffer) }
+    }
+
+    nonisolated static func recognition(
+        deliver: @escaping @Sendable (VoiceSearchRecognitionUpdate) -> Void
+    ) -> @Sendable (SFSpeechRecognitionResult?, Error?) -> Void {
+        { @Sendable result, error in
+            deliver(VoiceSearchRecognitionUpdate(text: result?.bestTranscription.formattedString ?? "",
+                                                final: result?.isFinal == true || error != nil))
+        }
+    }
 }
 
 /// One user-requested utterance. This never selects media, sends playback
@@ -119,9 +164,7 @@ struct VoiceSearchPlaybackLease {
         stop(); let ticket = generation
         guard await AVAudioApplication.requestRecordPermission() else { throw VoiceSearchFailure.microphoneDenied }
         guard generation == ticket, !Task.isCancelled else { throw CancellationError() }
-        let authorization = await withCheckedContinuation { continuation in
-            SFSpeechRecognizer.requestAuthorization { continuation.resume(returning: $0) }
-        }
+        let authorization = await VoiceSearchCallbacks.authorization()
         guard authorization == .authorized else { throw VoiceSearchFailure.speechDenied }
         guard generation == ticket, !Task.isCancelled else { throw CancellationError() }
         guard let recognizer = SFSpeechRecognizer(locale: .current), recognizer.isAvailable else { throw VoiceSearchFailure.unavailable }
@@ -139,15 +182,15 @@ struct VoiceSearchPlaybackLease {
             let format = engine.inputNode.outputFormat(forBus: 0)
             guard format.sampleRate > 0, format.channelCount > 0 else { throw VoiceSearchFailure.unavailable }
             let sink = VoiceSearchBufferSink(request)
-            engine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in sink.append(buffer) }
+            engine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: format,
+                                        block: VoiceSearchCallbacks.audioTap { @Sendable buffer in sink.append(buffer) })
             self.engine = engine; self.request = request
-            recognition = recognizer.recognitionTask(with: request) { result, error in
-                let text = result?.bestTranscription.formattedString ?? "", final = result?.isFinal == true || error != nil
+            recognition = recognizer.recognitionTask(with: request, resultHandler: VoiceSearchCallbacks.recognition { @Sendable [weak self] update in
                 Task { @MainActor [weak self] in
                     guard let self, self.generation == ticket else { return }
-                    onText(text, final)
+                    onText(update.text, update.final)
                 }
-            }
+            })
             engine.prepare(); try engine.start()
         } catch { stop(); throw error }
     }

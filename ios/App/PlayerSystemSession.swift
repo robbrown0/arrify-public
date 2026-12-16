@@ -42,7 +42,7 @@
         let retired: [MPRemoteCommand] = [old.playCommand,old.pauseCommand,
             old.togglePlayPauseCommand,old.skipBackwardCommand,old.skipForwardCommand,
             old.changePlaybackPositionCommand,old.changePlaybackRateCommand,
-            old.nextTrackCommand,old.previousTrackCommand]
+            old.nextTrackCommand,old.previousTrackCommand,old.seekForwardCommand,old.seekBackwardCommand,old.likeCommand]
         for command in retired { command.isEnabled=false; command.removeTarget(nil) }
         session=MPNowPlayingSession(players:[player])
         session.automaticallyPublishesNowPlayingInfo=false

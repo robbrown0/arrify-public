@@ -108,6 +108,18 @@ final class SongIdentificationUITests: XCTestCase {
         XCTAssertTrue(app.buttons["taggedSong-12345"].waitForExistence(timeout: 10))
         XCTAssertEqual(app.staticTexts["taggedSongsCount"].label, "6 songs")
         XCTAssertTrue(app.buttons["taggedSong-90001"].exists, "Long titles need representative card coverage")
+        let identify = app.buttons["identifySong"].firstMatch
+        let sort = app.buttons["sortTaggedSongs"]
+        XCTAssertTrue(identify.isHittable); XCTAssertTrue(sort.isHittable)
+        XCTAssertGreaterThanOrEqual(identify.frame.width, 44); XCTAssertGreaterThanOrEqual(sort.frame.width, 44)
+        XCTAssertGreaterThanOrEqual(sort.frame.minY - identify.frame.maxY, 7.5, "Identify belongs above the separate sort target")
+        let originalOrder = sort.value as? String
+        XCTAssertTrue(originalOrder == "Newest first" || originalOrder == "Oldest first")
+        sort.tap()
+        XCTAssertEqual(sort.value as? String, originalOrder == "Newest first" ? "Oldest first" : "Newest first")
+        XCTAssertFalse(app.buttons["Newest first"].exists); XCTAssertFalse(app.buttons["Oldest first"].exists)
+        capture("Tagged song sort toggles directly with a directional icon", app)
+        sort.tap(); XCTAssertEqual(sort.value as? String, originalOrder)
         assertMusicBadgeStaysBesideContent(app)
         capture("Tagged songs library", app)
         app.buttons["taggedSong-12345"].tap()

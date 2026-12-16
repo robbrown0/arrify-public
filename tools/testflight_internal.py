@@ -105,6 +105,9 @@ def main():
         raise RuntimeError('Selected build does not match the requested audience')
     if audience == 'APP_STORE_ELIGIBLE':
         require_staged_build(api, build, app)
+    # Complete build metadata before waiting for Apple's testing state. The
+    # internal setup flow asks for What to Test before a build is added.
+    publish_internal_notes(api,build['id'],number,version)
     detail = api(f"/v1/builds/{build['id']}/buildBetaDetail")['data']['attributes']
     print('Internal build state:', detail.get('internalBuildState'), flush=True)
     groups = api(f'/v1/apps/{app}/betaGroups?limit=200')
@@ -125,7 +128,6 @@ def main():
     wait_for_internal_testing(api, build["id"])
     if audience == 'APP_STORE_ELIGIBLE':
         require_staged_build(api, build, app)
-    publish_internal_notes(api,build['id'],number,version)
     print(f'Arrify {version} ({number}) assigned to internal groups only. No beta-review submission.')
 
 if __name__ == '__main__':

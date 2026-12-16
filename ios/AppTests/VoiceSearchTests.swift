@@ -1,4 +1,7 @@
 import XCTest
+@preconcurrency import Speech
+@preconcurrency import AVFoundation
+@preconcurrency import Intents
 @testable import Arrify
 
 @MainActor final class VoiceSearchTests: XCTestCase {
@@ -67,6 +70,68 @@ import XCTest
         store.start { query = $0 }; try await wait { store.phase == .listening }
         capture.emit("Eric Clapton", final: false); capture.emit("", final: true)
         XCTAssertEqual(query, "Eric Clapton")
+    }
+    func testSpeechAuthorizationCallbackCanArriveOffMainAfterGrantAndOnReopen() async {
+        // Both calls enter from the UI actor, just like an initial permission
+        // response followed by a new launch with authorization already granted.
+        for _ in 0..<2 {
+            let status = await VoiceSearchCallbacks.authorization { callback in
+                DispatchQueue.global(qos: .userInitiated).async { callback(.authorized) }
+            }
+            XCTAssertEqual(status, .authorized)
+        }
+    }
+    func testSpeechAuthorizationDenialCanArriveOffMain() async {
+        let status = await VoiceSearchCallbacks.authorization { callback in
+            DispatchQueue.global(qos: .userInitiated).async { callback(.denied) }
+        }
+        XCTAssertEqual(status, .denied)
+    }
+    func testSiriAuthorizationUsesTheSameSafeFrameworkQueueBoundary() async {
+        let status = await VoiceSearchCallbacks.siriAuthorization { callback in
+            DispatchQueue.global(qos: .userInitiated).async { callback(.authorized) }
+        }
+        XCTAssertEqual(status, .authorized)
+    }
+    func testRealAudioTapCallbackStaysOnItsFrameworkQueue() async throws {
+        let probe = VoiceCallbackProbe()
+        let callback = VoiceSearchCallbacks.audioTap { @Sendable buffer in
+            probe.record(text: "", final: false, frames: buffer.frameLength)
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let format = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)!
+            let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 64)!
+            buffer.frameLength = 64
+            callback(buffer, AVAudioTime(sampleTime: 0, atRate: 48_000))
+        }
+        try await wait { probe.snapshot != nil }
+        XCTAssertEqual(probe.snapshot?.frames, 64)
+        XCTAssertEqual(probe.snapshot?.main, false)
+    }
+    func testRecognitionCompletionCopiesValuesBeforeUIActorDelivery() async throws {
+        let probe = VoiceCallbackProbe()
+        let callback = VoiceSearchCallbacks.recognition { @Sendable update in
+            probe.record(text: update.text, final: update.final, frames: 0)
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            callback(nil, NSError(domain: "VoiceSearchTest", code: 1))
+        }
+        try await wait { probe.snapshot != nil }
+        XCTAssertEqual(probe.snapshot?.text, "")
+        XCTAssertEqual(probe.snapshot?.final, true)
+        XCTAssertEqual(probe.snapshot?.main, false)
+    }
+}
+
+private final class VoiceCallbackProbe: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: (text: String, final: Bool, frames: UInt32, main: Bool)?
+    var snapshot: (text: String, final: Bool, frames: UInt32, main: Bool)? {
+        lock.lock(); defer { lock.unlock() }; return value
+    }
+    func record(text: String, final: Bool, frames: UInt32) {
+        lock.lock(); defer { lock.unlock() }
+        value = (text, final, frames, Thread.isMainThread)
     }
 }
 
