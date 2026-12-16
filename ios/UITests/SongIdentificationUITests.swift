@@ -2,11 +2,12 @@ import XCTest
 
 final class SongIdentificationUITests: XCTestCase {
     override func setUpWithError() throws { continueAfterFailure = false }
-    @MainActor private func launch(_ mode: String, largeText: Bool = false, taggedLayout: Bool = false) -> XCUIApplication {
+    @MainActor private func launch(_ mode: String, largeText: Bool = false, taggedLayout: Bool = false, playing: Bool = false) -> XCUIApplication {
         let app = XCUIApplication()
         app.launchEnvironment["ARRIFY_UI_TESTING"] = "1"
         app.launchEnvironment["ARRIFY_UI_IDENTIFICATION"] = mode
         if taggedLayout { app.launchEnvironment["ARRIFY_UI_TAGGED_LAYOUT"] = "1" }
+        if playing { app.launchEnvironment["ARRIFY_UI_ROW_PLAYBACK"] = "1" }
         app.launchArguments += ["-UIPreferredContentSizeCategoryName", largeText ? "UICTContentSizeCategoryAccessibilityXXXL" : "UICTContentSizeCategoryL"]
         app.launch()
         XCTAssertTrue(app.navigationBars["Arrify"].waitForExistence(timeout: 30))
@@ -80,7 +81,7 @@ final class SongIdentificationUITests: XCTestCase {
         XCTAssertFalse(app.staticTexts["songIdentificationListening"].exists)
     }
     @MainActor func testMatchIsAutomaticallySavedWithOptionalShazamAndLibraryActions() {
-        let app = launch("match", taggedLayout: true)
+        let app = launch("match", taggedLayout: true, playing: true)
         app.buttons["identifySong"].tap()
         XCTAssertTrue(app.staticTexts["identifiedSongTitle"].waitForExistence(timeout: 10))
         XCTAssertEqual(app.staticTexts["identifiedSongTitle"].label, "Just Like a Pill")
@@ -89,13 +90,27 @@ final class SongIdentificationUITests: XCTestCase {
         let librarySong = app.buttons["songRow-1"]
         for _ in 0..<5 where !librarySong.isHittable { app.swipeUp(velocity: .slow) }
         XCTAssertTrue(librarySong.waitForExistence(timeout: 10))
-        XCTAssertTrue(app.buttons["More options for Just Like a Pill"].exists)
-        let like = app.buttons["Add to Liked songs: Just Like a Pill"]
-        XCTAssertTrue(like.exists)
-        let more = app.buttons["More options for Just Like a Pill"]
-        XCTAssertGreaterThanOrEqual(more.frame.minX - like.frame.maxX, 7.5, "Like and More must have separate, spaced tap targets")
-        like.tap()
-        XCTAssertTrue(app.buttons["Remove from Liked songs: Just Like a Pill"].waitForExistence(timeout: 10))
+        let playing = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value CONTAINS %@", "Now playing"), object: librarySong)
+        XCTAssertEqual(XCTWaiter.wait(for: [playing], timeout: 10), .completed)
+        let card = app.descendants(matching: .any)["identifiedLibrarySong-1"].firstMatch
+        XCTAssertTrue(card.exists)
+        let more = card.buttons["More options for Just Like a Pill"]
+        XCTAssertTrue(more.isHittable)
+        XCTAssertGreaterThanOrEqual(librarySong.frame.width, 196, "The song keeps room for artwork and readable metadata")
+        XCTAssertGreaterThanOrEqual(more.frame.minX - librarySong.frame.maxX, 7.5)
+        XCTAssertFalse(card.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH %@", "tagAppleMusicLink")).firstMatch.exists)
+        XCTAssertFalse(card.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Popularity:")).firstMatch.exists)
+        more.tap()
+        for action in ["Add to Liked songs", "Share song", "Add to playlist", "Add to queue"] {
+            XCTAssertTrue(app.buttons[action].firstMatch.waitForExistence(timeout: 5), "The recognized library song uses Arrify's standard action menu")
+        }
+        XCTAssertTrue(app.buttons["Download"].firstMatch.exists || app.buttons["Remove Download"].firstMatch.exists)
+        app.buttons["Add to Liked songs"].firstMatch.tap()
+        let liked = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value CONTAINS %@", "Liked"), object: librarySong)
+        XCTAssertEqual(XCTWaiter.wait(for: [liked], timeout: 10), .completed)
+        more.tap()
+        XCTAssertTrue(app.buttons["Remove from Liked songs"].firstMatch.waitForExistence(timeout: 5))
+        app.buttons["Remove from Liked songs"].firstMatch.tap()
         capture("Song recognized and automatically saved", app)
         let shazam = app.buttons["addTagToShazamLibrary"]
         for _ in 0..<5 where !shazam.isHittable { app.swipeUp(velocity: .slow) }
@@ -115,10 +130,11 @@ final class SongIdentificationUITests: XCTestCase {
         XCTAssertGreaterThanOrEqual(sort.frame.minY - identify.frame.maxY, 7.5, "Identify belongs above the separate sort target")
         let originalOrder = sort.value as? String
         XCTAssertTrue(originalOrder == "Newest first" || originalOrder == "Oldest first")
+        capture("Paired sort arrows: \(originalOrder ?? "Unknown")", app)
         sort.tap()
         XCTAssertEqual(sort.value as? String, originalOrder == "Newest first" ? "Oldest first" : "Newest first")
         XCTAssertFalse(app.buttons["Newest first"].exists); XCTAssertFalse(app.buttons["Oldest first"].exists)
-        capture("Tagged song sort toggles directly with a directional icon", app)
+        capture("Paired sort arrows after changing direction", app)
         sort.tap(); XCTAssertEqual(sort.value as? String, originalOrder)
         assertMusicBadgeStaysBesideContent(app)
         capture("Tagged songs library", app)
@@ -147,16 +163,17 @@ final class SongIdentificationUITests: XCTestCase {
         capture("Contextual microphone access guidance", app)
     }
     @MainActor func testIdentificationKeepsControlsReachableWithLargeText() {
-        let app = launch("match", largeText: true, taggedLayout: true)
+        let app = launch("match", largeText: true, taggedLayout: true, playing: true)
         app.buttons["identifySong"].tap()
         XCTAssertTrue(app.staticTexts["identifiedSongTitle"].waitForExistence(timeout: 10))
         capture("Identified song with accessibility text", app)
-        let like = app.buttons["Add to Liked songs: Just Like a Pill"]
+        let song = app.buttons["songRow-1"]
         let more = app.buttons["More options for Just Like a Pill"]
-        for _ in 0..<12 where !like.isHittable || !more.isHittable { app.swipeUp(velocity: .slow) }
-        XCTAssertTrue(like.isHittable); XCTAssertTrue(more.isHittable)
-        XCTAssertGreaterThanOrEqual(like.frame.width, 44); XCTAssertGreaterThanOrEqual(more.frame.width, 44)
-        XCTAssertGreaterThanOrEqual(more.frame.minX - like.frame.maxX, 7.5, "Large-text action targets must never touch or overlap")
+        for _ in 0..<12 where !song.isHittable || !more.isHittable { app.swipeUp(velocity: .slow) }
+        XCTAssertTrue(song.isHittable); XCTAssertTrue(more.isHittable)
+        XCTAssertGreaterThanOrEqual(song.frame.width, 120); XCTAssertGreaterThanOrEqual(more.frame.width, 44)
+        XCTAssertTrue(more.frame.minX - song.frame.maxX >= 7.5 || song.frame.minY - more.frame.maxY >= 7.5,
+                      "Large-text metadata and menu must keep separate targets")
         capture("Song actions with accessibility text", app)
         let shazam = app.buttons["addTagToShazamLibrary"]
         for _ in 0..<12 where !shazam.isHittable { app.swipeUp(velocity: .slow) }

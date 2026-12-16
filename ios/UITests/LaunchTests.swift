@@ -868,6 +868,53 @@ final class LaunchTests: XCTestCase {
         XCTAssertEqual(app.buttons["Play queued Just Like a Pill"].value as? String ?? "", "", "An upcoming duplicate must not be marked current")
         let queueShot = XCTAttachment(screenshot: app.screenshot()); queueShot.name = "Queue current track and context"; queueShot.lifetime = .keepAlways; add(queueShot)
     }
+    @MainActor func testSongRowsKeepMetadataReadableWithPopularityAndLargerText() {
+        for category in ["UICTContentSizeCategoryL", "UICTContentSizeCategoryXXXL", "UICTContentSizeCategoryAccessibilityXXXL"] {
+            let app = XCUIApplication()
+            app.launchEnvironment["ARRIFY_UI_TESTING"] = "1"
+            app.launchEnvironment["ARRIFY_UI_ROW_PLAYBACK"] = "1"
+            app.launchEnvironment["ARRIFY_UI_ROW_LAYOUT"] = "1"
+            app.launchArguments += ["-UIPreferredContentSizeCategoryName", category]
+            app.launch()
+            XCTAssertTrue(app.navigationBars["Arrify"].waitForExistence(timeout: 30))
+            let username = app.textFields["username"]
+            for _ in 0..<6 where !username.exists || !username.isHittable { app.swipeUp(velocity: .slow) }
+            XCTAssertTrue(username.isHittable); username.tap(); username.typeText("row-layout")
+            let password = app.secureTextFields["password"]
+            for _ in 0..<6 where !password.isHittable { app.swipeUp(velocity: .slow) }
+            password.tap(); password.typeText("fixture")
+            for _ in 0..<6 where !app.buttons["signIn"].isHittable { app.swipeUp(velocity: .slow) }
+            app.buttons["signIn"].tap()
+            XCTAssertTrue(app.buttons["Library"].firstMatch.waitForExistence(timeout: 20) || app.buttons["tabletNavigationMenu"].waitForExistence(timeout: 5))
+            let songs = app.buttons["Songs"].firstMatch
+            if !songs.exists || !songs.isHittable {
+                let navigation = app.buttons["tabletNavigationMenu"]
+                if navigation.exists, navigation.isHittable { navigation.tap() }
+                else { app.buttons["Library"].firstMatch.tap() }
+            }
+            XCTAssertTrue(songs.waitForExistence(timeout: 10)); songs.tap()
+            let current = app.buttons["songRow-1"]
+            XCTAssertTrue(current.waitForExistence(timeout: 10))
+            XCTAssertEqual(current.label, "Play Tom and Jerry by John Mayer")
+            XCTAssertEqual(current.value as? String, "Now playing")
+            XCTAssertGreaterThanOrEqual(current.frame.width, 188, "Artwork and metadata must not collapse into a few letters per line")
+            if category == "UICTContentSizeCategoryL" { XCTAssertLessThanOrEqual(current.frame.height, 110) }
+            if category == "UICTContentSizeCategoryXXXL" { XCTAssertLessThanOrEqual(current.frame.height, 160) }
+            let like = app.buttons["Add to Liked songs: Tom and Jerry"]
+            let more = app.buttons["More options for Tom and Jerry"]
+            for _ in 0..<6 where !like.isHittable || !more.isHittable { app.swipeUp(velocity: .slow) }
+            XCTAssertTrue(like.isHittable); XCTAssertTrue(more.isHittable)
+            XCTAssertGreaterThanOrEqual(like.frame.width, 44); XCTAssertGreaterThanOrEqual(more.frame.width, 44)
+            XCTAssertGreaterThanOrEqual(more.frame.minX - like.frame.maxX, 7.5)
+            XCTAssertTrue(app.buttons["Popularity: 3 of 3. View sources"].exists)
+            let shot = XCTAttachment(screenshot: app.screenshot())
+            shot.name = "Readable current song with three coins — \(category)"; shot.lifetime = .keepAlways; add(shot)
+            like.tap()
+            XCTAssertTrue(app.buttons["Remove from Liked songs: Tom and Jerry"].waitForExistence(timeout: 10))
+            XCTAssertEqual(current.value as? String, "Now playing", "Liking must not interrupt playback")
+            app.terminate()
+        }
+    }
     @MainActor func testAccountDeletionRequiresConfirmationAndPassword() {
         let app = XCUIApplication()
         app.launchEnvironment["ARRIFY_UI_TESTING"] = "1"
