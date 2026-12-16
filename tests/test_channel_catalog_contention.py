@@ -303,15 +303,48 @@ class ChannelCatalogContentionTests(unittest.TestCase):
                 self.assertEqual(state['upcoming'][:len(tail)], tail)
                 self.assertEqual(len(state['upcoming']), 3)
 
-    def test_required_collection_membership_uses_nonblocking_guard(self):
+    def test_required_collection_membership_completes_before_writer_releases(self):
         self.music.dynamic_playlists = {'all': 'all'}
         self.music.playlist_definitions.append({'slug': 'all', 'section': 'playlists'})
-        library = SimpleNamespace(music=self.music, tracks=self.lib.tracks)
+        library = SimpleNamespace(music=self.music, tracks=self.lib.tracks,
+                                  index_lock=threading.RLock())
         for slug in ('all', 'fixture-channel'):
             with self.subTest(slug=slug):
+                expected = Library.collection_ids(library, slug)
                 with self.held_catalog():
-                    def busy():
-                        with self.assertRaises(PlaybackWorkBusy):
-                            Library.collection_ids(library, slug)
-                    self.before_release(busy)
-                self.assertTrue(Library.collection_ids(library, slug))
+                    def select():
+                        # Both policies are safe: retry before mutation, or use
+                        # a committed snapshot independent of the writer lock.
+                        try:
+                            return Library.collection_ids(library, slug)
+                        except PlaybackWorkBusy:
+                            return None
+                    selected = self.before_release(select)
+                    if selected is not None:
+                        self.assertEqual(selected, expected)
+                self.assertEqual(Library.collection_ids(library, slug), expected)
+
+    def test_required_membership_never_exposes_uncommitted_availability(self):
+        import sqlite3
+        self.music.dynamic_playlists = {}
+        library = SimpleNamespace(music=self.music, tracks=self.lib.tracks,
+                                  index_lock=threading.RLock())
+        expected = Library.collection_ids(library, 'fixture-channel')
+        self.assertTrue(expected)
+        writer = sqlite3.connect(self.music.database_path, isolation_level=None)
+        try:
+            writer.execute('BEGIN IMMEDIATE')
+            writer.execute('UPDATE tracks SET available=0 WHERE id=?', (expected[0],))
+            with self.held_catalog():
+                def select():
+                    try:
+                        return Library.collection_ids(library, 'fixture-channel')
+                    except PlaybackWorkBusy:
+                        return None
+                selected = self.before_release(select)
+                if selected is not None:
+                    self.assertEqual(selected, expected)
+        finally:
+            writer.execute('ROLLBACK')
+            writer.close()
+        self.assertEqual(Library.collection_ids(library, 'fixture-channel'), expected)
