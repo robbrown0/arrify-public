@@ -145,6 +145,20 @@ final class LaunchTests: XCTestCase {
         XCTAssertTrue(app.buttons["Library"].firstMatch.waitForExistence(timeout:20)); app.buttons["Library"].firstMatch.tap()
         XCTAssertTrue(app.buttons["Audiobooks"].firstMatch.waitForExistence(timeout:20)); app.buttons["Audiobooks"].firstMatch.tap()
         XCTAssertTrue(app.buttons["audiobook-book-one"].waitForExistence(timeout:20))
+        XCTAssertFalse(app.buttons["Listening settings"].exists, "Audiobook preferences belong in Settings")
+        let tabletSearch = app.textFields["tabletSearch"]
+        let search = tabletSearch.exists ? tabletSearch : app.searchFields.firstMatch
+        XCTAssertTrue(search.waitForExistence(timeout: 10)); XCTAssertTrue(search.isHittable)
+        XCTAssertGreaterThanOrEqual(search.frame.width, 200, "Books search must have a readable field instead of a narrow toolbar capsule")
+        if tabletSearch.exists {
+            XCTAssertEqual(app.searchFields.count, 0, "iPad must reuse its existing search header")
+            XCTAssertEqual(tabletSearch.label, "Search books, authors and narrators")
+        }
+        let shelf = XCTAttachment(screenshot: app.screenshot()); shelf.name = "Audiobooks with one aligned search and no duplicate settings"; shelf.lifetime = .keepAlways; add(shelf)
+        search.tap(); search.typeText("Anomaly\n")
+        XCTAssertTrue(app.segmentedControls["audiobookBrowseSections"].waitForExistence(timeout: 10), "Typing in the bookshelf must keep the audiobook search context")
+        XCTAssertEqual(search.value as? String, "Anomaly")
+        search.tap(); search.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 7) + "\n")
         let sections = app.segmentedControls["audiobookBrowseSections"]
         sections.buttons["Authors"].tap()
         XCTAssertTrue(app.buttons["A Writer"].waitForExistence(timeout:15)); app.buttons["A Writer"].tap()

@@ -22,6 +22,16 @@ struct AudiobookShelf: View {
     private var taskKey: String { shelf.requestKey + ":" + section + ":" + String(scenePhase == .active) }
     private var recoveryKey: String { taskKey + ":" + String(shelf.needsRecovery) }
     var body: some View {
+        Group {
+            if UIDevice.current.userInterfaceIdiom == .pad { shelfContent }
+            else {
+                shelfContent.searchable(text: $shelf.query,
+                    placement: .navigationBarDrawer(displayMode: .always),
+                    prompt: "Search books, authors, narrators")
+            }
+        }.preference(key: TabletAudiobookSearchPreference.self, value: true)
+    }
+    private var shelfContent: some View {
         ScrollView {
             VStack(alignment:.leading, spacing:20) {
                 Picker("Browse audiobooks", selection:$section) {
@@ -73,10 +83,8 @@ struct AudiobookShelf: View {
                 .environment(\.audiobookCoverRefresh,coverRefresh)
         }.accessibilityIdentifier("audiobookShelfScroll").background(Color.black).navigationTitle("Audiobooks")
             .onGeometryChange(for:CGRect.self) { $0.frame(in:.global) } action: { viewport = $0 }
-            .searchable(text:$shelf.query, prompt:section == "books" ? "Books, authors, narrators" : "Search " + section)
             .onChange(of:savedSort) { shelf.sort = savedSort }
             .onAppear { if savedSort == "release_date" { savedSort = "release" }; shelf.sort = savedSort }
-            .toolbar { NavigationLink { AudiobookSettings(books:model.books) } label: { Image(systemName:"slider.horizontal.3") }.accessibilityLabel("Listening settings") }
             .task(id:taskKey) {
                 guard scenePhase == .active else { return }
                 guard section == "books" else { return }

@@ -275,7 +275,7 @@ jobs:
             ONLY_TESTS=(-only-testing:ArrifyAppTests/MusicDownloadFilesTests -only-testing:ArrifyAppTests/PlaybackTransitionTests/testDownloadPresentationKeepsSavedFilesReadyAcrossPausePriorityAndAutomaticRetry -only-testing:ArrifyAppTests/PlaybackTransitionTests/testPermanentDownloadsPlayAndSkipMoreThanTwiceWithAllNetworkingBlocked -only-testing:ArrifyUITests/MusicDownloadUITests)
           fi
           if [ "$IDENTIFICATION_PRESENTATION_ONLY" = "true" ]; then
-            ONLY_TESTS=(-only-testing:ArrifyAppTests/VoiceSearchTests -only-testing:ArrifyUITests/SongIdentificationUITests -only-testing:ArrifyUITests/VoiceSearchUITests -only-testing:ArrifyUITests/LaunchTests/testSongRowsKeepMetadataReadableWithPopularityAndLargerText -only-testing:ArrifyUITests/LaunchTests/testCurrentTrackIsMarkedInListAndQueue)
+            ONLY_TESTS=(-only-testing:ArrifyAppTests/VoiceSearchTests -only-testing:ArrifyUITests/SongIdentificationUITests -only-testing:ArrifyUITests/VoiceSearchUITests -only-testing:ArrifyUITests/LaunchTests/testSongRowsKeepMetadataReadableWithPopularityAndLargerText -only-testing:ArrifyUITests/LaunchTests/testCurrentTrackIsMarkedInListAndQueue -only-testing:ArrifyUITests/LaunchTests/testAudiobookAuthorSeriesNavigationAndBookNumbers)
           fi
           if [ "$MUSIC_TRANSPORT_ONLY" = "true" ]; then
             ONLY_TESTS=(-only-testing:ArrifyUITests/MusicTransportUITests)
