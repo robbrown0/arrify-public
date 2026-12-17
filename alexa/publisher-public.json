@@ -1,0 +1,10 @@
+{
+  "skill_id": "amzn1.ask.skill.463213d7-9760-40f1-b9bf-7781db7317a6",
+  "client_id": "arrify-alexa-v1",
+  "origin": "https://arrify.robnets.com",
+  "redirect_uris": [
+    "https://layla.amazon.com/api/skill/link/M1PYF66PJ37CJG",
+    "https://pitangui.amazon.com/api/skill/link/M1PYF66PJ37CJG",
+    "https://alexa.amazon.co.jp/api/skill/link/M1PYF66PJ37CJG"
+  ]
+}

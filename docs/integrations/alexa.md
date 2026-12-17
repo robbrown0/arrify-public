@@ -1,0 +1,130 @@
+# Alexa / Echo integration
+
+The first version is a custom Alexa AudioPlayer skill named **Arrify Music**.
+Users link their own public HTTPS Arrify server, sign in on that server, and
+request songs, artists, albums and personal or accessible shared playlists.
+Its queue is independent of the iPhone, iPad and web playback queue.
+
+The skill uses Arrify's own HTTPS endpoint. Choose **Other → Custom → Provision
+your own → Start from Scratch** in Amazon's creation wizard. No Lambda ARN or
+AWS account is needed for this version. Amazon stopped accepting new Alexa-hosted
+skills on December 8, 2026; the existing web service is the hosting option here.
+
+## Account and trust boundaries
+
+The publisher must create an Amazon Developer account, accept Amazon's agreement,
+create the skill, authorize publishing access and complete Amazon certification.
+This work must not claim publication or physical Echo qualification before those
+steps actually succeed. Native default-music-provider integration is a separate
+Amazon program; it is not claimed by this custom skill.
+
+Account linking uses the authorization-code grant with mandatory S256 PKCE. The
+central linking page selects a server; login and consent happen on that server.
+The fixed publisher token endpoint unwraps the selected server's single-use code
+and forwards the PKCE exchange. It authenticates Amazon's OAuth client before
+forwarding and never forwards the publisher client secret to personal servers.
+Access/refresh token envelopes carry the public server origin and its opaque
+credential; they do not confer authority without that server validating the
+credential. Never log token envelopes, authorization headers or grant URLs.
+
+All personal-server requests resolve DNS once, reject private/non-global results,
+connect to a checked address with hostname/SNI certificate verification, refuse
+redirects and bound request/response sizes and timeouts. Echo stream URLs use
+public HTTPS on port 443. Local-only servers need a separately secured public
+HTTPS route before they can work with Amazon AudioPlayer.
+
+OAuth access tokens are Alexa-only and cannot authenticate to native/admin APIs.
+An Alexa refresh anchor appears in existing device sessions as **Alexa**. Existing
+device revocation, account freeze, password recovery and deletion revoke it.
+Refresh credentials are stored as digests and expire after 30 days of inactivity;
+hourly access tokens expire after one hour. Codes are single-use and expire after
+five minutes. Stream grants are scoped to one account, family, device, queue item,
+track and expiry, and recheck revocation while transmitting.
+
+## Voice and playback behavior
+
+- “Alexa, ask Arrify music to play my playlist Road Trip.”
+- “Alexa, ask Arrify music to play music by John Mayer.”
+- “Alexa, ask Arrify music to play the album Continuum.”
+- “Alexa, ask Arrify music to play Gravity by John Mayer.”
+- Pause, resume, next, previous, start over, shuffle and repeat/loop controls.
+
+Playlist requests preserve order unless shuffle is requested. Ambiguous names
+prompt for a clearer request rather than choosing another account's private
+playlist. PlaybackNearlyFinished queues the following item; PlaybackStarted
+commits the transition. Duplicate/stale events must not skip or replay tracks.
+
+## Server configuration
+
+The feature is disabled by default. Set `ARRIFY_ALEXA_CONFIG` to a regular JSON
+file readable only by the Arrify service account (mode `0600`). Personal servers
+use the public client ID and exact redirects from `alexa/publisher-public.json`:
+
+```json
+{
+  "enabled": true,
+  "client_id": "arrify-alexa-v1",
+  "redirect_uris": [
+    "https://layla.amazon.com/api/skill/link/M1PYF66PJ37CJG",
+    "https://pitangui.amazon.com/api/skill/link/M1PYF66PJ37CJG",
+    "https://alexa.amazon.co.jp/api/skill/link/M1PYF66PJ37CJG"
+  ]
+}
+```
+
+The publisher alone also supplies `skill_id` and `broker_secret_file`. The latter
+points to a separate `0600` file containing a random 43–128 character base64url
+secret. Never distribute that secret to personal servers. The configured public
+origin must be a public HTTPS hostname on port 443. Integration requests require
+TLS, or HTTPS forwarding headers from the existing explicitly trusted proxy.
+All Amazon webhook requests require the documented SHA-256 signature, trusted
+certificate chain, current timestamp and the configured skill ID.
+
+## Developer console and publication
+
+Generate the development package with:
+
+```sh
+python3 tools/alexa_package.py --output /private/alexa-development
+```
+
+Import `skill-package/interactionModels/custom/en-US.json` into the Custom
+interaction model's JSON editor, save and build. Enable **AudioPlayer** under
+Interfaces. Set the HTTPS Endpoint to
+`https://arrify.robnets.com/api/v1/alexa/skill`, using a trusted public certificate.
+
+Account linking uses the authorization URL `https://arrify.robnets.com/alexa/link`
+and token URL `https://arrify.robnets.com/api/v1/alexa/broker/token`. Select
+authorization code, enable PKCE S256, use client ID `arrify-alexa-v1`, HTTP Basic
+client authentication, scope `music:play` and a 3600 second token lifetime. The
+publisher secret must match its private server configuration. Leave app-to-app
+and voice linking disabled for this version. Users may enable the skill without
+linking to hear help; playback asks them to link first.
+
+Before certification, create a dedicated review account with generated or
+otherwise licensed test audio and a playlist named **Review Mix**. Supply its
+server, username and password in a `0600` JSON file. Regenerate the package with
+`--review-account-file` and optionally `--publisher-secret-file`; private output
+must be outside the repository. Only the private manifest contains review login
+instructions. Do not submit the development placeholder instructions.
+
+Qualify the real Amazon model build, account linking and playback on an Echo
+before submission. Synthetic signed-request tests do not prove Amazon has
+accepted the configuration. Submit through the owning Amazon developer account;
+publication depends on Amazon certification. An owner-authorized ASK CLI profile
+or console access is needed to change and submit that draft.
+
+## Primary guidance
+
+- [Amazon AudioPlayer](https://developer.amazon.com/en-US/docs/alexa/custom-skills/use-long-form-audio.html)
+- [AudioPlayer events and directives](https://developer.amazon.com/en-US/docs/alexa/custom-skills/audioplayer-interface-reference.html)
+- [Account linking with PKCE](https://developer.amazon.com/docs/alexaplus/account-linking/configure-authorization-code-grant)
+- [Music-provider program](https://developer.amazon.com/en-US/docs/alexa/music-skills/understand-the-music-skill-api.html)
+- [Host a Custom Skill as a Web Service](https://developer.amazon.com/en-US/docs/alexa/custom-skills/host-a-custom-skill-as-a-web-service.html)
+- [Deprecated Alexa features](https://www.developer.amazon.com/en-US/docs/alexa/ask-overviews/deprecated-features.html)
+- [Apple Music commands](https://support.apple.com/en-us/119922)
+- [Spotify Alexa commands](https://community.spotify.com/forum/en/kb/articles/940-how-to-play-music-with-alexa)
+
+Deployment, account-linking configuration and certification assets are generated
+from the tested skill package; client secrets belong only in private configuration.
+The integration stays disabled until its publisher/client configuration is installed.
