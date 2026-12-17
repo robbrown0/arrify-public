@@ -27,7 +27,7 @@ def model():
     for name in ['Pause', 'Resume', 'Stop', 'Cancel', 'Next', 'Previous', 'StartOver', 'Repeat',
                  'ShuffleOn', 'ShuffleOff', 'LoopOn', 'LoopOff', 'Help', 'Fallback']:
         intents.append({'name': 'AMAZON.' + name + 'Intent', 'samples': []})
-    return {'interactionModel': {'languageModel': {'invocationName': 'arrify', 'intents': intents, 'types': []}}}
+    return {'interactionModel': {'languageModel': {'invocationName': 'r. f. i.', 'intents': intents, 'types': []}}}
 
 
 def manifest(public):
@@ -37,10 +37,9 @@ def manifest(public):
         'publishingInformation': {'locales': {'en-US': {
             'name': 'Arrify',
             'summary': 'Play songs, artists, albums and playlists from your own Arrify server.',
-            'description': 'Bring your personal Arrify music library to your Echo. Link your public HTTPS Arrify server and approved account in the Alexa app, then ask Arrify for a song, an artist, an album, or one of your playlists. Pause, resume, skip, shuffle, and repeat using familiar Alexa controls. The skill requires an Arrify server with Alexa enabled and music you have permission to stream. It does not include a commercial music catalog or control the native iPhone/iPad playback queue.',
-            'examplePhrases': ['Alexa, ask Arrify to play my playlist Road Trip',
-                'Alexa, ask Arrify to play music by John Mayer',
-                'Alexa, ask Arrify to play the album Continuum'],
+            'description': 'Bring your personal Arrify music library to Alexa. Link your public HTTPS Arrify server and approved account in the Alexa app. Say "Alexa, open Arrify" (pronounced ar-if-eye), wait for the welcome, then say "play my playlist Road Trip", "play music by John Mayer", "play the album Continuum", or a song name after "play". Alexa registers the spoken name as "R. F. I.". Pause, resume, skip, shuffle, and repeat using familiar Alexa controls. The skill requires an Arrify server with Alexa enabled and music you have permission to stream. Its queue is independent of native iPhone/iPad playback.',
+            'examplePhrases': ['Alexa, open R. F. I.', 'Alexa, ask R. F. I. for help',
+                'Alexa, launch R. F. I.'],
             'keywords': ['music', 'playlists', 'personal library', 'arrify'],
             'smallIconUri': origin + '/alexa-assets/en-US_smallIcon.png',
             'largeIconUri': origin + '/alexa-assets/en-US_largeIcon.png'}},
@@ -100,7 +99,8 @@ def main():
         development['manifest']['publishingInformation']['testingInstructions'] = (
             'Link the skill using this dedicated test server and account. Server: '+review['server']+
             '; username: '+review['username']+'; password: '+review['password']+
-            '. This account contains generated test audio only. Ask Arrify to play my playlist Review Mix. '
+            '. This account contains generated test audio only. Say "Alexa, open R. F. I.", wait for the welcome, '
+            'then say "play my playlist Review Mix". Use this two-step flow for music requests. '
             'Test pause, resume, next, previous, shuffle, artist and album requests. Credentials are for Amazon certification only.')
     args.output.mkdir(parents=True, exist_ok=True)
     if args.publisher_secret_file or args.review_account_file:

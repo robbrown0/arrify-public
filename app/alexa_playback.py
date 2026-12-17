@@ -144,7 +144,18 @@ class AlexaPlayback:
             ('alexa-stream-v1:' + body).encode(), 'sha256')).decode().rstrip('=')
         return body + '.' + signature
 
-    def stream_identity(self, token, tid, role, check_expiry=True):
+    def item_valid(self, claims):
+        """Recheck a previously verified item without retaining its signed URL."""
+        if not self.auth.family_valid(claims['u'], claims['f']):
+            return False
+        with self.a.lock:
+            row = self.a.db.execute('SELECT state FROM alexa_playback WHERE family=? AND device=?',
+                (claims['f'], claims['d'])).fetchone()
+        state = json.loads(row['state']) if row else {}
+        return any(item and item['token'] == claims['item'] and item['id'] == claims['t']
+                   for item in (state.get('current'), state.get('queued')))
+
+    def stream_claims(self, token, tid, role, check_expiry=True):
         try:
             if not isinstance(token, str) or len(token) > 1800:
                 raise ValueError()
@@ -156,18 +167,14 @@ class AlexaPlayback:
                 raise ValueError()
             if check_expiry and int(self.now()) >= claims['x']:
                 raise ValueError()
-            if not self.auth.family_valid(claims['u'], claims['f']):
+            if not self.item_valid(claims):
                 raise ValueError()
-            with self.a.lock:
-                row = self.a.db.execute('SELECT state FROM alexa_playback WHERE family=? AND device=?',
-                    (claims['f'], claims['d'])).fetchone()
-            state = json.loads(row['state']) if row else {}
-            allowed = [state.get('current'), state.get('queued')]
-            if not any(item and item['token'] == claims['item'] and item['id'] == tid for item in allowed):
-                raise ValueError()
-            return {'id': claims['u']}
+            return claims
         except (ValueError, TypeError, KeyError, UnicodeError, OverflowError):
             raise PermissionError('This Alexa playback link is no longer authorized.') from None
+
+    def stream_identity(self, token, tid, role, check_expiry=True):
+        return {'id': self.stream_claims(token, tid, role, check_expiry)['u']}
 
     @staticmethod
     def new_item(tid):

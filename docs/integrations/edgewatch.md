@@ -51,15 +51,22 @@ Example response (illustrative):
 ## Edgewatch implementation
 
 1. Poll from the **Edgewatch backend**. Replace its Arrify session collection with each successful response; an empty `sessions` array means nobody has fresh playback telemetry. Do not retain stale entries as playing.
-2. Identify users by `user.id`, label by `display_name`, and identify a playback occurrence by `session_id`. There is at most one current output per Arrify user. Multiple users can play simultaneously.
-3. Display `title`, `creator` (artist or author), optional `album`, `device`, and `output`. `media_type` is `music` or `audiobook`; `source` is `library`, `audiobookshelf`, `apple_music`, or `spotify`.
+2. Identify users by `user.id`, label by `display_name`, and identify a playback occurrence by `session_id`. Native playback has one current output per user. Alexa has an independent queue, so the same user may have native and Sonos sessions simultaneously; do not collapse them by user ID.
+3. Display `title`, `creator` (artist or author), optional `album`, `device`, and `output`. `media_type` is `music` or `audiobook`; `source` is `library`, `audiobookshelf`, `apple_music`, `spotify`, or `alexa`. Observed Alexa/Sonos sessions use `client_type: "alexa"`, the configured room name as `device`, and `Sonos` as `output`.
 4. Treat only `playing: true` as confirmed playing. Fresh paused/buffering/interrupted/recovering/failed/needs-gesture sessions may also be returned. External provider error state may be `error`. Playback intent that has not been acknowledged is buffering, not playing.
 5. Positions and durations are **seconds**, timestamps are **Unix seconds**. `position_seconds` is the last client-reported position, not server-interpolated. Unknown duration is 0. Avoid a progress bar when duration is unknown. For audiobook speed changes, use reported positions rather than assuming 1x playback.
-6. Music/provider heartbeats expire after 20 seconds; audiobook reports expire after 60 seconds. `expires_at` is authoritative for each item. Use the response's `server_time` to compute remaining freshness if machine clocks differ. On polling failure, mark the source unavailable and expire sessions locally; do not keep showing old playback indefinitely.
+6. Music/provider heartbeats and Sonos observations expire after 20 seconds; audiobook reports expire after 60 seconds. `expires_at` is authoritative for each item. Use the response's `server_time` to compute remaining freshness if machine clocks differ. On polling failure, mark the source unavailable and expire sessions locally; do not keep showing old playback indefinitely.
 7. Fetch artwork on the Edgewatch backend and serve/cache it to the UI. If `cover_requires_auth` is true, resolve the relative URL against the configured Arrify origin and send the **same bearer header**. Only send this header to that origin, never forward it to redirects or external hosts. For `cover_requires_auth: false`, a non-null URL is an HTTPS provider CDN image; fetch it **without** the Arrify token. A null URL means no cover is available.
 8. Cache successful artwork per `(source, media_id, cover_url)` for up to five minutes within Edgewatch, and clear the corresponding displayed cover on a media change. Cover requests can return 404 after playback changes; refresh the snapshot. A 204 means temporarily unavailable cover; use a placeholder and retry on a later poll. Music without its own art may return Arrify's branding image. An image failure must not hide the playback card.
 
 Authentication failures are 401, unknown/no-longer-current covers are 404, the shared integration request limit is 120 requests/minute (429), and an unconfigured integration is 503. JSON is not cacheable. The response deliberately excludes stream URLs, playback grants, filesystem paths, account tokens, listening history, and queues.
+
+Alexa/Sonos reporting requires the optional administrator-configured LAN observer
+described in [Alexa integration](alexa.md#optional-sonos-playback-reporting). It
+uses actual player status, not playback intent or the number of open HTTP
+transfers. Buffered Sonos audio may keep playing with `active_streams: 0`.
+Unconfigured speakers and Echo devices are not inferred to be playing from a
+stored Alexa queue.
 
 ## Provisioning and rotation (Arrify operator)
 
