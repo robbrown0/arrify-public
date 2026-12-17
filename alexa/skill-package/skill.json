@@ -4,13 +4,13 @@
     "publishingInformation": {
       "locales": {
         "en-US": {
-          "name": "Arrify Music",
+          "name": "Arrify",
           "summary": "Play songs, artists, albums and playlists from your own Arrify server.",
-          "description": "Bring your personal Arrify music library to your Echo. Link your public HTTPS Arrify server and approved account in the Alexa app, then ask Arrify music for a song, an artist, an album, or one of your playlists. Pause, resume, skip, shuffle, and repeat using familiar Alexa controls. The skill requires an Arrify server with Alexa enabled and music you have permission to stream. It does not include a commercial music catalog or control the native iPhone/iPad playback queue.",
+          "description": "Bring your personal Arrify music library to your Echo. Link your public HTTPS Arrify server and approved account in the Alexa app, then ask Arrify for a song, an artist, an album, or one of your playlists. Pause, resume, skip, shuffle, and repeat using familiar Alexa controls. The skill requires an Arrify server with Alexa enabled and music you have permission to stream. It does not include a commercial music catalog or control the native iPhone/iPad playback queue.",
           "examplePhrases": [
-            "Alexa, ask Arrify music to play my playlist Road Trip",
-            "Alexa, ask Arrify music to play music by John Mayer",
-            "Alexa, ask Arrify music to play the album Continuum"
+            "Alexa, ask Arrify to play my playlist Road Trip",
+            "Alexa, ask Arrify to play music by John Mayer",
+            "Alexa, ask Arrify to play the album Continuum"
           ],
           "keywords": [
             "music",

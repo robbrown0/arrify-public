@@ -1,6 +1,6 @@
 # Alexa / Echo integration
 
-The first version is a custom Alexa AudioPlayer skill named **Arrify Music**.
+The first version is a custom Alexa AudioPlayer skill named **Arrify**.
 Users link their own public HTTPS Arrify server, sign in on that server, and
 request songs, artists, albums and personal or accessible shared playlists.
 Its queue is independent of the iPhone, iPad and web playback queue.
@@ -43,10 +43,10 @@ track and expiry, and recheck revocation while transmitting.
 
 ## Voice and playback behavior
 
-- “Alexa, ask Arrify music to play my playlist Road Trip.”
-- “Alexa, ask Arrify music to play music by John Mayer.”
-- “Alexa, ask Arrify music to play the album Continuum.”
-- “Alexa, ask Arrify music to play Gravity by John Mayer.”
+- “Alexa, ask Arrify to play my playlist Road Trip.”
+- “Alexa, ask Arrify to play music by John Mayer.”
+- “Alexa, ask Arrify to play the album Continuum.”
+- “Alexa, ask Arrify to play Gravity by John Mayer.”
 - Pause, resume, next, previous, start over, shuffle and repeat/loop controls.
 
 Playlist requests preserve order unless shuffle is requested. Ambiguous names

@@ -12,7 +12,7 @@ INTENTS = {
 }
 EVENTS = {'PlaybackStarted': 'started', 'PlaybackStopped': 'stopped', 'PlaybackFinished': 'finished',
           'PlaybackNearlyFinished': 'nearly_finished', 'PlaybackFailed': 'failed'}
-HELP = 'Ask Arrify music to play a song, music by an artist, an album, or one of your playlists.'
+HELP = 'Ask Arrify to play a song, music by an artist, an album, or one of your playlists.'
 
 
 def response(speech=None, *, directives=None, link=False, end=True):
@@ -74,7 +74,7 @@ def handle(event, perform=transport.request):
             return response('Welcome to Arrify. ' + HELP, end=False)
         device = context.get('System', {}).get('device', {})
         if not audio_event and 'AudioPlayer' not in device.get('supportedInterfaces', {}):
-            return response('Please ask Arrify music on an Echo or another Alexa device that supports music playback.')
+            return response('Please ask Arrify on an Echo or another Alexa device that supports music playback.')
         player = context.get('AudioPlayer', {})
         data = {'device_id': device.get('deviceId'),
                 'request_id': request.get('requestId'), 'token': player.get('token'),
