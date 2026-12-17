@@ -13,7 +13,7 @@ INTENTS = {
 }
 EVENTS = {'PlaybackStarted': 'started', 'PlaybackStopped': 'stopped', 'PlaybackFinished': 'finished',
           'PlaybackNearlyFinished': 'nearly_finished', 'PlaybackFailed': 'failed'}
-HELP = 'Ask Arrify to play a song, music by an artist, an album, or one of your playlists.'
+HELP = 'Say play, followed by a song name; play music by an artist; play the album and its name; or play my playlist and its name.'
 
 
 def speech_output(message):

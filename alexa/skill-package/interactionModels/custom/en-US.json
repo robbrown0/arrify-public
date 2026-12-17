@@ -1,7 +1,7 @@
 {
   "interactionModel": {
     "languageModel": {
-      "invocationName": "arrify",
+      "invocationName": "r. f. i.",
       "intents": [
         {
           "name": "PlaySongIntent",

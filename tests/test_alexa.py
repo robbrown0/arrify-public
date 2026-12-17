@@ -329,7 +329,7 @@ class PublicServerTests(unittest.TestCase):
         self.assertEqual(result['response']['directives'][0]['type'], 'AudioPlayer.Play')
         self.assertTrue(result['response']['shouldEndSession'])
 
-        # The deployed model uses music-specific slots; older requests use query.
+        # Older rollout requests used music-specific slots; preserve compatibility.
         for intent, slot in [('PlaySongIntent', 'song'), ('PlayArtistIntent', 'artist'),
                              ('PlayAlbumIntent', 'album'), ('PlayPlaylistIntent', 'playlist')]:
             event['request']['intent'] = {'name': intent, 'slots': {slot: {'value': 'A private library name'}}}
@@ -344,8 +344,7 @@ class PublicServerTests(unittest.TestCase):
         self.assertEqual(''.join(root.itertext()), message)
         self.assertEqual(root.find('sub').attrib['alias'], 'are if eye')
         self.assertIsNone(root.find('song'))
-        reprompt = ElementTree.fromstring(reply['reprompt']['outputSpeech']['ssml'])
-        self.assertEqual(reprompt.find('sub').attrib['alias'], 'are if eye')
+        self.assertEqual(reply['reprompt']['outputSpeech'], {'type': 'PlainText', 'text': alexa_skill.HELP})
 
     def test_help_offers_account_linking_before_music_requests(self):
         event = {'request': {'type': 'IntentRequest', 'intent': {'name': 'AMAZON.HelpIntent'}}}

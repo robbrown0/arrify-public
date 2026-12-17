@@ -41,6 +41,37 @@ def item(user, kind, source, media_id, title, creator, album, device, state,
     }
 
 
+def alexa_sessions(server):
+    integration = getattr(server, 'alexa', None)
+    observer = getattr(integration, 'sonos', None)
+    if observer is None:
+        return []
+    # Network reads happen outside account/library locks. Only verified Alexa
+    # audio on configured Sonos players is eligible; intent is not playback.
+    result = []
+    for observed in observer.snapshot():
+        claims = observed['claims']
+        with server.accounts.lock:
+            user = server.accounts.db.execute('''SELECT u.id,u.username,
+                coalesce(nullif(p.display_name,''),u.username) display_name FROM users u
+                LEFT JOIN profiles p ON p.user_id=u.id
+                WHERE u.id=? AND u.approved=1 AND u.frozen=0 AND u.deleted_at=0''', (claims['u'],)).fetchone()
+            if not user or not integration.playback.item_valid(claims):
+                continue
+        with server.library.index_lock:
+            track = server.library.tracks.get(claims['t'])
+            track = dict(track) if track else None
+        if track:
+            tid = track['id']
+            identity = f'{claims["d"]}:{claims["item"]}:{observed["address"]}'
+            row = item(user, 'music', 'alexa', tid, track.get('title'), track.get('artist'), track.get('album'),
+                observed['device'], observed['state'], observed['position'], observed['duration'] or track.get('duration'),
+                observed['seen'], MUSIC_WINDOW, identity, f'{PREFIX}/artwork/{user["id"]}/music/{tid}', 'Sonos')
+            row['client_type'] = 'alexa'
+            result.append(row)
+    return result
+
+
 def snapshot(server, now=None):
     now = time.time() if now is None else now
     a, lib = server.accounts, server.library
@@ -102,7 +133,9 @@ def snapshot(server, now=None):
                 e.get('device_name'), state, e.get('position'), e.get('duration'), e['seen'], MUSIC_WINDOW,
                 f'{e.get("epoch")}:{e["entry_id"]}', cover))
         if candidates: result.append(max(candidates, key=lambda x: x['last_seen_at']))
-    result.sort(key=lambda x: x['user']['id'])
+    # Alexa owns a separate queue and may play alongside the user's native app.
+    result.extend(alexa_sessions(server))
+    result.sort(key=lambda x: (x['user']['id'], x['session_id']))
     return {'schema_version': 1, 'server_time': now, 'poll_after_seconds': 5,
             'sessions': result, 'summary': {'sessions': len(result), 'playing': sum(x['playing'] for x in result)}}
 

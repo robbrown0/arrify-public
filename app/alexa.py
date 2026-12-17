@@ -10,6 +10,7 @@ import sys
 from urllib.parse import urlsplit
 from .alexa_auth import AlexaAuth, OAuthError
 from .alexa_playback import AlexaPlayback
+from .alexa_sonos import SonosObserver
 from .alexa_verify import RequestVerifier
 from . import alexa_transport as transport
 
@@ -44,6 +45,8 @@ def configuration(value, public_origin):
                 or parsed.query or parsed.fragment):
             raise ValueError('Only exact Amazon account-linking redirects are supported.')
     result = {'client_id': client, 'redirect_uris': redirects, 'origin': transport.origin(public_origin)}
+    if 'sonos_players' in value:
+        result['sonos_players'] = value['sonos_players']
     if value.get('broker_secret_file'):
         secret = read_private(value['broker_secret_file']).strip()
         if not re.fullmatch(r'[A-Za-z0-9_-]{43,128}', secret):
@@ -61,6 +64,12 @@ class AlexaIntegration:
         self.s, self.config = server, config
         self.auth = AlexaAuth(server.accounts, config)
         self.playback = AlexaPlayback(server, self.auth)
+        try:
+            self.sonos = SonosObserver(self.playback, self.auth.origin, config.get('sonos_players'))
+        except ValueError:
+            # Optional telemetry configuration cannot disable Alexa playback.
+            self.sonos = SonosObserver(self.playback, self.auth.origin, None)
+            print('Sonos playback reporting is disabled: check its private configuration.', file=sys.stderr)
         self.verifier = RequestVerifier(config['skill_id'], on_fetch=lambda:
             server.accounts.rate_limit(('alexa-certificate-fetch',), 12, 60)) if config.get('skill_id') else None
 

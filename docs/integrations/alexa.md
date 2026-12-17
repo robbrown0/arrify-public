@@ -1,4 +1,4 @@
-# Alexa / Echo integration
+# Alexa integration
 
 The first version is a custom Alexa AudioPlayer skill named **Arrify**.
 Users link their own public HTTPS Arrify server, sign in on that server, and
@@ -43,11 +43,17 @@ track and expiry, and recheck revocation while transmitting.
 
 ## Voice and playback behavior
 
-- “Alexa, ask Arrify to play my playlist Road Trip.”
-- “Alexa, ask Arrify to play music by John Mayer.”
-- “Alexa, ask Arrify to play the album Continuum.”
-- “Alexa, ask Arrify to play Gravity by John Mayer.”
-- Pause, resume, next, previous, start over, shuffle and repeat/loop controls.
+Say **“Alexa, open Arrify”**, pronounced **ar-if-eye**, and wait for the welcome.
+Then request “play my playlist Road Trip”, “play music by John Mayer”, “play the
+album Continuum”, or “play Gravity by John Mayer”. Keep music examples in this
+two-step form: Alexa+ has routed complete one-shot playback requests to a
+different skill even when launch and the in-session request both succeed.
+
+Pause, resume, next, previous, start over, shuffle and repeat/loop commands are
+implemented. Physical qualification must cover each target device before support
+is claimed. Sonos One launch and playlist playback have been confirmed.
+Pause/resume, skip and automatic track transitions on that speaker still need
+physical qualification before publication.
 
 Playlist requests preserve order unless shuffle is requested. Ambiguous names
 prompt for a clearer request rather than choosing another account's private
@@ -61,8 +67,10 @@ query and resolve its artist suffix against the linked server's own library.
 Qualify both intent selection and captured slot values using Amazon's profiler,
 then test complete invocations and playback on a real Echo.
 
-The invocation name is **arrify**, pronounced **ar-if-eye**. Spoken responses use
-an SSML substitution for this brand name while escaping library text. A standard
+The display name is **Arrify**. The registered invocation is **`r. f. i.`**, matching
+the actual Alexa voice transcript of **ar-if-eye**. This registration fixed
+physical Sonos launch; it is not an additional alias. Spoken responses use an
+SSML substitution for the brand name while escaping library text. A standard
 custom skill exposes one invocation name; extra name-free launch phrases have
 separate Amazon eligibility requirements. Test alternate spellings as recognition
 variants, rather than claiming they are registered aliases.
@@ -92,6 +100,35 @@ origin must be a public HTTPS hostname on port 443. Integration requests require
 TLS, or HTTPS forwarding headers from the existing explicitly trusted proxy.
 All Amazon webhook requests require the documented SHA-256 signature, trusted
 certificate chain, current timestamp and the configured skill ID.
+
+### Optional Sonos playback reporting
+
+Alexa/Sonos queues are independent of native playback. An open HTTP audio
+transfer is not a listening heartbeat: the speaker can continue playing buffered
+audio after it closes the transfer. Do not infer an entire-file download or a
+stopped speaker from `active_streams` alone.
+
+For an Arrify server on the same LAN as Sonos, an administrator can add this
+optional block to its private Alexa configuration:
+
+```json
+"sonos_players": [{"address": "192.168.1.50", "name": "Bedroom"}]
+```
+
+After deployment, the EdgeWatch feed can query those players' read-only transport
+and position status. Configure at most four fixed RFC1918 IPv4 addresses; port
+1400 and the two status actions are fixed. No discovery or player controls are
+used. Each player has a 1.5 second overall network deadline and a bounded XML
+response. Polls are cached for five seconds and observations expire after twenty
+seconds; a failed refresh removes that player's entry. Invalid optional observer
+configuration leaves Alexa playback enabled.
+
+Only a playing or paused URI from this exact Arrify origin with a verified Alexa
+audio grant and current authorized queue item is reported. Buffered playback can
+outlive the URL's initial expiry, but account revocation and item replacement are
+checked on every feed read. Signed URLs are never exported or retained in the
+observation cache. This reports actual Sonos status without modifying Alexa
+callback state, native ownership, listening history or playback queues.
 
 ## Developer console and publication
 
