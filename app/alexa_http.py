@@ -82,6 +82,7 @@ def get(handler, path, query):
 def stream(handler, integration, uid, token, tid):
     server = handler.server
     row, filename = server.library.music._track_file(tid)
+    row = dict(row)
     handler.stream_prepare_started = time.perf_counter()
     handler.active_stream_key = server.active_streams.open(uid, tid, 'mp3')
     checked = 0

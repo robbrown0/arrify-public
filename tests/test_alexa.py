@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import subprocess
 import tempfile
 import threading
 import time
@@ -409,7 +410,8 @@ class AlexaHTTPTests(Fixture):
     def test_echo_media_supports_head_ranges_and_immediate_revocation(self):
         path = Path(self.directory.name)/'fixture.mp3'
         path.write_bytes(b'ID3' + b'a'*253)
-        self.library.music = SimpleNamespace(_track_file=lambda tid: ({'mime_type': 'audio/mpeg'}, str(path)))
+        row = self.a.db.execute("SELECT 'audio/mpeg' AS mime_type").fetchone()
+        self.library.music = SimpleNamespace(_track_file=lambda tid: (row, str(path)))
         selected = self.play('play', kind='song', query='First song')['play']
         url = urlsplit(selected['url'])
         route = url.path+'?'+url.query
@@ -423,6 +425,23 @@ class AlexaHTTPTests(Fixture):
         family = self.auth.identity(self.tokens['access_token'])['family']
         NativeSessions(self.a).revoke(self.uid, family)
         self.assertEqual(self.request('GET', route)[0], 403)
+
+    def test_lossless_catalog_source_is_served_as_decodable_mp3(self):
+        from app.render_cache import RenderCache
+        path = Path(self.directory.name)/'fixture.flac'
+        subprocess.run(['ffmpeg', '-v', 'error', '-nostdin', '-threads', '1', '-filter_threads', '1',
+            '-f', 'lavfi', '-i', 'sine=frequency=440:duration=1', '-threads', '1', str(path)], check=True)
+        row = self.a.db.execute("SELECT 'audio/flac' AS mime_type").fetchone()
+        self.library.music = SimpleNamespace(_track_file=lambda tid: (row, str(path)))
+        self.http.render_cache = RenderCache(self.directory.name)
+        selected = self.play('play', kind='song', query='First song')['play']
+        url = urlsplit(selected['url'])
+        status, body = self.request('GET', url.path+'?'+url.query)
+        self.assertEqual(status, 200)
+        self.assertEqual(self.last_headers['Content-Type'], 'audio/mpeg')
+        self.assertGreater(len(body), 1000)
+        subprocess.run(['ffmpeg', '-v', 'error', '-nostdin', '-threads', '1', '-i', 'pipe:0',
+                        '-f', 'null', '-'], input=body, check=True)
 
     def test_publisher_secret_is_never_forwarded_to_a_personal_server(self):
         wrapped = alexa_transport.envelope('https://personal.example.com', 'c'*43)
