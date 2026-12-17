@@ -11,30 +11,19 @@ ROOT = Path(__file__).resolve().parent.parent
 def model():
     intents = []
     samples = {
-        'PlaySongIntent': ('song', 'AMAZON.MusicRecording', [
-            'play {song}', 'play the song {song}', 'play a song called {song}', 'listen to {song}']),
-        'PlayArtistIntent': ('artist', 'AMAZON.Musician', [
-            'play music by {artist}', 'play songs by {artist}', 'play the artist {artist}',
-            'listen to music by {artist}']),
-        'PlayAlbumIntent': ('album', 'AMAZON.MusicAlbum', [
-            'play the album {album}', 'play my album {album}', 'listen to the album {album}']),
-        'PlayPlaylistIntent': ('playlist', 'AMAZON.MusicPlaylist', [
-            'play my playlist {playlist}', 'play the playlist {playlist}', 'play playlist {playlist}',
-            'listen to my playlist {playlist}', 'start my playlist {playlist}']),
-        'ShuffleArtistIntent': ('artist', 'AMAZON.Musician', [
-            'shuffle music by {artist}', 'shuffle songs by {artist}']),
-        'ShuffleAlbumIntent': ('album', 'AMAZON.MusicAlbum', [
-            'shuffle the album {album}', 'shuffle my album {album}']),
-        'ShufflePlaylistIntent': ('playlist', 'AMAZON.MusicPlaylist', [
-            'shuffle my playlist {playlist}', 'shuffle the playlist {playlist}']),
+        'PlaySongIntent': ['play {query}', 'play the song {query}', 'play a song called {query}'],
+        'PlayArtistIntent': ['play music by {query}', 'play songs by {query}', 'play the artist {query}'],
+        'PlayAlbumIntent': ['play the album {query}', 'play my album {query}'],
+        'PlayPlaylistIntent': ['play my playlist {query}', 'play the playlist {query}', 'play playlist {query}'],
+        'ShuffleArtistIntent': ['shuffle music by {query}', 'shuffle songs by {query}'],
+        'ShuffleAlbumIntent': ['shuffle the album {query}', 'shuffle my album {query}'],
+        'ShufflePlaylistIntent': ['shuffle my playlist {query}', 'shuffle the playlist {query}'],
     }
-    for name, (slot, slot_type, phrases) in samples.items():
-        intents.append({'name': name, 'slots': [{'name': slot, 'type': slot_type}], 'samples': phrases})
-    intents.append({'name': 'PlaySongByArtistIntent', 'slots': [
-        {'name': 'song', 'type': 'AMAZON.MusicRecording'},
-        {'name': 'artist', 'type': 'AMAZON.Musician'}],
-        'samples': ['play {song} by {artist}', 'play the song {song} by {artist}',
-                    'listen to {song} by {artist}']})
+    for name, phrases in samples.items():
+        intents.append({'name': name, 'slots': [{'name': 'query', 'type': 'AMAZON.SearchQuery'}], 'samples': phrases})
+    # Keep song-by-artist requests in the free-form song query. A separate
+    # MusicRecording/Musician intent steals common "play music by ..." requests.
+    # The server already resolves the artist suffix from the complete query.
     for name in ['Pause', 'Resume', 'Stop', 'Cancel', 'Next', 'Previous', 'StartOver', 'Repeat',
                  'ShuffleOn', 'ShuffleOff', 'LoopOn', 'LoopOff', 'Help', 'Fallback']:
         intents.append({'name': 'AMAZON.' + name + 'Intent', 'samples': []})

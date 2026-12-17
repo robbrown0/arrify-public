@@ -54,11 +54,12 @@ prompt for a clearer request rather than choosing another account's private
 playlist. PlaybackNearlyFinished queues the following item; PlaybackStarted
 commits the transition. Duplicate/stale events must not skip or replay tracks.
 
-Music requests use Amazon's MusicRecording, Musician, MusicAlbum and MusicPlaylist
-slots. These types guide recognition without restricting the server to a fixed
-catalog. Song-by-artist requests retain both fields. The server also accepts the
-older free-form query slot. Qualify song and artist phrases with Amazon's NLU
-profiler and full invocation tests, then test on a real Echo.
+Music requests use free-form query slots, preserving private library names as
+spoken. Amazon's music entity slots can replace a title with a normalized
+catalog entity, including a different artist's recording. Keep the full song
+query and resolve its artist suffix against the linked server's own library.
+Qualify both intent selection and captured slot values using Amazon's profiler,
+then test complete invocations and playback on a real Echo.
 
 The invocation name is **arrify**, pronounced **ar-if-eye**. Spoken responses use
 an SSML substitution for this brand name while escaping library text. A standard
