@@ -54,6 +54,11 @@ prompt for a clearer request rather than choosing another account's private
 playlist. PlaybackNearlyFinished queues the following item; PlaybackStarted
 commits the transition. Duplicate/stale events must not skip or replay tracks.
 
+Music requests use free-form query slots, including song-by-artist requests. A
+separate built-in MusicRecording/Musician slot pair can capture “music” as a song
+title and override the artist intent. Qualify these phrases with Amazon's NLU
+profiler as well as testing the resulting playback requests.
+
 ## Server configuration
 
 The feature is disabled by default. Set `ARRIFY_ALEXA_CONFIG` to a regular JSON

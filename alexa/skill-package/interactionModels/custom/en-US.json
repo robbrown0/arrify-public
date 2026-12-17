@@ -98,23 +98,6 @@
           ]
         },
         {
-          "name": "PlaySongByArtistIntent",
-          "slots": [
-            {
-              "name": "song",
-              "type": "AMAZON.MusicRecording"
-            },
-            {
-              "name": "artist",
-              "type": "AMAZON.Musician"
-            }
-          ],
-          "samples": [
-            "play {song} by {artist}",
-            "play the song {song} by {artist}"
-          ]
-        },
-        {
           "name": "AMAZON.PauseIntent",
           "samples": []
         },

@@ -22,10 +22,8 @@
           "largeIconUri": "https://arrify.robnets.com/alexa-assets/en-US_largeIcon.png"
         }
       },
-      "isAvailableWorldwide": false,
-      "distributionCountries": [
-        "US"
-      ],
+      "isAvailableWorldwide": true,
+      "distributionCountries": [],
       "category": "STREAMING_SERVICE",
       "testingInstructions": "Development package: inject the dedicated review server and test-account credentials from private publisher configuration before certification. Do not submit this development description unchanged."
     },

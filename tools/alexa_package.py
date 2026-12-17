@@ -21,9 +21,9 @@ def model():
     }
     for name, phrases in samples.items():
         intents.append({'name': name, 'slots': [{'name': 'query', 'type': 'AMAZON.SearchQuery'}], 'samples': phrases})
-    intents.append({'name': 'PlaySongByArtistIntent', 'slots': [
-        {'name': 'song', 'type': 'AMAZON.MusicRecording'}, {'name': 'artist', 'type': 'AMAZON.Musician'}],
-        'samples': ['play {song} by {artist}', 'play the song {song} by {artist}']})
+    # Keep song-by-artist requests in the free-form song query. A separate
+    # MusicRecording/Musician intent steals common "play music by ..." requests.
+    # The server already resolves the artist suffix from the complete query.
     for name in ['Pause', 'Resume', 'Stop', 'Cancel', 'Next', 'Previous', 'StartOver', 'Repeat',
                  'ShuffleOn', 'ShuffleOff', 'LoopOn', 'LoopOff', 'Help', 'Fallback']:
         intents.append({'name': 'AMAZON.' + name + 'Intent', 'samples': []})
@@ -44,7 +44,7 @@ def manifest(public):
             'keywords': ['music', 'playlists', 'personal library', 'arrify'],
             'smallIconUri': origin + '/alexa-assets/en-US_smallIcon.png',
             'largeIconUri': origin + '/alexa-assets/en-US_largeIcon.png'}},
-            'isAvailableWorldwide': False, 'distributionCountries': ['US'], 'category': 'STREAMING_SERVICE',
+            'isAvailableWorldwide': True, 'distributionCountries': [], 'category': 'STREAMING_SERVICE',
             'testingInstructions': 'Development package: inject the dedicated review server and test-account credentials from private publisher configuration before certification. Do not submit this development description unchanged.'},
         'apis': {'custom': {'endpoint': {'uri': origin + '/api/v1/alexa/skill', 'sslCertificateType': 'Trusted'},
                             'interfaces': [{'type': 'AUDIO_PLAYER'}]}},
