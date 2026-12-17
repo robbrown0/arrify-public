@@ -9,7 +9,8 @@
           "description": "Bring your personal Arrify music library to Alexa. Link your public HTTPS Arrify server and approved account in the Alexa app. Say \"Alexa, open Arrify\" (pronounced ar-if-eye), wait for the welcome, then say \"play my playlist Road Trip\", \"play music by John Mayer\", \"play the album Continuum\", or a song name after \"play\". Alexa registers the spoken name as \"R. F. I.\". Pause, resume, skip, shuffle, and repeat using familiar Alexa controls. The skill requires an Arrify server with Alexa enabled and music you have permission to stream. Its queue is independent of native iPhone/iPad playback.",
           "examplePhrases": [
             "Alexa, open R. F. I.",
-            "Alexa, ask R. F. I. for help"
+            "Alexa, ask R. F. I. for help",
+            "Alexa, launch R. F. I."
           ],
           "keywords": [
             "music",

@@ -50,10 +50,9 @@ two-step form: Alexa+ has routed complete one-shot playback requests to a
 different skill even when launch and the in-session request both succeed.
 
 Pause, resume, next, previous, start over, shuffle and repeat/loop commands are
-implemented. Physical qualification must cover each target device before support
-is claimed. Sonos One launch and playlist playback have been confirmed.
-Pause/resume, skip and automatic track transitions on that speaker still need
-physical qualification before publication.
+implemented. Physical qualification must cover playback controls and automatic
+track transitions on each required device before publication. Record listener
+observations separately from automated protocol checks.
 
 Playlist requests preserve order unless shuffle is requested. Ambiguous names
 prompt for a clearer request rather than choosing another account's private
@@ -165,8 +164,9 @@ server, username and password in a `0600` JSON file. Regenerate the package with
 must be outside the repository. Only the private manifest contains review login
 instructions. Do not submit the development placeholder instructions.
 
-Qualify the real Amazon model build, account linking and playback on an Echo
-before submission. Synthetic signed-request tests do not prove Amazon has
+Qualify the real Amazon model build, account linking and playback on a supported
+Alexa device, including Sonos One when advertising Sonos support, before
+submission. Synthetic signed-request tests do not prove Amazon has
 accepted the configuration. Submit through the owning Amazon developer account;
 publication depends on Amazon certification. An owner-authorized ASK CLI profile
 or console access is needed to change and submit that draft.
