@@ -84,8 +84,8 @@ class StationRouteTest(StationsTest):
   source=Path(__file__).resolve().parents[1]/'app/server.py'
   tree=ast.parse(source.read_text());handler=next(n for n in tree.body if isinstance(n,ast.ClassDef) and any(isinstance(m,ast.FunctionDef) and m.name=='post' for m in n.body))
   method=next(n for n in handler.body if isinstance(n,ast.FunctionDef) and n.name=='post')
-  from app import native_http
-  scope={'native_http':native_http,'__package__':'app','urlparse':urlparse,'party_http':types.SimpleNamespace(public_post=lambda *a:False),'spotify_http':types.SimpleNamespace(post=lambda *a:False),'acquisition':types.SimpleNamespace(call=lambda path,data:{'station':{'slug':'sirius-'+data['id'],'name':'Watercolors'}})}
+  from app import native_http,alexa_http
+  scope={'alexa_http':alexa_http,'native_http':native_http,'__package__':'app','urlparse':urlparse,'party_http':types.SimpleNamespace(public_post=lambda *a:False),'spotify_http':types.SimpleNamespace(post=lambda *a:False),'acquisition':types.SimpleNamespace(call=lambda path,data:{'station':{'slug':'sirius-'+data['id'],'name':'Watercolors'}})}
   exec(compile(ast.Module(body=[method],type_ignores=[]),str(source),'exec'),scope)
   self.a.rate_limit=lambda *a:None
   req=types.SimpleNamespace(path='/api/v1/stations',server=types.SimpleNamespace(accounts=self.a,library=types.SimpleNamespace(collections=lambda:self.c),player=None),identity=lambda **kw:{'id':1},json=lambda value:value)
