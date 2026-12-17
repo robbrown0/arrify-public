@@ -101,6 +101,13 @@ publisher secret must match its private server configuration. Leave app-to-app
 and voice linking disabled for this version. Users may enable the skill without
 linking to hear help; playback asks them to link first.
 
+For certification on the separate demo server, include `arrify-demo.robnets.com`
+in the account-linking **Domain List**. The private package generator includes the
+review server's hostname automatically. Pages load their scripts, styles, images
+and APIs from their own origin. Test server-to-server navigation inside the real
+Alexa app as well as in a browser before claiming support for additional server
+domains; Amazon documents domain-list requirements for external login content.
+
 Before certification, create a dedicated review account with generated or
 otherwise licensed test audio and a playlist named **Review Mix**. Supply its
 server, username and password in a `0600` JSON file. Regenerate the package with
@@ -119,6 +126,7 @@ or console access is needed to change and submit that draft.
 - [Amazon AudioPlayer](https://developer.amazon.com/en-US/docs/alexa/custom-skills/use-long-form-audio.html)
 - [AudioPlayer events and directives](https://developer.amazon.com/en-US/docs/alexa/custom-skills/audioplayer-interface-reference.html)
 - [Account linking with PKCE](https://developer.amazon.com/docs/alexaplus/account-linking/configure-authorization-code-grant)
+- [Account-linking requirements](https://developer.amazon.com/docs/alexaplus/account-linking/requirements-account-linking)
 - [Music-provider program](https://developer.amazon.com/en-US/docs/alexa/music-skills/understand-the-music-skill-api.html)
 - [Host a Custom Skill as a Web Service](https://developer.amazon.com/en-US/docs/alexa/custom-skills/host-a-custom-skill-as-a-web-service.html)
 - [Deprecated Alexa features](https://www.developer.amazon.com/en-US/docs/alexa/ask-overviews/deprecated-features.html)
