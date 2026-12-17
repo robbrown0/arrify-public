@@ -13,7 +13,7 @@ INTENTS = {
 }
 EVENTS = {'PlaybackStarted': 'started', 'PlaybackStopped': 'stopped', 'PlaybackFinished': 'finished',
           'PlaybackNearlyFinished': 'nearly_finished', 'PlaybackFailed': 'failed'}
-HELP = 'Say play, followed by a song name; play music by an artist; play the album and its name; or play my playlist and its name.'
+HELP = 'Say play, followed by a song name; play music by an artist; play the album and its name; play my playlist and its name; or play channel and its name.'
 
 
 def speech_output(message):
@@ -102,7 +102,8 @@ def handle(event, perform=transport.request):
             searches = {'PlaySongIntent': ('song', False), 'PlayArtistIntent': ('artist', False),
                 'PlayAlbumIntent': ('album', False), 'PlayPlaylistIntent': ('playlist', False),
                 'ShuffleArtistIntent': ('artist', True), 'ShuffleAlbumIntent': ('album', True),
-                'ShufflePlaylistIntent': ('playlist', True), 'PlaySongByArtistIntent': ('song', False)}
+                'ShufflePlaylistIntent': ('playlist', True), 'PlaySongByArtistIntent': ('song', False),
+                'PlayChannelIntent': ('channel', False)}
             if name in searches:
                 selection, shuffled = searches[name]
                 slots = intent.get('slots', {})

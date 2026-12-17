@@ -98,6 +98,25 @@
           ]
         },
         {
+          "name": "PlayChannelIntent",
+          "slots": [
+            {
+              "name": "query",
+              "type": "AMAZON.SearchQuery"
+            }
+          ],
+          "samples": [
+            "play channel {query}",
+            "play the channel {query}",
+            "play station {query}",
+            "play the station {query}",
+            "tune in to {query}",
+            "listen to channel {query}",
+            "shuffle channel {query}",
+            "shuffle the channel {query}"
+          ]
+        },
+        {
           "name": "AMAZON.PauseIntent",
           "samples": []
         },

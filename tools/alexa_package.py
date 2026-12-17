@@ -18,6 +18,9 @@ def model():
         'ShuffleArtistIntent': ['shuffle music by {query}', 'shuffle songs by {query}'],
         'ShuffleAlbumIntent': ['shuffle the album {query}', 'shuffle my album {query}'],
         'ShufflePlaylistIntent': ['shuffle my playlist {query}', 'shuffle the playlist {query}'],
+        'PlayChannelIntent': ['play channel {query}', 'play the channel {query}',
+            'play station {query}', 'play the station {query}', 'tune in to {query}',
+            'listen to channel {query}', 'shuffle channel {query}', 'shuffle the channel {query}'],
     }
     for name, phrases in samples.items():
         intents.append({'name': name, 'slots': [{'name': 'query', 'type': 'AMAZON.SearchQuery'}], 'samples': phrases})
@@ -36,8 +39,8 @@ def manifest(public):
         'manifestVersion': '1.0',
         'publishingInformation': {'locales': {'en-US': {
             'name': 'Arrify',
-            'summary': 'Play songs, artists, albums and playlists from your own Arrify server.',
-            'description': 'Bring your personal Arrify music library to Alexa. Link your public HTTPS Arrify server and approved account in the Alexa app. Say "Alexa, open Arrify skill" (pronounced ar-if-eye), wait for the prompt, then say "play my playlist Road Trip", "play music by John Mayer", "play the album Continuum", or a song name after "play". You can also start with "Alexa, ask Arrify for help". Pause, resume, skip, shuffle, and repeat using familiar Alexa controls. The skill requires an Arrify server with Alexa enabled and music you have permission to stream. Its queue is independent of native iPhone/iPad playback.',
+            'summary': 'Play songs, artists, albums, playlists and channels from your Arrify server.',
+            'description': 'Bring your personal Arrify music library to Alexa. Link your public HTTPS Arrify server and approved account in the Alexa app. Say "Alexa, open Arrify skill" (pronounced ar-if-eye), wait for the prompt, then say "play my playlist Road Trip", "play music by John Mayer", "play the album Continuum", "play channel The Spectrum", or a song name after "play". Channels use the same continuous music rotation as your Arrify app. You can also start with "Alexa, ask Arrify for help". Pause, resume, skip, shuffle, and repeat using familiar Alexa controls. The skill requires an Arrify server with Alexa enabled and music you have permission to stream. Its queue is independent of native iPhone/iPad playback.',
             'examplePhrases': ['Alexa, open R. F. I. skill', 'Alexa, ask R. F. I. for help',
                 'Alexa, ask R. F. I. to help me'],
             'keywords': ['music', 'playlists', 'personal library', 'arrify'],
@@ -101,7 +104,8 @@ def main():
             '; username: '+review['username']+'; password: '+review['password']+
             '. This account contains generated test audio only. Say "Alexa, open R. F. I. skill", wait for the prompt, '
             'then say "play my playlist Review Mix". Use this two-step flow for music requests. '
-            'Test pause, resume, next, previous, shuffle, artist and album requests. Credentials are for Amazon certification only.')
+            'Also say "play channel Review Channel" to test continuous channel playback. '
+            'Test pause, resume, next, previous, shuffle, artist, album and channel requests. Credentials are for Amazon certification only.')
     args.output.mkdir(parents=True, exist_ok=True)
     if args.publisher_secret_file or args.review_account_file:
         args.output.chmod(0o700)

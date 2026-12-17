@@ -5,8 +5,8 @@
       "locales": {
         "en-US": {
           "name": "Arrify",
-          "summary": "Play songs, artists, albums and playlists from your own Arrify server.",
-          "description": "Bring your personal Arrify music library to Alexa. Link your public HTTPS Arrify server and approved account in the Alexa app. Say \"Alexa, open Arrify skill\" (pronounced ar-if-eye), wait for the prompt, then say \"play my playlist Road Trip\", \"play music by John Mayer\", \"play the album Continuum\", or a song name after \"play\". You can also start with \"Alexa, ask Arrify for help\". Pause, resume, skip, shuffle, and repeat using familiar Alexa controls. The skill requires an Arrify server with Alexa enabled and music you have permission to stream. Its queue is independent of native iPhone/iPad playback.",
+          "summary": "Play songs, artists, albums, playlists and channels from your Arrify server.",
+          "description": "Bring your personal Arrify music library to Alexa. Link your public HTTPS Arrify server and approved account in the Alexa app. Say \"Alexa, open Arrify skill\" (pronounced ar-if-eye), wait for the prompt, then say \"play my playlist Road Trip\", \"play music by John Mayer\", \"play the album Continuum\", \"play channel The Spectrum\", or a song name after \"play\". Channels use the same continuous music rotation as your Arrify app. You can also start with \"Alexa, ask Arrify for help\". Pause, resume, skip, shuffle, and repeat using familiar Alexa controls. The skill requires an Arrify server with Alexa enabled and music you have permission to stream. Its queue is independent of native iPhone/iPad playback.",
           "examplePhrases": [
             "Alexa, open R. F. I. skill",
             "Alexa, ask R. F. I. for help",
