@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Connect Arrify to Alexa</title><link rel="icon" href="/assets/icon-192.png">
+<link rel="stylesheet" href="/alexa-link.css"><script src="/alexa-link.js" defer></script></head>
+<body><main>
+<img class="brand" src="/assets/icon-192.png" alt="Arrify" width="72" height="72">
+<h1>Arrify on Alexa</h1><p id="intro">Play your music on your Echo.</p>
+<p id="error" role="alert" hidden></p>
+<form id="server-form" hidden>
+<label for="server">Your Arrify server</label>
+<input id="server" name="server" type="url" placeholder="https://music.example.com" autocomplete="url" required>
+<p class="help">Use your server’s public HTTPS address. Your password stays with your own Arrify server.</p>
+<button type="submit">Continue to your server</button></form>
+<form id="login-form" hidden>
+<p class="server-name" id="login-server"></p>
+<label for="username">Username</label><input id="username" name="username" autocomplete="username" required maxlength="40">
+<label for="password">Password</label><input id="password" name="password" type="password" autocomplete="current-password" required maxlength="128">
+<button type="submit">Sign in</button>
+<p class="help">Use your existing approved Arrify account. Contact your server administrator if you need access.</p>
+</form>
+<section id="consent" hidden>
+<p>Connect <strong id="account-name"></strong> on <strong id="server-name"></strong>?</p>
+<p>Alexa will be able to find your music and playlists and play them on your Echo.</p>
+<p class="help">You can disconnect Alexa from Arrify’s device sessions at any time.</p>
+<button id="allow" type="button">Connect to Alexa</button>
+<button id="deny" class="secondary" type="button">Cancel</button>
+</section>
+</main></body></html>

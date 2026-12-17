@@ -39,6 +39,7 @@ from .media_type import audio_mime
 from . import edgewatch
 from . import audiobooks_http
 from . import native_http
+from . import alexa_http
 from . import spotify_http
 from .playlists import Playlists
 from .profile_stats import summary as profile_summary
@@ -240,6 +241,7 @@ class Handler(BaseHTTPRequestHandler):
     def get(self):
         parsed=urlparse(self.path); path=unquote(parsed.path); q=parse_qs(parsed.query)
         a,lib,player=self.server.accounts,self.server.library,self.server.player
+        if alexa_http.get(self,path,q):return
         if edgewatch.dispatch(self,path):return
         if native_http.dispatch(self,path):return
         if path.startswith('/api/v1/audiobooks/') or path=='/api/v1/admin/audiobooks':
@@ -537,6 +539,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def post(self):
         path=urlparse(self.path).path
+        if alexa_http.post(self,path):return
         if path=='/api/v1/admin/branding':
             user=self.identity(write=True)
             if not user['admin']:raise Error(403,'Administrator access required.')
@@ -891,6 +894,8 @@ def main():
     server.prepare_slots=threading.BoundedSemaphore(1)
     server.render_cache=RenderCache(DATA)
     server.native_media=NativeMedia(server)
+    from .alexa import AlexaIntegration
+    server.alexa=AlexaIntegration.optional(server)
     from .live_activity import LiveActivities
     server.live_activities=LiveActivities(accounts,server.listening,DATA)
     if server.audiobooks is not None:
