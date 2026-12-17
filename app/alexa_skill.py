@@ -72,9 +72,10 @@ def handle(event, perform=transport.request):
     audio_event = kind.startswith(('AudioPlayer.', 'PlaybackController.'))
     if kind == 'SessionEndedRequest':
         return response()
-    if kind == 'IntentRequest' and request.get('intent', {}).get('name') in ('AMAZON.HelpIntent', 'AMAZON.FallbackIntent'):
-        return response(HELP, end=False)
     access = context.get('System', {}).get('user', {}).get('accessToken') or event.get('session', {}).get('user', {}).get('accessToken')
+    if kind == 'IntentRequest' and request.get('intent', {}).get('name') in ('AMAZON.HelpIntent', 'AMAZON.FallbackIntent'):
+        help_text = HELP if access else HELP + ' Link your Arrify server and account in the Alexa app first.'
+        return response(help_text, link=not access, end=False)
     if not access:
         return response() if audio_event else response('Link your Arrify server and account in the Alexa app first.', link=True)
     try:

@@ -347,6 +347,13 @@ class PublicServerTests(unittest.TestCase):
         reprompt = ElementTree.fromstring(reply['reprompt']['outputSpeech']['ssml'])
         self.assertEqual(reprompt.find('sub').attrib['alias'], 'are if eye')
 
+    def test_help_offers_account_linking_before_music_requests(self):
+        event = {'request': {'type': 'IntentRequest', 'intent': {'name': 'AMAZON.HelpIntent'}}}
+        reply = alexa_skill.handle(event)['response']
+        self.assertEqual(reply['card']['type'], 'LinkAccount')
+        self.assertFalse(reply['shouldEndSession'])
+        self.assertIn('Link your Arrify server', ''.join(ElementTree.fromstring(reply['outputSpeech']['ssml']).itertext()))
+
     def test_unsupported_device_does_not_start_a_queue(self):
         event = {'context': {'System': {'user': {'accessToken': alexa_transport.envelope(CONFIG['origin'], 'a' * 43)},
                  'device': {'deviceId': 'unsupported', 'supportedInterfaces': {}}}},
