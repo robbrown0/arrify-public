@@ -1,6 +1,6 @@
 # Alexa / Echo integration
 
-The first version is a custom Alexa AudioPlayer skill named **Arrify Music**.
+The first version is a custom Alexa AudioPlayer skill named **Arrify**.
 Users link their own public HTTPS Arrify server, sign in on that server, and
 request songs, artists, albums and personal or accessible shared playlists.
 Its queue is independent of the iPhone, iPad and web playback queue.
@@ -43,16 +43,29 @@ track and expiry, and recheck revocation while transmitting.
 
 ## Voice and playback behavior
 
-- “Alexa, ask Arrify music to play my playlist Road Trip.”
-- “Alexa, ask Arrify music to play music by John Mayer.”
-- “Alexa, ask Arrify music to play the album Continuum.”
-- “Alexa, ask Arrify music to play Gravity by John Mayer.”
+- “Alexa, ask Arrify to play my playlist Road Trip.”
+- “Alexa, ask Arrify to play music by John Mayer.”
+- “Alexa, ask Arrify to play the album Continuum.”
+- “Alexa, ask Arrify to play Gravity by John Mayer.”
 - Pause, resume, next, previous, start over, shuffle and repeat/loop controls.
 
 Playlist requests preserve order unless shuffle is requested. Ambiguous names
 prompt for a clearer request rather than choosing another account's private
 playlist. PlaybackNearlyFinished queues the following item; PlaybackStarted
 commits the transition. Duplicate/stale events must not skip or replay tracks.
+
+Music requests use free-form query slots, preserving private library names as
+spoken. Amazon's music entity slots can replace a title with a normalized
+catalog entity, including a different artist's recording. Keep the full song
+query and resolve its artist suffix against the linked server's own library.
+Qualify both intent selection and captured slot values using Amazon's profiler,
+then test complete invocations and playback on a real Echo.
+
+The invocation name is **arrify**, pronounced **ar-if-eye**. Spoken responses use
+an SSML substitution for this brand name while escaping library text. A standard
+custom skill exposes one invocation name; extra name-free launch phrases have
+separate Amazon eligibility requirements. Test alternate spellings as recognition
+variants, rather than claiming they are registered aliases.
 
 ## Server configuration
 

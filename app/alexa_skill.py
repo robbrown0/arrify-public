@@ -1,4 +1,5 @@
 """AudioPlayer skill responses over revocable, personal-server access."""
+from html import escape
 import re
 from urllib.parse import urlsplit
 from . import alexa_transport as transport
@@ -12,16 +13,24 @@ INTENTS = {
 }
 EVENTS = {'PlaybackStarted': 'started', 'PlaybackStopped': 'stopped', 'PlaybackFinished': 'finished',
           'PlaybackNearlyFinished': 'nearly_finished', 'PlaybackFailed': 'failed'}
-HELP = 'Ask Arrify music to play a song, music by an artist, an album, or one of your playlists.'
+HELP = 'Ask Arrify to play a song, music by an artist, an album, or one of your playlists.'
+
+
+def speech_output(message):
+    if not re.search(r'\bArrify\b', message):
+        return {'type': 'PlainText', 'text': message}
+    # Substitute only the brand's spoken form; library names remain literal text.
+    spoken = re.sub(r'\bArrify\b', '<sub alias="are if eye">Arrify</sub>', escape(message))
+    return {'type': 'SSML', 'ssml': '<speak>' + spoken + '</speak>'}
 
 
 def response(speech=None, *, directives=None, link=False, end=True):
     result = {}
     if speech:
-        result['outputSpeech'] = {'type': 'PlainText', 'text': speech[:600]}
+        result['outputSpeech'] = speech_output(speech[:600])
         result['shouldEndSession'] = end
         if not end:
-            result['reprompt'] = {'outputSpeech': {'type': 'PlainText', 'text': HELP}}
+            result['reprompt'] = {'outputSpeech': speech_output(HELP)}
     if directives:
         result['directives'] = directives
     if link:
@@ -63,9 +72,10 @@ def handle(event, perform=transport.request):
     audio_event = kind.startswith(('AudioPlayer.', 'PlaybackController.'))
     if kind == 'SessionEndedRequest':
         return response()
-    if kind == 'IntentRequest' and request.get('intent', {}).get('name') in ('AMAZON.HelpIntent', 'AMAZON.FallbackIntent'):
-        return response(HELP, end=False)
     access = context.get('System', {}).get('user', {}).get('accessToken') or event.get('session', {}).get('user', {}).get('accessToken')
+    if kind == 'IntentRequest' and request.get('intent', {}).get('name') in ('AMAZON.HelpIntent', 'AMAZON.FallbackIntent'):
+        help_text = HELP if access else HELP + ' Link your Arrify server and account in the Alexa app first.'
+        return response(help_text, link=not access, end=False)
     if not access:
         return response() if audio_event else response('Link your Arrify server and account in the Alexa app first.', link=True)
     try:
@@ -74,7 +84,7 @@ def handle(event, perform=transport.request):
             return response('Welcome to Arrify. ' + HELP, end=False)
         device = context.get('System', {}).get('device', {})
         if not audio_event and 'AudioPlayer' not in device.get('supportedInterfaces', {}):
-            return response('Please ask Arrify music on an Echo or another Alexa device that supports music playback.')
+            return response('Please ask Arrify on an Echo or another Alexa device that supports music playback.')
         player = context.get('AudioPlayer', {})
         data = {'device_id': device.get('deviceId'),
                 'request_id': request.get('requestId'), 'token': player.get('token'),
@@ -96,7 +106,8 @@ def handle(event, perform=transport.request):
             if name in searches:
                 selection, shuffled = searches[name]
                 slots = intent.get('slots', {})
-                data.update(action='play', kind=selection, query=slots.get('query', {}).get('value', ''), shuffle=shuffled)
+                query = slots.get(selection, {}).get('value') or slots.get('query', {}).get('value', '')
+                data.update(action='play', kind=selection, query=query, shuffle=shuffled)
                 if name == 'PlaySongByArtistIntent':
                     data.update(query=slots.get('song', {}).get('value', ''), artist=slots.get('artist', {}).get('value', ''))
         if not data.get('action'):

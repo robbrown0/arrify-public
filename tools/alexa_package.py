@@ -21,13 +21,13 @@ def model():
     }
     for name, phrases in samples.items():
         intents.append({'name': name, 'slots': [{'name': 'query', 'type': 'AMAZON.SearchQuery'}], 'samples': phrases})
-    intents.append({'name': 'PlaySongByArtistIntent', 'slots': [
-        {'name': 'song', 'type': 'AMAZON.MusicRecording'}, {'name': 'artist', 'type': 'AMAZON.Musician'}],
-        'samples': ['play {song} by {artist}', 'play the song {song} by {artist}']})
+    # Keep song-by-artist requests in the free-form song query. A separate
+    # MusicRecording/Musician intent steals common "play music by ..." requests.
+    # The server already resolves the artist suffix from the complete query.
     for name in ['Pause', 'Resume', 'Stop', 'Cancel', 'Next', 'Previous', 'StartOver', 'Repeat',
                  'ShuffleOn', 'ShuffleOff', 'LoopOn', 'LoopOff', 'Help', 'Fallback']:
         intents.append({'name': 'AMAZON.' + name + 'Intent', 'samples': []})
-    return {'interactionModel': {'languageModel': {'invocationName': 'arrify music', 'intents': intents, 'types': []}}}
+    return {'interactionModel': {'languageModel': {'invocationName': 'arrify', 'intents': intents, 'types': []}}}
 
 
 def manifest(public):
@@ -35,16 +35,16 @@ def manifest(public):
     return {'manifest': {
         'manifestVersion': '1.0',
         'publishingInformation': {'locales': {'en-US': {
-            'name': 'Arrify Music',
+            'name': 'Arrify',
             'summary': 'Play songs, artists, albums and playlists from your own Arrify server.',
-            'description': 'Bring your personal Arrify music library to your Echo. Link your public HTTPS Arrify server and approved account in the Alexa app, then ask Arrify music for a song, an artist, an album, or one of your playlists. Pause, resume, skip, shuffle, and repeat using familiar Alexa controls. The skill requires an Arrify server with Alexa enabled and music you have permission to stream. It does not include a commercial music catalog or control the native iPhone/iPad playback queue.',
-            'examplePhrases': ['Alexa, ask Arrify music to play my playlist Road Trip',
-                'Alexa, ask Arrify music to play music by John Mayer',
-                'Alexa, ask Arrify music to play the album Continuum'],
+            'description': 'Bring your personal Arrify music library to your Echo. Link your public HTTPS Arrify server and approved account in the Alexa app, then ask Arrify for a song, an artist, an album, or one of your playlists. Pause, resume, skip, shuffle, and repeat using familiar Alexa controls. The skill requires an Arrify server with Alexa enabled and music you have permission to stream. It does not include a commercial music catalog or control the native iPhone/iPad playback queue.',
+            'examplePhrases': ['Alexa, ask Arrify to play my playlist Road Trip',
+                'Alexa, ask Arrify to play music by John Mayer',
+                'Alexa, ask Arrify to play the album Continuum'],
             'keywords': ['music', 'playlists', 'personal library', 'arrify'],
             'smallIconUri': origin + '/alexa-assets/en-US_smallIcon.png',
             'largeIconUri': origin + '/alexa-assets/en-US_largeIcon.png'}},
-            'isAvailableWorldwide': False, 'distributionCountries': ['US'], 'category': 'STREAMING_SERVICE',
+            'isAvailableWorldwide': True, 'distributionCountries': [], 'category': 'STREAMING_SERVICE',
             'testingInstructions': 'Development package: inject the dedicated review server and test-account credentials from private publisher configuration before certification. Do not submit this development description unchanged.'},
         'apis': {'custom': {'endpoint': {'uri': origin + '/api/v1/alexa/skill', 'sslCertificateType': 'Trusted'},
                             'interfaces': [{'type': 'AUDIO_PLAYER'}]}},
@@ -100,7 +100,7 @@ def main():
         development['manifest']['publishingInformation']['testingInstructions'] = (
             'Link the skill using this dedicated test server and account. Server: '+review['server']+
             '; username: '+review['username']+'; password: '+review['password']+
-            '. This account contains generated test audio only. Ask Arrify music to play my playlist Review Mix. '
+            '. This account contains generated test audio only. Ask Arrify to play my playlist Review Mix. '
             'Test pause, resume, next, previous, shuffle, artist and album requests. Credentials are for Amazon certification only.')
     args.output.mkdir(parents=True, exist_ok=True)
     if args.publisher_secret_file or args.review_account_file:

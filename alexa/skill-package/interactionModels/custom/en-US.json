@@ -1,7 +1,7 @@
 {
   "interactionModel": {
     "languageModel": {
-      "invocationName": "arrify music",
+      "invocationName": "arrify",
       "intents": [
         {
           "name": "PlaySongIntent",
@@ -95,23 +95,6 @@
           "samples": [
             "shuffle my playlist {query}",
             "shuffle the playlist {query}"
-          ]
-        },
-        {
-          "name": "PlaySongByArtistIntent",
-          "slots": [
-            {
-              "name": "song",
-              "type": "AMAZON.MusicRecording"
-            },
-            {
-              "name": "artist",
-              "type": "AMAZON.Musician"
-            }
-          ],
-          "samples": [
-            "play {song} by {artist}",
-            "play the song {song} by {artist}"
           ]
         },
         {
