@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlencode, urlsplit
+from xml.etree import ElementTree
 
 from app.accounts import Accounts
 from app.alexa import AlexaIntegration, configuration
@@ -328,6 +329,24 @@ class PublicServerTests(unittest.TestCase):
         self.assertEqual(result['response']['directives'][0]['type'], 'AudioPlayer.Play')
         self.assertTrue(result['response']['shouldEndSession'])
 
+        # The deployed model uses music-specific slots; older requests use query.
+        for intent, slot in [('PlaySongIntent', 'song'), ('PlayArtistIntent', 'artist'),
+                             ('PlayAlbumIntent', 'album'), ('PlayPlaylistIntent', 'playlist')]:
+            event['request']['intent'] = {'name': intent, 'slots': {slot: {'value': 'A private library name'}}}
+            alexa_skill.handle(event, perform)
+            self.assertEqual(calls[-1]['kind'], slot)
+            self.assertEqual(calls[-1]['query'], 'A private library name')
+
+    def test_spoken_brand_preserves_literal_library_text(self):
+        message = 'Arrify could not find <song> & "album".'
+        reply = alexa_skill.response(message, end=False)['response']
+        root = ElementTree.fromstring(reply['outputSpeech']['ssml'])
+        self.assertEqual(''.join(root.itertext()), message)
+        self.assertEqual(root.find('sub').attrib['alias'], 'are if eye')
+        self.assertIsNone(root.find('song'))
+        reprompt = ElementTree.fromstring(reply['reprompt']['outputSpeech']['ssml'])
+        self.assertEqual(reprompt.find('sub').attrib['alias'], 'are if eye')
+
     def test_unsupported_device_does_not_start_a_queue(self):
         event = {'context': {'System': {'user': {'accessToken': alexa_transport.envelope(CONFIG['origin'], 'a' * 43)},
                  'device': {'deviceId': 'unsupported', 'supportedInterfaces': {}}}},
@@ -335,7 +354,8 @@ class PublicServerTests(unittest.TestCase):
         with patch('app.alexa_transport.request') as perform:
             result = alexa_skill.handle(event, perform)
             perform.assert_not_called()
-        self.assertIn('Echo', result['response']['outputSpeech']['text'])
+        spoken = ElementTree.fromstring(result['response']['outputSpeech']['ssml'])
+        self.assertIn('Echo', ''.join(spoken.itertext()))
 
     def test_callback_responses_have_no_speech_cards_or_session_flags(self):
         event = {'context': {'System': {'user': {'accessToken': alexa_transport.envelope(CONFIG['origin'], 'a' * 43)},

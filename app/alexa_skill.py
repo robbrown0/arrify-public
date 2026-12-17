@@ -1,4 +1,5 @@
 """AudioPlayer skill responses over revocable, personal-server access."""
+from html import escape
 import re
 from urllib.parse import urlsplit
 from . import alexa_transport as transport
@@ -15,13 +16,21 @@ EVENTS = {'PlaybackStarted': 'started', 'PlaybackStopped': 'stopped', 'PlaybackF
 HELP = 'Ask Arrify to play a song, music by an artist, an album, or one of your playlists.'
 
 
+def speech_output(message):
+    if not re.search(r'\bArrify\b', message):
+        return {'type': 'PlainText', 'text': message}
+    # Substitute only the brand's spoken form; library names remain literal text.
+    spoken = re.sub(r'\bArrify\b', '<sub alias="are if eye">Arrify</sub>', escape(message))
+    return {'type': 'SSML', 'ssml': '<speak>' + spoken + '</speak>'}
+
+
 def response(speech=None, *, directives=None, link=False, end=True):
     result = {}
     if speech:
-        result['outputSpeech'] = {'type': 'PlainText', 'text': speech[:600]}
+        result['outputSpeech'] = speech_output(speech[:600])
         result['shouldEndSession'] = end
         if not end:
-            result['reprompt'] = {'outputSpeech': {'type': 'PlainText', 'text': HELP}}
+            result['reprompt'] = {'outputSpeech': speech_output(HELP)}
     if directives:
         result['directives'] = directives
     if link:
@@ -96,7 +105,8 @@ def handle(event, perform=transport.request):
             if name in searches:
                 selection, shuffled = searches[name]
                 slots = intent.get('slots', {})
-                data.update(action='play', kind=selection, query=slots.get('query', {}).get('value', ''), shuffle=shuffled)
+                query = slots.get(selection, {}).get('value') or slots.get('query', {}).get('value', '')
+                data.update(action='play', kind=selection, query=query, shuffle=shuffled)
                 if name == 'PlaySongByArtistIntent':
                     data.update(query=slots.get('song', {}).get('value', ''), artist=slots.get('artist', {}).get('value', ''))
         if not data.get('action'):

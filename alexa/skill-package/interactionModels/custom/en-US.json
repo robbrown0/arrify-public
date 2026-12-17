@@ -7,94 +7,117 @@
           "name": "PlaySongIntent",
           "slots": [
             {
-              "name": "query",
-              "type": "AMAZON.SearchQuery"
+              "name": "song",
+              "type": "AMAZON.MusicRecording"
             }
           ],
           "samples": [
-            "play {query}",
-            "play the song {query}",
-            "play a song called {query}"
+            "play {song}",
+            "play the song {song}",
+            "play a song called {song}",
+            "listen to {song}"
           ]
         },
         {
           "name": "PlayArtistIntent",
           "slots": [
             {
-              "name": "query",
-              "type": "AMAZON.SearchQuery"
+              "name": "artist",
+              "type": "AMAZON.Musician"
             }
           ],
           "samples": [
-            "play music by {query}",
-            "play songs by {query}",
-            "play the artist {query}"
+            "play music by {artist}",
+            "play songs by {artist}",
+            "play the artist {artist}",
+            "listen to music by {artist}"
           ]
         },
         {
           "name": "PlayAlbumIntent",
           "slots": [
             {
-              "name": "query",
-              "type": "AMAZON.SearchQuery"
+              "name": "album",
+              "type": "AMAZON.MusicAlbum"
             }
           ],
           "samples": [
-            "play the album {query}",
-            "play my album {query}"
+            "play the album {album}",
+            "play my album {album}",
+            "listen to the album {album}"
           ]
         },
         {
           "name": "PlayPlaylistIntent",
           "slots": [
             {
-              "name": "query",
-              "type": "AMAZON.SearchQuery"
+              "name": "playlist",
+              "type": "AMAZON.MusicPlaylist"
             }
           ],
           "samples": [
-            "play my playlist {query}",
-            "play the playlist {query}",
-            "play playlist {query}"
+            "play my playlist {playlist}",
+            "play the playlist {playlist}",
+            "play playlist {playlist}",
+            "listen to my playlist {playlist}",
+            "start my playlist {playlist}"
           ]
         },
         {
           "name": "ShuffleArtistIntent",
           "slots": [
             {
-              "name": "query",
-              "type": "AMAZON.SearchQuery"
+              "name": "artist",
+              "type": "AMAZON.Musician"
             }
           ],
           "samples": [
-            "shuffle music by {query}",
-            "shuffle songs by {query}"
+            "shuffle music by {artist}",
+            "shuffle songs by {artist}"
           ]
         },
         {
           "name": "ShuffleAlbumIntent",
           "slots": [
             {
-              "name": "query",
-              "type": "AMAZON.SearchQuery"
+              "name": "album",
+              "type": "AMAZON.MusicAlbum"
             }
           ],
           "samples": [
-            "shuffle the album {query}",
-            "shuffle my album {query}"
+            "shuffle the album {album}",
+            "shuffle my album {album}"
           ]
         },
         {
           "name": "ShufflePlaylistIntent",
           "slots": [
             {
-              "name": "query",
-              "type": "AMAZON.SearchQuery"
+              "name": "playlist",
+              "type": "AMAZON.MusicPlaylist"
             }
           ],
           "samples": [
-            "shuffle my playlist {query}",
-            "shuffle the playlist {query}"
+            "shuffle my playlist {playlist}",
+            "shuffle the playlist {playlist}"
+          ]
+        },
+        {
+          "name": "PlaySongByArtistIntent",
+          "slots": [
+            {
+              "name": "song",
+              "type": "AMAZON.MusicRecording"
+            },
+            {
+              "name": "artist",
+              "type": "AMAZON.Musician"
+            }
+          ],
+          "samples": [
+            "play {song} by {artist}",
+            "play the song {song} by {artist}",
+            "listen to {song} by {artist}"
           ]
         },
         {
