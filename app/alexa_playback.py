@@ -11,12 +11,22 @@ import time
 import unicodedata
 from urllib.parse import urlencode
 from .alexa_auth import OAuthError
+from .channels import PersonalStations
+from .errors import CatalogError
+from .playback_work import PlaybackWorkBusy
 from .playlists import Playlists
 
 
 def name_key(value):
     return ' '.join(''.join(c if c.isalnum() else ' ' for c in
         unicodedata.normalize('NFKD', str(value)).casefold() if not unicodedata.combining(c)).split())
+
+
+def channel_key(value):
+    value = re.sub(r'^the\s+', '', name_key(value))
+    for old, new in [('eighties', '80s'), ('eight', '8'), ('first', '1st')]:
+        value = re.sub(r'\b' + old + r'\b', new, value)
+    return re.sub(r'\b80 s\b', '80s', re.sub(r'\b1 st\b', '1st', value))
 
 
 def choose(query, candidates):
@@ -48,9 +58,57 @@ class AlexaPlayback:
                 family TEXT NOT NULL REFERENCES native_families(id) ON DELETE CASCADE,
                 device TEXT NOT NULL, state TEXT NOT NULL, PRIMARY KEY(family,device))''')
 
+    def channel_track(self, slug, history):
+        music, lib = self.s.library.music, self.s.library
+        try:
+            candidates = music.playback_channel_tracks(slug)
+            if not lib.index_lock.acquire(blocking=False):
+                raise ValueError('Your Arrify library is busy. Please try again.')
+            try:
+                candidates = [tid for tid in candidates if tid in lib.tracks]
+            finally:
+                lib.index_lock.release()
+            if not candidates:
+                raise ValueError('That channel has no available songs yet. Try another channel or try again later.')
+            chosen = music.radio_pick(slug, history, candidates=candidates)
+            if chosen not in candidates:
+                raise ValueError('That channel has no available songs yet.')
+            return chosen
+        except CatalogError:
+            raise ValueError('That channel is still preparing. Try another channel or try again later.') from None
+        except PlaybackWorkBusy:
+            raise ValueError('Your Arrify channel is busy. Please try again.') from None
+
+    def select_channel(self, uid, query):
+        if not isinstance(query, str) or not 1 <= len(query.strip()) <= 200:
+            raise ValueError('Say a channel name.')
+        music = self.s.library.music
+        # Definitions and rotation hints are immutable reference replacements.
+        # Avoid collections(), whose artwork/count reads wait on catalog writers.
+        available = {row['slug']: row for row in music.playlist_definitions
+                     if music.collection_section(row['slug']) == 'channels'}
+        preferences = PersonalStations(self.a).get(uid, [dict(row, section='channels') for row in available.values()])
+        channels = [{'name': available.get(pref['slug'], pref)['name'], 'slug': pref['slug']}
+                    for pref in preferences['items'] if not pref.get('hidden')]
+        exact = [row for row in channels if name_key(row['name']) == name_key(query)]
+        selected = choose(query, exact) if exact else choose(channel_key(query),
+            [dict(row, name=channel_key(row['name']), label=row['name']) for row in channels])
+        slug = selected['slug']
+        if slug not in available:
+            raise ValueError('That channel is still preparing. Try another channel or try again later.')
+        with self.a.lock:
+            history = [row[0] for row in self.a.db.execute(
+                'SELECT track_id FROM history WHERE user_id=? ORDER BY played_at DESC LIMIT 64', (uid,))]
+        return {'ids': [self.channel_track(slug, list(reversed(history)))],
+                'label': selected.get('label', selected['name']), 'channel': slug}
+
+    def extend_channel(self, state, index):
+        if state.get('channel') and index == len(state['ids']):
+            state['ids'].append(self.channel_track(state['channel'], state['ids'][-64:]))
+
     def select(self, uid, kind, query, artist=''):
         if not isinstance(query, str) or not 1 <= len(query.strip()) <= 200:
-            raise ValueError('Say a song, artist, album or playlist name.')
+            raise ValueError('Say a song, artist, album, playlist or channel name.')
         lib = self.s.library
         if not lib.index_lock.acquire(blocking=False):
             raise ValueError('Your Arrify library is busy. Please try again.')
@@ -126,7 +184,7 @@ class AlexaPlayback:
             selected = choose(query, candidates)
             ids = [selected['id']]
         else:
-            raise ValueError('Choose a song, artist, album or playlist.')
+            raise ValueError('Choose a song, artist, album, playlist or channel.')
         available = {row['id'] for row in tracks}
         ids = [tid for tid in ids if tid in available][:10000]
         if not ids:
@@ -215,7 +273,11 @@ class AlexaPlayback:
         request_id = hashlib.sha256(request_id.encode()).hexdigest()
         selection = None
         if action == 'play':
-            selection = self.select(uid, data.get('kind'), data.get('query'), data.get('artist', ''))
+            if data.get('kind') == 'channel':
+                selection = self.select_channel(uid, data.get('query'))
+            else:
+                ids, label = self.select(uid, data.get('kind'), data.get('query'), data.get('artist', ''))
+                selection = {'ids': ids, 'label': label}
         with self.a.transaction():
             if not self.auth.family_valid(uid, family):
                 raise OAuthError('invalid_token', 401)
@@ -247,18 +309,20 @@ class AlexaPlayback:
                     and incoming and current and incoming != current['token']):
                 return {}
             if action == 'play':
-                ids, label = selection
+                ids, label = selection['ids'], selection['label']
                 original = list(ids)
-                shuffled = data.get('shuffle') is True
+                shuffled = data.get('shuffle') is True and not selection.get('channel')
                 if shuffled:
                     random.SystemRandom().shuffle(ids)
                 state = {'ids': ids, 'original': original, 'index': 0, 'offset': 0, 'label': label,
                          'shuffle': shuffled, 'loop': False, 'playing': False, 'queued': None, 'requests': cache,
                          'current': self.new_item(ids[0])}
+                if selection.get('channel'):
+                    state['channel'] = selection['channel']
                 reply = {'play': self.item(user, device, state['current']), 'behavior': 'REPLACE_ALL', 'label': label}
             elif action in ('next', 'previous', 'resume', 'start_over', 'repeat'):
                 if not current:
-                    raise ValueError('Ask Arrify to play a song or playlist first.')
+                    raise ValueError('Ask Arrify to play a song, playlist or channel first.')
                 position = state.get('offset', 0)
                 if incoming == current['token']:
                     position = offset
@@ -266,6 +330,7 @@ class AlexaPlayback:
                 if action == 'next':
                     index += 1
                     position = 0
+                    self.extend_channel(state, index)
                     if index >= len(state['ids']) and state.get('loop'):
                         index = 0
                 elif action == 'previous':
@@ -287,8 +352,11 @@ class AlexaPlayback:
                 reply = {'stop': True}
             elif action in ('shuffle_on', 'shuffle_off', 'loop_on', 'loop_off'):
                 if not current:
-                    raise ValueError('Ask Arrify to play a song or playlist first.')
-                if action.startswith('shuffle'):
+                    raise ValueError('Ask Arrify to play a song, playlist or channel first.')
+                if state.get('channel'):
+                    reply['message'] = ('Channels already mix their next songs.' if action.startswith('shuffle')
+                                        else 'Channels already keep playing continuously.')
+                elif action.startswith('shuffle'):
                     index = state['index']
                     tail = state['ids'][index + 1:]
                     if action == 'shuffle_on':
@@ -300,10 +368,11 @@ class AlexaPlayback:
                     state['shuffle'] = action == 'shuffle_on'
                     state['queued'] = None
                     reply['clear_enqueued'] = True
-                else:
+                elif not state.get('channel'):
                     state['loop'] = action == 'loop_on'
-                reply['message'] = action.replace('_', ' ').capitalize() + '.'
-                if action.startswith('shuffle') or (action == 'loop_on' and not state.get('queued')):
+                if not state.get('channel'):
+                    reply['message'] = action.replace('_', ' ').capitalize() + '.'
+                if not state.get('channel') and (action.startswith('shuffle') or (action == 'loop_on' and not state.get('queued'))):
                     index = state['index'] + 1
                     if index >= len(state['ids']) and state.get('loop'):
                         index = 0
@@ -311,12 +380,13 @@ class AlexaPlayback:
                         state['queued'] = self.new_item(state['ids'][index])
                         state['queued']['index'] = index
                         reply.update(play=self.item(user, device, state['queued'], expected=current['token']), behavior='ENQUEUE')
-                if action == 'loop_off' and state.get('queued') and state['queued']['index'] == 0:
+                if not state.get('channel') and action == 'loop_off' and state.get('queued') and state['queued']['index'] == 0:
                     state['queued'] = None
                     reply['clear_enqueued'] = True
             elif action == 'nearly_finished':
                 if current and incoming == current['token'] and not state.get('queued'):
                     index = state['index'] + 1
+                    self.extend_channel(state, index)
                     if index >= len(state['ids']) and state.get('loop'):
                         index = 0
                     if index < len(state['ids']):
@@ -338,6 +408,15 @@ class AlexaPlayback:
                     state.update(playing=False, offset=offset)
             else:
                 raise ValueError('Unsupported Alexa playback command.')
+            # Preserve a useful Previous history without growing an all-night
+            # channel queue forever. Grants are fenced by item token, not index.
+            if state.get('channel') and state['index'] > 64:
+                dropped = state['index'] - 64
+                state['ids'] = state['ids'][dropped:]
+                state['index'] -= dropped
+                for value in (state.get('current'), state.get('queued')):
+                    if value and 'index' in value:
+                        value['index'] -= dropped
             cache[request_id] = reply
             state['requests'] = dict(list(cache.items())[-12:])
             self.a.db.execute('INSERT OR REPLACE INTO alexa_playback VALUES(?,?,?)',

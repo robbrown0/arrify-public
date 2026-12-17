@@ -331,7 +331,8 @@ class PublicServerTests(unittest.TestCase):
 
         # Older rollout requests used music-specific slots; preserve compatibility.
         for intent, slot in [('PlaySongIntent', 'song'), ('PlayArtistIntent', 'artist'),
-                             ('PlayAlbumIntent', 'album'), ('PlayPlaylistIntent', 'playlist')]:
+                             ('PlayAlbumIntent', 'album'), ('PlayPlaylistIntent', 'playlist'),
+                             ('PlayChannelIntent', 'channel')]:
             event['request']['intent'] = {'name': intent, 'slots': {slot: {'value': 'A private library name'}}}
             alexa_skill.handle(event, perform)
             self.assertEqual(calls[-1]['kind'], slot)

@@ -2,7 +2,7 @@
 
 The first version is a custom Alexa AudioPlayer skill named **Arrify**.
 Users link their own public HTTPS Arrify server, sign in on that server, and
-request songs, artists, albums and personal or accessible shared playlists.
+request songs, artists, albums, personal or accessible shared playlists, and channels.
 Its queue is independent of the iPhone, iPad and web playback queue.
 
 The skill uses Arrify's own HTTPS endpoint. Choose **Other → Custom → Provision
@@ -51,6 +51,21 @@ different skill even when launch and the in-session request both succeed.
 The final word “skill” disambiguates the custom launch in Amazon's simulator;
 “ask Arrify for help” is another verified entry phrase. This does not change the
 Arrify display name or register another invocation name.
+
+For channels, say **“play channel The Spectrum”**, **“play channel 80s on 8”**,
+or **“tune in to The Bridge”** after opening the skill. “Station” can also be
+used instead of “channel”. Spoken names such as “eighties on eight” and
+“first wave” resolve to their channel names. The available channel list follows
+the linked account's saved channel choices, including hidden and preparing
+channels. Preparing or empty channels return a retry message.
+
+Channels use the app's existing weighted radio rotation and keep reserving the
+next song as playback advances. Reservations read committed membership without
+waiting for catalog publication, retain an ordered Previous history, and fence
+duplicate/stale events. Their rolling history is bounded for overnight use.
+Shuffle and loop commands preserve the existing channel reservation because
+channels already mix songs continuously. Alexa's channel queue is independent
+of the phone, iPad and web queues.
 
 Pause, resume, next, previous, start over, shuffle and repeat/loop commands are
 implemented. Physical qualification must cover playback controls and automatic
