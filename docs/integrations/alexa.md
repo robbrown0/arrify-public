@@ -43,11 +43,14 @@ track and expiry, and recheck revocation while transmitting.
 
 ## Voice and playback behavior
 
-Say **“Alexa, open Arrify”**, pronounced **ar-if-eye**, and wait for the welcome.
+Say **“Alexa, open Arrify skill”**, pronounced **ar-if-eye**, and wait for the prompt.
 Then request “play my playlist Road Trip”, “play music by John Mayer”, “play the
 album Continuum”, or “play Gravity by John Mayer”. Keep music examples in this
 two-step form: Alexa+ has routed complete one-shot playback requests to a
 different skill even when launch and the in-session request both succeed.
+The final word “skill” disambiguates the custom launch in Amazon's simulator;
+“ask Arrify for help” is another verified entry phrase. This does not change the
+Arrify display name or register another invocation name.
 
 Pause, resume, next, previous, start over, shuffle and repeat/loop commands are
 implemented. Physical qualification must cover playback controls and automatic
