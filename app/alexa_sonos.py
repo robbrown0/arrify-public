@@ -4,6 +4,7 @@ Only administrator-configured LAN addresses are queried. No discovery, playback
 controls, queue changes, media downloads, or signed URLs in exported telemetry.
 """
 import http.client
+import hashlib
 import ipaddress
 import re
 import socket
@@ -101,7 +102,7 @@ class SonosObserver:
         self.get, self.clock, self.monotonic = get, clock, monotonic
         self.lock, self.next_poll, self.cached = threading.Lock(), 0, []
 
-    def observe(self, player):
+    def observe(self, player, *, include_stopped=False):
         deadline = self.monotonic() + PLAYER_TIMEOUT
         position = self.get(player['address'], 'GetPositionInfo', deadline)
         uri = urlsplit(position.get('TrackURI', ''))
@@ -117,13 +118,19 @@ class SonosObserver:
         # fencing still apply; the observer never uses this URL to fetch audio.
         claims = self.playback.stream_claims(params['grant'][0], tid, 'audio', check_expiry=False)
         transport = self.get(player['address'], 'GetTransportInfo', deadline)
-        state = {'PLAYING': 'playing', 'PAUSED_PLAYBACK': 'paused'}.get(transport.get('CurrentTransportState'))
+        states = {'PLAYING': 'playing', 'PAUSED_PLAYBACK': 'paused'}
+        if include_stopped:
+            states['STOPPED'] = 'stopped'
+        state = states.get(transport.get('CurrentTransportState'))
         if state is None:
             return None
-        return {'claims': {key: claims[key] for key in ('u', 'f', 'd', 't', 'item')},
+        result = {'claims': {key: claims[key] for key in ('u', 'f', 'd', 't', 'item')},
                 'device': player['name'], 'address': player['address'], 'state': state,
                 'position': seconds(position.get('RelTime')), 'duration': seconds(position.get('TrackDuration')),
                 'seen': self.clock()}
+        if include_stopped:
+            result['uri_digest'] = hashlib.sha256(position['TrackURI'].encode()).hexdigest()
+        return result
 
     def snapshot(self):
         if self.players and self.monotonic() >= self.next_poll and self.lock.acquire(blocking=False):

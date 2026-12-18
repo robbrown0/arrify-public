@@ -1,0 +1,228 @@
+"""Opt-in Sonos handoffs when its Alexa renderer ignores AudioPlayer ENQUEUE.
+
+Only configured LAN players holding a live, signed item can be controlled. The
+first transfer requires a fresh PlaybackFinished event and a stopped renderer;
+later tracks use Sonos's next-URI slot. A pause or different source never starts
+playback. Echo and unconfigured players retain the ordinary AudioPlayer path.
+"""
+import hashlib
+import http.client
+import json
+import logging
+import secrets
+import threading
+import time
+from xml.etree import ElementTree
+from .alexa_sonos import PLAYER_TIMEOUT, query
+from .alexa_sonos_control import control, metadata
+
+FAILURES = (OSError, ValueError, TypeError, KeyError, PermissionError,
+            http.client.HTTPException, ElementTree.ParseError)
+CONTROLS = ('play', 'pause', 'stop', 'resume', 'next', 'previous', 'start_over',
+            'repeat', 'shuffle_on', 'shuffle_off', 'loop_on', 'loop_off')
+
+
+class SonosContinuity:
+    def __init__(self, playback, observer, *, send=control, get=query, clock=time.time,
+                 monotonic=time.monotonic, start=True):
+        self.p, self.a, self.observer = playback, playback.a, observer
+        self.send, self.get, self.clock, self.monotonic = send, get, clock, monotonic
+        self.lock, self.closed = threading.RLock(), threading.Event()
+        self.prepared = {}
+        self.prepared_at = {}
+        self.addresses = {player['address']: player for player in observer.players}
+        with self.a.lock:
+            self.a.db.execute('''CREATE TABLE IF NOT EXISTS alexa_sonos_routes(
+                family TEXT NOT NULL REFERENCES native_families(id) ON DELETE CASCADE,
+                device TEXT NOT NULL, address TEXT NOT NULL, renderer TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(family,device))''')
+        if start and self.addresses:
+            self.thread = threading.Thread(target=self.run, name='alexa-sonos-continuity', daemon=True)
+            self.thread.start()
+
+    def close(self):
+        self.closed.set()
+
+    def run(self):
+        while not self.closed.wait(1):
+            try:
+                self.tick()
+            except FAILURES as error:
+                # Exceptions can contain private URLs. Record only their class.
+                logging.warning('Alexa Sonos continuity unavailable: %s', type(error).__name__)
+
+    def state(self, claims):
+        with self.a.lock:
+            row = self.a.db.execute('SELECT state FROM alexa_playback WHERE family=? AND device=?',
+                (claims['f'], claims['d'])).fetchone()
+        return json.loads(row['state']) if row else {}
+
+    def transition(self, claims, action):
+        return self.p._command({'id': claims['u'], 'family': claims['f']}, claims['d'], {
+            'action': action, 'token': claims['item'], 'offset_ms': 0,
+            'request_id': 'sonos-' + action + '-' + secrets.token_hex(12)})
+
+    def observe(self, address):
+        return self.observer.observe(self.addresses[address], include_stopped=True)
+
+    def unchanged(self, row):
+        position = self.get(row['address'], 'GetPositionInfo', self.monotonic() + PLAYER_TIMEOUT)
+        return hashlib.sha256(position.get('TrackURI', '').encode()).hexdigest() == row['uri_digest']
+
+    def send_to(self, address, action, values):
+        self.send(address, action, values, self.monotonic() + PLAYER_TIMEOUT)
+
+    def mark(self, claims, enabled):
+        with self.a.transaction():
+            self.a.db.execute('UPDATE alexa_sonos_routes SET enabled=? WHERE family=? AND device=?',
+                (int(enabled), claims['f'], claims['d']))
+
+    def routes(self, family, device):
+        with self.a.lock:
+            return list(self.a.db.execute('''SELECT * FROM alexa_sonos_routes
+                WHERE family=? AND enabled=1 AND (device=? OR renderer=?)''', (family, device, device)))
+
+    def tick(self):
+        # Unreachable rooms must not hold up a voice command to another room.
+        observed = []
+        for address in self.addresses:
+            try:
+                row = self.observe(address)
+                if row:
+                    observed.append(row)
+            except FAILURES:
+                continue
+        with self.lock:
+            # A grouped or copied URI must not select several rooms to control.
+            counts = {}
+            for row in observed:
+                claims = row['claims']
+                key = (claims['f'], claims['d'])
+                counts[key] = counts.get(key, 0) + 1
+            for row in observed:
+                claims = row['claims']
+                if counts[(claims['f'], claims['d'])] != 1:
+                    continue
+                try:
+                    self.poll(row)
+                except FAILURES as error:
+                    logging.warning('Alexa Sonos handoff deferred: %s', type(error).__name__)
+
+    def poll(self, row):
+        claims = row['claims']
+        state = self.state(claims)
+        if not self.p.item_valid(claims):
+            return
+        with self.a.transaction():
+            route = self.a.db.execute('SELECT * FROM alexa_sonos_routes WHERE family=? AND device=?',
+                (claims['f'], claims['d'])).fetchone()
+            enabled = bool(route and route['address'] == row['address'] and route['enabled'])
+            self.a.db.execute('INSERT OR REPLACE INTO alexa_sonos_routes VALUES(?,?,?,?,?)',
+                (claims['f'], claims['d'], row['address'], state.get('renderer_device')
+                 or (route['renderer'] if route else ''), int(enabled)))
+        if not enabled:
+            age = self.clock() - state.get('finished_at', 0)
+            if (row['state'] not in ('paused', 'stopped') or not 1 <= age <= 12
+                    or state.get('playing') or not state.get('queued')
+                    or state.get('finished_item') != claims['item']
+                    or (state.get('current') or {}).get('token') != claims['item']):
+                return
+            # A second read closes the gap between the completion event and LAN
+            # control. Never take over a source selected after our observation.
+            if not self.unchanged(row) or not self.p.item_valid(claims):
+                return
+            latest = self.state(claims)
+            if latest.get('finished_item') != claims['item'] or latest.get('queued') != state['queued']:
+                return
+            item = self.p.item({'id': claims['u'], 'family': claims['f']}, claims['d'], state['queued'])
+            self.replace(row, item)
+            self.mark(claims, True)
+            logging.warning('Alexa Sonos local continuity activated')
+            return
+        if row['state'] != 'playing':
+            if row['state'] == 'stopped' and state.get('playing') and not state.get('queued'):
+                self.transition(claims, 'finished')
+            return
+        # The renderer's signed URI, rather than downloaded bytes or elapsed
+        # wall time, proves which item has actually started.
+        if (state.get('current') or {}).get('token') != claims['item'] or not state.get('playing'):
+            self.transition(claims, 'started')
+        state = self.state(claims)
+        more = state.get('channel') or state.get('loop') or state['index'] + 1 < len(state['ids'])
+        if not state.get('queued') and more:
+            self.transition(claims, 'nearly_finished')
+            state = self.state(claims)
+        queued = state.get('queued')
+        if queued and self.unchanged(row) and self.p.item_valid(claims):
+            item = self.p.item({'id': claims['u'], 'family': claims['f']}, claims['d'], queued)
+            # Setting the same next URI is idempotent. Avoid rewriting it every
+            # second; retry after an error or a restart rather than losing music.
+            key = (claims['f'], claims['d'], claims['item'], queued['token'])
+            if (self.prepared.get(row['address']) != key
+                    or not 0 <= self.clock() - self.prepared_at.get(row['address'], 0) < 1800):
+                self.send_to(row['address'], 'SetNextAVTransportURI',
+                    {'NextURI': item['url'], 'NextURIMetaData': metadata(item)})
+                self.prepared[row['address']] = key
+                self.prepared_at[row['address']] = self.clock()
+        elif not queued and not more:
+            key = (claims['f'], claims['d'], claims['item'], None)
+            if self.prepared.get(row['address']) != key and self.unchanged(row):
+                self.send_to(row['address'], 'SetNextAVTransportURI', {'NextURI': '', 'NextURIMetaData': ''})
+                self.prepared[row['address']] = key
+
+    def replace(self, row, item):
+        if not self.unchanged(row):
+            raise ValueError('The Sonos source changed.')
+        self.send_to(row['address'], 'SetAVTransportURI',
+            {'CurrentURI': item['url'], 'CurrentURIMetaData': metadata(item)})
+        offset = item.get('offsetInMilliseconds', 0) // 1000
+        if offset:
+            self.send_to(row['address'], 'Seek', {'Unit': 'REL_TIME',
+                'Target': '%d:%02d:%02d' % (offset // 3600, offset // 60 % 60, offset % 60)})
+        self.send_to(row['address'], 'Play', {'Speed': '1'})
+        self.prepared.pop(row['address'], None)
+
+    def command(self, token, data):
+        if data.get('action') not in CONTROLS:
+            return None
+        user = self.p.auth.identity(token)
+        device = self.p.device_key(data.get('device_id'))
+        with self.lock:
+            routes = [route for route in self.routes(user['family'], device)
+                      if route['address'] in self.addresses]
+            if len(routes) != 1:
+                return None
+            route = routes[0]
+            row = self.observe(route['address'])
+            if not row or (row['claims']['f'], row['claims']['d']) != (user['family'], route['device']):
+                self.mark({'f': user['family'], 'd': route['device']}, False)
+                return None
+            claims = row['claims']
+            data = dict(data, token=claims['item'], offset_ms=row['position'] * 1000)
+            reply = self.p._command(user, route['device'], data)
+            try:
+                if not self.unchanged(row):
+                    raise ValueError('The Sonos source changed.')
+                if reply.get('stop'):
+                    self.send_to(row['address'], 'Pause' if data['action'] == 'pause' else 'Stop', {})
+                elif reply.get('play') and reply.get('behavior') == 'REPLACE_ALL':
+                    self.replace(row, reply['play'])
+                elif reply.get('clear_enqueued'):
+                    self.send_to(row['address'], 'SetNextAVTransportURI', {'NextURI': '', 'NextURIMetaData': ''})
+                # Queued changes are installed from the next authenticated LAN
+                # observation, including after a pause/resume or shuffle change.
+                self.prepared.pop(row['address'], None)
+            except FAILURES:
+                self.mark(claims, False)
+                # A direct command can fall back to the standard AudioPlayer
+                # response; background observations never issue a blind Play.
+                return reply
+            return {'message': ('Playing ' + str(reply.get('label', 'your music')) + '.')
+                    if data['action'] == 'play' else reply.get('message', 'Okay.')}
+
+    def execute(self, token, data):
+        # Serialize even ordinary commands with the finish-event takeover.
+        # A new selection must not race a previously observed queue's handoff.
+        with self.lock:
+            reply = self.command(token, data)
+            return reply if reply is not None else self.p.command(token, data)

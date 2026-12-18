@@ -41,8 +41,9 @@ class AlexaContinuityTests(Fixture):
     def enqueued(self, current, **kwargs):
         reply = self.callback('PlaybackNearlyFinished', current, **kwargs)
         directive = reply['directives'][0]
-        behavior = 'ENQUEUE' if kwargs.get('device') == 'echo-one' else 'REPLACE_ENQUEUED'
+        behavior = 'ENQUEUE'
         self.assertEqual(directive['playBehavior'], behavior)
+        self.assertEqual(set(directive['audioItem']['metadata']), {'title', 'subtitle', 'art', 'backgroundImage'})
         item = directive['audioItem']['stream']
         if behavior == 'ENQUEUE':
             self.assertEqual(item['expectedPreviousToken'], current['token'])

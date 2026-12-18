@@ -328,6 +328,9 @@ class PublicServerTests(unittest.TestCase):
         self.assertEqual(calls[0]['kind'], 'playlist')
         self.assertEqual(result['response']['directives'][0]['type'], 'AudioPlayer.Play')
         self.assertTrue(result['response']['shouldEndSession'])
+        metadata = result['response']['directives'][0]['audioItem']['metadata']
+        self.assertEqual(set(metadata), {'title', 'subtitle', 'art', 'backgroundImage'})
+        self.assertEqual(metadata['backgroundImage']['sources'], [{'url': item['artwork']}])
 
         # Older rollout requests used music-specific slots; preserve compatibility.
         for intent, slot in [('PlaySongIntent', 'song'), ('PlayArtistIntent', 'artist'),

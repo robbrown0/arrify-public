@@ -285,8 +285,12 @@ class AlexaPlayback:
 
     def command(self, token, data):
         user = self.auth.identity(token)
-        uid, family = user['id'], user['family']
         device = self.device_key(data.get('device_id'))
+        return self._command(user, device, data)
+
+    def _command(self, user, device, data):
+        """Shared state transition; callers must supply a verified identity."""
+        uid, family = user['id'], user['family']
         action = data.get('action')
         request_id = data.get('request_id')
         if not isinstance(request_id, str) or not 1 <= len(request_id) <= 256:
@@ -321,6 +325,9 @@ class AlexaPlayback:
                 if cached.get('stop') and data.get('token') and data['token'] != (state.get('current') or {}).get('token'):
                     return {}
                 return cached
+            if action != 'finished':
+                state.pop('finished_at', None)
+                state.pop('finished_item', None)
             reply = {}
             current = state.get('current')
             queued = state.get('queued')
@@ -341,7 +348,8 @@ class AlexaPlayback:
                     random.SystemRandom().shuffle(ids)
                 state = {'ids': ids, 'original': original, 'index': 0, 'offset': 0, 'label': label,
                          'shuffle': shuffled, 'loop': False, 'playing': False, 'queued': None, 'requests': cache,
-                         'current': self.new_item(ids[0])}
+                         'current': self.new_item(ids[0]), 'selection_kind': data.get('kind'),
+                         'control_count': state.get('control_count', 0)}
                 if selection.get('channel'):
                     state['channel'] = selection['channel']
                 reply = {'play': self.item(user, device, state['current']), 'behavior': 'REPLACE_ALL', 'label': label}
@@ -418,7 +426,7 @@ class AlexaPlayback:
                         state['queued'] = self.new_item(state['ids'][index])
                         state['queued']['index'] = index
                         reply = {'play': self.item(user, device, state['queued'], expected=current['token']),
-                                 'behavior': 'REPLACE_ENQUEUED' if reported_device != device else 'ENQUEUE'}
+                                 'behavior': 'ENQUEUE'}
             elif action == 'started':
                 queued = state.get('queued')
                 if queued and incoming == queued['token']:
@@ -432,6 +440,9 @@ class AlexaPlayback:
             elif action in ('stopped', 'finished', 'failed'):
                 if current and incoming == current['token']:
                     state.update(playing=False, offset=offset)
+                    if action == 'finished' and state.get('queued'):
+                        state['finished_at'] = self.now()
+                        state['finished_item'] = incoming
             else:
                 raise ValueError('Unsupported Alexa playback command.')
             # Preserve a useful Previous history without growing an all-night
@@ -445,7 +456,12 @@ class AlexaPlayback:
                         value['index'] -= dropped
             cache[request_id] = reply
             state['requests'] = dict(list(cache.items())[-12:])
+            if action not in PLAYBACK_EVENTS:
+                state['control_count'] = state.get('control_count', 0) + 1
+                state['last_control'] = {'action': action, 'at': int(self.now())}
             if action in PLAYBACK_EVENTS:
+                if reported_device != device:
+                    state['renderer_device'] = reported_device
                 # Keep bounded, credential-free handoff evidence. Signed media
                 # URLs, access tokens and the raw Alexa device ID stay out.
                 state['events'] = (state.get('events', []) + [{

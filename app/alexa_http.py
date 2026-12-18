@@ -210,7 +210,9 @@ def post(handler, path):
             token = supplied[7:]
             user = integration.auth.identity(token)
             handler.server.accounts.rate_limit(('alexa-playback', user['id']), 180, 60)
-            handler.json(integration.playback.command(token, handler.body(maximum=16384)))
+            data = handler.body(maximum=16384)
+            continuity = getattr(integration, 'sonos_continuity', None)
+            handler.json(continuity.execute(token, data) if continuity else integration.playback.command(token, data))
         else:
             raise Error(404, 'Alexa endpoint not found.')
     except OAuthError as error:

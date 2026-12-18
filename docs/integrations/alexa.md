@@ -147,6 +147,45 @@ checked on every feed read. Signed URLs are never exported or retained in the
 observation cache. This reports actual Sonos status without modifying Alexa
 callback state, native ownership, listening history or playback queues.
 
+### Optional Sonos queue continuity
+
+Some Sonos Alexa renderers acknowledge track completion but do not fetch the
+next `AudioPlayer.ENQUEUE` item. This differs from an Echo playing through its
+own speaker or a Bluetooth/line-out connection. A preferred Sonos output can
+also report a different renderer device ID from the voice request. Queue lookup
+therefore uses an exact, live item within the same linked family.
+
+For a server on the Sonos LAN, an administrator can separately opt into local
+handoffs by adding `"sonos_continuity": true` alongside `sonos_players` in its
+private Alexa configuration. Reporting alone remains read-only and does not
+enable controls. This fallback uses only those configured players, fixed port
+1400, bounded SOAP messages and deadlines. It does not discover or control
+arbitrary devices supplied in a voice request.
+
+The first local handoff requires a fresh finished event, a stopped/paused Sonos,
+and an exact signed current URI. If standard Alexa queuing succeeds, no takeover
+occurs. After takeover, Sonos's next-URI slot advances audio, and authenticated
+URI observations update the existing queue and history. Voice controls use that
+actual item and offset. Pauses, replaced sources, ambiguous grouped renderers,
+revocation and stale callbacks cannot start a takeover. Upcoming links refresh
+periodically for long tracks. Unconfigured and remote-only servers retain
+standard Alexa queuing. Qualify grouping and every advertised hardware path
+separately; local continuity does not establish universal Sonos/Alexa support.
+
+The protected EdgeWatch `now-playing` response also has an additive
+`alexa_activity` array. It reports each linked queue's opaque `activity_id`,
+`user_id`, `selection_kind`, `selection_label`, `control_count`, `last_control`,
+`last_control_at`, `last_event` and `last_event_at`. Controls are authenticated
+playback commands, not a count of all webhook or media HTTP requests. Cached
+request retries do not increment the count. Activity is retained for at most
+24 hours in this feed, capped at 64 queues, and removed after revocation. It is
+separate from `sessions`: a requested song is not proof that audio is playing.
+Consumers must use independently observed sessions for current listening and
+must not merge a user's simultaneous native and Alexa sessions by username.
+
+See [speaker compatibility](speakers.md) for platform paths and qualification
+limits.
+
 ## Developer console and publication
 
 Generate the development package with:
