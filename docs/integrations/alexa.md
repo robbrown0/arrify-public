@@ -43,14 +43,26 @@ track and expiry, and recheck revocation while transmitting.
 
 ## Voice and playback behavior
 
-Say **“Alexa, open Arrify skill”**, pronounced **ar-if-eye**, and wait for the prompt.
-Then request “play my playlist Road Trip”, “play music by John Mayer”, “play the
-album Continuum”, or “play Gravity by John Mayer”. Keep music examples in this
-two-step form: Alexa+ has routed complete one-shot playback requests to a
-different skill even when launch and the in-session request both succeed.
-The final word “skill” disambiguates the custom launch in Amazon's simulator;
-“ask Arrify for help” is another verified entry phrase. This does not change the
-Arrify display name or register another invocation name.
+The skill is **Arrify (said like R. F. I.)**. Direct commands include:
+
+- “Alexa, ask R. F. I. to play my playlist Road Trip.”
+- “Alexa, ask R. F. I. to play the song Gravity by John Mayer.”
+- “Alexa, ask R. F. I. to play music by John Mayer.”
+- “Alexa, ask R. F. I. to play the album Continuum.”
+- “Alexa, ask R. F. I. to tune in to The Spectrum.”
+
+Replace the example names with music available to the linked account. For a
+routine's Custom text action, omit the wake word: **`ask r. f. i. to tune in to
+The Spectrum`** or **`ask r. f. i. to play my playlist Rain`**. The listener
+confirmed the typed Spectrum command worked after skill version 3 went live;
+the Rain playlist routine was also reported working.
+
+If Alexa does not recognize a direct request, say **“Alexa, open R. F. I.
+skill”**, wait for the prompt, then make the music request. Alexa+ has sometimes
+routed complete playback requests to a different skill even when launch and the
+in-session request both succeed. The final word “skill” disambiguates the custom
+launch in Amazon's simulator; “Alexa, ask R. F. I. for help” is another entry
+phrase. The display name remains Arrify.
 
 For channels, say **“play channel The Spectrum”**, **“play channel 80s on 8”**,
 or **“tune in to The Bridge”** after opening the skill. “Station” can also be
