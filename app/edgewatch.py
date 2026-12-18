@@ -72,6 +72,35 @@ def alexa_sessions(server):
     return result
 
 
+def alexa_activity(server, now):
+    integration = getattr(server, 'alexa', None)
+    playback = getattr(integration, 'playback', None)
+    if playback is None:
+        return []
+    a = server.accounts
+    with a.lock:
+        rows = list(a.db.execute('''SELECT p.family,p.device,p.state,f.user_id
+            FROM alexa_playback p JOIN native_families f ON f.id=p.family'''))
+    result = []
+    for row in rows:
+        state = json.loads(row['state'])
+        last = state.get('last_control', {})
+        if not fresh(now, last.get('at'), 86400) or not playback.auth.family_valid(row['user_id'], row['family']):
+            continue
+        event = (state.get('events') or [{}])[-1]
+        # These are authenticated control requests, not evidence that a speaker
+        # is playing. Actual playback remains the independently observed feed.
+        result.append({
+            'activity_id': hashlib.sha256(('alexa:' + row['family'] + ':' + row['device']).encode()).hexdigest()[:24],
+            'user_id': row['user_id'], 'source': 'alexa',
+            'selection_kind': state.get('selection_kind'), 'selection_label': state.get('label', ''),
+            'control_count': state.get('control_count', 0),
+            'last_control': last.get('action'), 'last_control_at': last.get('at'),
+            'last_event': event.get('type'), 'last_event_at': event.get('at'),
+        })
+    return sorted(result, key=lambda row: row['last_control_at'], reverse=True)[:64]
+
+
 def snapshot(server, now=None):
     now = time.time() if now is None else now
     a, lib = server.accounts, server.library
@@ -137,7 +166,8 @@ def snapshot(server, now=None):
     result.extend(alexa_sessions(server))
     result.sort(key=lambda x: (x['user']['id'], x['session_id']))
     return {'schema_version': 1, 'server_time': now, 'poll_after_seconds': 5,
-            'sessions': result, 'summary': {'sessions': len(result), 'playing': sum(x['playing'] for x in result)}}
+            'sessions': result, 'alexa_activity': alexa_activity(server, now),
+            'summary': {'sessions': len(result), 'playing': sum(x['playing'] for x in result)}}
 
 
 def dispatch(handler, path):

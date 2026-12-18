@@ -1,6 +1,8 @@
 """Narrow HTTP routes for Alexa OAuth, account linking and receiver streams."""
 from contextlib import nullcontext
+import hashlib
 import json
+import logging
 from pathlib import Path
 import re
 import time
@@ -64,10 +66,14 @@ def get(handler, path, query):
         if not match:
             raise Error(404, 'Alexa endpoint not found.')
         role, tid = match.group(1), int(match.group(2))
+        logging.warning('Alexa media request: %s', json.dumps({'role': role, 'track': tid,
+            'method': handler.command}, separators=(',', ':')))
         if (role == 'audio') != bool(match.group(3)) or set(query) != {'grant'} or len(query['grant']) != 1:
             raise Error(403, 'Invalid Alexa media link.')
         token = query['grant'][0]
         user = integration.playback.stream_identity(token, tid, role)
+        logging.warning('Alexa media authorized: %s', json.dumps({'role': role, 'track': tid,
+            'method': handler.command}, separators=(',', ':')))
         handler.server.accounts.rate_limit(('alexa-media', user['id']), 180, 60)
         work = getattr(handler.server, 'playback_work', None)
         with work.admit('media', user['id']) if work else nullcontext():
@@ -153,9 +159,28 @@ def post(handler, path):
             from .alexa_skill import handle
             try:
                 event = integration.verifier.verify(handler.headers, handler.rfile.read(size))
-            except VerificationError:
+            except VerificationError as error:
+                logging.warning('Alexa webhook rejected: %s (SHA256=%s, legacy=%s)', error,
+                    bool(handler.headers.get('Signature-256')), bool(handler.headers.get('Signature')))
                 raise Error(401, 'Alexa request verification failed.') from None
-            handler.json(handle(event, integration.perform))
+            result = handle(event, integration.perform)
+            request = event.get('request', {})
+            system = event.get('context', {}).get('System', {})
+            item_token = request.get('token')
+            try:
+                device = integration.playback.device_key(system.get('device', {}).get('deviceId'))[:12]
+            except ValueError:
+                device = None
+            # Record protocol outcomes, never raw requests, credentials or URLs.
+            logging.warning('Alexa webhook: %s', json.dumps({
+                'at': int(time.time()), 'type': request.get('type'), 'device': device,
+                'hasAccessToken': bool(system.get('user', {}).get('accessToken')
+                    or event.get('session', {}).get('user', {}).get('accessToken')),
+                'item': hashlib.sha256(item_token.encode()).hexdigest()[:12] if isinstance(item_token, str) else None,
+                'directives': [{'type': d.get('type'), 'behavior': d.get('playBehavior')}
+                    for d in result.get('response', {}).get('directives', [])],
+            }, separators=(',', ':')))
+            handler.json(result)
         elif path in (PREFIX + 'oauth/token', PREFIX + 'broker/token'):
             size = int(handler.headers.get('Content-Length', '0'))
             if not 1 <= size <= 16384:
@@ -185,7 +210,9 @@ def post(handler, path):
             token = supplied[7:]
             user = integration.auth.identity(token)
             handler.server.accounts.rate_limit(('alexa-playback', user['id']), 180, 60)
-            handler.json(integration.playback.command(token, handler.body(maximum=16384)))
+            data = handler.body(maximum=16384)
+            continuity = getattr(integration, 'sonos_continuity', None)
+            handler.json(continuity.execute(token, data) if continuity else integration.playback.command(token, data))
         else:
             raise Error(404, 'Alexa endpoint not found.')
     except OAuthError as error:
