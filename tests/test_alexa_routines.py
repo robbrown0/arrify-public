@@ -109,6 +109,13 @@ class RoutineTests(Fixture):
         self.assertNotIn('directives', reply)
         self.assertFalse(reply['shouldEndSession'])
 
+    def test_transmitted_pending_request_completes_without_claiming_that_audio_is_playing(self):
+        perform = Mock(return_value=(200, {'message':'Playback requested.', 'control_pending':True}))
+        reply = alexa_skill.handle(self.event, perform)['response']
+        self.assertEqual(reply['outputSpeech']['text'], 'Playback requested.')
+        self.assertEqual([d['type'] for d in reply['directives']], ['Tasks.CompleteTask'])
+        self.assertEqual(reply['directives'][0]['status']['code'], '200')
+
     def test_generated_package_includes_the_routine_task(self):
         from tools.alexa_package import main
         from unittest.mock import patch

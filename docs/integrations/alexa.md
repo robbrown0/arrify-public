@@ -178,10 +178,15 @@ playing URI advances the queue. A lost reply must not strand a playing second
 song, replay an AudioPlayer directive, or cause an automatic Play retry. An
 unconfirmed voice control performs a read-only confirmation with a shared
 750 ms deadline. Only the expected, authorized signed item in the requested
-transport state confirms success; a different source, revocation, an unapplied
-command or a failed observation retains the warning. A paused or stopped
-renderer stays that way until an explicit control or the normal player
-transition.
+transport state confirms success. If Play was transmitted but its HTTP reply
+was lost, the response can instead say **Playback requested** while Sonos is
+starting or status is temporarily unavailable. This acknowledges transmission,
+not physical playback. A changed source, revocation, or a definite connection or
+SOAP failure retains the warning. Starting audio does not appear in observed
+listening sessions or history until an authenticated PLAYING observation.
+An unavailable preflight reports that the speaker is busy and keeps the route;
+it never sends a duplicate AudioPlayer fallback. A paused or stopped renderer
+stays that way until an explicit control or the normal player transition.
 
 The protected EdgeWatch `now-playing` response also has an additive
 `alexa_activity` array. It reports each linked queue's opaque `activity_id`,

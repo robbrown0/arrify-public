@@ -177,17 +177,87 @@ class SonosContinuityTests(Fixture):
         self.bridge.tick()
         self.assertTrue(self.state()['playing'])
 
-    def test_unapplied_play_retains_warning_and_is_not_retried(self):
+    def test_play_without_a_reply_stays_pending_and_is_not_retried(self):
         self.activate()
         self.lose_reply('Play', applied=False)
         reply = self.command('play', kind='song', query='First song')
-        self.assertTrue(reply['control_unconfirmed'])
-        self.assertIn('could not confirm', reply['message'])
+        self.assertTrue(reply['control_pending'])
+        self.assertEqual(reply['message'], 'Playback requested.')
+        self.assertFalse(self.state()['playing'])
+        self.assertEqual(self.observer.snapshot(), [])
         count = len(self.renderer.calls)
         self.bridge.tick()
         self.bridge.tick()
         self.assertEqual(len(self.renderer.calls), count)
         self.assertEqual(self.renderer.state, 'STOPPED')
+
+    def test_delayed_play_is_pending_until_an_authenticated_playing_observation(self):
+        self.activate()
+        send = self.renderer.send
+        self.renderer.calls.clear()
+        def delayed(address, action, values, deadline):
+            send(address, action, values, deadline)
+            if action == 'Play':
+                self.renderer.state = 'TRANSITIONING'
+                raise http.client.RemoteDisconnected()
+        self.bridge.send = delayed
+        history = self.a.db.execute('SELECT count(*) FROM history').fetchone()[0]
+        reply = self.command('play', kind='song', query='First song')
+        self.assertEqual(reply, {'message': 'Playback requested.', 'control_pending': True})
+        self.assertFalse(self.state()['playing'])
+        self.assertEqual(self.observer.snapshot(), [])
+        self.bridge.tick()
+        self.assertEqual(self.a.db.execute('SELECT count(*) FROM history').fetchone()[0], history)
+        self.renderer.state = 'PLAYING'
+        self.bridge.tick()
+        self.assertTrue(self.state()['playing'])
+        self.assertEqual(self.a.db.execute('SELECT count(*) FROM history').fetchone()[0], history + 1)
+        self.assertEqual([a for a, _ in self.renderer.calls].count('Play'), 1)
+
+    def test_unavailable_preflight_keeps_the_route_without_sending_controls_or_falling_back(self):
+        self.activate()
+        before = self.state()
+        count = len(self.renderer.calls)
+        def unavailable(*args):
+            raise TimeoutError()
+        self.observer.get = unavailable
+        reply = self.bridge.execute(self.tokens['access_token'], {'device_id':'echo-one',
+            'request_id':'busy-request', 'action':'play', 'kind':'song', 'query':'First song'})
+        self.assertTrue(reply['control_unconfirmed'])
+        self.assertIn('speaker is busy', reply['message'])
+        self.assertNotIn('play', reply)
+        self.assertEqual(self.state(), before)
+        self.assertEqual(len(self.renderer.calls), count)
+
+    def test_rejected_play_and_an_observed_changed_source_cannot_be_acknowledged_as_pending(self):
+        self.activate()
+        send = self.renderer.send
+        def rejected(address, action, values, deadline):
+            if action == 'Play':
+                raise ConnectionRefusedError()
+            send(address, action, values, deadline)
+        self.bridge.send = rejected
+        self.assertTrue(self.command('play', kind='song', query='First song')['control_unconfirmed'])
+        def changed(address, action, values, deadline):
+            send(address, action, values, deadline)
+            if action == 'Play':
+                self.renderer.uri = 'https://other.example.com/radio'
+                raise http.client.RemoteDisconnected()
+        self.bridge.send = changed
+        self.assertTrue(self.command('play', kind='song', query='First song')['control_unconfirmed'])
+        count = len(self.renderer.calls)
+        self.bridge.tick()
+        self.assertEqual(len(self.renderer.calls), count)
+
+    def test_revocation_during_confirmation_does_not_acknowledge_a_pending_play(self):
+        self.activate()
+        row = self.bridge.observe('192.168.1.50')
+        def revoked(*args):
+            NativeSessions(self.a).revoke(self.uid, row['claims']['f'])
+            raise TimeoutError()
+        self.observer.get = revoked
+        self.assertIs(self.bridge.confirmed(row,
+            {'play':{'token':row['claims']['item']}, 'behavior':'REPLACE_ALL'}, 'resume'), False)
 
     def test_lost_pause_reply_is_confirmed_only_when_actually_paused(self):
         self.activate()

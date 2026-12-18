@@ -22,6 +22,10 @@ CONTROLS = ('play', 'pause', 'stop', 'resume', 'next', 'previous', 'start_over',
             'repeat', 'shuffle_on', 'shuffle_off', 'loop_on', 'loop_off')
 
 
+class PlayReplyMissing(http.client.RemoteDisconnected):
+    """Play was transmitted, but getresponse did not receive its reply."""
+
+
 class SonosContinuity:
     def __init__(self, playback, observer, *, send=control, get=query, clock=time.time,
                  monotonic=time.monotonic, start=True):
@@ -62,8 +66,9 @@ class SonosContinuity:
             'action': action, 'token': claims['item'], 'offset_ms': 0,
             'request_id': 'sonos-' + action + '-' + secrets.token_hex(12)})
 
-    def observe(self, address, *, deadline=None):
-        return self.observer.observe(self.addresses[address], include_stopped=True, deadline=deadline)
+    def observe(self, address, *, deadline=None, include_starting=False):
+        return self.observer.observe(self.addresses[address], include_stopped=True,
+                                     include_starting=include_starting, deadline=deadline)
 
     def unchanged(self, row):
         position = self.get(row['address'], 'GetPositionInfo', self.monotonic() + PLAYER_TIMEOUT)
@@ -190,26 +195,44 @@ class SonosContinuity:
         if offset:
             self.send_to(row['address'], 'Seek', {'Unit': 'REL_TIME',
                 'Target': '%d:%02d:%02d' % (offset // 3600, offset // 60 % 60, offset % 60)})
-        self.send_to(row['address'], 'Play', {'Speed': '1'})
+        try:
+            self.send_to(row['address'], 'Play', {'Speed': '1'})
+        except http.client.RemoteDisconnected:
+            # HTTPConnection raises this while reading the response, after the
+            # complete request was sent. It does not establish physical play.
+            raise PlayReplyMissing() from None
         self.prepared.pop(row['address'], None)
 
     def confirmed(self, row, reply, action):
         # A SOAP reply can time out after the player has applied the command.
         # Read back the signed item and actual transport state within one short
         # shared deadline. Never retry Play or claim success for another source.
+        # True: completed; None: authorized request still pending/unknown;
+        # False: observed mismatch or authorization no longer valid.
+        expected = dict(row['claims'])
+        item = reply.get('play')
+        if item:
+            current = self.state(expected).get('current')
+            if not current or current['token'] != item['token']:
+                return False
+            expected.update(item=current['token'], t=current['id'])
+        if not self.p.item_valid(expected):
+            return False
         try:
-            actual = self.observe(row['address'], deadline=self.monotonic() + 0.75)
+            actual = self.observer.observe(self.addresses[row['address']], include_stopped=True,
+                include_starting=True, deadline=self.monotonic() + 0.75)
             if (not actual or not self.p.item_valid(actual['claims'])
                     or any(actual['claims'][key] != row['claims'][key] for key in ('u', 'f', 'd'))):
                 return False
-            item = reply.get('play')
             if item and reply.get('behavior') == 'REPLACE_ALL':
+                if actual['claims']['item'] == item['token'] and actual['state'] in ('starting', 'stopped'):
+                    return None
                 return (actual['state'] == 'playing' and actual['claims']['item'] == item['token']
                         and abs(actual['position'] - item.get('offsetInMilliseconds', 0) // 1000) <= 2)
             if reply.get('stop') and actual['claims']['item'] == row['claims']['item']:
                 return actual['state'] == ('paused' if action == 'pause' else 'stopped')
         except FAILURES:
-            pass
+            return None if self.p.item_valid(expected) else False
         return False
 
     def command(self, token, data):
@@ -223,7 +246,13 @@ class SonosContinuity:
             if len(routes) != 1:
                 return None
             route = routes[0]
-            row = self.observe(route['address'])
+            try:
+                row = self.observe(route['address'], include_starting=True)
+            except FAILURES:
+                # An unavailable preflight is not proof that Arrify is down,
+                # and cannot safely select the ordinary AudioPlayer fallback.
+                return {'message': 'Your speaker is busy. Please try again in a moment.',
+                        'control_unconfirmed': True}
             if not row or (row['claims']['f'], row['claims']['d']) != (user['family'], route['device']):
                 self.mark({'f': user['family'], 'd': route['device']}, False)
                 return None
@@ -242,13 +271,19 @@ class SonosContinuity:
                 # Queued changes are installed from the next authenticated LAN
                 # observation, including after a pause/resume or shuffle change.
                 self.prepared.pop(row['address'], None)
-            except FAILURES:
+            except FAILURES as error:
                 # The command may already have reached the speaker. Keep its
                 # fenced route so observations can reconcile actual playback;
                 # replaying an AudioPlayer directive could replace that source
                 # and leave the native next-URI chain unmanaged again.
                 self.prepared.pop(row['address'], None)
-                if not self.confirmed(row, reply, data['action']):
+                confirmation = self.confirmed(row, reply, data['action'])
+                if confirmation is None and isinstance(error, PlayReplyMissing):
+                    # The read-back may still be blocked by Sonos startup. An
+                    # acknowledgement of the request does not mark it playing;
+                    # authenticated PLAYING observations still own that state.
+                    return {'message': 'Playback requested.', 'control_pending': True}
+                if confirmation is not True:
                     return {'message': 'I could not confirm the speaker control. Please try again if needed.',
                             'control_unconfirmed': True}
             return {'message': ('Playing ' + str(reply.get('label', 'your music')) + '.')

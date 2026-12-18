@@ -102,7 +102,7 @@ class SonosObserver:
         self.get, self.clock, self.monotonic = get, clock, monotonic
         self.lock, self.next_poll, self.cached = threading.Lock(), 0, []
 
-    def observe(self, player, *, include_stopped=False, deadline=None):
+    def observe(self, player, *, include_stopped=False, include_starting=False, deadline=None):
         limit = self.monotonic() + PLAYER_TIMEOUT
         deadline = limit if deadline is None else min(deadline, limit)
         position = self.get(player['address'], 'GetPositionInfo', deadline)
@@ -122,6 +122,8 @@ class SonosObserver:
         states = {'PLAYING': 'playing', 'PAUSED_PLAYBACK': 'paused'}
         if include_stopped:
             states['STOPPED'] = 'stopped'
+        if include_starting:
+            states['TRANSITIONING'] = 'starting'
         state = states.get(transport.get('CurrentTransportState'))
         if state is None:
             return None
