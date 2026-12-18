@@ -176,7 +176,16 @@ A SOAP timeout can occur after Sonos has applied a control. Route eligibility is
 therefore persisted before the first local transfer, while only an authenticated
 playing URI advances the queue. A lost reply must not strand a playing second
 song, replay an AudioPlayer directive, or cause an automatic Play retry. An
-unconfirmed voice control reports that uncertainty; a paused or stopped renderer
+unconfirmed voice control performs a read-only confirmation with a shared
+750 ms deadline. Only the expected, authorized signed item in the requested
+transport state confirms success. If Play was transmitted but its HTTP reply
+was lost, the response can instead say **Playback requested** while Sonos is
+starting or status is temporarily unavailable. This acknowledges transmission,
+not physical playback. A changed source, revocation, or a definite connection or
+SOAP failure retains the warning. Starting audio does not appear in observed
+listening sessions or history until an authenticated PLAYING observation.
+An unavailable preflight reports that the speaker is busy and keeps the route;
+it never sends a duplicate AudioPlayer fallback. A paused or stopped renderer
 stays that way until an explicit control or the normal player transition.
 
 The protected EdgeWatch `now-playing` response also has an additive
@@ -194,6 +203,38 @@ See [speaker compatibility](speakers.md) for platform paths and qualification
 limits.
 
 ## Developer console and publication
+
+### Channel actions in routines
+
+The `PlayChannel` version 1 custom task accepts one channel name (1–100
+characters). After Amazon publishes the task, users can choose **Add action >
+Skills > Your Skills > Arrify > Play channel**, enter a name such as **The
+Spectrum**, and select the Alexa device for the routine. An Echo Show using a
+preferred Sonos speaker remains an Echo-to-Sonos route; the output speaker is
+not the device interpreting the routine action.
+
+This task starts the ordinary linked account's continuous channel queue. It
+uses the same request deduplication, media grants, revocation and source fences
+as a spoken channel request. The default **Open Arrify** action still opens
+the welcome prompt and does not pick a channel. A typed custom action is a
+separate Alexa invocation path and can fail before contacting Arrify.
+
+The generated skill package includes both the task registration and its
+definition. Import the full package to deploy tasks; updating only the voice
+interaction model does not register them. Tasks require Amazon certification
+and publication before appearing for all users. The development account can
+test them before publication.
+
+Long-form task playback returns `AudioPlayer.Play` without a simultaneous
+`Tasks.CompleteTask` or an explicit `shouldEndSession`, following Amazon's
+audio-task sample. When an existing
+opted-in Sonos route handles the command locally, the reply instead completes
+the task, with an error status if speaker control remains unconfirmed.
+
+See [Amazon's routine task integration](https://developer.amazon.com/en-US/docs/alexa/custom-skills/integrate-custom-task-with-alexa-routines.html)
+and [Amazon's audio task sample](https://github.com/alexa-labs/skill-sample-nodejs-task-buddy).
+
+### Package and account linking
 
 Generate the development package with:
 

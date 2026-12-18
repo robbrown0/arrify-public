@@ -49,7 +49,8 @@ def manifest(public):
             'isAvailableWorldwide': True, 'distributionCountries': [], 'category': 'STREAMING_SERVICE',
             'testingInstructions': 'Development package: inject the dedicated review server and test-account credentials from private publisher configuration before certification. Do not submit this development description unchanged.'},
         'apis': {'custom': {'endpoint': {'uri': origin + '/api/v1/alexa/skill', 'sslCertificateType': 'Trusted'},
-                            'interfaces': [{'type': 'AUDIO_PLAYER'}]}},
+                            'interfaces': [{'type': 'AUDIO_PLAYER'}],
+                            'tasks': [{'name': 'PlayChannel', 'version': '1'}]}},
         'privacyAndCompliance': {'allowsPurchases': False, 'usesPersonalInfo': True,
             'isChildDirected': False, 'isExportCompliant': True, 'containsAds': False,
             'locales': {'en-US': {'privacyPolicyUrl': origin + '/privacy'}}}
@@ -111,6 +112,8 @@ def main():
         args.output.chmod(0o700)
     write(args.output/'skill-package/interactionModels/custom/en-US.json', model())
     write(args.output/'skill-package/skill.json', development, bool(args.review_account_file))
+    for task in (ROOT/'alexa/skill-package/tasks').glob('*.json'):
+        write(args.output/'skill-package/tasks'/task.name, json.loads(task.read_text()))
     if args.publisher_secret_file:
         if args.publisher_secret_file.stat().st_mode & 0o077:
             parser.error('Publisher secret must be private.')

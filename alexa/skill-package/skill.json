@@ -37,7 +37,8 @@
           {
             "type": "AUDIO_PLAYER"
           }
-        ]
+        ],
+        "tasks": [{"name": "PlayChannel", "version": "1"}]
       }
     },
     "privacyAndCompliance": {
