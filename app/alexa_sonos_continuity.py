@@ -62,8 +62,8 @@ class SonosContinuity:
             'action': action, 'token': claims['item'], 'offset_ms': 0,
             'request_id': 'sonos-' + action + '-' + secrets.token_hex(12)})
 
-    def observe(self, address):
-        return self.observer.observe(self.addresses[address], include_stopped=True)
+    def observe(self, address, *, deadline=None):
+        return self.observer.observe(self.addresses[address], include_stopped=True, deadline=deadline)
 
     def unchanged(self, row):
         position = self.get(row['address'], 'GetPositionInfo', self.monotonic() + PLAYER_TIMEOUT)
@@ -193,6 +193,25 @@ class SonosContinuity:
         self.send_to(row['address'], 'Play', {'Speed': '1'})
         self.prepared.pop(row['address'], None)
 
+    def confirmed(self, row, reply, action):
+        # A SOAP reply can time out after the player has applied the command.
+        # Read back the signed item and actual transport state within one short
+        # shared deadline. Never retry Play or claim success for another source.
+        try:
+            actual = self.observe(row['address'], deadline=self.monotonic() + 0.75)
+            if (not actual or not self.p.item_valid(actual['claims'])
+                    or any(actual['claims'][key] != row['claims'][key] for key in ('u', 'f', 'd'))):
+                return False
+            item = reply.get('play')
+            if item and reply.get('behavior') == 'REPLACE_ALL':
+                return (actual['state'] == 'playing' and actual['claims']['item'] == item['token']
+                        and abs(actual['position'] - item.get('offsetInMilliseconds', 0) // 1000) <= 2)
+            if reply.get('stop') and actual['claims']['item'] == row['claims']['item']:
+                return actual['state'] == ('paused' if action == 'pause' else 'stopped')
+        except FAILURES:
+            pass
+        return False
+
     def command(self, token, data):
         if data.get('action') not in CONTROLS:
             return None
@@ -229,7 +248,9 @@ class SonosContinuity:
                 # replaying an AudioPlayer directive could replace that source
                 # and leave the native next-URI chain unmanaged again.
                 self.prepared.pop(row['address'], None)
-                return {'message': 'I could not confirm the speaker control. Please try again if needed.'}
+                if not self.confirmed(row, reply, data['action']):
+                    return {'message': 'I could not confirm the speaker control. Please try again if needed.',
+                            'control_unconfirmed': True}
             return {'message': ('Playing ' + str(reply.get('label', 'your music')) + '.')
                     if data['action'] == 'play' else reply.get('message', 'Okay.')}
 

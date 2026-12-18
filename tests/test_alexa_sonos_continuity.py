@@ -165,6 +165,72 @@ class SonosContinuityTests(Fixture):
         self.assertEqual(self.renderer.state, 'PAUSED_PLAYBACK')
         self.assertFalse(self.state()['playing'])
 
+    def test_applied_play_with_lost_reply_is_confirmed_without_duplicate_play(self):
+        self.activate()
+        self.renderer.calls.clear()
+        self.lose_reply('Play')
+        reply = self.command('play', kind='song', query='First song')
+        self.assertEqual(reply['message'], 'Playing First song.')
+        self.assertNotIn('control_unconfirmed', reply)
+        self.assertNotIn('play', reply)
+        self.assertEqual([action for action, _ in self.renderer.calls].count('Play'), 1)
+        self.bridge.tick()
+        self.assertTrue(self.state()['playing'])
+
+    def test_unapplied_play_retains_warning_and_is_not_retried(self):
+        self.activate()
+        self.lose_reply('Play', applied=False)
+        reply = self.command('play', kind='song', query='First song')
+        self.assertTrue(reply['control_unconfirmed'])
+        self.assertIn('could not confirm', reply['message'])
+        count = len(self.renderer.calls)
+        self.bridge.tick()
+        self.bridge.tick()
+        self.assertEqual(len(self.renderer.calls), count)
+        self.assertEqual(self.renderer.state, 'STOPPED')
+
+    def test_lost_pause_reply_is_confirmed_only_when_actually_paused(self):
+        self.activate()
+        self.lose_reply('Pause')
+        self.assertNotIn('control_unconfirmed', self.command('pause'))
+        self.assertEqual(self.renderer.state, 'PAUSED_PLAYBACK')
+        self.command('resume')
+        self.lose_reply('Pause', applied=False)
+        self.assertTrue(self.command('pause')['control_unconfirmed'])
+        self.assertEqual(self.renderer.state, 'PLAYING')
+
+    def test_confirmation_cannot_accept_another_source_or_revoked_item(self):
+        self.activate()
+        row = self.bridge.observe('192.168.1.50')
+        reply = {'play': {'token': row['claims']['item']}, 'behavior': 'REPLACE_ALL'}
+        self.renderer.position = '0:00:00'
+        self.assertTrue(self.bridge.confirmed(row, reply, 'resume'))
+        self.renderer.uri = 'https://other.example.com/radio'
+        self.assertFalse(self.bridge.confirmed(row, reply, 'resume'))
+        self.renderer.uri = self.playback.item(
+            {'id': self.uid, 'family': row['claims']['f']}, row['claims']['d'], self.state()['current'])['url']
+        NativeSessions(self.a).revoke(self.uid, row['claims']['f'])
+        self.assertFalse(self.bridge.confirmed(row, reply, 'resume'))
+
+    def test_confirmation_queries_share_a_short_deadline_and_fail_closed(self):
+        self.activate()
+        row = self.bridge.observe('192.168.1.50')
+        reply = {'play': {'token': row['claims']['item']}, 'behavior': 'REPLACE_ALL'}
+        deadlines = []
+        get = self.observer.get
+        def record(address, action, deadline):
+            deadlines.append(deadline)
+            return get(address, action, deadline)
+        self.observer.get = record
+        self.observer.monotonic = self.bridge.monotonic = lambda: 100
+        self.renderer.position = '0:00:00'
+        self.assertTrue(self.bridge.confirmed(row, reply, 'resume'))
+        self.assertEqual(deadlines, [100.75, 100.75])
+        def unavailable(*args):
+            raise TimeoutError()
+        self.observer.get = unavailable
+        self.assertFalse(self.bridge.confirmed(row, reply, 'resume'))
+
     def test_channel_keeps_rotating_after_lost_first_handoff_reply(self):
         self.library.music = SimpleNamespace(
             playlist_definitions=[{'slug': 'the-spectrum', 'name': 'The Spectrum', 'section': 'channels'}],

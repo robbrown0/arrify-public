@@ -1,0 +1,57 @@
+{
+  "openapi": "3.0.0",
+  "info": {
+    "title": "Play channel",
+    "version": "1",
+    "x-amzn-alexa-access-scope": "public",
+    "x-amzn-display-details": {
+      "en-US": {
+        "title": "Play channel",
+        "description": "Play a channel from your linked Arrify server on the routine's Alexa device and its configured speaker."
+      }
+    }
+  },
+  "paths": {
+    "/PlayChannel": {
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/Input"},
+              "examples": {
+                "channel": {
+                  "summary": "Play an Arrify channel",
+                  "value": {"channel": "Review Channel"}
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {"description": "Channel playback requested"},
+          "400": {"description": "Channel name or device is not supported"},
+          "401": {"description": "Link an Arrify account before playback"},
+          "500": {"description": "Playback is unavailable or could not be confirmed"}
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Input": {
+        "type": "object",
+        "required": ["channel"],
+        "properties": {
+          "channel": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100,
+            "x-amzn-display-details": {
+              "en-US": {"name": "Channel name", "description": "Enter the channel name, for example The Spectrum"}
+            }
+          }
+        }
+      }
+    }
+  }
+}
