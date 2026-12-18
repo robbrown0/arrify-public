@@ -16,6 +16,8 @@ from .errors import CatalogError
 from .playback_work import PlaybackWorkBusy
 from .playlists import Playlists
 
+PLAYBACK_EVENTS = ('started', 'stopped', 'finished', 'failed', 'nearly_finished')
+
 
 def name_key(value):
     return ' '.join(''.join(c if c.isalnum() else ' ' for c in
@@ -262,6 +264,25 @@ class AlexaPlayback:
             result['expectedPreviousToken'] = expected
         return result
 
+    def queue_row(self, family, device, item_token=None):
+        row = self.a.db.execute('SELECT state FROM alexa_playback WHERE family=? AND device=?',
+                                (family, device)).fetchone()
+
+        def matches(candidate):
+            state = json.loads(candidate['state']) if candidate else {}
+            return any(item and item['token'] == item_token
+                       for item in (state.get('current'), state.get('queued')))
+
+        if not item_token or matches(row):
+            return device, row
+        # A playback callback can identify the renderer differently from the
+        # voice request. Only a live item in this exact linked family can select
+        # its original queue; never move the queue or change its media grants.
+        found = [(candidate['device'], candidate) for candidate in self.a.db.execute(
+            'SELECT device,state FROM alexa_playback WHERE family=? AND device<>?', (family, device))
+            if matches(candidate)]
+        return found[0] if len(found) == 1 else (device, row)
+
     def command(self, token, data):
         user = self.auth.identity(token)
         uid, family = user['id'], user['family']
@@ -281,8 +302,13 @@ class AlexaPlayback:
         with self.a.transaction():
             if not self.auth.family_valid(uid, family):
                 raise OAuthError('invalid_token', 401)
-            row = self.a.db.execute('SELECT state FROM alexa_playback WHERE family=? AND device=?', (family, device)).fetchone()
+            reported_device = device
+            incoming = data.get('token')
+            device, row = self.queue_row(family, device, incoming if action != 'play' else None)
             state = json.loads(row['state']) if row else {'ids': [], 'index': 0, 'offset': 0, 'requests': {}}
+            if action in PLAYBACK_EVENTS and not any(item and item['token'] == incoming
+                    for item in (state.get('current'), state.get('queued'))):
+                return {}
             cache = state.setdefault('requests', {})
             if request_id in cache:
                 cached = cache[request_id]
@@ -297,7 +323,6 @@ class AlexaPlayback:
                 return cached
             reply = {}
             current = state.get('current')
-            incoming = data.get('token')
             queued = state.get('queued')
             if queued and incoming == queued['token'] and action not in ('play', 'failed'):
                 state.update(current=queued, queued=None, index=queued['index'], offset=0)
@@ -419,6 +444,16 @@ class AlexaPlayback:
                         value['index'] -= dropped
             cache[request_id] = reply
             state['requests'] = dict(list(cache.items())[-12:])
+            if action in PLAYBACK_EVENTS:
+                # Keep bounded, credential-free handoff evidence. Signed media
+                # URLs, access tokens and the raw Alexa device ID stay out.
+                state['events'] = (state.get('events', []) + [{
+                    'type': action, 'at': int(self.now()), 'device': reported_device[:12],
+                    'item': hashlib.sha256(incoming.encode()).hexdigest()[:12],
+                    'matchedDifferentDevice': device != reported_device,
+                    'index': state['index'], 'queued': bool(state.get('queued')),
+                    'behavior': reply.get('behavior'),
+                }])[-16:]
             self.a.db.execute('INSERT OR REPLACE INTO alexa_playback VALUES(?,?,?)',
                 (family, device, json.dumps(state, separators=(',', ':'))))
             return reply

@@ -1,6 +1,8 @@
 """Narrow HTTP routes for Alexa OAuth, account linking and receiver streams."""
 from contextlib import nullcontext
+import hashlib
 import json
+import logging
 from pathlib import Path
 import re
 import time
@@ -153,9 +155,28 @@ def post(handler, path):
             from .alexa_skill import handle
             try:
                 event = integration.verifier.verify(handler.headers, handler.rfile.read(size))
-            except VerificationError:
+            except VerificationError as error:
+                logging.warning('Alexa webhook rejected: %s (SHA256=%s, legacy=%s)', error,
+                    bool(handler.headers.get('Signature-256')), bool(handler.headers.get('Signature')))
                 raise Error(401, 'Alexa request verification failed.') from None
-            handler.json(handle(event, integration.perform))
+            result = handle(event, integration.perform)
+            request = event.get('request', {})
+            system = event.get('context', {}).get('System', {})
+            item_token = request.get('token')
+            try:
+                device = integration.playback.device_key(system.get('device', {}).get('deviceId'))[:12]
+            except ValueError:
+                device = None
+            # Record protocol outcomes, never raw requests, credentials or URLs.
+            logging.warning('Alexa webhook: %s', json.dumps({
+                'at': int(time.time()), 'type': request.get('type'), 'device': device,
+                'hasAccessToken': bool(system.get('user', {}).get('accessToken')
+                    or event.get('session', {}).get('user', {}).get('accessToken')),
+                'item': hashlib.sha256(item_token.encode()).hexdigest()[:12] if isinstance(item_token, str) else None,
+                'directives': [{'type': d.get('type'), 'behavior': d.get('playBehavior')}
+                    for d in result.get('response', {}).get('directives', [])],
+            }, separators=(',', ':')))
+            handler.json(result)
         elif path in (PREFIX + 'oauth/token', PREFIX + 'broker/token'):
             size = int(handler.headers.get('Content-Length', '0'))
             if not 1 <= size <= 16384:
