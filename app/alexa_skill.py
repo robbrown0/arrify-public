@@ -54,10 +54,10 @@ def directive(reply, server):
                     or parsed.fragment):
                 raise ValueError('The server returned an invalid media URL.')
         stream = {key: item[key] for key in ['url', 'token', 'offsetInMilliseconds']}
-        if 'expectedPreviousToken' in item:
-            stream['expectedPreviousToken'] = item['expectedPreviousToken']
         behavior = reply.get('behavior')
-        if behavior not in ('REPLACE_ALL', 'ENQUEUE') or (behavior == 'ENQUEUE' and 'expectedPreviousToken' not in stream):
+        if behavior == 'ENQUEUE' and 'expectedPreviousToken' in item:
+            stream['expectedPreviousToken'] = item['expectedPreviousToken']
+        if behavior not in ('REPLACE_ALL', 'ENQUEUE', 'REPLACE_ENQUEUED') or (behavior == 'ENQUEUE' and 'expectedPreviousToken' not in stream):
             raise ValueError('The server returned an invalid playback directive.')
         result.append({'type': 'AudioPlayer.Play', 'playBehavior': behavior,
             'audioItem': {'stream': stream, 'metadata': {'title': str(item['title'])[:200],

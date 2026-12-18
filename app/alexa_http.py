@@ -66,10 +66,14 @@ def get(handler, path, query):
         if not match:
             raise Error(404, 'Alexa endpoint not found.')
         role, tid = match.group(1), int(match.group(2))
+        logging.warning('Alexa media request: %s', json.dumps({'role': role, 'track': tid,
+            'method': handler.command}, separators=(',', ':')))
         if (role == 'audio') != bool(match.group(3)) or set(query) != {'grant'} or len(query['grant']) != 1:
             raise Error(403, 'Invalid Alexa media link.')
         token = query['grant'][0]
         user = integration.playback.stream_identity(token, tid, role)
+        logging.warning('Alexa media authorized: %s', json.dumps({'role': role, 'track': tid,
+            'method': handler.command}, separators=(',', ':')))
         handler.server.accounts.rate_limit(('alexa-media', user['id']), 180, 60)
         work = getattr(handler.server, 'playback_work', None)
         with work.admit('media', user['id']) if work else nullcontext():

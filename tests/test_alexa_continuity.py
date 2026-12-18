@@ -41,9 +41,13 @@ class AlexaContinuityTests(Fixture):
     def enqueued(self, current, **kwargs):
         reply = self.callback('PlaybackNearlyFinished', current, **kwargs)
         directive = reply['directives'][0]
-        self.assertEqual(directive['playBehavior'], 'ENQUEUE')
+        behavior = 'ENQUEUE' if kwargs.get('device') == 'echo-one' else 'REPLACE_ENQUEUED'
+        self.assertEqual(directive['playBehavior'], behavior)
         item = directive['audioItem']['stream']
-        self.assertEqual(item['expectedPreviousToken'], current['token'])
+        if behavior == 'ENQUEUE':
+            self.assertEqual(item['expectedPreviousToken'], current['token'])
+        else:
+            self.assertNotIn('expectedPreviousToken', item)
         tid = int(urlsplit(item['url']).path.rsplit('/', 1)[1].split('.')[0])
         grant = parse_qs(urlsplit(item['url']).query)['grant'][0]
         self.assertEqual(self.playback.stream_identity(grant, tid, 'audio')['id'], self.uid)
@@ -100,6 +104,12 @@ class AlexaContinuityTests(Fixture):
         following = self.play('next', token=resumed['token'], device_id='playback-device')['play']
         self.assertEqual(following['title'], 'Second song')
         self.assertEqual(len(self.states()), 1)
+
+    def test_same_device_handoff_preserves_expected_previous_guard(self):
+        first = self.play('play', kind='channel', query='The Spectrum')['play']
+        second = self.enqueued(first, device='echo-one')
+        self.callback('PlaybackStarted', second, device='echo-one')
+        self.assertEqual(self.states()[self.playback.device_key('echo-one')]['index'], 1)
 
     def test_unknown_and_replaced_items_cannot_create_or_change_another_queue(self):
         stale = self.play('play', kind='channel', query='The Spectrum')['play']

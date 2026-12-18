@@ -316,7 +316,7 @@ class AlexaPlayback:
                 played = cached.get('play')
                 if played and (played['token'] not in active or
                         (cached.get('behavior') == 'REPLACE_ALL' and state.get('playing')) or
-                        (cached.get('behavior') == 'ENQUEUE' and played.get('expectedPreviousToken') != (state.get('current') or {}).get('token'))):
+                        (cached.get('behavior') in ('ENQUEUE', 'REPLACE_ENQUEUED') and played.get('expectedPreviousToken') != (state.get('current') or {}).get('token'))):
                     return {}
                 if cached.get('stop') and data.get('token') and data['token'] != (state.get('current') or {}).get('token'):
                     return {}
@@ -417,7 +417,8 @@ class AlexaPlayback:
                     if index < len(state['ids']):
                         state['queued'] = self.new_item(state['ids'][index])
                         state['queued']['index'] = index
-                        reply = {'play': self.item(user, device, state['queued'], expected=current['token']), 'behavior': 'ENQUEUE'}
+                        reply = {'play': self.item(user, device, state['queued'], expected=current['token']),
+                                 'behavior': 'REPLACE_ENQUEUED' if reported_device != device else 'ENQUEUE'}
             elif action == 'started':
                 queued = state.get('queued')
                 if queued and incoming == queued['token']:
