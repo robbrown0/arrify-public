@@ -226,7 +226,8 @@ and publication before appearing for all users. The development account can
 test them before publication.
 
 Long-form task playback returns `AudioPlayer.Play` without a simultaneous
-`Tasks.CompleteTask`, following Amazon's audio-task sample. When an existing
+`Tasks.CompleteTask` or an explicit `shouldEndSession`, following Amazon's
+audio-task sample. When an existing
 opted-in Sonos route handles the command locally, the reply instead completes
 the task, with an error status if speaker control remains unconfirmed.
 

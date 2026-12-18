@@ -42,7 +42,7 @@ class RoutineTests(Fixture):
     def test_task_starts_continuous_channel_and_duplicate_request_is_idempotent(self):
         reply = alexa_skill.handle(self.event, self.perform)['response']
         self.assertEqual([item['type'] for item in reply['directives']], ['AudioPlayer.Play'])
-        self.assertTrue(reply['shouldEndSession'])
+        self.assertNotIn('shouldEndSession', reply)
         item = reply['directives'][0]['audioItem']['stream']
         again = alexa_skill.handle(self.event, self.perform)['response']['directives'][0]['audioItem']['stream']
         self.assertEqual(item, again)

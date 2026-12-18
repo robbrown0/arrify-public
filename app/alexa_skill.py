@@ -161,7 +161,10 @@ def handle(event, perform=transport.request):
             return response(directives=directives)
         if reply.get('play') or reply.get('stop'):
             result = response(directives=directives)
-            result['response']['shouldEndSession'] = True
+            # Audio tasks follow Amazon's long-form task example: let Alexa
+            # manage the task's background session when starting AudioPlayer.
+            if not routine:
+                result['response']['shouldEndSession'] = True
             return result
         return answer(reply.get('message', 'Okay.'), directives=directives,
                       code='500' if reply.get('control_unconfirmed') else '200')
