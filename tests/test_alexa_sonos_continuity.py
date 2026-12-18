@@ -1,5 +1,7 @@
 """Physical-renderer protocol, source fencing, and opt-in LAN handoffs."""
+import http.client
 import json
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 from app.alexa_sonos import SonosObserver
 from app.alexa_sonos_continuity import SonosContinuity
@@ -95,6 +97,93 @@ class SonosContinuityTests(Fixture):
         self.bridge.tick()
         self.assertEqual(len(self.renderer.calls), count)
         self.assertEqual(self.a.db.execute('SELECT count(*) FROM history').fetchone()[0], 4)
+
+    def lose_reply(self, action, *, applied=True):
+        send = self.renderer.send
+        failed = False
+
+        def unconfirmed(address, actual, values, deadline):
+            nonlocal failed
+            if not failed and actual == action:
+                failed = True
+                if applied:
+                    send(address, actual, values, deadline)
+                raise http.client.RemoteDisconnected()
+            send(address, actual, values, deadline)
+
+        self.bridge.send = unconfirmed
+
+    def test_lost_play_reply_reconciles_actual_start_and_continues_after_restart(self):
+        self.lose_reply('Play')
+        self.activate()
+        self.assertEqual(self.state()['index'], 1)
+        self.assertTrue(self.renderer.next)
+        self.bridge.close()
+        self.bridge = SonosContinuity(self.playback, self.observer, send=self.renderer.send,
+            get=self.renderer.get, clock=lambda: self.clock, start=False)
+        for index in (2, 3):
+            self.renderer.advance()
+            self.bridge.tick()
+            self.assertEqual(self.state()['index'], index)
+        self.renderer.advance()
+        self.bridge.tick()
+        self.assertFalse(self.state()['playing'])
+        self.assertEqual(self.a.db.execute('SELECT count(*) FROM history').fetchone()[0], 4)
+
+    def test_lost_handoff_reply_does_not_claim_an_unobserved_start_or_retry_play(self):
+        for action, applied in (('SetAVTransportURI', False), ('SetAVTransportURI', True), ('Play', False)):
+            with self.subTest(action=action, applied=applied):
+                self.renderer.calls.clear()
+                self.renderer.uri = self.first['url']
+                self.bridge.mark(self.bridge.observe('192.168.1.50')['claims'], False)
+                self.lose_reply(action, applied=applied)
+                self.activate()
+                count = len(self.renderer.calls)
+                for _ in range(3):
+                    self.bridge.tick()
+                self.assertEqual(len(self.renderer.calls), count)
+                self.assertEqual(self.state()['index'], 0)
+                self.assertFalse(self.state()['playing'])
+                self.assertNotEqual(self.renderer.state, 'PLAYING')
+
+    def test_lost_native_command_reply_does_not_reissue_an_audioplayer_directive(self):
+        self.activate()
+        self.lose_reply('Play')
+        reply = self.command('next')
+        self.assertNotIn('play', reply)
+        self.bridge.tick()
+        self.assertEqual(self.state()['index'], 2)
+        self.assertTrue(self.state()['playing'])
+        self.assertTrue(self.renderer.next)
+
+    def test_pause_with_lost_reply_stays_paused(self):
+        self.activate()
+        self.lose_reply('Pause')
+        self.assertNotIn('stop', self.command('pause'))
+        self.bridge.tick()
+        self.bridge.tick()
+        self.assertEqual(self.renderer.state, 'PAUSED_PLAYBACK')
+        self.assertFalse(self.state()['playing'])
+
+    def test_channel_keeps_rotating_after_lost_first_handoff_reply(self):
+        self.library.music = SimpleNamespace(
+            playlist_definitions=[{'slug': 'the-spectrum', 'name': 'The Spectrum', 'section': 'channels'}],
+            collection_section=lambda slug: 'channels', playback_channel_tracks=lambda slug: [1, 2, 4, 5],
+            radio_pick=lambda slug, history, candidates: next(
+                tid for tid in candidates if not history or tid != history[-1]))
+        self.first = self.play('play', kind='channel', query='The Spectrum')['play']
+        self.renderer.uri = self.first['url']
+        self.play('started', token=self.first['token'], device_id='sonos-renderer')
+        self.play('nearly_finished', token=self.first['token'], device_id='sonos-renderer')
+        self.lose_reply('Play')
+        self.activate()
+        for index in range(2, 12):
+            self.renderer.advance()
+            self.bridge.tick()
+            self.assertEqual(self.state()['index'], index)
+            self.assertTrue(self.state()['queued'])
+            self.assertTrue(self.renderer.next)
+        self.assertEqual(self.state()['control_count'], 2)
 
     def test_pause_or_stopped_event_does_not_start_fallback(self):
         self.play('finished', token=self.first['token'])

@@ -172,6 +172,13 @@ periodically for long tracks. Unconfigured and remote-only servers retain
 standard Alexa queuing. Qualify grouping and every advertised hardware path
 separately; local continuity does not establish universal Sonos/Alexa support.
 
+A SOAP timeout can occur after Sonos has applied a control. Route eligibility is
+therefore persisted before the first local transfer, while only an authenticated
+playing URI advances the queue. A lost reply must not strand a playing second
+song, replay an AudioPlayer directive, or cause an automatic Play retry. An
+unconfirmed voice control reports that uncertainty; a paused or stopped renderer
+stays that way until an explicit control or the normal player transition.
+
 The protected EdgeWatch `now-playing` response also has an additive
 `alexa_activity` array. It reports each linked queue's opaque `activity_id`,
 `user_id`, `selection_kind`, `selection_label`, `control_count`, `last_control`,

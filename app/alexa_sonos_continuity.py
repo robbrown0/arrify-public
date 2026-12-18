@@ -70,7 +70,14 @@ class SonosContinuity:
         return hashlib.sha256(position.get('TrackURI', '').encode()).hexdigest() == row['uri_digest']
 
     def send_to(self, address, action, values):
-        self.send(address, action, values, self.monotonic() + PLAYER_TIMEOUT)
+        try:
+            self.send(address, action, values, self.monotonic() + PLAYER_TIMEOUT)
+        except FAILURES as error:
+            # A lost SOAP reply does not prove the player rejected the action.
+            # Never log its values: they can contain signed media URLs.
+            logging.warning('Alexa Sonos control unconfirmed: action=%s error=%s',
+                            action, type(error).__name__)
+            raise
 
     def mark(self, claims, enabled):
         with self.a.transaction():
@@ -135,8 +142,12 @@ class SonosContinuity:
             if latest.get('finished_item') != claims['item'] or latest.get('queued') != state['queued']:
                 return
             item = self.p.item({'id': claims['u'], 'family': claims['f']}, claims['d'], state['queued'])
-            self.replace(row, item)
+            # Persist eligibility before sending controls. Sonos can start the
+            # next song and then lose the Play reply; waiting for that reply to
+            # enable the route strands the queue on its finished first item.
+            # Only a later authenticated PLAYING observation promotes an item.
             self.mark(claims, True)
+            self.replace(row, item)
             logging.warning('Alexa Sonos local continuity activated')
             return
         if row['state'] != 'playing':
@@ -213,10 +224,12 @@ class SonosContinuity:
                 # observation, including after a pause/resume or shuffle change.
                 self.prepared.pop(row['address'], None)
             except FAILURES:
-                self.mark(claims, False)
-                # A direct command can fall back to the standard AudioPlayer
-                # response; background observations never issue a blind Play.
-                return reply
+                # The command may already have reached the speaker. Keep its
+                # fenced route so observations can reconcile actual playback;
+                # replaying an AudioPlayer directive could replace that source
+                # and leave the native next-URI chain unmanaged again.
+                self.prepared.pop(row['address'], None)
+                return {'message': 'I could not confirm the speaker control. Please try again if needed.'}
             return {'message': ('Playing ' + str(reply.get('label', 'your music')) + '.')
                     if data['action'] == 'play' else reply.get('message', 'Okay.')}
 
