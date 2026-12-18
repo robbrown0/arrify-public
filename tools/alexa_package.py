@@ -40,7 +40,31 @@ def manifest(public):
         'publishingInformation': {'locales': {'en-US': {
             'name': 'Arrify',
             'summary': 'Play songs, artists, albums, playlists and channels from your Arrify server.',
-            'description': 'Bring your personal Arrify music library to Alexa. Link your public HTTPS Arrify server and approved account in the Alexa app. Say "Alexa, open Arrify skill" (pronounced ar-if-eye), wait for the prompt, then say "play my playlist Road Trip", "play music by John Mayer", "play the album Continuum", "play channel The Spectrum", or a song name after "play". Channels use the same continuous music rotation as your Arrify app. You can also start with "Alexa, ask Arrify for help". Pause, resume, skip, shuffle, and repeat using familiar Alexa controls. The skill requires an Arrify server with Alexa enabled and music you have permission to stream. Its queue is independent of native iPhone/iPad playback.',
+            'description': (
+                'Arrify (said like R. F. I.) lets you play songs, artists, albums, playlists and channels from your personal Arrify server on Alexa. Link your public HTTPS Arrify server and approved account in the Alexa app.\n'
+                '\n'
+                'DIRECT VOICE COMMANDS\n'
+                '"Alexa, ask R. F. I. to play my playlist Road Trip."\n'
+                '"Alexa, ask R. F. I. to play the song Gravity by John Mayer."\n'
+                '"Alexa, ask R. F. I. to play music by John Mayer."\n'
+                '"Alexa, ask R. F. I. to play the album Continuum."\n'
+                '"Alexa, ask R. F. I. to tune in to The Spectrum."\n'
+                '\n'
+                'Replace the examples with playlist, song, artist, album and channel names available to your linked account. For example, replace Road Trip with your own playlist name.\n'
+                '\n'
+                'ALEXA ROUTINES\n'
+                'In a routine\'s Custom text action, enter the direct command without the wake word "Alexa". For example:\n'
+                'ask r. f. i. to play my playlist Rain\n'
+                'ask r. f. i. to tune in to The Spectrum\n'
+                'Choose the Alexa device that should run the routine. You can also select Skills > Your Skills > Arrify > Play channel and enter a channel name.\n'
+                '\n'
+                'IF A DIRECT REQUEST IS NOT RECOGNIZED\n'
+                'Say "Alexa, open R. F. I. skill", wait for the prompt, then say your request, such as "play my playlist Road Trip" or "tune in to The Spectrum". For help, say "Alexa, ask R. F. I. for help."\n'
+                '\n'
+                'Use familiar Alexa controls to pause, resume, skip, shuffle and repeat. Channels continue playing with the same music rotation as your Arrify app. Alexa uses its own queue, separate from iPhone, iPad and web playback.\n'
+                '\n'
+                'This skill requires an Arrify server with Alexa enabled and music you have permission to stream. Your server must be reachable through public HTTPS.'
+            ),
             'examplePhrases': ['Alexa, open R. F. I. skill', 'Alexa, ask R. F. I. for help',
                 'Alexa, ask R. F. I. to help me'],
             'keywords': ['music', 'playlists', 'personal library', 'arrify'],
