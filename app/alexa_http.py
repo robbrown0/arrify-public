@@ -62,16 +62,19 @@ def get(handler, path, query):
         mime = 'text/javascript' if path.endswith('.js') else 'text/css'
         handler.send(200, (WEB / path.lstrip('/')).read_bytes(), mime)
     else:
-        match = re.fullmatch(re.escape(PREFIX) + r'(audio|artwork)/([0-9]+)(\.mp3)?', path)
+        match = re.fullmatch(re.escape(PREFIX) + r'(music/)?(audio|artwork)/([0-9]+)(\.mp3)?', path)
         if not match:
             raise Error(404, 'Alexa endpoint not found.')
-        role, tid = match.group(1), int(match.group(2))
+        owner = getattr(integration, 'music', None) if match.group(1) else integration
+        if owner is None:
+            raise Error(503, 'Native Alexa Music is not enabled.')
+        role, tid = match.group(2), int(match.group(3))
         logging.warning('Alexa media request: %s', json.dumps({'role': role, 'track': tid,
             'method': handler.command}, separators=(',', ':')))
-        if (role == 'audio') != bool(match.group(3)) or set(query) != {'grant'} or len(query['grant']) != 1:
+        if (role == 'audio') != bool(match.group(4)) or set(query) != {'grant'} or len(query['grant']) != 1:
             raise Error(403, 'Invalid Alexa media link.')
         token = query['grant'][0]
-        user = integration.playback.stream_identity(token, tid, role)
+        user = owner.playback.stream_identity(token, tid, role)
         logging.warning('Alexa media authorized: %s', json.dumps({'role': role, 'track': tid,
             'method': handler.command}, separators=(',', ':')))
         handler.server.accounts.rate_limit(('alexa-media', user['id']), 180, 60)
@@ -81,7 +84,7 @@ def get(handler, path, query):
                 # Existing bounded artwork/fallback path; never provider credentials.
                 handler.artwork(tid, {'grant': ['alexa']})
             else:
-                stream(handler, integration, user['id'], token, tid)
+                stream(handler, owner, user['id'], token, tid)
     return True
 
 
@@ -127,7 +130,29 @@ def post(handler, path):
     integration = service(handler)
     require_https(handler)
     try:
-        if path == PREFIX + 'server':
+        if path == PREFIX + 'music':
+            native, verifier = getattr(integration, 'music', None), getattr(integration, 'music_relay', None)
+            if native is None or verifier is None:
+                raise Error(503, 'Native Alexa Music publisher is not enabled.')
+            size = int(handler.headers.get('Content-Length', '0'))
+            if not 1 <= size <= 128000 or handler.headers.get_content_type() != 'application/json':
+                raise Error(400, 'Invalid native Alexa Music request.')
+            handler.server.accounts.rate_limit(('alexa-music-relay', rate_limit_client(handler)), 180, 60)
+            raw = handler.rfile.read(size)
+            verifier.verify(handler.headers, raw)
+            event = json.loads(raw)
+            handler.json(native.gateway(event))
+        elif path == PREFIX + 'music/playback':
+            native = getattr(integration, 'music', None)
+            if native is None:
+                raise Error(503, 'Native Alexa Music is not enabled.')
+            supplied = handler.headers.get('Authorization', '')
+            if not supplied.startswith('Bearer '):
+                raise OAuthError('invalid_token', 401)
+            user = integration.auth.identity(supplied[7:])
+            handler.server.accounts.rate_limit(('alexa-music-playback', user['id']), 180, 60)
+            handler.json(native.local(handler.body(maximum=128000), user))
+        elif path == PREFIX + 'server':
             if 'broker_secret' not in integration.config or not handler.valid_origin():
                 raise Error(403, 'Use the publisher account-linking page.')
             data = handler.body(maximum=16384)

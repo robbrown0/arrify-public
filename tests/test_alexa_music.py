@@ -1,0 +1,150 @@
+"""Native Music Skill API examples: finite/channel queues and tenant isolation."""
+import json
+from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
+from unittest.mock import patch
+from app.alexa_music import NativeMusic, entities
+from app.alexa_transport import envelope
+from app.playlists import Playlists
+from test_alexa import CONFIG, Fixture
+
+
+class NativeMusicTests(Fixture):
+    def setUp(self):
+        super().setUp()
+        self.linked()
+        self.user = self.auth.identity(self.tokens['access_token'])
+        Playlists(self.a, self.library).edit(self.uid,
+            {'name': 'Road trip', 'track_ids': [2, 1, 2, 3], 'visibility': 'private'})
+        self.music = NativeMusic(SimpleNamespace(s=self.s, auth=self.auth, playback=self.playback), {
+            'approved-playlist-1': {'kind': 'playlist', 'query': 'Road trip'},
+            'approved-artist-1': {'kind': 'artist', 'query': 'Artist One'},
+            'approved-track-1': {'kind': 'song', 'query': 'First song'},
+            'approved-station-1': {'kind': 'channel', 'query': 'The Spectrum'},
+        })
+        self.music.playback.now = lambda: self.clock
+        self.sequence = 0
+
+    def event(self, namespace, action, **payload):
+        self.sequence += 1
+        return {'header': {'namespace': namespace, 'name': action, 'payloadVersion': '1.0',
+                           'messageId': 'native-message-' + str(self.sequence)},
+                'payload': {'requestContext': {'user': {'id': 'amazon-user-one', 'accessToken':
+                    envelope(CONFIG['origin'], self.tokens['access_token'])}}, **payload}}
+
+    def search(self, entity='approved-playlist-1', kind='PLAYLIST'):
+        event = self.event('Alexa.Media.Search', 'GetPlayableContent',
+            selectionCriteria={'attributes': [{'type': kind, 'entityId': entity}]})
+        return self.music.gateway(event)
+
+    def start(self):
+        content = self.search()['payload']['content']['id']
+        event = self.event('Alexa.Media.Playback', 'Initiate', contentId=content,
+                           playbackModes={'shuffle': False, 'loop': False, 'repeat': {'status': 'OFF'}})
+        return content, self.music.gateway(event)['payload']['playbackMethod'], event
+
+    def next(self, content, method, occurrence, previous=False):
+        return self.music.gateway(self.event('Alexa.Audio.PlayQueue', 'GetPreviousItem' if previous else 'GetNextItem',
+            currentItemReference={'contentId': content, 'queueId': method['id'], 'id': occurrence}, isUserInitiated=False))
+
+    def test_finite_playlist_plays_every_occurrence_then_ends_without_restarting(self):
+        content, method, _ = self.start()
+        item = method['firstItem']
+        heard = [item['metadata']['name']['display']]
+        occurrences = [item['id']]
+        for _ in range(2):
+            reply = self.next(content, method, item['id'])
+            self.assertFalse(reply['payload']['isQueueFinished'])
+            item = reply['payload']['item']
+            heard.append(item['metadata']['name']['display'])
+            occurrences.append(item['id'])
+        self.assertEqual(heard, ['Second song', 'First song', 'Other song'])
+        self.assertEqual(len(set(occurrences)), 3)
+        for _ in range(3):
+            self.assertEqual(self.next(content, method, item['id'])['payload'], {'isQueueFinished': True})
+        self.assertEqual(self.a.db.execute('SELECT count(*) FROM history').fetchone()[0], 0)
+
+    def test_item_has_artist_album_art_and_working_scoped_audio(self):
+        _, method, _ = self.start()
+        item = method['firstItem']
+        self.assertEqual(item['metadata']['authors'][0]['name']['display'], 'Artist One')
+        self.assertEqual(item['metadata']['album']['name']['display'], 'First album')
+        self.assertNotIn('durationInMilliseconds', item)
+        token = parse_qs(urlsplit(item['stream']['uri']).query)['grant'][0]
+        self.assertEqual(self.music.playback.stream_identity(token, 2, 'audio')['family'], self.user['family'])
+        with self.assertRaises(PermissionError):
+            self.playback.stream_identity(token, 2, 'audio')
+
+    def test_retry_does_not_create_another_queue_or_skip_an_item(self):
+        content, method, event = self.start()
+        repeated = self.music.gateway(event)['payload']['playbackMethod']
+        self.assertEqual(repeated['id'], method['id'])
+        self.assertEqual(repeated['firstItem']['id'], method['firstItem']['id'])
+        one = self.next(content, method, method['firstItem']['id'])['payload']['item']
+        two = self.next(content, method, method['firstItem']['id'])['payload']['item']
+        self.assertEqual(one['id'], two['id'])
+
+    def test_previous_and_expired_stream_refresh_keep_occurrence_identity(self):
+        content, method, _ = self.start()
+        first = method['firstItem']
+        second = self.next(content, method, first['id'])['payload']['item']
+        previous = self.next(content, method, second['id'], previous=True)['payload']['item']
+        self.assertEqual(previous['id'], first['id'])
+        self.clock += 3601
+        self.tokens = self.auth.token({'client_id': CONFIG['client_id'], 'grant_type': 'refresh_token',
+                                      'refresh_token': self.tokens['refresh_token']})
+        refreshed = self.music.gateway(self.event('Alexa.Media.PlayQueue', 'GetItem', targetItemReference={
+            'namespace': 'Alexa.Audio.PlayQueue', 'name': 'item',
+            'value': {'contentId': content, 'queueId': method['id'], 'id': first['id']}}))
+        self.assertEqual(refreshed['header']['namespace'], 'Alexa.Audio.PlayQueue')
+        fresh = refreshed['payload']['item']
+        self.assertEqual(fresh['id'], first['id'])
+        self.assertNotEqual(fresh['stream']['uri'], first['stream']['uri'])
+
+    def test_unregistered_entities_do_not_enumerate_or_export_private_playlists(self):
+        reply = self.search('private-playlist-not-approved')
+        self.assertEqual(reply['payload']['type'], 'CONTENT_NOT_FOUND')
+        self.assertNotIn('Road trip', json.dumps(reply))
+        with self.assertRaises(ValueError):
+            entities({'id': {'kind': 'admin', 'query': 'Everything'}})
+
+    def test_second_family_cannot_reuse_content_or_queue_from_first_link(self):
+        content, method, _ = self.start()
+        self.tokens = self.exchange()
+        rejected = self.music.gateway(self.event('Alexa.Media.Playback', 'Initiate', contentId=content))
+        self.assertEqual(rejected['payload']['type'], 'CONTENT_NOT_FOUND')
+        rejected = self.next(content, method, method['firstItem']['id'])
+        self.assertEqual(rejected['payload']['type'], 'ITEM_NOT_FOUND')
+
+    def test_channel_keeps_returning_unique_occurrences_without_false_listening(self):
+        self.playback.select_channel = lambda uid, query: {'ids': [1], 'label': 'The Spectrum', 'channel': 'the-spectrum'}
+        self.music.playback.channel_track = lambda slug, history: history[-1] % 3 + 1
+        content = self.search('approved-station-1', 'STATION')['payload']['content']['id']
+        method = self.music.gateway(self.event('Alexa.Media.Playback', 'Initiate', contentId=content))['payload']['playbackMethod']
+        item = method['firstItem']
+        ids = {item['id']}
+        for _ in range(12):
+            reply = self.next(content, method, item['id'])['payload']
+            self.assertFalse(reply['isQueueFinished'])
+            item = reply['item']
+            self.assertNotIn(item['id'], ids)
+            ids.add(item['id'])
+        self.assertEqual(self.a.db.execute('SELECT count(*) FROM history').fetchone()[0], 0)
+
+    def test_unlinked_or_revoked_account_returns_auth_error(self):
+        event = self.event('Alexa.Media.Search', 'GetPlayableContent', selectionCriteria={'attributes': []})
+        del event['payload']['requestContext']['user']['accessToken']
+        self.assertEqual(self.music.gateway(event)['payload']['type'], 'INVALID_AUTHORIZATION_CREDENTIAL')
+        self.a.db.execute('DELETE FROM sessions WHERE user_id=?', (self.uid,))
+        self.assertEqual(self.search()['payload']['type'], 'INVALID_AUTHORIZATION_CREDENTIAL')
+
+    def test_remote_personal_server_uses_its_access_token_and_not_relay_credentials(self):
+        event = self.event('Alexa.Media.Search', 'GetPlayableContent', selectionCriteria={'attributes': []})
+        event['payload']['requestContext']['user']['accessToken'] = envelope('https://personal.example.com', 'x' * 43)
+        expected = {'header': {'name': 'GetPlayableContent.Response'}, 'payload': {}}
+        with patch('app.alexa_music.transport.request', return_value=(200, expected)) as remote:
+            self.assertEqual(self.music.gateway(event), expected)
+        args, kwargs = remote.call_args
+        self.assertEqual(args, ('https://personal.example.com', '/api/v1/alexa/music/playback'))
+        self.assertEqual(kwargs['bearer'], 'x' * 43)
+        self.assertNotIn('accessToken', kwargs['data']['payload']['requestContext']['user'])

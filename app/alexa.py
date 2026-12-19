@@ -15,14 +15,14 @@ from .alexa_verify import RequestVerifier
 from . import alexa_transport as transport
 
 
-def read_private(path):
+def read_private(path, maximum=16384):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
     with os.fdopen(fd, 'r') as stream:
         mode = os.fstat(stream.fileno()).st_mode
         if not stat.S_ISREG(mode) or mode & 0o077:
             raise ValueError('Alexa configuration must be private.')
-        value = stream.read(16385)
-        if len(value) > 16384:
+        value = stream.read(maximum + 1)
+        if len(value) > maximum:
             raise ValueError('Alexa configuration is too large.')
         return value
 
@@ -51,6 +51,11 @@ def configuration(value, public_origin):
         result['sonos_continuity'] = True
     if value.get('sonos_discovery') is True:
         result['sonos_discovery'] = True
+    if value.get('music_enabled') is True:
+        result['music_enabled'] = True
+        for key in ('music_catalog_file', 'music_relay_secret_file'):
+            if key in value:
+                result[key] = value[key]
     if value.get('broker_secret_file'):
         secret = read_private(value['broker_secret_file']).strip()
         if not re.fullmatch(r'[A-Za-z0-9_-]{43,128}', secret):
@@ -85,6 +90,21 @@ class AlexaIntegration:
         if config.get('sonos_continuity') is True and (self.sonos.players or self.sonos.discovery):
             from .alexa_sonos_continuity import SonosContinuity
             self.sonos_continuity = SonosContinuity(self.playback, self.sonos)
+        self.music, self.music_relay = None, None
+        if config.get('music_enabled') is True:
+            try:
+                from .alexa_music import NativeMusic
+                from .alexa_music_relay import MusicRelayVerifier
+                catalog = json.loads(read_private(config['music_catalog_file'], 4 * 1024 * 1024)) if config.get('music_catalog_file') else {}
+                self.music = NativeMusic(self, catalog)
+                if config.get('music_relay_secret_file'):
+                    secret = read_private(config['music_relay_secret_file']).strip()
+                    if secret == config.get('broker_secret'):
+                        raise ValueError('Use a dedicated native relay secret.')
+                    self.music_relay = MusicRelayVerifier(server.accounts, secret)
+            except (ValueError, OSError, TypeError):
+                self.music, self.music_relay = None, None
+                print('Native Alexa Music is disabled: check its private configuration.', file=sys.stderr)
 
     def perform(self, server, path, *, data, bearer):
         if server == self.auth.origin:

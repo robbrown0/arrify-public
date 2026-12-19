@@ -1,0 +1,91 @@
+# Native Alexa Music development
+
+The native Music Skill adapter is opt-in development infrastructure. The public
+custom skill continues to use its existing HTTPS endpoint. This is not a native
+music-provider publication, a Sonos content service, or a cross-platform hardware
+qualification.
+
+The Lambda function only authenticates and forwards Music Skill requests to a
+fixed Arrify publisher. The selected personal server retains accounts, catalog
+resolution, queues, artwork and audio. A deployment needs Northern Virginia,
+a dedicated relay secret, and an invocation permission pinned to the exact native
+skill ID. There is no public function URL or music hosting in AWS.
+
+## Implemented protocol
+
+`Alexa.Media.Search.GetPlayableContent`, `Alexa.Media.Playback.Initiate`,
+`Alexa.Audio.PlayQueue.GetNextItem`, `GetPreviousItem`, and
+`Alexa.Media.PlayQueue.GetItem` are implemented. Refreshed item responses use the
+documented `Alexa.Audio.PlayQueue` namespace and `targetItemReference` wrapper.
+
+Each selection belongs to a linked family. Every queue occurrence has its own
+stable ID, including repeated tracks. Retried requests retain the same occurrence;
+prefetch does not advance listening history. Finite playlists end explicitly.
+Channels extend a bounded window and retain a limited history for Previous.
+Revocation, freeze, account deletion and session closure invalidate media grants.
+Audio/artwork grants are separate from custom Alexa and native phone credentials.
+
+Title, artist, album and artwork are supplied for each native item. Duration is
+included only when confirmed in library metadata. Expired audio links can be
+refreshed without changing the queue occurrence. Existing bounded audio rendering,
+HEAD and byte-range behavior are reused.
+
+Native music search uses approved entity mappings. No catalog is uploaded, no
+personal playlist names are enumerated to Amazon, and no private library is
+implicitly made a global voice catalog. Amazon catalog ingestion and tenant-aware
+voice modeling remain release dependencies.
+
+## Server configuration
+
+In the existing private Alexa configuration, add `music_enabled: true`. An
+optional `music_catalog_file` names a private JSON mapping, for example:
+
+```json
+{
+  "approved-track-entity": {"kind": "song", "query": "Song title", "artist": "Artist name"},
+  "approved-channel-entity": {"kind": "channel", "query": "Channel name"}
+}
+```
+
+The identifiers must match the approved Amazon catalog. This local mapping does
+not train Alexa. Supported kinds are `song`, `artist`, `album`, `playlist` and
+`channel`. A publisher also sets `music_relay_secret_file` to a private file
+containing a dedicated 43–128 character URL-safe secret, distinct from the OAuth
+broker secret. Invalid optional music configuration leaves the custom skill
+enabled and disables the native endpoints.
+
+The fixed publisher endpoint is `POST /api/v1/alexa/music`; it requires a valid
+single-use relay signature with a short clock window. The selected owner's
+`POST /api/v1/alexa/music/playback` instead requires that owner's scoped OAuth
+access token. The publisher's relay secret is never sent to a personal server.
+
+Render the reviewable AWS template with:
+
+```sh
+python3 tools/alexa_music_lambda.py --output /private/path/native-music-stack.json
+```
+
+Use `--existing-account-budget` when an account/organization budget is already
+configured. The template uses a 128 MB on-demand function, bounded concurrency,
+short timeout, seven-day logs, a skill-pinned invocation policy and a log-only
+execution role. Budget alerts account for applied credits. They are not a hard
+spending cap. Check the account's concurrency quota before deployment.
+
+## Remaining release gates
+
+Native shuffle/loop/repeat, queue view, playback reporting, resume semantics,
+catalog ingestion and native Sonos content/household authorization still need
+implementation and qualification. Unimplemented controls are not advertised.
+Do not publish this provider or replace the working custom skill based on the
+protocol tests. Amazon's required search/initiate latency needs measurement
+through the actual Lambda-to-publisher route.
+
+Office receiver tests with an isolated native Sonos queue demonstrated natural
+progression and complete receiver metadata, including duration, for 12 generated
+items. This device SOAP experiment did not exercise the Music Skill API or a
+registered Sonos content service, and does not prove the Sonos or iPhone UI.
+
+References: [Music Skill build requirements](https://developer.amazon.com/en-US/docs/alexa/music-skills/steps-to-create-a-music-skill.html),
+[queue item refresh](https://developer.amazon.com/en-US/docs/alexa/device-apis/alexa-media-playqueue.html),
+[queue progression](https://developer.amazon.com/en-US/docs/alexa/device-apis/alexa-audio-playqueue.html),
+[catalog ingestion](https://developer.amazon.com/en-US/docs/alexa/music-skills/upload-catalogs.html).
