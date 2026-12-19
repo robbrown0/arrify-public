@@ -1,6 +1,6 @@
 # Speaker compatibility and qualification
 
-Reviewed against platform documentation on 2026-12-18. Compatibility follows the
+Reviewed against platform documentation on 2026-12-19. Compatibility follows the
 playback protocol and output path, not just the speaker brand. A code review or
 simulator does not qualify hardware that was not available for testing.
 
@@ -14,6 +14,12 @@ simulator does not qualify hardware that was not available for testing.
 | Google Nest/Home, Google Cast speakers | Bluetooth/system audio when available | No Arrify Cast sender/receiver or native Google music-provider integration is implemented. Do not advertise direct Cast or voice playback. |
 | Generic Bluetooth speaker, headphones, AVR or wired output | Native iOS system audio route; alternatively an Echo's attached audio output | Selection, interruption, pause/resume and disconnection belong to the source device's playback session. An accessory does not need to run an Alexa skill. |
 | Other Alexa-built-in speakers, soundbars, Fire TV or Alexa app | Only the interfaces the actual request advertises | Check `AudioPlayer` before starting a voice selection. Do not infer support from a screen, Alexa branding, or an assistant's text response. |
+
+Opt-in Sonos LAN discovery now removes the requirement to list every room. It
+finds coordinators by device identity and topology rather than room name. This
+does not make an arbitrary network speaker an Alexa renderer. See the
+[full experience audit](speaker-experience-20261219.md) for native service paths,
+metadata and control requirements, account prerequisites and observed limits.
 
 ## Code paths reviewed
 

@@ -34,18 +34,21 @@ class SonosContinuity:
         self.lock, self.closed = threading.RLock(), threading.Event()
         self.prepared = {}
         self.prepared_at = {}
-        self.addresses = {player['address']: player for player in observer.players}
         with self.a.lock:
             self.a.db.execute('''CREATE TABLE IF NOT EXISTS alexa_sonos_routes(
                 family TEXT NOT NULL REFERENCES native_families(id) ON DELETE CASCADE,
                 device TEXT NOT NULL, address TEXT NOT NULL, renderer TEXT NOT NULL,
                 enabled INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(family,device))''')
-        if start and self.addresses:
+        if start and (self.addresses or observer.discovery):
             self.thread = threading.Thread(target=self.run, name='alexa-sonos-continuity', daemon=True)
             self.thread.start()
 
     def close(self):
         self.closed.set()
+
+    @property
+    def addresses(self):
+        return {player['address']: player for player in self.observer.players}
 
     def run(self):
         while not self.closed.wait(1):
@@ -96,14 +99,7 @@ class SonosContinuity:
 
     def tick(self):
         # Unreachable rooms must not hold up a voice command to another room.
-        observed = []
-        for address in self.addresses:
-            try:
-                row = self.observe(address)
-                if row:
-                    observed.append(row)
-            except FAILURES:
-                continue
+        observed = self.observer.observations(include_stopped=True)
         with self.lock:
             # A grouped or copied URI must not select several rooms to control.
             counts = {}
@@ -241,8 +237,15 @@ class SonosContinuity:
         user = self.p.auth.identity(token)
         device = self.p.device_key(data.get('device_id'))
         with self.lock:
-            routes = [route for route in self.routes(user['family'], device)
+            known = self.routes(user['family'], device)
+            routes = [route for route in known
                       if route['address'] in self.addresses]
+            if len(known) == 1 and not routes and self.observer.discovery:
+                # Expired topology is not evidence of a source change. Keep the
+                # native route fenced instead of sending a second AudioPlayer
+                # start to a destination that is temporarily undiscoverable.
+                return {'message': 'Your speaker is unavailable. Please try again in a moment.',
+                        'control_unconfirmed': True}
             if len(routes) != 1:
                 return None
             route = routes[0]

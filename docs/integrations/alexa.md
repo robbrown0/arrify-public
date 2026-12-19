@@ -161,6 +161,35 @@ callback state, native ownership, listening history or playback queues.
 
 ### Optional Sonos queue continuity
 
+For name-independent coverage on the server's LAN, use:
+
+```json
+"sonos_discovery": true,
+"sonos_continuity": true
+```
+
+No room name or IP list is required in this mode. Read-only SSDP discovery finds
+Sonos players, verifies their device description and reads household topology.
+Only the current coordinator of each group is observed. Names are display labels;
+renaming a room does not select or authorize playback. Topology refreshes every
+30 seconds and expires after 90 seconds without a successful refresh. Up to 32
+groups are supported, with four concurrent observation workers and a shared
+three-second observation deadline. Optional `sonos_players` entries act as
+discovery seeds when multicast is unavailable. Keep discovery disabled to retain
+an explicit player allowlist instead.
+
+Multicast must reach the speaker LAN for zero-seed discovery. Some Docker bridge
+networks block SSDP responses; the primary deployment exhibited this behavior.
+A single reachable household seed still discovers all of its rooms and groups.
+This networking limitation is another reason the native public integration must
+use authorized Sonos household discovery rather than depend on a server's LAN.
+
+Discovery never starts playback. A handoff still requires this server's signed
+current item, a valid linked account, an unambiguous destination and fresh finish
+evidence. Discovery does not extend control to other sources or users' queues.
+This is a LAN compatibility path; an internet-hosted server cannot discover a
+customer's private network. A native Sonos service is needed for that experience.
+
 Some Sonos Alexa renderers acknowledge track completion but do not fetch the
 next `AudioPlayer.ENQUEUE` item. This differs from an Echo playing through its
 own speaker or a Bluetooth/line-out connection. A preferred Sonos output can
@@ -183,6 +212,12 @@ revocation and stale callbacks cannot start a takeover. Upcoming links refresh
 periodically for long tracks. Unconfigured and remote-only servers retain
 standard Alexa queuing. Qualify grouping and every advertised hardware path
 separately; local continuity does not establish universal Sonos/Alexa support.
+
+Local handoff metadata includes title, artist, album, artwork and known duration.
+The initial Alexa-owned item can still show generic metadata before a local
+handoff. Complete Alexa screen metadata alone does not qualify Sonos or iOS
+remote Control Center. See the [speaker experience audit](speaker-experience-20261219.md)
+for the native integration design, hardware evidence and remaining requirements.
 
 A SOAP timeout can occur after Sonos has applied a control. Route eligibility is
 therefore persisted before the first local transfer, while only an authenticated

@@ -10,6 +10,7 @@ import re
 import socket
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, wait
 from urllib.parse import parse_qs, urlsplit
 from xml.etree import ElementTree
 
@@ -97,10 +98,62 @@ def query(address, action, deadline):
 
 
 class SonosObserver:
-    def __init__(self, playback, origin, configured, get=query, clock=time.time, monotonic=time.monotonic):
-        self.playback, self.origin, self.players = playback, urlsplit(origin), players(configured)
+    def __init__(self, playback, origin, configured, get=query, clock=time.time, monotonic=time.monotonic,
+                 discovery=None):
+        self.playback, self.origin, self.configured = playback, urlsplit(origin), players(configured)
+        self.discovery = discovery
+        self.workers = ThreadPoolExecutor(max_workers=4, thread_name_prefix='sonos-observe') if discovery else None
+        self.cursor = 0
         self.get, self.clock, self.monotonic = get, clock, monotonic
         self.lock, self.next_poll, self.cached = threading.Lock(), 0, []
+
+    @property
+    def players(self):
+        return self.discovery.snapshot() if self.discovery else self.configured
+
+    def close(self):
+        if self.discovery:
+            self.discovery.close()
+        if self.workers:
+            self.workers.shutdown(wait=False, cancel_futures=True)
+
+    def observations(self, *, include_stopped=False):
+        current = self.players
+        if not self.workers:
+            observed = []
+            for player in current:
+                try:
+                    row = self.observe(player, include_stopped=include_stopped)
+                    if row:
+                        observed.append(row)
+                except (OSError, ValueError, TypeError, KeyError, PermissionError,
+                        http.client.HTTPException, ElementTree.ParseError):
+                    pass
+            return observed
+        # One unreachable group must not use every other group's finish window.
+        # Every request gets the same absolute deadline, including queued jobs.
+        if current:
+            offset = self.cursor % len(current)
+            current = current[offset:] + current[:offset]
+            # Rotate even when the shared deadline excludes late jobs, so an
+            # unreachable set of rooms cannot permanently starve another room.
+            self.cursor = (offset + 4) % len(current)
+        deadline = self.monotonic() + 3
+        futures = [self.workers.submit(self.observe, player, include_stopped=include_stopped, deadline=deadline)
+                   for player in current]
+        done, pending = wait(futures, timeout=3)
+        for future in pending:
+            future.cancel()
+        observed = []
+        for future in done:
+            try:
+                row = future.result()
+                if row:
+                    observed.append(row)
+            except (OSError, ValueError, TypeError, KeyError, PermissionError,
+                    http.client.HTTPException, ElementTree.ParseError):
+                pass
+        return observed
 
     def observe(self, player, *, include_stopped=False, include_starting=False, deadline=None):
         limit = self.monotonic() + PLAYER_TIMEOUT
@@ -139,16 +192,7 @@ class SonosObserver:
         if self.players and self.monotonic() >= self.next_poll and self.lock.acquire(blocking=False):
             try:
                 if self.monotonic() >= self.next_poll:
-                    observed = []
-                    for player in self.players:
-                        try:
-                            row = self.observe(player)
-                            if row:
-                                observed.append(row)
-                        except (OSError, ValueError, TypeError, KeyError, PermissionError,
-                                http.client.HTTPException, ElementTree.ParseError):
-                            pass
-                    self.cached = observed
+                    self.cached = self.observations()
                     self.next_poll = self.monotonic() + POLL_SECONDS
             finally:
                 self.lock.release()
