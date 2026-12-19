@@ -49,6 +49,8 @@ def configuration(value, public_origin):
         result['sonos_players'] = value['sonos_players']
     if value.get('sonos_continuity') is True:
         result['sonos_continuity'] = True
+    if value.get('sonos_discovery') is True:
+        result['sonos_discovery'] = True
     if value.get('broker_secret_file'):
         secret = read_private(value['broker_secret_file']).strip()
         if not re.fullmatch(r'[A-Za-z0-9_-]{43,128}', secret):
@@ -72,10 +74,15 @@ class AlexaIntegration:
             # Optional telemetry configuration cannot disable Alexa playback.
             self.sonos = SonosObserver(self.playback, self.auth.origin, None)
             print('Sonos playback reporting is disabled: check its private configuration.', file=sys.stderr)
+        if config.get('sonos_discovery') is True:
+            from .alexa_sonos_discovery import SonosDiscovery
+            configured = self.sonos.configured
+            self.sonos = SonosObserver(self.playback, self.auth.origin, None,
+                discovery=SonosDiscovery([row['address'] for row in configured]))
         self.verifier = RequestVerifier(config['skill_id'], on_fetch=lambda:
             server.accounts.rate_limit(('alexa-certificate-fetch',), 12, 60)) if config.get('skill_id') else None
         self.sonos_continuity = None
-        if config.get('sonos_continuity') is True and self.sonos.players:
+        if config.get('sonos_continuity') is True and (self.sonos.players or self.sonos.discovery):
             from .alexa_sonos_continuity import SonosContinuity
             self.sonos_continuity = SonosContinuity(self.playback, self.sonos)
 

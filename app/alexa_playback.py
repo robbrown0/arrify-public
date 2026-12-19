@@ -259,7 +259,11 @@ class AlexaPlayback:
             {'grant': self.sign(dict(claims, role='artwork'))})
         result = {'url': audio, 'token': value['token'], 'offsetInMilliseconds': offset,
                   'title': str(row.get('title') or 'Unknown song')[:200],
-                  'subtitle': str(row.get('artist') or 'Unknown artist')[:200], 'artwork': artwork}
+                  'subtitle': str(row.get('artist') or 'Unknown artist')[:200], 'artwork': artwork,
+                  'album': str(row.get('album') or '')[:200]}
+        duration = row.get('duration')
+        if type(duration) in (int, float) and 0 < duration <= 86400:
+            result['durationInSeconds'] = round(duration)
         if expected:
             result['expectedPreviousToken'] = expected
         return result

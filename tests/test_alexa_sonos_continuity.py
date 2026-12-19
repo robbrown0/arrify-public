@@ -435,7 +435,7 @@ class SonosContinuityTests(Fixture):
         self.assertEqual(len(self.renderer.calls), before)
 
     def test_ambiguous_group_does_not_select_multiple_rooms(self):
-        self.bridge.addresses['192.168.1.51'] = {'address': '192.168.1.51', 'name': 'Other'}
+        self.observer.configured += ({'address': '192.168.1.51', 'name': 'Other'},)
         self.play('finished', token=self.first['token'])
         self.renderer.state = 'PAUSED_PLAYBACK'
         self.clock += 2

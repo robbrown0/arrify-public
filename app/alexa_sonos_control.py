@@ -67,7 +67,12 @@ def metadata(item):
     ElementTree.SubElement(entry, '{http://purl.org/dc/elements/1.1/}title').text = item['title']
     ElementTree.SubElement(entry, '{urn:schemas-upnp-org:metadata-1-0/upnp/}class').text = 'object.item.audioItem.musicTrack'
     ElementTree.SubElement(entry, '{urn:schemas-upnp-org:metadata-1-0/upnp/}artist').text = item['subtitle']
+    if item.get('album'):
+        ElementTree.SubElement(entry, '{urn:schemas-upnp-org:metadata-1-0/upnp/}album').text = item['album']
     ElementTree.SubElement(entry, '{urn:schemas-upnp-org:metadata-1-0/upnp/}albumArtURI').text = item['artwork']
-    ElementTree.SubElement(entry, '{urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/}res',
-        {'protocolInfo': 'http-get:*:audio/mpeg:*'}).text = item['url']
+    resource = {'protocolInfo': 'http-get:*:audio/mpeg:*'}
+    duration = item.get('durationInSeconds')
+    if type(duration) is int and 0 < duration <= 86400:
+        resource['duration'] = '%d:%02d:%02d' % (duration // 3600, duration // 60 % 60, duration % 60)
+    ElementTree.SubElement(entry, '{urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/}res', resource).text = item['url']
     return ElementTree.tostring(root, encoding='unicode')
