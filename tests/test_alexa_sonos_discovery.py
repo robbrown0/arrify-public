@@ -39,8 +39,8 @@ ONE, TWO = 'RINCON_00112233445501400', 'RINCON_AABBCCDDEEFF01400'
 
 class DiscoveryTests(unittest.TestCase):
     def test_discovery_is_an_explicit_global_opt_in_without_room_configuration(self):
-        self.assertNotIn('sonos_discovery', configuration(CONFIG, CONFIG['origin']))
-        enabled = configuration(dict(CONFIG, sonos_discovery=True, sonos_continuity=True), CONFIG['origin'])
+        self.assertNotIn('sonos_discovery', configuration(dict(CONFIG, enabled=True), CONFIG['origin']))
+        enabled = configuration(dict(CONFIG, enabled=True, sonos_discovery=True, sonos_continuity=True), CONFIG['origin'])
         self.assertTrue(enabled['sonos_discovery'])
         self.assertNotIn('sonos_players', enabled)
 
