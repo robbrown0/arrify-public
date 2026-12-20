@@ -183,13 +183,14 @@ class SonosService:
         if type(index) is not int or type(count) is not int or not 0 <= index <= 1000000 or not 1 <= count <= 100:
             raise ValueError('Choose a bounded Sonos page.')
         entries, tracks = [], False
-        rows = [] if ident in ('root', 'search', 'playlists', 'channels') else self.rows()
+        rows = [] if ident in ('root', 'search', 'playlists', 'channels', 'stations') else self.rows()
         if ident == 'root':
             entries = [{'id': key, 'itemType': 'container', 'title': title, 'canPlay': False}
                        for key, title in (('tracks', 'Songs'), ('artists', 'Artists'), ('albums', 'Albums'), ('playlists', 'Playlists'), ('channels', 'Channels'))]
         elif ident == 'search':
             entries = [{'id': key, 'itemType': 'search', 'title': title} for key, title in
-                       (('tracks', 'Songs'), ('artists', 'Artists'), ('albums', 'Albums'), ('playlists', 'Playlists'))]
+                       (('tracks', 'Songs'), ('artists', 'Artists'), ('albums', 'Albums'),
+                        ('playlists', 'Playlists'), ('stations', 'Stations'))]
         elif ident in ('artists', 'albums'):
             kind = ident[:-1]
             groups = {}
@@ -200,8 +201,12 @@ class SonosService:
             entries = [self.collection(user, 'playlist', row['id'], row['name'],
                                        tid=row['track_ids'][0] if row['track_ids'] else None)
                        for row in self.visible_playlists(user).values()]
-        elif ident == 'channels':
+        elif ident in ('channels', 'stations'):
             programs = [self.radio.program(user, definition) for definition in self.radio.channels(user)]
+            if term is not None:
+                programs = [row for row in programs if term.casefold() in row['title'].casefold()]
+            if ident == 'stations' or term is not None:
+                programs.sort(key=lambda row: (row['title'].casefold(), row['id']))
             return {'index': index, 'count': len(programs[index:index + count]), 'total': len(programs),
                     'mediaMetadata': programs[index:index + count]}
         else:

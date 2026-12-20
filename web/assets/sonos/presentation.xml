@@ -7,6 +7,7 @@
         <Category id="albums" mappedId="albums"/>
         <Category id="tracks" mappedId="tracks"/>
         <Category id="playlists" mappedId="playlists"/>
+        <Category id="stations" mappedId="stations"/>
       </SearchCategories>
     </Match>
   </PresentationMap>

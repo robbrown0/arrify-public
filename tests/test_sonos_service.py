@@ -1,4 +1,8 @@
 """SMAPI protocol tests using real linked accounts and private playlists."""
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 from xml.etree import ElementTree as E
 from app.playlists import Playlists
 from app.sonos_service import SonosService, SOAP, NS
@@ -143,3 +147,66 @@ class SonosServiceTests(SonosFixture):
         status, root = self.call('getExtendedMetadataText', {'id': ident, 'type': 'ARRIFY_AUDIO_FORMAT'})
         self.assertEqual(status, 200)
         self.assertEqual(self.find(root, 'getExtendedMetadataTextResult'), 'Audio format: MP3')
+
+    def test_search_categories_and_presentation_map_include_stations_with_matching_ids(self):
+        status, root = self.call('getMetadata', {'id': 'search'})
+        self.assertEqual(status, 200)
+        categories = {node.findtext('{' + NS + '}id') for node in root.findall('.//{' + NS + '}mediaCollection')}
+        presentation = E.parse(Path(__file__).resolve().parents[1] / 'web/assets/sonos/presentation.xml')
+        mappings = {node.get('id'): node.get('mappedId') for node in presentation.findall('.//Category')}
+        self.assertEqual(categories, {'artists', 'albums', 'tracks', 'playlists', 'stations'})
+        self.assertEqual(mappings, {key: key for key in categories})
+
+    def test_station_search_filters_before_paging_without_changing_browse_order_or_playback(self):
+        self.library.music = SimpleNamespace(playlist_definitions=[
+            {'slug': 'the-spectrum', 'name': 'The Spectrum'},
+            {'slug': 'sirius-thebridge', 'name': 'The Bridge'},
+            {'slug': 'sirius-classicrewind', 'name': 'Classic Rewind'},
+            {'slug': 'hidden', 'name': 'The Hidden'},
+            {'slug': 'unselected', 'name': 'The Unselected'}], collection_section=lambda slug: 'channels')
+        preferences = [
+            {'slug': 'the-spectrum'}, {'slug': 'sirius-classicrewind'},
+            {'slug': 'sirius-thebridge'}, {'slug': 'hidden', 'hidden': True},
+            {'slug': 'missing'}]
+        self.a.db.execute('INSERT INTO station_preferences(user_id,items,revision) VALUES(?,?,?)',
+                          (self.uid, json.dumps(preferences), 1))
+        def programs(root):
+            return [(node.findtext('{' + NS + '}id'), node.findtext('{' + NS + '}title'),
+                     node.findtext('{' + NS + '}itemType'))
+                    for node in root.findall('.//{' + NS + '}mediaMetadata')]
+        with patch.object(self.service, 'rows', side_effect=AssertionError('Station search must not scan tracks')):
+            status, original = self.call('getMetadata', {'id': 'channels'})
+            self.assertEqual(status, 200)
+            self.assertEqual([row[1] for row in programs(original)], ['The Spectrum', 'Classic Rewind', 'The Bridge'])
+            status, first = self.call('search', {'id': 'stations', 'term': 'tHe', 'count': 1})
+            self.assertEqual(status, 200)
+            status, last = self.call('search', {'id': 'stations', 'term': 'tHe', 'count': 1, 'index': 1})
+            self.assertEqual(status, 200)
+            self.assertEqual(self.find(first, 'total'), '2')
+            self.assertEqual(self.find(last, 'total'), '2')
+            found = programs(first) + programs(last)
+            self.assertEqual([row[1] for row in found], ['The Bridge', 'The Spectrum'])
+            self.assertTrue(all(row[2] == 'program' for row in found))
+            self.assertEqual({row[0] for row in found}, {row[0] for row in programs(original) if row[1].startswith('The')})
+            status, single = self.call('search', {'id': 'stations', 'term': 'sPeCtRuM'})
+            self.assertEqual(status, 200)
+            self.assertEqual([row[1] for row in programs(single)], ['The Spectrum'])
+            status, missing = self.call('search', {'id': 'stations', 'term': 'not a channel'})
+            self.assertEqual(status, 200)
+            self.assertEqual(self.find(missing, 'total'), '0')
+            self.assertEqual(programs(missing), [])
+        self.assertEqual(self.a.db.execute('SELECT count(*) FROM speaker_queues').fetchone()[0], 0)
+        self.assertEqual(self.a.db.execute('SELECT count(*) FROM history').fetchone()[0], 0)
+        for term in ('', 'a' * 201):
+            self.assertEqual(self.call('search', {'id': 'stations', 'term': term})[0], 500)
+
+        other_id = self.a.db.execute('SELECT id FROM users WHERE username=?', ('bobby',)).fetchone()[0]
+        self.a.db.execute('INSERT INTO station_preferences(user_id,items,revision) VALUES(?,?,?)',
+                          (other_id, json.dumps([{'slug': 'sirius-thebridge'}]), 1))
+        link = self.sonos.begin(self.household)
+        self.sonos.approve(link['linkCode'], self.a.login('bobby', 'correct horse battery staple'))
+        other = self.sonos.poll(link['linkCode'], link['linkDeviceId'], self.household)
+        login = {'token': other['authToken'], 'key': other['privateKey'], 'householdId': self.household}
+        status, root = self.call('search', {'id': 'stations', 'term': 'the'}, credentials=login)
+        self.assertEqual(status, 200)
+        self.assertEqual([row[1] for row in programs(root)], ['The Bridge'])

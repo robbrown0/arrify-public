@@ -55,8 +55,12 @@ a specific container ID, signed media URL or browser link code in the portal.
 
 Enable the manifest support, Extended Metadata, Extended Metadata for playlists
 and programs, `userInfo`, and Search capabilities. Use the standard search
-categories `artists`, `albums`, `tracks` and `playlists`, each mapped to the same
-identifier in this service. Keep **Requires authorization header** disabled for
+categories `artists`, `albums`, `tracks`, `playlists` and `stations`, each mapped
+to the same identifier in this service. Use the Personal catalog for the linked
+user's Arrify library. Stations searches the user's visible Arrify channels and
+returns the same playable programs as Channels browsing. Hidden, removed and
+unavailable channels are excluded; searching does not start playback or request
+new station recordings. Keep **Requires authorization header** disabled for
 SMAPI: its SOAP login-token header is implemented; Cloud Queue and reporting
 already accept their separate HTTP bearer tokens. Do not advertise playlist
 editing, ratings, DRM, content filtering or other unimplemented capabilities.
