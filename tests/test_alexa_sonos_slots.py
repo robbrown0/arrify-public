@@ -238,6 +238,44 @@ class OwnedQueueSlotTests(Fixture):
         self.assertEqual(sum(action == 'CreateQueue' for action, _ in self.receiver.calls), 1)
         self.assertEqual(self.a.db.execute("SELECT phase FROM alexa_sonos_slots WHERE slot=0").fetchone()[0], 'creating')
 
+    def test_successful_spare_ack_is_durable_before_postguard_failure_but_stays_unverified(self):
+        self.step_candidate(); self.append(self.route)
+        proof = self.authorize(self.route)
+        self.receiver.change = 'CreateQueue'
+        with self.assertRaises(PermissionError):
+            self.step_spare(direct=False, initial=True, proof=proof)
+        row = dict(self.a.db.execute('SELECT * FROM alexa_sonos_slots WHERE slot=1').fetchone())
+        self.assertEqual((row['native'], row['phase']), (101, 'creating'))
+        self.assertEqual(row['reservation'], '')
+        self.assertEqual(json.loads(row['hashes']), [])
+        self.assertEqual(self.a.db.execute('SELECT spent FROM alexa_sonos_slot_tickets').fetchone()[0], 1)
+        self.assertEqual(self.a.db.execute('SELECT attempts FROM alexa_sonos_slot_budgets').fetchone()[0], 2)
+        with self.assertRaises(PermissionError):
+            self.pool.check(dict(self.route, slot=1, native=101, owner=row['owner'], context=row['context']))
+        before = len(self.receiver.calls)
+        self.receiver.source, self.receiver.uri = proof['source'], proof['uri']
+        self.pool = self.restart()
+        self.step_spare(direct=False, initial=True, proof=proof, runtime='c' * 32, fresh_intent=False)
+        self.assertTrue(all(action in ('AttachQueue', 'Browse') for action, _ in self.receiver.calls[before:]))
+        self.assertEqual(sum(action == 'CreateQueue' for action, _ in self.receiver.calls), 2)
+        self.assertEqual(self.a.db.execute('SELECT phase FROM alexa_sonos_slots WHERE slot=1').fetchone()[0], 'ready')
+
+    def test_uncertain_no_ack_with_postguard_failure_keeps_unknown_id_and_never_recreates(self):
+        self.step_candidate(); self.append(self.route)
+        proof = self.authorize(self.route)
+        self.receiver.change = self.receiver.lose = 'CreateQueue'
+        with self.assertRaises(PermissionError):
+            self.step_spare(direct=False, initial=True, proof=proof)
+        row = dict(self.a.db.execute('SELECT * FROM alexa_sonos_slots WHERE slot=1').fetchone())
+        self.assertEqual((row['native'], row['phase']), (0, 'creating'))
+        self.assertEqual(self.a.db.execute('SELECT spent FROM alexa_sonos_slot_tickets').fetchone()[0], 1)
+        before = len(self.receiver.calls)
+        self.receiver.source, self.receiver.uri = proof['source'], proof['uri']
+        self.pool = self.restart()
+        self.step_spare(direct=False, initial=True, proof=proof, runtime='c' * 32, fresh_intent=False)
+        self.assertTrue(all(action in ('AttachQueue', 'Browse') for action, _ in self.receiver.calls[before:]))
+        self.assertEqual(sum(action == 'CreateQueue' for action, _ in self.receiver.calls), 2)
+
     def test_reuse_checks_context_content_and_update_before_any_clear(self):
         self.prepare(); self.append(self.route)
         old = dict(self.route)

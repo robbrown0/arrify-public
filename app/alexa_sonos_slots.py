@@ -632,12 +632,16 @@ class OwnedQueueSlots:
                     'QueueOwnerContext': row['context'], 'QueuePolicy': ''}, queue=True)
             except QueueWriteUncertain:
                 return None
+            # Preserve a validated acknowledgement even when the following
+            # physical source check detects a destructive receiver side effect.
+            # Creating remains unverified: only fresh Attach/Browse/source proof
+            # can later make this handle ready or usable.
+            with self.a.transaction():
+                row = self._save(route, row, native=_number(reply.get('QueueID'), positive=True))
+                self._step_put(route, state)
         finally:
             self.guard(route, proof)
             self._same(route, row)
-        with self.a.transaction():
-            row = self._save(route, row, native=_number(reply.get('QueueID'), positive=True))
-            self._step_put(route, state)
         return None
 
     def _step_attach(self, route, proof, state, row):
