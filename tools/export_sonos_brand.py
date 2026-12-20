@@ -1,118 +1,181 @@
-"""Export the owner's actual A/note/cutlass mark as Sonos Basic SVG assets.
+"""Export Arrify's native SVG master for the app and Sonos.
 
-Requires Pillow, fonttools and Brotli for the repository's WOFF2 font. This is a
-deterministic vector conversion, not a raster redesign: trace the alpha boundary
-at 128, simplify with maximum 0.65-source-pixel error, retain the original holes.
-Full-color service PNGs preserve the existing silver/gold artwork on opaque
-dark teal at the required pixel sizes and 72 DPI. SVG service fallbacks use the
-white silhouette on dark teal; the badge and full logo use white paths on transparency.
+Development-only dependencies are pinned in requirements-brand.txt. Curves come
+directly from the SVG master; monochrome marks never trace a raster boundary.
 """
-from collections import defaultdict
+from copy import deepcopy
+from io import BytesIO
 from pathlib import Path
-import hashlib,json
+import hashlib
+import json
+import xml.etree.ElementTree as E
+
+import cairosvg
+from fontTools.pens.boundsPen import BoundsPen
+from fontTools.pens.svgPathPen import SVGPathPen
+from fontTools.pens.transformPen import TransformPen
+from fontTools.svgLib.path import parse_path
+from fontTools.ttLib import TTFont
+from fontTools.varLib.instancer import instantiateVariableFont
 from PIL import Image
-ROOT=Path(__file__).resolve().parents[1]
-OUT=ROOT/'web/assets/sonos'
 
-def contour(mask,w,h):
- edges=defaultdict(list)
- def edge(a,b):edges[a].append(b)
- for i,v in enumerate(mask):
-  if not v:continue
-  y,x=divmod(i,w)
-  if y==0 or not mask[i-w]:edge((x,y),(x+1,y))
-  if x==w-1 or not mask[i+1]:edge((x+1,y),(x+1,y+1))
-  if y==h-1 or not mask[i+w]:edge((x+1,y+1),(x,y+1))
-  if x==0 or not mask[i-1]:edge((x,y+1),(x,y))
- directions={(1,0):0,(0,1):1,(-1,0):2,(0,-1):3};ranking={1:0,0:1,3:2,2:3}
- paths=[]
- while edges:
-  start=min(edges);current=start;last=None;path=[start]
-  while True:
-   possible=edges[current]
-   if last is None:nextpoint=min(possible)
-   else:
-    direction=directions[(current[0]-last[0],current[1]-last[1])]
-    def rank(point):
-     new=directions[(point[0]-current[0],point[1]-current[1])]
-     return ranking[(new-direction)%4]
-    nextpoint=min(possible,key=rank)
-   possible.remove(nextpoint)
-   if not possible:del edges[current]
-   last,current=current,nextpoint;path.append(current)
-   if current==start:break
-  area=sum(a[0]*b[1]-b[0]*a[1] for a,b in zip(path,path[1:]))/2
-  paths.append((area,path))
- return paths
+ROOT = Path(__file__).resolve().parents[1]
+ASSETS = ROOT / 'web/assets'
+OUT = ASSETS / 'sonos'
+SOURCE = ASSETS / 'arrify-mark.svg'
+NS = 'http://www.w3.org/2000/svg'
+BACKGROUND = '#091F2E'
+SILHOUETTES = ('note-a', 'knuckle-guard', 'handle', 'blade', 'hand-guard')
+E.register_namespace('', NS)
 
-def rdp(points,epsilon=.65):
- if len(points)<3:return points
- a,b=points[0],points[-1];dx=b[0]-a[0];dy=b[1]-a[1];den=dx*dx+dy*dy
- distance=lambda p: ((dy*(p[0]-a[0])-dx*(p[1]-a[1]))**2/den if den else (p[0]-a[0])**2+(p[1]-a[1])**2)
- k=max(range(1,len(points)-1),key=lambda i:distance(points[i]))
- if distance(points[k])<=epsilon*epsilon:return [a,b]
- return rdp(points[:k+1],epsilon)[:-1]+rdp(points[k:],epsilon)
 
-def simplify(path):
- points=path[:-1]
- points=[p for i,p in enumerate(points) if (p[0]-points[i-1][0])*(points[(i+1)%len(points)][1]-p[1])!=(p[1]-points[i-1][1])*(points[(i+1)%len(points)][0]-p[0])]
- if len(points)<3:return []
- k=max(range(1,len(points)),key=lambda i:(points[i][0]-points[0][0])**2+(points[i][1]-points[0][1])**2)
- return rdp(points[:k+1])[:-1]+rdp(points[k:]+points[:1])[:-1]
-
-def paths(mask,w,h,minarea=20):
- loops=contour(mask,w,h);out=[]
- for area,path in loops:
-  if abs(area)<minarea:continue
-  points=simplify(path)
-  if len(points)>2:out.append('M'+' '.join(f'{x},{y}' for x,y in points)+'Z')
- return ' '.join(out)
+def number(value):
+    return format(value, '.9g')
 
 
 def outline(text):
- from fontTools.ttLib import TTFont
- from fontTools.varLib.instancer import instantiateVariableFont
- from fontTools.pens.svgPathPen import SVGPathPen
- from fontTools.pens.transformPen import TransformPen
- from fontTools.pens.boundsPen import BoundsPen
- font=instantiateVariableFont(TTFont(ROOT/'web/assets/fonts/outfit-latin-wght-normal.woff2'),{'wght':600},inplace=False)
- glyphs=font.getGlyphSet();cmap=font.getBestCmap();pen=SVGPathPen(glyphs);bounds=BoundsPen(glyphs);x=0
- for char in text:
-  glyph=glyphs[cmap[ord(char)]];transform=(1,0,0,-1,x,0)
-  glyph.draw(TransformPen(pen,transform));glyph.draw(TransformPen(bounds,transform));x+=glyph.width
- return pen.getCommands(),bounds.bounds
+    font = instantiateVariableFont(TTFont(ASSETS / 'fonts/outfit-latin-wght-normal.woff2'),
+                                   {'wght': 600}, inplace=False)
+    glyphs = font.getGlyphSet()
+    cmap = font.getBestCmap()
+    pen, bounds = SVGPathPen(glyphs), BoundsPen(glyphs)
+    x = 0
+    for char in text:
+        glyph = glyphs[cmap[ord(char)]]
+        transform = (1, 0, 0, -1, x, 0)
+        glyph.draw(TransformPen(pen, transform))
+        glyph.draw(TransformPen(bounds, transform))
+        x += glyph.width
+    return pen.getCommands(), bounds.bounds
 
-def svg(name,width,height,content):
- (OUT/name).write_text('<svg xmlns="http://www.w3.org/2000/svg" version="1.1" baseProfile="basic" width="'+str(width)+'" height="'+str(height)+'" viewBox="0 0 '+str(width)+' '+str(height)+'">'+content+'</svg>\n')
+
+def document(width, height, viewbox=None, basic=False):
+    attrs = {'width': number(width), 'height': number(height),
+             'viewBox': viewbox or f'0 0 {number(width)} {number(height)}'}
+    if basic:
+        attrs.update(version='1.1', baseProfile='basic')
+    return E.Element('{' + NS + '}svg', attrs)
+
+
+def path(parent, data, transform=None):
+    attrs = {'fill': '#FFFFFF', 'd': data}
+    if transform:
+        attrs['transform'] = transform
+    return E.SubElement(parent, '{' + NS + '}path', attrs)
+
+
+def matrix(scale, x, y):
+    return 'matrix(' + ' '.join(number(v) for v in (scale, 0, 0, scale, x, y)) + ')'
+
+
+def write_svg(filename, node):
+    filename.write_bytes(E.tostring(node, encoding='utf-8') + b'\n')
+
 
 def main():
- source=ROOT/'web/assets/arrify-logo.png';im=Image.open(source).convert('RGBA');w,h=im.size
- mask=bytes(1 if a>=128 else 0 for a in im.getchannel('A').tobytes())
- loops=contour(mask,w,h);polygons=[simplify(path) for area,path in loops if abs(area)>=20]
- polygons=[points for points in polygons if len(points)>=3]
- xs=[x for points in polygons for x,y in points];ys=[y for points in polygons for x,y in points]
- x0,x1,y0,y1=min(xs),max(xs),min(ys),max(ys);width,height=x1-x0,y1-y0
- def shape(scale,tx=0,ty=0):
-  d=' '.join('M'+' '.join(f'{(x-x0)*scale+tx:.3f},{(y-y0)*scale+ty:.3f}' for x,y in points)+'Z' for points in polygons)
-  return '<path fill="#FFFFFF" fill-rule="evenodd" d="'+d+'"/>'
- scale=36/max(width,height);badge=shape(scale,(40-width*scale)/2,(40-height*scale)/2)
- svg('badge.svg',40,40,badge)
- for size in (40,400):
-  # A 40-unit viewBox shares identical layout at both required physical sizes.
-  content='<rect width="40" height="40" fill="#091F2E"/>'+badge
-  (OUT/('service-logo-'+str(size)+'.svg')).write_text('<svg xmlns="http://www.w3.org/2000/svg" version="1.1" baseProfile="basic" width="'+str(size)+'" height="'+str(size)+'" viewBox="0 0 40 40">'+content+'</svg>\n')
- for size in (20,40,80,112,200,400):
-  factor=size*.9/max(w,h);dimensions=(max(1,round(w*factor)),max(1,round(h*factor)))
-  foreground=im.resize(dimensions,Image.Resampling.LANCZOS)
-  background=Image.new('RGB',(size,size),'#091F2E')
-  background.paste(foreground,((size-dimensions[0])//2,(size-dimensions[1])//2),foreground)
-  background.save(OUT/('service-logo-'+str(size)+'.png'),dpi=(72,72),optimize=True)
- name,(nx0,ny0,nx1,ny1)=outline('Arrify');textscale=20/(ny1-ny0);markwidth=width/height*20;gap=4
- fullwidth=round(markwidth+gap+(nx1-nx0)*textscale,3)
- wordmark='<path fill="#FFFFFF" transform="matrix('+str(textscale)+' 0 0 '+str(textscale)+' '+str(markwidth+gap-nx0*textscale)+' '+str(-ny0*textscale)+')" d="'+name+'"/>'
- svg('full-logo.svg',fullwidth,20,shape(20/height)+wordmark)
- digest=hashlib.sha256(source.read_bytes()).hexdigest()
- (OUT/'SOURCES.txt').write_text("The Sonos mark is a faithful deterministic vector contour of the owner's actual\nArrify A/music-note/cutlass artwork: ../arrify-logo.png (transparent PNG).\nSource SHA-256: "+digest+'\n\nGenerated by tools/export_sonos_brand.py using alpha cutoff 128 and at most\n0.65 source-pixel contour simplification. Original inner openings are retained.\nFull-color service PNGs retain the original silver/gold artwork on a solid opaque\ndark teal square at 20/40/80/112/200/400 px and 72 DPI. SVG service fallbacks place\nthe white mark on the same solid square; badge.svg and full-logo.svg use the same\nactual mark in white on transparency. No generic\nfont glyph substitutes for the Arrify mark. The separate Arrify name in the full\nlogo uses outlined Outfit at weight 600, under the SIL Open Font License; see\n../fonts/outfit-OFL.txt. These SVG Basic 1.1 files contain only paths and the\nservice background rectangle, with no embedded bitmaps, fonts, text elements,\nmasks, scripts, hidden layers or external resources. The normal app artwork is\nunchanged. These are Sonos-format assets, not a claim of Sonos certification.\n\nSonos logo specifications: https://docs.sonos.com/docs/add-logos\nSearch presentation: https://docs.sonos.com/docs/search\nLocalization format: https://docs.sonos.com/docs/localization\n')
- print(json.dumps({'exportedSvg':4,'exportedPng':6,'sourceSha256':digest,'retainedContours':len(polygons),'fullLogoWidth':fullwidth,'alphaCutoff':128,'maximumSourcePixelError':0.65}))
+    master = E.parse(SOURCE).getroot()
+    defs, mark = master.find('{' + NS + '}defs'), master.find('{' + NS + '}g')
+    curves = {node.get('id'): node.get('d') for node in mark
+              if node.tag == '{' + NS + '}path' and node.get('id') in SILHOUETTES}
+    if set(curves) != set(SILHOUETTES):
+        raise ValueError('SVG master is missing an intentional silhouette.')
+    bounds = BoundsPen(None)
+    for data in curves.values():
+        parse_path(data, bounds)
+    x0, y0, x1, y1 = bounds.bounds
+    width, height = x1 - x0, y1 - y0
 
-if __name__=='__main__':main()
+    def fitted(size, fraction=.94):
+        scale = size * fraction / max(width, height)
+        return matrix(scale, (size - width * scale) / 2 - x0 * scale,
+                      (size - height * scale) / 2 - y0 * scale)
+
+    def color(size, opaque):
+        node = document(size, size)
+        if opaque:
+            E.SubElement(node, '{' + NS + '}rect',
+                         {'width': str(size), 'height': str(size), 'fill': BACKGROUND})
+        node.append(deepcopy(defs))
+        group = deepcopy(mark)
+        group.set('transform', fitted(size))
+        node.append(group)
+        # Supersample the original curves, then make the normal raster export.
+        raster = cairosvg.svg2png(bytestring=E.tostring(node),
+                                 output_width=size * 4, output_height=size * 4)
+        return Image.open(BytesIO(raster)).convert('RGBA').resize(
+            (size, size), Image.Resampling.LANCZOS).convert('RGB' if opaque else 'RGBA')
+
+    def mono(node, transform):
+        for name in SILHOUETTES:
+            path(node, curves[name], transform)
+
+    OUT.mkdir(exist_ok=True)
+    color(1024, False).save(ASSETS / 'arrify-logo.png', optimize=True)
+    for size, name in ((512, 'icon-512.png'), (192, 'icon-192.png'),
+                       (180, 'apple-touch-icon.png')):
+        color(size, True).save(ASSETS / name, optimize=True)
+    color(512, True).save(ASSETS / 'arrify-mark.jpg', quality=95, subsampling=0)
+    color(1024, True).save(ASSETS / 'arrify-icon-source.jpg', quality=95, subsampling=0)
+    app_icon = ROOT / 'ios/App/Assets.xcassets/AppIcon.appiconset/AppIcon.png'
+    if app_icon.parent.is_dir():
+        color(1024, True).save(app_icon, optimize=True)
+
+    badge = document(40, 40, basic=True)
+    mono(badge, fitted(40, .95))
+    write_svg(OUT / 'badge.svg', badge)
+    for size in (40, 400):
+        node = document(size, size, viewbox='0 0 40 40', basic=True)
+        E.SubElement(node, '{' + NS + '}rect',
+                     {'width': '40', 'height': '40', 'fill': BACKGROUND})
+        mono(node, fitted(40, .95))
+        write_svg(OUT / f'service-logo-{size}.svg', node)
+    for size in (20, 40, 80, 112, 200, 400):
+        color(size, True).save(OUT / f'service-logo-{size}.png',
+                               dpi=(72, 72), optimize=True)
+
+    name, (nx0, ny0, nx1, ny1) = outline('Arrify')
+    text_scale, mark_scale = 20 / (ny1 - ny0), 20 / height
+    mark_width, gap = width * mark_scale, 4
+    full_width = mark_width + gap + (nx1 - nx0) * text_scale
+    full = document(full_width, 20, basic=True)
+    mono(full, matrix(mark_scale, -x0 * mark_scale, -y0 * mark_scale))
+    path(full, name, matrix(text_scale, mark_width + gap - nx0 * text_scale,
+                           -ny0 * text_scale))
+    write_svg(OUT / 'full-logo.svg', full)
+
+    # Legacy app wordmark filename remains a square, borderless brand tile.
+    wordmark = document(1024, 1024)
+    E.SubElement(wordmark, '{' + NS + '}rect',
+                 {'width': '1024', 'height': '1024', 'fill': BACKGROUND})
+    scale = 920 / full_width
+    group = E.SubElement(wordmark, '{' + NS + '}g',
+                         {'transform': matrix(scale, 52, (1024 - 20 * scale) / 2)})
+    for child in full:
+        group.append(deepcopy(child))
+    Image.open(BytesIO(cairosvg.svg2png(bytestring=E.tostring(wordmark)))).convert('RGB').save(
+        ASSETS / 'arrify-wordmark.jpg', quality=95, subsampling=0)
+
+    digest = hashlib.sha256(SOURCE.read_bytes()).hexdigest()
+    (OUT / 'SOURCES.txt').write_text(
+        'Canonical source: ../arrify-mark.svg\nSource SHA-256: ' + digest + '\n\n'
+        'Generated by tools/export_sonos_brand.py. The A/music note and cutlass\n'
+        'are native Bezier curves. No raster boundary or alpha contour is traced.\n'
+        'The five intentional silhouettes are shared by the white badge and full\n'
+        'logo. Badge ink occupies 38 of 40 units; the full logo is 20 units high\n'
+        'with a four-unit mark-to-name gap and no outside padding.\n\n'
+        'Color PNGs retain silver and gold on a solid opaque dark teal square,\n'
+        'with no inner rounded frame, outside outline, or corner color spill.\n'
+        'Service sizes: 20/40/80/112/200/400 pixels, 72 DPI. The client applies\n'
+        'its own tile shape. White Basic SVG 1.1 exports contain only paths and\n'
+        'the service background rectangle, without bitmaps, text, masks, filters,\n'
+        'scripts or external resources. The name uses outlined Outfit weight 600\n'
+        'under the SIL Open Font License; see ../fonts/outfit-OFL.txt.\n\n'
+        'Sonos logo specifications: https://docs.sonos.com/docs/add-logos\n'
+        'These assets do not imply Sonos certification.\n')
+    print(json.dumps({'canonicalSourceSha256': digest, 'silhouetteCount': len(curves),
+                      'fullLogoWidth': full_width, 'badgeInkSize': 38,
+                      'servicePngSizes': [20, 40, 80, 112, 200, 400]}))
+
+
+if __name__ == '__main__':
+    main()

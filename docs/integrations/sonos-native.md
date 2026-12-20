@@ -113,11 +113,22 @@ lossless because the original file was FLAC. Bitrate is intentionally omitted.
 [Sonos audio badging](https://docs.sonos.com/docs/high-definition-audio-badging),
 [related text actions](https://docs.sonos.com/docs/related-text).
 
-The SVGs faithfully trace the owner-supplied Arrify mark; the name uses the
-repository's licensed Outfit typeface. They contain no embedded fonts, scripts,
-external resources, text elements or masks. Legacy controller behavior still
-needs hardware qualification. The normal Arrify app icon is unchanged. See the
-asset `SOURCES.txt` and Outfit license.
+The SVGs use the canonical `web/assets/arrify-mark.svg` Bezier curves; raster
+edges are never traced. The name uses the repository's licensed Outfit typeface.
+The full logo has no outside padding and a four-pixel mark-to-name gap; the
+40-pixel badge has a 38-pixel ink footprint. Service tiles have a solid background
+and no inner rounded frame. The same vector master supplies the default Arrify
+app icons. Existing administrator-uploaded app branding is independent. See
+`tools/export_sonos_brand.py`, the asset `SOURCES.txt` and the Outfit license.
+
+Channel artwork is separate from service attribution. The service uses each
+instance's existing `/spectrum-channel/artwork/<slug>.webp` channel logo when
+available, with public, versioned PNG derivatives under
+`/sonos-assets/channels/<slug>.png`. Those URLs contain no account credentials.
+They are used for program browsing and the playback container; Arrify remains
+the supplying service. Conversion is bounded and cached. Channel images are
+instance data and are not bundled in the public source. Missing images use the
+Arrify service tile; song artwork continues to use the track's own cover.
 
 Save each section. Add the **Sonos ID** from the test controller to Service
 Deployment Settings, save, then use Service Configuration **Refresh** and **Send**.
@@ -164,6 +175,23 @@ when Sonos requests more. Prefetch retries do not advance the cursor. Media URLs
 stay stable across seek and coordinator changes, renew on authenticated requests,
 support HEAD/ranges, and check live revocation while streaming. Browsing and
 media downloads do not count as listening.
+
+Sonos can reuse one playback ID when switching channels. A versionless context
+request prepares a durable load ticket; an explicit `reason=load` request with
+an empty item ID consumes that ticket once. Returning from a different active
+channel reserves a fresh start through the existing Arrify picker in the same
+durable queue. Retried context/window requests reuse their saved start, while
+refresh, resume and nonempty-item requests preserve their occurrence. A repeat
+selection of the already active channel remains conservative because Sonos does
+not supply a distinct operation ID. Delayed paired versionless requests cannot
+be distinguished from a new user selection. No elapsed-time heuristic resets a
+queue, and earlier retained occurrences remain valid.
+
+Radio windows include durations already committed to the current-file metadata
+cache. Unknown or busy cache rows remain unknown; window reads do not scan audio
+files. Duration changes update queue versions so a receiver can refresh its
+timeline. Track metadata also links artist/album objects and permits Sonos's own
+Favorites, without advertising service-side ratings or playlist editing.
 
 Usage receipts are asynchronous and can arrive after a source change. They are
 stored separately from current-playback monitoring, controls and listening

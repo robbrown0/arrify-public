@@ -4,11 +4,13 @@ from io import BytesIO
 from pathlib import Path
 import logging
 import re
+from urllib.parse import unquote
 from zipfile import ZipFile, ZIP_DEFLATED
 from . import alexa_http
 from .http_client import rate_limit_client, secure_transport
 from .errors import HTTPError as Error
 from .sonos_auth import SonosAuthError
+from .sonos_artwork import ArtworkBusy, PREFIX as CHANNEL_ART_PREFIX, SLUG
 from .sonos_service import MAX_REQUEST, NS, STARTUP_OPERATIONS, client_type
 
 PREFIX = '/api/v1/sonos/'
@@ -52,7 +54,7 @@ def radio(handler, current, match, query, *, writing=False):
         queue = current.radio.session(user, container, handler.headers.get('X-Sonos-Playback-Id'),
                                       create=not writing)
         if action == 'context':
-            result = current.radio.context(user, queue)
+            result = current.radio.context(user, queue, params)
         elif action == 'version':
             result = current.radio.versions(user, queue)
         elif action == 'itemWindow':
@@ -84,6 +86,22 @@ def reporting(handler, current):
 
 
 def get(handler, path, query):
+    if path.startswith(CHANNEL_ART_PREFIX):
+        slug = path.removeprefix(CHANNEL_ART_PREFIX).removesuffix('.png')
+        if not path.endswith('.png') or not SLUG.fullmatch(slug):
+            raise Error(404, 'Channel artwork not found.')
+        if set(query) - {'v'} or ('v' in query and len(query['v']) != 1):
+            raise Error(400, 'Invalid channel artwork version.')
+        try:
+            image = service(handler).artwork.image(slug, query.get('v', [None])[0])
+        except ArtworkBusy:
+            raise Error(503, 'Channel artwork is preparing. Try again.') from None
+        if image is None:
+            raise Error(404, 'Channel artwork not found.')
+        data, version = image
+        handler.send(200, data, 'image/png', {'Cache-Control': 'public, max-age=86400',
+                                             'ETag': '"' + version + '"'})
+        return True
     if path == '/sonos-assets/arrify-brand-assets.zip':
         content = BytesIO()
         with ZipFile(content, 'w', compression=ZIP_DEFLATED) as archive:
@@ -149,6 +167,9 @@ def get(handler, path, query):
 def post(handler, path):
     if not path.startswith(PREFIX):
         return False
+    # GET paths are decoded by the server. POST paths arrive encoded; resolve
+    # the same opaque container once so usage reports find the GET session.
+    path = unquote(path)
     try:
         current = service(handler)
     except Error as error:

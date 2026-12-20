@@ -1,13 +1,20 @@
 """Household-scoped Sonos media links, independent of Alexa and phone queues."""
 import base64
+from contextlib import closing
 import hmac
+import json
 import math
+from pathlib import Path
 import secrets
+import sqlite3
 from urllib.parse import urlencode
 from .sonos_auth import SECRET, SonosAuthError
 
 MEDIA_SECONDS = 2 * 86400
 MAX_LINKS = 8192
+# Programmed radio retains up to 128 previous occurrences plus the requested
+# occurrence and a maximum 32-item lookahead. Never scan the entire catalog.
+MAX_DURATION_TRACKS = 161
 
 
 class SonosMedia:
@@ -19,13 +26,70 @@ class SonosMedia:
                 track INTEGER NOT NULL, role TEXT NOT NULL, playback TEXT NOT NULL, expires INTEGER NOT NULL, digest TEXT UNIQUE NOT NULL,
                 UNIQUE(family,track,role,playback))''')
 
-    def metadata(self, tid, *, technical=False):
+    def cached_durations(self, tids):
+        """Read only committed, current-file cache rows; never touch audio files.
+
+        Both Python locks are nonblocking and the separate read-only SQLite
+        connection has no busy wait. A busy/missing/invalid cache remains unknown
+        rather than delaying a window or borrowing an unfinished writer batch.
+        """
+        if (not isinstance(tids, (list, tuple)) or len(tids) > MAX_DURATION_TRACKS
+                or any(type(tid) is not int or tid <= 0 for tid in tids)):
+            raise ValueError('Choose a bounded Sonos duration snapshot.')
+        tids = list(dict.fromkeys(tids))
+        if not tids:
+            return {}
+        library = self.s.library
+        durations = {}
+        if not library.index_lock.acquire(blocking=False):
+            return durations
+        try:
+            for tid in tids:
+                duration = library.tracks.get(tid, {}).get('duration')
+                if self.duration(duration):
+                    durations[tid] = max(1, round(duration))
+        finally:
+            library.index_lock.release()
+        music = getattr(library, 'music', None)
+        lock, path = getattr(music, 'lock', None), getattr(music, 'database_path', None)
+        if not lock or not isinstance(path, (str, Path)) or not Path(path).is_absolute():
+            return durations
+        if not lock.acquire(blocking=False):
+            return durations
+        try:
+            with closing(sqlite3.connect(Path(path).as_uri() + '?mode=ro', uri=True,
+                    timeout=0, isolation_level=None)) as reader:
+                reader.execute('PRAGMA trusted_schema=OFF')
+                rows = reader.execute('''SELECT d.track_id,d.payload FROM arrify_audio_details d
+                    JOIN tracks t ON t.id=d.track_id AND t.modified_ns=d.modified_ns
+                    WHERE t.available=1 AND t.id IN (''' + ','.join('?' for _ in tids) + ')', tids).fetchall()
+        except (sqlite3.DatabaseError, OSError):
+            return durations
+        finally:
+            lock.release()
+        for tid, raw in rows:
+            if not isinstance(raw, str) or len(raw) > 16384:
+                continue
+            try:
+                details = json.loads(raw)
+            except (ValueError, TypeError, RecursionError):
+                continue
+            duration = details.get('duration') if isinstance(details, dict) else None
+            if self.duration(duration):
+                durations[tid] = max(1, round(duration))
+        return durations
+
+    def metadata(self, tid, *, technical=False, durations=None):
         with self.s.library.index_lock:
             source = self.s.library.tracks.get(tid)
             if source is None:
                 raise LookupError('Song no longer available.')
             row = dict(source)
-        duration = row.get('duration')
+        # A supplied window snapshot must also describe its queueVersion. Do
+        # not independently reread a cache that may warm halfway through it.
+        duration = row.get('duration') if durations is None else durations.get(tid)
+        if durations is None and not self.duration(duration):
+            duration = self.cached_durations([tid]).get(tid)
         if technical and not self.duration(duration):
             reader = getattr(self.s.library, 'technical', None)
             if reader:
@@ -44,7 +108,7 @@ class SonosMedia:
 
     @staticmethod
     def duration(value):
-        return type(value) in (int, float) and math.isfinite(value) and 0 < value <= 86400
+        return type(value) in (int, float) and 0 < value <= 86400 and math.isfinite(value)
 
     def media_url(self, user, tid, role, playback='artwork'):
         if role not in ('audio', 'artwork') or type(tid) is not int or tid <= 0:

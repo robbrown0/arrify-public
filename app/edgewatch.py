@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 from .errors import HTTPError as Error
+from .sonos_observer import sessions as sonos_sessions
 
 PREFIX = '/api/v1/integrations/edgewatch'
 MUSIC_WINDOW = 20
@@ -168,6 +169,7 @@ def snapshot(server, now=None):
         if candidates: result.append(max(candidates, key=lambda x: x['last_seen_at']))
     # Alexa owns a separate queue and may play alongside the user's native app.
     result.extend(alexa_sessions(server))
+    result.extend(sonos_sessions(server))
     result.sort(key=lambda x: (x['user']['id'], x['session_id']))
     return {'schema_version': 1, 'server_time': now, 'poll_after_seconds': 5,
             'sessions': result, 'alexa_activity': alexa_activity(server, now),

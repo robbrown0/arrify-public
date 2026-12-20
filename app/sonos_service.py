@@ -24,6 +24,11 @@ LOG = logging.getLogger(__name__)
 STARTUP_OPERATIONS = frozenset(('getAppLink', 'getDeviceAuthToken', 'getUserInfo',
                                'refreshAuthToken', 'reportAccountAction'))
 CLIENT_TYPES = frozenset(('controller', 'player', 'cloud', 'other'))
+ROOT_COLLECTIONS = (
+    ('tracks', 'Songs', 'trackList'), ('artists', 'Artists', 'container'),
+    ('albums', 'Albums', 'albumList'), ('playlists', 'Playlists', 'container'),
+    ('channels', 'Channels', 'container'),
+)
 
 
 def client_type(user_agent):
@@ -145,6 +150,8 @@ class SonosService:
         self.s, self.a = server, server.accounts
         self.auth = SonosAuth(self.a, public_origin, **({'now': now} if now else {}))
         self.playback = SonosMedia(server, self.auth)
+        from .sonos_artwork import SonosArtwork
+        self.artwork = SonosArtwork(self.auth.origin)
         self.prefix = self.auth.namespace[:16] + ':'
         with self.a.lock:
             self.a.db.execute('''CREATE TABLE IF NOT EXISTS sonos_versions(
@@ -198,10 +205,13 @@ class SonosService:
     def track(self, user, tid, *, technical=False):
         row = self.playback.metadata(tid, technical=technical)
         details = {'artist': row['artist'], 'album': row['album']}
+        for kind in ('artist', 'album'):
+            if row.get(kind + '_id'):
+                details[kind + 'Id'] = self.object_id(kind, row[kind + '_id'])
         if 'duration' in row:
             details['duration'] = row['duration']
         details.update(albumArtURI=self.playback.media_url(user, tid, 'artwork'),
-                       canPlay=True, canSkip=True, canAddToFavorites=False, canSeek=True)
+                       canPlay=True, canSkip=True, canAddToFavorites=True, canSeek=True)
         return {'id': self.object_id('track', tid), 'itemType': 'track', 'title': row['title'],
                 'mimeType': 'audio/mpeg', 'trackMetadata': details}
 
@@ -227,7 +237,8 @@ class SonosService:
         return {p['id']: p for p in playlists.rows(user['id']) + playlists.rows(user['id'], 'shared')}
 
     def last_update(self, user):
-        fingerprints = {'catalog': [getattr(self.s.library, 'last_refresh_success', None), len(self.s.library.tracks)],
+        fingerprints = {'catalog': [getattr(self.s.library, 'last_refresh_success', None), len(self.s.library.tracks),
+                                    'browse-presentation:2'],
                         'favorites': [[(p['id'], p['edit_revision']) for p in self.visible_playlists(user).values()],
                                       self.radio.channels(user)]}
         result = {}
@@ -249,8 +260,8 @@ class SonosService:
         entries, tracks = [], False
         rows = [] if ident in ('root', 'search', 'playlists', 'channels', 'stations') else self.rows()
         if ident == 'root':
-            entries = [{'id': key, 'itemType': 'container', 'title': title, 'canPlay': False}
-                       for key, title in (('tracks', 'Songs'), ('artists', 'Artists'), ('albums', 'Albums'), ('playlists', 'Playlists'), ('channels', 'Channels'))]
+            entries = [{'id': key, 'itemType': kind, 'title': title, 'canPlay': False}
+                       for key, title, kind in ROOT_COLLECTIONS]
         elif ident == 'search':
             entries = [{'id': key, 'itemType': 'search', 'title': title} for key, title in
                        (('tracks', 'Songs'), ('artists', 'Artists'), ('albums', 'Albums'),
@@ -324,6 +335,10 @@ class SonosService:
                 'mediaMetadata' if tracks else 'mediaCollection': entries}
 
     def extended(self, user, ident):
+        folder = next((row for row in ROOT_COLLECTIONS if row[0] == ident), None)
+        if folder:
+            return {'mediaCollection': {'id': folder[0], 'itemType': folder[2],
+                                       'title': folder[1], 'canPlay': False}}
         kind, selected = self.unpack(ident)
         if kind == 'track':
             return {'mediaMetadata': self.track(user, int(selected), technical=True),

@@ -51,6 +51,29 @@ class SonosServiceTests(SonosFixture):
         self.assertTrue(all(len(ident) <= 128 for ident in ids))
         self.assertEqual(self.a.db.execute('SELECT count(*) FROM history').fetchone()[0], 0)
 
+    def test_browse_folder_info_matches_the_root_without_item_not_found(self):
+        status, root = self.call('getMetadata', {'id': 'root'})
+        self.assertEqual(status, 200)
+        folders = root.findall('.//{' + NS + '}mediaCollection')
+        self.assertEqual(len(folders), 5)
+        for folder in folders:
+            ident = folder.findtext('{' + NS + '}id')
+            with self.subTest(folder=ident):
+                status, info = self.call('getExtendedMetadata', {'id': ident})
+                self.assertEqual(status, 200)
+                actual = info.find('.//{' + NS + '}mediaCollection')
+                self.assertIsNotNone(actual)
+                for key in ('id', 'title', 'itemType', 'canPlay'):
+                    self.assertEqual(actual.findtext('{' + NS + '}' + key),
+                                     folder.findtext('{' + NS + '}' + key))
+
+    def test_root_categories_describe_their_content_types(self):
+        _, root = self.call('getMetadata', {'id': 'root'})
+        kinds = {n.findtext('{' + NS + '}id'): n.findtext('{' + NS + '}itemType')
+                 for n in root.findall('.//{' + NS + '}mediaCollection')}
+        self.assertEqual(kinds, {'tracks': 'trackList', 'artists': 'container',
+            'albums': 'albumList', 'playlists': 'container', 'channels': 'container'})
+
     def test_private_playlist_contents_keep_order_and_reject_another_account(self):
         playlist = Playlists(self.a, self.library).edit(self.uid,
             {'name': 'Private night mix', 'track_ids': [2, 1, 3], 'visibility': 'private'})['id']
@@ -71,6 +94,7 @@ class SonosServiceTests(SonosFixture):
     def test_playback_metadata_includes_actual_duration_artist_album_and_scoped_art(self):
         self.library.technical = lambda tid: {'duration': 31.2}
         self.library.tracks[1]['title'] = 'One & <two>'
+        self.library.tracks[1].update(artist_id='artist-one', album_id='album-one')
         ident = self.service.object_id('track', 1)
         status, root = self.call('getMediaMetadata', {'id': ident})
         self.assertEqual(status, 200)
@@ -78,6 +102,9 @@ class SonosServiceTests(SonosFixture):
         self.assertEqual(self.find(root, 'artist'), 'Artist One')
         self.assertEqual(self.find(root, 'album'), 'First album')
         self.assertEqual(self.find(root, 'duration'), '31')
+        self.assertEqual(self.find(root, 'artistId'), self.service.object_id('artist', 'artist-one'))
+        self.assertEqual(self.find(root, 'albumId'), self.service.object_id('album', 'album-one'))
+        self.assertEqual(self.find(root, 'canAddToFavorites'), 'true')
         self.assertTrue(self.find(root, 'albumArtURI').startswith('https://music.example.com/api/v1/sonos/artwork/1?'))
 
     def test_media_uri_is_retried_for_seek_without_restarting_a_queue_or_counting_listening(self):

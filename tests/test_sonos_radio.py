@@ -1,4 +1,6 @@
 """Native programmed radio retains its cursor across retries and many songs."""
+import json
+import re
 from types import SimpleNamespace
 from unittest.mock import patch
 from app.sonos_service import SonosService
@@ -18,6 +20,89 @@ class SonosRadioTests(SonosFixture):
         self.user = self.sonos.identity(credentials['authToken'], self.household)
         self.radio = self.service.radio
         self.container = self.radio.program(self.user, self.radio.channels(self.user)[0])['id']
+
+    def test_context_identifies_arrify_with_public_art_without_account_or_technical_labels(self):
+        queue = self.radio.session(self.user, self.container, 'attribution')
+        context = self.radio.context(self.user, queue)
+        container = context['container']
+        image = 'https://music.example.com/sonos-assets/service-logo-200.png?v=mark-v2'
+        self.assertEqual(container, {'type': 'trackList.program', 'name': 'The Spectrum',
+            'id': {'objectId': self.container}, 'imageUrl': image,
+            'service': {'name': 'Arrify', 'imageUrl': image}})
+        self.assertNotIn('id', container['service'])  # No guessed registration/service-type identifier.
+        outward = json.dumps(container)
+        info = self.sonos.user_info(self.uid)
+        for value in (info['nickname'], info['userIdHashCode'], self.user['family'],
+                      'sample_rate', 'bit_depth', 'audio/mpeg', 'Lossless'):
+            self.assertNotIn(value, outward)
+        program_logo = self.radio.program(self.user, self.radio.channels(self.user)[0])['streamMetadata']['logo']
+        self.assertEqual(program_logo,
+                         'https://music.example.com/sonos-assets/service-logo-400.png?v=mark-v2')
+        self.assertNotIn('grant', image + program_logo)
+
+    def test_context_metadata_revision_refreshes_existing_sessions_without_reordering_the_queue(self):
+        queue = self.radio.session(self.user, self.container, 'existing-session')
+        before = self.radio.window(self.user, queue, {})
+        self.assertNotEqual(before['contextVersion'], 'ctx:' + queue)
+        with patch('app.sonos_radio.CONTEXT_METADATA_REVISION', 3):
+            version = self.radio.versions(self.user, queue)
+            context = self.radio.context(self.user, queue)
+            after = self.radio.window(self.user, queue, {})
+        self.assertNotEqual(version['contextVersion'], before['contextVersion'])
+        self.assertEqual(version['contextVersion'], context['contextVersion'])
+        self.assertEqual(version['contextVersion'], after['contextVersion'])
+        self.assertEqual(version['queueVersion'], before['queueVersion'])
+        self.assertEqual(after['items'], before['items'])
+        self.assertEqual(context['playbackPolicies'], self.radio.policies())
+        self.assertEqual(self.radio.session(self.user, self.container, 'existing-session'), queue)
+
+    def test_station_artwork_identifies_the_program_and_container_while_arrify_identifies_the_service(self):
+        station_artwork = 'https://music.example.com/sonos-assets/channels/the-spectrum.png?v=' + 'a' * 16
+        self.service.artwork = SimpleNamespace(url=lambda slug: station_artwork if slug == 'the-spectrum' else None)
+        definition = self.radio.channels(self.user)[0]
+        program = self.radio.program(self.user, definition)
+        self.assertEqual(program['streamMetadata']['logo'], station_artwork)
+        queue = self.radio.session(self.user, self.container, 'station-artwork')
+        container = self.radio.context(self.user, queue)['container']
+        self.assertEqual(container['imageUrl'], station_artwork)
+        self.assertEqual(container['service'], {'name': 'Arrify',
+            'imageUrl': 'https://music.example.com/sonos-assets/service-logo-200.png?v=mark-v2'})
+        self.assertEqual(container['id']['objectId'], self.container)
+        self.assertEqual(container['name'], program['title'])
+
+    def test_presentation_read_preserves_station_song_metadata_and_account_identity(self):
+        queue = self.radio.session(self.user, self.container, 'presentation-only')
+        definition = self.radio.channels(self.user)[0]
+        program = self.radio.program(self.user, definition)
+        before = self.radio.window(self.user, queue, {})
+        tables = ('users', 'sessions', 'native_families', 'sonos_families', 'sonos_access',
+                  'sonos_links', 'server_identity')
+        def snapshot():
+            return {name: [tuple(row) for row in self.a.db.execute('SELECT * FROM ' + name)] for name in tables}
+        accounts = snapshot()
+        statements = []
+        self.a.db.set_trace_callback(statements.append)
+        try:
+            context = self.radio.context(self.user, queue)
+            self.radio.versions(self.user, queue)
+        finally:
+            self.a.db.set_trace_callback(None)
+        self.assertEqual(snapshot(), accounts)
+        writes = [row for row in statements if re.match(r'\s*(INSERT|UPDATE|DELETE|REPLACE)\b', row, re.I)]
+        self.assertTrue(writes)  # Existing queue expiry renewal still occurs.
+        self.assertTrue(all(re.match(r'UPDATE speaker_queues SET expires=', row) for row in writes))
+        self.assertEqual(self.radio.program(self.user, definition), program)
+        after = self.radio.window(self.user, queue, {})
+        self.assertEqual(after, before)
+        self.assertEqual(context['container']['name'], program['title'])
+        for item in after['items']:
+            track = item['track']
+            kind, tid = self.service.unpack(track['id']['objectId'])
+            self.assertEqual(kind, 'track')
+            expected = self.library.tracks[int(tid)]
+            self.assertEqual(track['name'], expected['title'])
+            self.assertEqual(track['artist']['name'], expected['artist'])
+            self.assertEqual(track['album']['name'], expected['album'])
 
     def test_retries_and_coordinator_changes_keep_the_session_and_window(self):
         queue = self.radio.session(self.user, self.container, 'stable-sonos-playback-id')

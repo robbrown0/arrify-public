@@ -7,7 +7,7 @@ import struct
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 from xml.etree import ElementTree as E
 from zipfile import ZipFile
 import test_alexa
@@ -15,6 +15,7 @@ from app import sonos_http
 from app.native_auth import NativeSessions
 from app.sonos_service import SonosService, NS
 from test_sonos_service import request
+from test_sonos_artwork import WEBP
 
 
 class SonosHTTPTests(test_alexa.AlexaHTTPTests):
@@ -184,3 +185,73 @@ class SonosHTTPTests(test_alexa.AlexaHTTPTests):
         self.assertEqual(status, 200)
         headers['Authorization'] = 'Bearer ' + root.findtext('.//{' + NS + '}authToken')
         self.assertEqual(self.request('POST', route, report, headers)[0], 200)
+
+    def test_encoded_program_report_uses_the_same_session_as_get_requests(self):
+        self.library.music = SimpleNamespace(
+            playlist_definitions=[{'slug': 'the-spectrum', 'name': 'The Spectrum', 'section': 'channels'}],
+            collection_section=lambda slug: 'channels', playback_channel_tracks=lambda slug: [1, 2, 3],
+            radio_pick=lambda slug, history, candidates: history[-1] % 3 + 1 if history else 1)
+        login = self.linked_sonos()
+        radio = self.http.sonos.radio
+        user = self.http.sonos.auth.identity(login['token'], self.home)
+        container = radio.program(user, radio.channels(user)[0])['id']
+        base = '/api/v1/sonos/radio/v2.1/' + quote(container, safe='')
+        self.assertIn('%3A', base)
+        headers = {'Authorization': 'Bearer ' + login['token'],
+                   'X-Sonos-Playback-Id': 'encoded-program-session'}
+        self.assertEqual(self.request('GET', base + '/context', headers=headers)[0], 200)
+        status, window = self.request('GET', base + '/itemWindow', headers=headers)
+        self.assertEqual(status, 200)
+        item = json.loads(window)['items'][0]['id']
+        report = {'items': [{'id': item, 'type': 'final', 'durationPlayedMillis': 30000}]}
+        for _ in range(2):
+            self.assertEqual(self.request('POST', base + '/timePlayed', report, headers)[0], 200)
+        self.assertEqual(self.a.db.execute('SELECT count(*) FROM sonos_radio_sessions').fetchone()[0], 1)
+        self.assertEqual(self.a.db.execute('SELECT count(*) FROM sonos_usage_reports').fetchone()[0], 1)
+
+    def test_channel_images_are_public_pngs_versioned_from_existing_instance_artwork(self):
+        artwork = self.http.sonos.artwork
+        artwork.directory = Path(self.directory.name) / 'channel-artwork'
+        artwork.directory.mkdir()
+        (artwork.directory / 'the-spectrum.webp').write_bytes(WEBP)
+        url = urlsplit(artwork.url('the-spectrum'))
+        status, image = self.request('GET', url.path + '?' + url.query)
+        self.assertEqual(status, 200)
+        self.assertEqual(self.last_headers['Content-Type'], 'image/png')
+        self.assertEqual(struct.unpack('>II', image[16:24]), (512, 512))
+        self.assertEqual(image, artwork.image('the-spectrum')[0])
+        self.assertEqual(self.request('GET', url.path + '?v=wrong-version')[0], 404)
+        self.assertEqual(self.request('GET', url.path + '?file=other')[0], 400)
+        self.assertEqual(self.request('GET', '/sonos-assets/channels/unknown.png')[0], 404)
+
+    def test_real_http_channel_switch_loads_a_new_start_and_replays_a_retry(self):
+        self.library.music = SimpleNamespace(
+            playlist_definitions=[{'slug': slug, 'name': name, 'section': 'channels'} for slug, name in
+                (('sirius-thebridge', 'The Bridge'), ('the-spectrum', 'The Spectrum'))],
+            collection_section=lambda slug: 'channels', playback_channel_tracks=lambda slug: [1, 2, 3],
+            radio_pick=lambda slug, history, candidates: history[-1] % 3 + 1 if history else 1)
+        login = self.linked_sonos()
+        radio = self.http.sonos.radio
+        user = self.http.sonos.auth.identity(login['token'], self.home)
+        bases = ['/api/v1/sonos/radio/v2.1/' + quote(radio.program(user, row)['id'], safe='')
+                 for row in radio.channels(user)]
+        headers = {'Authorization': 'Bearer ' + login['token'],
+                   'X-Sonos-Playback-Id': 'same-playback-across-stations'}
+        def read(path):
+            status, raw = self.request('GET', path, headers=headers)
+            self.assertEqual(status, 200)
+            return json.loads(raw)
+        def start(base):
+            context = read(base + '/context?contextVersion=&queueVersion=')
+            path = base + '/itemWindow?' + urlencode({'reason': 'load', 'isExplicit': 'true',
+                'itemId': '', 'contextVersion': context['contextVersion'], 'queueVersion': '',
+                'previousWindowSize': 9, 'upcomingWindowSize': 10})
+            return path, read(path)
+        bridge, spectrum = bases
+        _, first = start(bridge)
+        start(spectrum)
+        path, returned = start(bridge)
+        self.assertNotEqual(first['items'][0]['id'], returned['items'][0]['id'])
+        self.assertEqual(returned, read(path))
+        self.assertEqual(self.a.db.execute('SELECT count(*) FROM speaker_queues').fetchone()[0], 2)
+        self.assertEqual(self.a.db.execute('SELECT count(*) FROM history').fetchone()[0], 0)

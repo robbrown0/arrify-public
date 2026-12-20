@@ -51,8 +51,8 @@ Example response (illustrative):
 ## Edgewatch implementation
 
 1. Poll from the **Edgewatch backend**. Replace its Arrify session collection with each successful response; an empty `sessions` array means nobody has fresh playback telemetry. Do not retain stale entries as playing.
-2. Identify users by `user.id`, label by `display_name`, and identify a playback occurrence by `session_id`. Native playback has one current output per user. Alexa has an independent queue, so the same user may have native and Sonos sessions simultaneously; do not collapse them by user ID.
-3. Display `title`, `creator` (artist or author), optional `album`, `device`, and `output`. `media_type` is `music` or `audiobook`; `source` is `library`, `audiobookshelf`, `apple_music`, `spotify`, or `alexa`. Observed Alexa/Sonos sessions use `client_type: "alexa"`, the configured room name as `device`, and `Sonos` as `output`.
+2. Identify users by `user.id`, label by `display_name`, and identify a playback occurrence by `session_id`. App playback has one current output per user. Alexa and native Sonos have independent queues, so the same user may have app and speaker sessions simultaneously; do not collapse them by user ID. A grouped Sonos output is one session keyed by its stable coordinator identity, with a group label such as `Bedroom + 1`.
+3. Display `title`, `creator` (artist or author), optional `album`, `device`, and `output`. `media_type` is `music` or `audiobook`; `source` is `library`, `audiobookshelf`, `apple_music`, `spotify`, `alexa`, or `sonos`. Observed Alexa sessions use `client_type: "alexa"`; playback started within Sonos uses `source: "sonos"` and `client_type: "sonos"`. Both use the room/group name as `device` and `Sonos` as `output`.
 4. Treat only `playing: true` as confirmed playing. Fresh paused/buffering/interrupted/recovering/failed/needs-gesture sessions may also be returned. External provider error state may be `error`. Playback intent that has not been acknowledged is buffering, not playing.
 5. Positions and durations are **seconds**, timestamps are **Unix seconds**. `position_seconds` is the last client-reported position, not server-interpolated. Unknown duration is 0. Avoid a progress bar when duration is unknown. For audiobook speed changes, use reported positions rather than assuming 1x playback.
 6. Music/provider heartbeats and Sonos observations expire after 20 seconds; audiobook reports expire after 60 seconds. `expires_at` is authoritative for each item. Use the response's `server_time` to compute remaining freshness if machine clocks differ. On polling failure, mark the source unavailable and expire sessions locally; do not keep showing old playback indefinitely.
@@ -67,6 +67,17 @@ uses actual player status, not playback intent or the number of open HTTP
 transfers. Buffered Sonos audio may keep playing with `active_streams: 0`.
 Unconfigured speakers and Echo devices are not inferred to be playing from a
 stored Alexa queue.
+
+Native Sonos shares existing LAN coordinator discovery, or starts its own bounded
+read-only discovery when native Sonos is enabled and Alexa is disabled. A background
+observer reads actual transport state and current-item metadata every five
+seconds; integration HTTP requests only read its cache. The current track must
+belong to this server's Sonos object namespace and carry a matching signed media
+link for a live linked account. Group changes, source changes, revocation and
+20-second observation expiry remove stale records. A buffered track can remain
+playing while Arrify has no open audio transfer. Usage receipts and radio
+prefetch do not establish current playback. Native Sonos `client_ip` identifies
+the observed group coordinator; unavailable bandwidth remains unknown.
 
 ## Provisioning and rotation (Arrify operator)
 
