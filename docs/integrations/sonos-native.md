@@ -163,10 +163,35 @@ acknowledged with the WSDL's empty response. These optional, credential-free
 notifications do not grant access, mark an account installed or count listening.
 
 The browser signs into this Arrify instance and obtains explicit consent. The
-hidden device proof stays with the requesting Sonos player. Tokens are bound to
-that household and Arrify account, expire, refresh across household players, and
-are independently revocable from Arrify device sessions. Password changes,
-account freeze and session revocation invalidate linked media.
+hidden device proof stays with the requesting Sonos player. Access tokens are bound to that household and Arrify account and expire after
+one hour. The separately stored refresh credential keeps the household linked
+until explicit session revocation or an account security action. It has no
+inactivity or calendar cutoff. Automatic refresh must work after long absences,
+browser logout, server restarts and credential propagation between controllers
+and players. Password changes, account freeze and session revocation still
+invalidate linked media.
+
+Ordinary HTTP bearer authentication failures return HTTP 401, including tokens
+pruned after a different player refreshed. Sonos calls `refreshAuthToken` with
+its private key, then retries the resource request once. SOAP credentials retain
+the `TokenRefreshRequired` flow with replacement credentials in the fault detail.
+A failed private-key refresh returns `Client.AuthTokenExpired` to request manual
+authorization. Transient resource failures must not be misreported as revoked
+credentials.
+
+Existing links that are still valid migrate to the durable policy on service
+startup. Already expired links and deleted anchors are never restored. The
+existing non-null expiry columns represent a durable link with the year-9999
+timestamp; ordinary account login cleanup therefore preserves the Sonos anchor.
+The link retains the same account/family and stable user identity, so renewal
+does not create another Sonos account registration.
+
+Protocol acceptance must exercise repeated expiry/refresh/retry, a controller
+using stale credentials after another player refreshed, more than a year of
+inactivity, browser session cleanup, restart, and explicit revocation. On the
+registered service, verify browse and Next recover without restarting Sonos or
+creating a second account. A Next error after an observed track advance must
+be investigated without blindly replaying Next.
 
 Main and demo instances have separate accounts, content IDs, tokens and queues.
 Use separate configurations and relink when testing another origin. This service
