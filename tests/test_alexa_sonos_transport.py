@@ -51,6 +51,64 @@ class TransportIntentTests(Fixture):
             clock=lambda: self.clock, start=False)
         self.addCleanup(self.bridge.close)
 
+    def advancing_clock(self):
+        self.clock += 0.001
+        return self.clock
+
+    def test_advancing_clock_pause_resume_stop_use_one_timestamp_and_strict_bounded_span(self):
+        for action, desired in (('pause', 'PAUSED_PLAYBACK'), ('resume', 'PLAYING'), ('stop', 'STOPPED')):
+            with self.subTest(action=action):
+                if action != 'pause': self.doCleanups(); self.setUp()
+                self.activate()
+                if action == 'resume': self.command('pause')
+                self.bridge.clock = self.advancing_clock
+                markers = []; save = self.bridge.save
+                def capture(route):
+                    intent = route.get('transport_intent')
+                    if intent and intent['action'] == action: markers.append(dict(intent))
+                    save(route)
+                with patch.object(self.bridge, 'save', capture):
+                    result = self.command(action)
+                self.assertEqual(result, {'message': 'Okay.'})
+                self.assertEqual(self.renderer.state, desired)
+                self.assertTrue(markers)
+                for marker in markers:
+                    self.assertEqual(marker['until'], marker['created'] + TRANSPORT_SECONDS)
+                    self.assertLessEqual(marker['until'] - marker['created'], TRANSPORT_SECONDS)
+
+    def test_advancing_clock_preparation_keeps_original_clamp_and_readonly_retry_deadline(self):
+        self.activate(); self.behavior = 'delayed'; self.delay_preparation = True
+        self.bridge.clock = self.advancing_clock
+        data = {'action': 'play', 'kind': 'song', 'query': 'Other song',
+                'device_id': 'echo-one', 'request_id': 'advancing-preparation-play'}
+        self.assertTrue(self.bridge.execute(self.tokens['access_token'], data)['control_pending'])
+        route = self.bridge.load_routes()[0]; marker = dict(route['transport_intent'])
+        self.assertEqual(marker['until'], min(marker['created'] + TRANSPORT_SECONDS,
+                                             route['preparation']['authorized_until']))
+        self.assertLessEqual(marker['until'] - marker['created'], TRANSPORT_SECONDS)
+        before = list(self.renderer.calls)
+        self.bridge.tick(); self.bridge.execute(self.tokens['access_token'], data)
+        self.assertEqual(self.bridge.load_routes()[0]['transport_intent']['until'], marker['until'])
+        self.assertEqual(self.renderer.calls, before)
+        self.renderer.state = 'PLAYING'; self.bridge.tick()
+        self.assertTrue(self.bridge.load_routes()[0]['setup_complete'])
+        self.assertEqual(self.renderer.calls, before)
+
+    def test_advancing_clock_pending_retry_does_not_extend_and_exact_deadline_remains_expired(self):
+        self.activate(); self.command('pause'); self.behavior = 'delayed'
+        self.bridge.clock = self.advancing_clock
+        data = {'action': 'resume', 'device_id': 'echo-one', 'request_id': 'advancing-resume-boundary'}
+        self.assertTrue(self.bridge.execute(self.tokens['access_token'], data)['control_pending'])
+        until = self.bridge.load_routes()[0]['transport_intent']['until']; before = list(self.renderer.calls)
+        self.assertTrue(self.bridge.execute(self.tokens['access_token'], data)['control_pending'])
+        self.assertEqual(self.bridge.load_routes()[0]['transport_intent']['until'], until)
+        self.bridge.clock = lambda: self.clock
+        self.clock = until - 0.01
+        self.assertTrue(self.bridge.execute(self.tokens['access_token'], data)['control_pending'])
+        self.clock = until; self.renderer.state = 'PLAYING'
+        self.assertTrue(self.bridge.execute(self.tokens['access_token'], data)['control_unconfirmed'])
+        self.assertEqual(self.renderer.calls, before)
+
     def test_delayed_transition_same_id_settles_only_after_exact_playing_without_repeat(self):
         _, data = self.prepare_resume()
         intent = dict(self.bridge.load_routes()[0]['transport_intent'])

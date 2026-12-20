@@ -337,9 +337,10 @@ class OwnedSonosQueues:
         request = digest(data['request_id'])
         intent = {key: route[key] for key in
             ('queue', 'epoch', 'device', 'coordinator', 'native', 'owner', 'context')}
+        created = self.clock()
         intent.update(request=request, action=data['action'], desired=desired,
             occurrence=entry['occurrence'], source=actual['source'], uri_digest=digest(actual['uri']),
-            fence=actual['queue_fence'], created=self.clock(), until=self.clock() + TRANSPORT_SECONDS,
+            fence=actual['queue_fence'], created=created, until=created + TRANSPORT_SECONDS,
             sent=True)
         if preparing:
             intent.update(preparing=True, until=min(intent['until'], route['preparation']['authorized_until']))
