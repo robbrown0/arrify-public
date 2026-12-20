@@ -149,6 +149,21 @@ class SonosServiceTests(SonosFixture):
         self.assertEqual(status, 200)
         self.assertEqual(self.find(root, 'getExtendedMetadataTextResult'), 'Audio format: MP3')
 
+    def test_account_notification_acknowledges_empty_wsdl_response_without_granting_access(self):
+        before = self.a.db.total_changes
+        status, raw = self.service.dispatch(request('reportAccountAction', {'type': 'addAccount'}),
+                                            NS + '#reportAccountAction')
+        self.assertEqual(status, 200)
+        response = E.fromstring(raw).find('{' + SOAP + '}Body/{' + NS + '}reportAccountActionResponse')
+        self.assertIsNotNone(response)
+        self.assertEqual(list(response), [])
+        self.assertEqual(self.a.db.total_changes, before)
+        self.assertEqual(self.service.dispatch(request('getMetadata', {'id': 'root'}),
+                                                NS + '#getMetadata')[0], 500)
+        for args in ({}, {'type': 'unknown'}, {'type': 'addAccount', 'user': 'private-value'}):
+            self.assertEqual(self.service.dispatch(request('reportAccountAction', args),
+                                                   NS + '#reportAccountAction')[0], 500)
+
     def test_search_categories_and_presentation_map_include_stations_with_matching_ids(self):
         status, root = self.call('getMetadata', {'id': 'search'})
         self.assertEqual(status, 200)

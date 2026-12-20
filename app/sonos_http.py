@@ -9,7 +9,7 @@ from . import alexa_http
 from .http_client import rate_limit_client, secure_transport
 from .errors import HTTPError as Error
 from .sonos_auth import SonosAuthError
-from .sonos_service import MAX_REQUEST, client_type
+from .sonos_service import MAX_REQUEST, NS, STARTUP_OPERATIONS, client_type
 
 PREFIX = '/api/v1/sonos/'
 LOG = logging.getLogger(__name__)
@@ -175,9 +175,20 @@ def post(handler, path):
             raise Error(400, 'Invalid Sonos request.')
         current.a.rate_limit(('sonos-smapi', rate_limit_client(handler)), 180, 60)
         raw = handler.rfile.read(size)
-        status, payload = current.dispatch(raw, handler.headers.get('SOAPAction', ''),
+        soap_action = handler.headers.get('SOAPAction', '')
+        status, payload = current.dispatch(raw, soap_action,
                                            playback_id=handler.headers.get('X-Sonos-Playback-Id', 'smapi'), client=client)
-        handler.send(status, payload, 'text/xml; charset=utf-8', {'Cache-Control': 'private, no-store'})
+        action = soap_action.strip('"').removeprefix(NS + '#')
+        action = action if soap_action.strip('"') == NS + '#' + action and action in STARTUP_OPERATIONS else None
+        try:
+            handler.send(status, payload, 'text/xml; charset=utf-8', {'Cache-Control': 'private, no-store'})
+        except (BrokenPipeError, ConnectionResetError, TimeoutError) as error:
+            if action:
+                LOG.warning('Sonos SMAPI response write failed: operation=%s status=%d client=%s reason=%s',
+                            action, status, client, type(error).__name__)
+            raise
+        if action and status == 200:
+            LOG.warning('Sonos SMAPI response written: operation=%s status=200 client=%s', action, client)
     elif path == PREFIX + 'authorize':
         user = handler.identity(write=True)
         token, kind = handler.token()

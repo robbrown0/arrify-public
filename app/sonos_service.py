@@ -19,9 +19,10 @@ MAX_REQUEST = 128 * 1024
 OPERATIONS = frozenset(('getAppLink', 'getDeviceAuthToken', 'refreshAuthToken',
                        'getMetadata', 'search', 'getLastUpdate', 'getUserInfo',
                        'getExtendedMetadata', 'getExtendedMetadataText',
-                       'getMediaMetadata', 'getMediaURI'))
+                       'getMediaMetadata', 'getMediaURI', 'reportAccountAction'))
 LOG = logging.getLogger(__name__)
-STARTUP_OPERATIONS = frozenset(('getAppLink', 'getDeviceAuthToken', 'getUserInfo', 'refreshAuthToken'))
+STARTUP_OPERATIONS = frozenset(('getAppLink', 'getDeviceAuthToken', 'getUserInfo',
+                               'refreshAuthToken', 'reportAccountAction'))
 CLIENT_TYPES = frozenset(('controller', 'player', 'cloud', 'other'))
 
 
@@ -94,7 +95,9 @@ def reply(action, data):
     root = E.Element('{' + SOAP + '}Envelope')
     body = E.SubElement(root, '{' + SOAP + '}Body')
     response = E.SubElement(body, '{' + NS + '}' + action + 'Response')
-    element(response, action + 'Result', data)
+    # This notification's response has an empty complexType in the Sonos WSDL.
+    if action != 'reportAccountAction':
+        element(response, action + 'Result', data)
     return E.tostring(root, encoding='utf-8', xml_declaration=True)
 
 
@@ -354,6 +357,13 @@ class SonosService:
                                         diagnostics=diagnostics)
             elif action == 'refreshAuthToken':
                 result = self.auth.refresh(login.get('key'), login.get('householdId'))
+            elif action == 'reportAccountAction':
+                if args != {'type': 'addAccount'}:
+                    raise ValueError('Unsupported Sonos account notification.')
+                # An informational callback may omit credentials. Acknowledging
+                # it grants no access and does not establish installed/playing
+                # state; only authenticated requests can use the account.
+                result = None
             else:
                 try:
                     user = self.auth.identity(login.get('token'), login.get('householdId'))

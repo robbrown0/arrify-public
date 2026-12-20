@@ -140,6 +140,12 @@ callbacks, household IDs and tokens are excluded. Client categories are diagnost
 hints and never affect authorization. Pending polling and successful browsing
 remain quiet. Browser consent alone does not establish successful Sonos setup;
 the user must return to Sonos to finish adding the account.
+For successful startup calls, an additional diagnostic is emitted only after the
+HTTP response write completes; socket failures use fixed error labels without
+exception text or payloads. This confirms the local response write completed,
+not that the Sonos app received or accepted it. Account-added notifications are
+acknowledged with the WSDL's empty response. These optional, credential-free
+notifications do not grant access, mark an account installed or count listening.
 
 The browser signs into this Arrify instance and obtains explicit consent. The
 hidden device proof stays with the requesting Sonos player. Tokens are bound to

@@ -1,14 +1,17 @@
 """Real HTTPS-proxy HTTP linking, SOAP, byte ranges and immediate revocation."""
 import http.client
+from email.message import Message
 from io import BytesIO
 import json
 import struct
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 from urllib.parse import urlsplit
 from xml.etree import ElementTree as E
 from zipfile import ZipFile
 import test_alexa
+from app import sonos_http
 from app.native_auth import NativeSessions
 from app.sonos_service import SonosService, NS
 from test_sonos_service import request
@@ -93,6 +96,45 @@ class SonosHTTPTests(test_alexa.AlexaHTTPTests):
                 for secret in ('private-user-agent', 'private-body-household',
                                'private-invalid-type', 'private-invalid-length'):
                     self.assertNotIn(secret, text)
+
+    def test_startup_response_is_logged_only_after_the_http_write_completes(self):
+        body = request('getAppLink', {'householdId': 'private-body-household'})
+        headers = Message()
+        for key, value in {'Content-Length': str(len(body)), 'Content-Type': 'text/xml',
+                           'SOAPAction': NS + '#getAppLink', 'User-Agent': 'private-user-agent'}.items():
+            headers[key] = value
+        events = []
+        handler = SimpleNamespace(headers=headers, rfile=BytesIO(body), client_address=('127.0.0.1', 1),
+                                  send=lambda *args: events.append('write-completed'))
+        def emit(message, *args):
+            events.append(message % args)
+        with patch.object(sonos_http, 'service', return_value=self.http.sonos), \
+                patch.object(sonos_http.LOG, 'warning', side_effect=emit):
+            self.assertTrue(sonos_http.post(handler, '/api/v1/sonos/smapi'))
+        self.assertEqual(events[0], 'write-completed')
+        self.assertIn('response written: operation=getAppLink status=200 client=other', events[1])
+        self.assertNotIn('private-', ''.join(events))
+
+    def test_startup_socket_failures_use_fixed_labels_without_claiming_a_completed_write(self):
+        for kind in (BrokenPipeError, ConnectionResetError, TimeoutError):
+            with self.subTest(reason=kind.__name__):
+                body = request('getAppLink', {'householdId': 'private-body-household'})
+                headers = Message()
+                for key, value in {'Content-Length': str(len(body)), 'Content-Type': 'text/xml',
+                                   'SOAPAction': NS + '#getAppLink'}.items():
+                    headers[key] = value
+                def failed_write(*args):
+                    raise kind('private-socket-error')
+                handler = SimpleNamespace(headers=headers, rfile=BytesIO(body),
+                    client_address=('127.0.0.1', 1), send=failed_write)
+                with patch.object(sonos_http, 'service', return_value=self.http.sonos):
+                    with self.assertLogs('app.sonos_http', level='WARNING') as logged:
+                        with self.assertRaises(kind):
+                            sonos_http.post(handler, '/api/v1/sonos/smapi')
+                text = '\n'.join(logged.output)
+                self.assertIn('reason=' + kind.__name__, text)
+                self.assertNotIn('response written:', text)
+                self.assertNotIn('private-', text)
 
     def test_disabled_sonos_preserves_basic_alexa_and_brand_assets(self):
         self.http.sonos = None
