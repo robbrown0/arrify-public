@@ -133,6 +133,7 @@ class SonosHTTPTests(test_alexa.AlexaHTTPTests):
         self.assertEqual(self.soap('refreshAuthToken', login=login)[0], 200)
         stale_headers = {'Authorization': 'Bearer ' + login['token']}
         self.assertEqual(self.soap('getMetadata', {'id': 'root'}, headers=stale_headers)[0], 401)
+        self.assertEqual(self.soap('getUserInfo', headers=stale_headers)[0], 401)
         status, response = self.soap('refreshAuthToken', login=login)
         self.assertEqual(status, 200)
         fresh = response.findtext('.//{' + NS + '}authToken')
