@@ -10,7 +10,7 @@ from xml.etree import ElementTree as E
 from app.alexa import configuration
 from app.alexa_sonos import SonosObserver
 from app.alexa_sonos_owned import OwnedSonosQueues, OWNER_PREFIX
-from app.alexa_sonos_queue_client import QueueWriteUncertain
+from app.alexa_sonos_queue_client import QueueWriteUncertain, QueueActionRejected
 from app.speaker_queues import SpeakerQueues
 from app.edgewatch import alexa_sessions
 from test_alexa import Fixture, CONFIG
@@ -25,6 +25,7 @@ class Renderer:
         self.queues = {0: {'owner': 'user', 'context': 'untouched', 'items': [], 'update': 7}}
         self.calls, self.before, self.lose = [], None, None
         self.update_step = 1
+        self.discard_unselected_on_create, self.last_native = False, 0
 
     def observed(self, address, action, deadline):
         return self.call(address, action, {}, deadline)
@@ -53,16 +54,26 @@ class Renderer:
                 # The advertised field is a string. The receiver accepts the
                 # empty default and rejects "0" with UPnP 402 (Invalid Args).
                 raise ValueError('Unsupported receiver queue policy.')
-            qid = max(self.queues) + 1
+            qid = max(self.last_native, max(self.queues)) + 1
+            self.last_native = qid
+            if self.discard_unselected_on_create:
+                # The actual receiver discarded populated unselected queue38
+                # after Create39. Queue0 and the selected queue survive.
+                self.queues = {key: row for key, row in self.queues.items()
+                               if key == 0 or key == self.native}
             self.queues[qid] = {'owner': values['QueueOwnerID'], 'context': values['QueueOwnerContext'], 'items': [], 'update': 1}
             result = {'QueueID': str(qid)}
         elif action == 'AttachQueue':
             found = [(qid, row) for qid, row in reversed(list(self.queues.items())) if row['owner'] == values['QueueOwnerID']]
             if not found:
+                if self.discard_unselected_on_create:
+                    raise QueueActionRejected(action, 718)
                 raise QueueWriteUncertain(action)
             qid, row = found[0]
             result = {'QueueID': str(qid), 'QueueOwnerContext': row['context']}
         elif action == 'Browse':
+            if self.discard_unselected_on_create and values['QueueID'] not in self.queues:
+                raise QueueActionRejected(action, 701)
             row = self.queues[values['QueueID']]
             tree = E.Element('DIDL-Lite')
             for uri, _ in row['items']:
