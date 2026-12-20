@@ -257,7 +257,8 @@ class SonosService:
     def extended(self, user, ident):
         kind, selected = self.unpack(ident)
         if kind == 'track':
-            return {'mediaMetadata': self.track(user, int(selected), technical=True)}
+            return {'mediaMetadata': self.track(user, int(selected), technical=True),
+                    'relatedText': {'id': ident, 'type': 'ARRIFY_AUDIO_FORMAT'}}
         if kind == 'channel':
             return {'mediaMetadata': self.radio.program(user, self.radio.definition(user, ident))}
         if kind == 'playlist':
@@ -304,7 +305,14 @@ class SonosService:
                     result = self.extended(user, args.get('id'))
                 elif action == 'getExtendedMetadataText':
                     metadata = next(iter(self.extended(user, args.get('id')).values()))
-                    result = metadata['title']
+                    if args.get('type') == 'ARRIFY_AUDIO_FORMAT':
+                        # Describe the delivered stream rather than the source
+                        # file's quality; this path currently delivers MP3.
+                        labels = {'audio/mpeg': 'MP3', 'audio/aac': 'AAC',
+                                  'audio/flac': 'Lossless'}
+                        result = 'Audio format: ' + labels.get(metadata.get('mimeType'), 'Unknown')
+                    else:
+                        result = metadata['title']
                 elif action in ('getMediaMetadata', 'getMediaURI'):
                     kind, ident = self.unpack(args.get('id'))
                     if kind == 'channel' and action == 'getMediaMetadata':

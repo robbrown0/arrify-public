@@ -133,3 +133,13 @@ class SonosServiceTests(SonosFixture):
         self.assertEqual(status, 200)
         titles = [node.text for node in root.findall('.//{' + NS + '}mediaMetadata/{' + NS + '}title')]
         self.assertEqual(titles, ['Second song', 'First song'])
+
+    def test_audio_details_describe_delivery_even_when_the_source_is_lossless(self):
+        self.library.tracks[1]['quality'] = 'Lossless'
+        ident = self.service.object_id('track', 1)
+        status, root = self.call('getExtendedMetadata', {'id': ident})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.find(root, 'type'), 'ARRIFY_AUDIO_FORMAT')
+        status, root = self.call('getExtendedMetadataText', {'id': ident, 'type': 'ARRIFY_AUDIO_FORMAT'})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.find(root, 'getExtendedMetadataTextResult'), 'Audio format: MP3')

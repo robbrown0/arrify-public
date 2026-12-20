@@ -1,7 +1,9 @@
 """Bounded HTTPS SMAPI, local browser consent and receiver media routes."""
 from contextlib import nullcontext
+from io import BytesIO
 from pathlib import Path
 import re
+from zipfile import ZipFile, ZIP_DEFLATED
 from . import alexa_http
 from .http_client import rate_limit_client, secure_transport
 from .errors import HTTPError as Error
@@ -79,6 +81,16 @@ def reporting(handler, current):
 
 
 def get(handler, path, query):
+    if path == '/sonos-assets/arrify-brand-assets.zip':
+        content = BytesIO()
+        with ZipFile(content, 'w', compression=ZIP_DEFLATED) as archive:
+            for name in (*ASSETS, 'SOURCES.txt'):
+                archive.writestr('Arrify Sonos/' + name, (WEB / 'assets/sonos' / name).read_bytes())
+            archive.writestr('Arrify Sonos/outfit-OFL.txt', (WEB / 'assets/fonts/outfit-OFL.txt').read_bytes())
+        handler.send(200, content.getvalue(), 'application/zip',
+                     {'Content-Disposition': 'attachment; filename="arrify-sonos-brand-assets.zip"',
+                      'Cache-Control': 'public, max-age=3600'})
+        return True
     asset = path.removeprefix('/sonos-assets/') if path.startswith('/sonos-assets/') else None
     if asset in ASSETS:
         handler.send(200, (WEB / 'assets/sonos' / asset).read_bytes(), ASSETS[asset],
@@ -96,6 +108,10 @@ def get(handler, path, query):
     elif path == PREFIX + 'config':
         handler.json({'service': 'arrify', 'sonos_version': 1, 'enabled': True, 'origin': current.auth.origin})
     elif path == '/sonos/link':
+        if not query:
+            handler.send(200, (WEB / 'sonos-start.html').read_bytes(), 'text/html; charset=utf-8',
+                         {'Referrer-Policy': 'no-referrer', 'Cache-Control': 'private, no-store'})
+            return True
         if set(query) != {'code'} or len(query['code']) != 1:
             raise Error(400, 'Open the connection link from Sonos.')
         try:
@@ -132,7 +148,7 @@ def post(handler, path):
         return False
     current = service(handler)
     match = radio_route(path)
-    if path == PREFIX + 'reporting/v2.1/timePlayed':
+    if path in (PREFIX + 'reporting/v2.1', PREFIX + 'reporting/v2.1/timePlayed'):
         reporting(handler, current)
     elif match:
         radio(handler, current, match, {}, writing=True)

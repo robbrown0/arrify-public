@@ -34,16 +34,23 @@ For an enabled server at `https://music.example.com`, use:
 | Home page | `https://music.example.com` |
 | SMAPI endpoint | `https://music.example.com/api/v1/sonos/smapi` |
 | Secure SMAPI endpoint, if separate | The same HTTPS SMAPI URL |
+| SMAPI endpoint version | 1.1 |
 | Authentication | OAuth / browser account linking |
+| Redirect | `https://music.example.com/sonos/link` |
+| Auth token time to life | 3600 seconds |
+| Browse/search page size | 100 |
 | Polling interval | 120 seconds |
 | Radio endpoint | `https://music.example.com/api/v1/sonos/radio/v2.1` |
 | Reporting endpoint | `https://music.example.com/api/v1/sonos/reporting/v2.1` |
+| Radio and reporting endpoint versions | 2.1 |
 | Presentation map | `https://music.example.com/sonos-assets/presentation.xml` |
 | Localization | `https://music.example.com/sonos-assets/localization.json` |
 | Android and iOS URL schemes | Blank; linking uses the browser |
 
 The radio endpoint receives `/<containerId>/context`, `/version`, `/itemWindow`
-and `/timePlayed`. The reporting endpoint receives `/timePlayed`. Do not enter
+and `/timePlayed`. The reporting endpoint accepts a direct POST and a
+`/timePlayed` suffix. Keep the endpoint version fields consistent with the URLs.
+Do not enter
 a specific container ID, signed media URL or browser link code in the portal.
 
 Enable the manifest support, Extended Metadata, Extended Metadata for playlists
@@ -61,6 +68,20 @@ The supplied Sonos SVG assets are available under `/sonos-assets/`:
 - `service-logo-40.svg` and `service-logo-400.svg`: solid-background service logos.
 - `full-logo.svg`: white outlined wordmark, 20 px high.
 - `badge.svg`: white outlined badge, 40 by 40 px.
+
+Download `/sonos-assets/arrify-brand-assets.zip` for these files, the localization
+and presentation resources, and their source/license information. The redirect
+without a linking code shows instructions; actual linking starts in Sonos and
+uses the short-lived URL returned by `getAppLink`.
+
+Sonos's native quality badge is intended for qualifying lossless/Atmos content;
+the app removes it for lossy audio. Configure its text as **Lossless** for
+qualifying streams. The current media path delivers MP3, so it does not earn that
+badge. A track's Info view exposes **Audio format**, based on its delivered MIME
+type, with MP3, AAC and Lossless labels. It never labels a transcoded MP3 as
+lossless because the original file was FLAC. Bitrate is intentionally omitted.
+[Sonos audio badging](https://docs.sonos.com/docs/high-definition-audio-badging),
+[related text actions](https://docs.sonos.com/docs/related-text).
 
 They use the repository's licensed Outfit typeface and contain no embedded fonts,
 scripts, external resources, text elements or masks. Add legacy PNG variants

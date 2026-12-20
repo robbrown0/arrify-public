@@ -1,10 +1,12 @@
 """Real HTTPS-proxy HTTP linking, SOAP, byte ranges and immediate revocation."""
 import http.client
+from io import BytesIO
 import json
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 from xml.etree import ElementTree as E
+from zipfile import ZipFile
 import test_alexa
 from app.native_auth import NativeSessions
 from app.sonos_service import SonosService, NS
@@ -45,6 +47,7 @@ class SonosHTTPTests(test_alexa.AlexaHTTPTests):
                 'key': root.findtext('.//{' + NS + '}privateKey'), 'householdId': self.home}
 
     def test_native_linking_requires_the_signed_in_web_session_and_csrf(self):
+        self.assertEqual(self.request('GET', '/sonos/link')[0], 200)
         link = self.http.sonos.auth.begin(self.home)
         self.assertEqual(self.request('POST', '/api/v1/sonos/authorize', {'code': link['linkCode']},
                                      {'Origin': test_alexa.CONFIG['origin']})[0], 403)
@@ -81,6 +84,12 @@ class SonosHTTPTests(test_alexa.AlexaHTTPTests):
         status, art = self.request('GET', '/sonos-assets/logo.png')
         self.assertEqual(status, 200)
         self.assertTrue(art.startswith(b'\x89PNG'))
+        status, data = self.request('GET', '/sonos-assets/arrify-brand-assets.zip')
+        self.assertEqual(status, 200)
+        with ZipFile(BytesIO(data)) as archive:
+            self.assertIn('Arrify Sonos/full-logo.svg', archive.namelist())
+            self.assertIn('Arrify Sonos/outfit-OFL.txt', archive.namelist())
+            self.assertEqual(len(archive.namelist()), 8)
 
     def test_usage_endpoint_requires_native_authentication_and_refreshes_without_browser_credentials(self):
         route = '/api/v1/sonos/reporting/v2.1/timePlayed'
@@ -90,6 +99,7 @@ class SonosHTTPTests(test_alexa.AlexaHTTPTests):
         login = self.linked_sonos()
         headers = {'Authorization': 'Bearer ' + login['token'], 'X-Sonos-Playback-Id': 'native-playback'}
         self.assertEqual(self.request('POST', route, report, headers)[0], 200)
+        self.assertEqual(self.request('POST', '/api/v1/sonos/reporting/v2.1', report, headers)[0], 200)
         self.clock += 3601
         self.assertEqual(self.request('POST', route, report, headers)[0], 401)
         status, root = self.soap('refreshAuthToken', login=login)
