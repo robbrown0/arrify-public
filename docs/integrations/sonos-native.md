@@ -61,9 +61,11 @@ to the same identifier in this service. Use the Personal catalog for the linked
 user's Arrify library. Stations searches the user's visible Arrify channels and
 returns the same playable programs as Channels browsing. Hidden, removed and
 unavailable channels are excluded; searching does not start playback or request
-new station recordings. Keep **Requires authorization header** disabled for
-SMAPI: its SOAP login-token header is implemented; Cloud Queue and reporting
-already accept their separate HTTP bearer tokens. Do not advertise playlist
+new station recordings. Enable **Authentication in Request Header** when using
+the [root Browse API](../sonos-root-browse.md). SMAPI accepts both its original
+SOAP login token and the HTTP bearer token, requiring the same account family
+when both are supplied. Cloud Queue and reporting use HTTP bearer tokens.
+Do not advertise playlist
 editing, ratings, DRM, content filtering or other unimplemented capabilities.
 Universal Search requires Sonos Preview qualification; a Sandbox cannot establish
 that it works in the mobile app.
@@ -107,8 +109,10 @@ canonical JSON by `python3 tools/package_sonos_localization.py`.
 Sonos's native quality badge is intended for qualifying lossless/Atmos content;
 the app removes it for lossy audio. Configure its text as **Lossless** for
 qualifying streams. The current media path delivers MP3, so it does not earn that
-badge. A track's Info view exposes **Audio format**, based on its delivered MIME
-type, with MP3, AAC and Lossless labels. It never labels a transcoded MP3 as
+badge. Track and channel Info views expose **Audio format**, based on the
+delivered MIME type, with MP3, AAC and Lossless labels. This includes scoped
+Alexa-started programmes, whose access remains bound to the original account
+families. It never labels a transcoded MP3 as
 lossless because the original file was FLAC. Bitrate is intentionally omitted.
 [Sonos audio badging](https://docs.sonos.com/docs/high-definition-audio-badging),
 [related text actions](https://docs.sonos.com/docs/related-text).

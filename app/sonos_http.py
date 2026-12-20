@@ -11,6 +11,7 @@ from .http_client import rate_limit_client, secure_transport
 from .errors import HTTPError as Error
 from .sonos_auth import SonosAuthError
 from .sonos_artwork import ArtworkBusy, PREFIX as CHANNEL_ART_PREFIX, SLUG
+from .sonos_radio import DurationPending
 from .sonos_service import MAX_REQUEST, NS, STARTUP_OPERATIONS, client_type
 
 PREFIX = '/api/v1/sonos/'
@@ -80,7 +81,17 @@ def radio(handler, current, match, query, *, writing=False):
             result = current.radio.window(user, queue, params)
         else:
             result = current.radio.report(user, queue, handler.body(maximum=128000))
-        handler.json(result)
+        if writing:
+            # Cloud Queue v2.1 requires no content, or a complete context.
+            # An empty JSON object disables the player's periodic reports.
+            handler.send(204)
+        else:
+            handler.json(result)
+    except DurationPending as error:
+        retry = max(2, min(10, error.retry_after))
+        message = 'Playback is preparing. Try again shortly.'
+        handler.json({'error': {'errors': [{'domain': 'global', 'reason': 'backendError', 'message': message}],
+                                'code': 503, 'message': message}}, 503, {'Retry-After': str(retry)})
     except LookupError:
         raise Error(404, 'Sonos queue item not found.') from None
     except PermissionError:

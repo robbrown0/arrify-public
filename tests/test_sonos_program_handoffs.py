@@ -2,13 +2,20 @@
 from contextlib import contextmanager
 import hashlib
 import json
+from pathlib import Path
+import sqlite3
 import threading
+import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 
 import test_alexa_sonos_native_program as fixture
 from app.alexa_sonos_native_handoff import NativeProgramController
 from app.sonos_program_handoffs import SonosProgramHandoffs, PROGRAM_SECONDS
+from app.sonos_program_handoffs import scoped_program_label
+from app.sonos_media import SonosMedia
+from app.alexa_sonos_native_program import target
 from app.alexa_sonos_owned import OwnedSonosQueues
 
 
@@ -61,6 +68,10 @@ class ProgramHandoffTests(unittest.TestCase):
             return {'slug': self.slug, 'name': self.program['title']}
         self.service.radio = SimpleNamespace(channel_key=channel_key, definition=definition,
             program=lambda user, definition: dict(self.program))
+        self.durations, self.warm_calls = {21: 300}, []
+        self.service.playback = SimpleNamespace(cached_durations=lambda tids: {
+            tid: self.durations[tid] for tid in tids if tid in self.durations},
+            warm_durations=lambda tids, **kwargs: self.warm_calls.append((list(tids), kwargs)) or {})
         self.store = SonosProgramHandoffs(self.service, clock=lambda: self.now)
         self.service.program_handoffs = self.store
         self.binding = self.bind()
@@ -393,6 +404,136 @@ class ProgramHandoffTests(unittest.TestCase):
         self.assertEqual(self.execute({'action': 'pause', 'request_id': 'new-song-pause'}), {'stop': True})
         self.assertEqual(calls, ['play', 'pause'])
         self.assertEqual(self.actions, ['SetAVTransportURI', 'Play'])
+
+    def test_cold_started_only_warms_without_reservation_or_transport(self):
+        self.durations.clear()
+        self.assertTrue(self.controller.admit(self.player, self.observed))
+        self.assertEqual(self.warm_calls, [([21], {'wait_seconds': 0})])
+        self.assertIsNone(self.record())
+        self.assertEqual(self.actions, [])
+        self.now += 2
+        self.before['position'] = 5
+        self.durations[21] = 300
+        self.assertTrue(self.controller.admit(self.player, self.observed))
+        self.assertEqual(self.record()['phase'], 'confirmed')
+        self.assertEqual(self.record()['admit_until'], 130)
+        resolved = self.store.resolve(self.user, self.store.container(self.record()))
+        self.assertEqual((resolved['firstTrack'], resolved['initialPositionMillis']), (21, 5000))
+
+    def test_duration_becoming_ready_after_original_intent_expiry_cannot_readmit(self):
+        self.durations.clear()
+        self.controller.admit(self.player, self.observed)
+        self.now += 31
+        self.durations[21] = 300
+        self.assertFalse(self.controller.admit(self.player, self.observed))
+        self.assertIsNone(self.record())
+        self.assertEqual(self.actions, [])
+
+    def test_early_warm_requires_verified_current_reply_and_original_request(self):
+        user = {'id': 7, 'family': self.family}
+        data = {'action': 'play', 'kind': 'channel', 'request_id': 'original-alexa-play'}
+        reply = {'behavior': 'REPLACE_ALL', 'play': {'token': self.token}}
+        self.assertTrue(self.controller.warm_after_play(user, data, reply))
+        self.assertEqual(self.warm_calls, [([21], {'wait_seconds': 0})])
+        self.warm_calls.clear()
+        for changed in (dict(data, request_id='unrelated-request'), dict(data, kind='song'), dict(data, action='resume')):
+            self.assertFalse(self.controller.warm_after_play(user, changed, reply))
+        self.assertFalse(self.controller.warm_after_play(user, data,
+            {'behavior': 'REPLACE_ALL', 'play': {'token': 'unrelated-current-item'}}))
+        self.assertEqual(self.warm_calls, [])
+
+    def test_scoped_programme_title_is_factual_but_canonical_metadata_is_unchanged(self):
+        original = dict(self.program)
+        self.controller.admit(self.player, self.observed)
+        scoped = self.store.program(self.user, self.store.container(self.record()))
+        self.assertEqual(scoped['title'], original['title'] + ' · via Alexa')
+        self.assertEqual(self.program, original)
+        metadata = fixture.E.fromstring(self.current_media['CurrentURIMetaData'])[0]
+        self.assertEqual(metadata.findtext('{' + fixture.DC + '}title'), scoped['title'])
+        self.assertEqual(len(scoped_program_label('x' * 200)), 200)
+        self.assertTrue(scoped_program_label('x' * 200).endswith(' · via Alexa'))
+
+    def test_preparing_metadata_does_not_authorize_public_session_or_arbitrary_base(self):
+        record = self.store.reserve(self.claims, self.binding, self.program['id'], self.coordinator,
+                                    {'before': [], 'position': 2})
+        container = self.store.container(record)
+        with self.assertRaises(PermissionError):
+            self.store.resolve(self.user, container)
+        scoped = self.store.program(self.user, container, preparing=True)
+        for base in (None, self.service.object_id('channel', 'f' * 32)):
+            with self.subTest(base=base), self.assertRaises((ValueError, PermissionError)):
+                target(self.observer, self.binding, scoped, self.base, user_id=7,
+                    instance_id=container, canonical_base_id=base, account_reference=True, clock=lambda: self.now)
+        self.now += 31
+        with self.assertRaises(PermissionError):
+            self.store.program(self.user, container, preparing=True)
+
+    def test_slow_committed_duration_warm_runs_after_play_transaction_and_defers_seturi(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name) / 'duration.db'
+        catalog = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+        self.addCleanup(catalog.close)
+        catalog.executescript('''PRAGMA journal_mode=WAL;
+            CREATE TABLE tracks(id INTEGER PRIMARY KEY,modified_ns INTEGER,available INTEGER);
+            CREATE TABLE arrify_audio_details(track_id INTEGER PRIMARY KEY,modified_ns INTEGER,payload TEXT);
+            INSERT INTO tracks VALUES(21,1,1);''')
+        library = SimpleNamespace(index_lock=threading.RLock(), tracks={21: {'title': 'Original song',
+            'artist': 'Original artist', 'album': 'Original album'}},
+            music=SimpleNamespace(database_path=str(path), lock=threading.RLock()))
+        entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        parser_locks = []
+        def technical(tid):
+            parser_locks.append((self.service.a.lock._is_owned(), library.index_lock._is_owned(),
+                                 library.music.lock._is_owned()))
+            entered.set()
+            if not release.wait(5):
+                raise OSError('fixture parser did not release')
+            with library.music.lock:
+                catalog.execute('INSERT INTO arrify_audio_details VALUES(?,?,?)', (tid, 1, '{"duration":182.2}'))
+            finished.set()
+            return {'duration': 182.2}
+        library.technical = technical
+        self.service.s.accounts, self.service.s.library = self.service.a, library
+        media = SonosMedia(self.service.s, self.service.auth)
+        self.addCleanup(media.close)
+        self.service.playback = media
+        original_warm, scheduling_context = media.warm_durations, []
+        def warm(tids, **kwargs):
+            scheduling_context.append((self.db.in_transaction, self.service.a.lock._is_owned(),
+                                       library.index_lock._is_owned(), library.music.lock._is_owned()))
+            return original_warm(tids, **kwargs)
+        media.warm_durations = warm
+        self.db.commit()
+        self.state['events'] = []
+        def play(token, data):
+            with self.service.a.transaction():
+                self.save_state()
+                return {'behavior': 'REPLACE_ALL', 'play': {'token': self.token}}
+        self.legacy.command = play
+        start = time.monotonic()
+        self.execute({'action': 'play', 'kind': 'channel', 'request_id': 'original-alexa-play'})
+        self.assertLess(time.monotonic() - start, .5)
+        self.assertTrue(entered.wait(1))
+        self.state['events'] = [{'type': 'started', 'at': self.now, 'item': self.service.a.digest(self.token)[:12]}]
+        self.save_state()
+        self.db.commit()
+        time.sleep(.8)
+        self.assertGreater(time.monotonic() - start, .75)
+        self.assertTrue(self.controller.admit(self.player, self.observed))
+        self.assertIsNone(self.record())
+        self.assertEqual(self.actions, [])
+        self.assertTrue(all(not any(row) for row in scheduling_context))
+        self.assertEqual(parser_locks, [(False, False, False)])
+        release.set()
+        self.assertTrue(finished.wait(1))
+        self.now += 2
+        self.before['position'] = 5
+        self.assertTrue(self.controller.admit(self.player, self.observed))
+        resolved = self.store.resolve(self.user, self.store.container(self.record()))
+        self.assertEqual((resolved['firstTrack'], resolved['initialPositionMillis']), (21, 5000))
+        self.assertEqual(self.record()['admit_until'], 130)
 
 
 if __name__ == '__main__':

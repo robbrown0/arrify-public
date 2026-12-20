@@ -2,6 +2,7 @@
 import json
 from types import SimpleNamespace
 from unittest.mock import patch
+from xml.etree import ElementTree as E
 
 from app.native_auth import NativeSessions
 from app.sonos_service import NS
@@ -81,3 +82,28 @@ class HandoffRadioTests(SonosRadioFixture):
             self.assertEqual(status, 200)
             self.assertIn(self.scoped.encode(), raw)
             self.assertIn(b'The Spectrum', raw)
+
+    def test_audio_format_describes_delivery_for_direct_and_alexa_started_channels(self):
+        credentials = {'token': self.credentials['authToken'], 'householdId': self.household}
+        for source in self.library.tracks.values():
+            source['quality'] = 'Lossless'
+        for ident in (self.container, self.scoped):
+            status, raw = self.service.dispatch(request('getExtendedMetadata', {'id': ident}, credentials),
+                                              NS + '#getExtendedMetadata')
+            self.assertEqual(status, 200)
+            root = E.fromstring(raw)
+            related = root.find('.//{' + NS + '}relatedText')
+            self.assertEqual(related.findtext('{' + NS + '}id'), ident)
+            self.assertEqual(related.findtext('{' + NS + '}type'), 'ARRIFY_AUDIO_FORMAT')
+            args = {'id': ident, 'type': 'ARRIFY_AUDIO_FORMAT'}
+            status, raw = self.service.dispatch(request('getExtendedMetadataText', args, credentials),
+                                              NS + '#getExtendedMetadataText')
+            self.assertEqual(status, 200)
+            self.assertEqual(E.fromstring(raw).findtext('.//{' + NS + '}getExtendedMetadataTextResult'),
+                             'Audio format: MP3')
+        NativeSessions(self.a).revoke(self.uid, self.legacy_user['family'])
+        for action in ('getExtendedMetadata', 'getExtendedMetadataText'):
+            status, raw = self.service.dispatch(request(action,
+                {'id': self.scoped, 'type': 'ARRIFY_AUDIO_FORMAT'}, credentials), NS + '#' + action)
+            self.assertEqual(status, 500)
+            self.assertNotIn(b'Audio format: MP3', raw)

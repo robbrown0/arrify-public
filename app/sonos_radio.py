@@ -14,7 +14,16 @@ from .channels import PersonalStations
 from .speaker_queues import SpeakerQueues
 from .sonos_media import MAX_DURATION_TRACKS
 
-CONTEXT_METADATA_REVISION = 2
+CONTEXT_METADATA_REVISION = 3
+
+
+class DurationPending(Exception):
+    """Selected metadata is not ready; HTTP may request a bounded retry."""
+    retry_after = 2
+
+    def __init__(self, *, future=False):
+        self.retry_after = 5 if future else 2
+        super().__init__('Sonos track duration is preparing. Try again.')
 
 
 class SonosRadio:
@@ -240,11 +249,46 @@ class SonosRadio:
         # while the Arrify mark identifies the service that supplies it.
         artwork = self.auth.origin + '/sonos-assets/service-logo-200.png?v=mark-v2'
         station_artwork = self.service.artwork.url(state['channel']) or artwork
+        name = state['label']
+        if self.service.unpack(state['content_id'])[0] == 'alexa-program':
+            name = self.service.program_handoffs.program(user, state['content_id'])['title']
         return {**self.versions(user, queue), 'container': {'type': 'trackList.program',
-                'name': state['label'], 'id': {'objectId': state['content_id']},
+                'name': name, 'id': {'objectId': state['content_id']},
                 'imageUrl': station_artwork, 'service': {'name': 'Arrify', 'imageUrl': artwork}},
                 'playbackPolicies': self.policies(),
                 'reports': {'sendUpdateAfterMillis': 500, 'periodicIntervalMillis': 20000}}
+
+    def ready_window(self, snapshot, durations, center, upcoming, *, initial_load=False, unavailable=()):
+        """Publish a contiguous ready window without discarding reservations.
+
+        A player may keep this metadata for ten minutes. A background read
+        completing after publication cannot repair an already cached item.
+        Require the current recording. An explicit load may begin with it
+        alone; background requests at an empty ready edge must retry while
+        that recording plays, rather than silently exhausting playback.
+        """
+        rows = snapshot['items']
+        offset = next((index for index, row in enumerate(rows) if row['occurrence'] == center), 0)
+        def ready(row):
+            # Removed recordings must remain tombstones so the player can
+            # skip their exact occurrences, rather than await impossible tags.
+            return row['track'] in unavailable or self.service.playback.duration(durations.get(row['track']))
+        if not ready(rows[offset]):
+            raise DurationPending()
+        first, last = offset, offset + 1
+        while first > 0 and ready(rows[first - 1]):
+            first -= 1
+        while last < len(rows) and ready(rows[last]):
+            last += 1
+        if last < len(rows):
+            # Promote the next unpublished recording over unrelated lookahead.
+            # No account transaction or file read is held by this request.
+            self.service.playback.warm_durations([rows[last]['track']], wait_seconds=0)
+        if (upcoming and last == offset + 1 and not initial_load
+                and (last < len(rows) or not snapshot['end'])):
+            raise DurationPending(future=True)
+        return (rows[first:last], snapshot['beginning'] and first == 0,
+                snapshot['end'] and last == len(rows))
 
     def window(self, user, queue, params):
         previous = int(params.get('previousWindowSize', '0'))
@@ -273,11 +317,22 @@ class SonosRadio:
             versions, durations = self.version_snapshot(user, queue)
         if ticket:
             versions['contextVersion'] = self.context_version(queue, ticket)
-        items = []
+        metadata_by_track, unavailable = {}, set()
         for row in snapshot['items']:
+            tid = row['track']
+            if tid in metadata_by_track:
+                continue
             try:
-                metadata = self.service.playback.metadata(row['track'], durations=durations)
+                metadata_by_track[tid] = self.service.playback.metadata(tid, durations=durations)
             except LookupError:
+                metadata_by_track[tid] = None
+                unavailable.add(tid)
+        visible, beginning, end = self.ready_window(snapshot, durations, center, upcoming,
+                                                    initial_load=bool(start and ticket), unavailable=unavailable)
+        items = []
+        for row in visible:
+            metadata = metadata_by_track[row['track']]
+            if metadata is None:
                 items.append({'id': row['occurrence'], 'deleted': True})
                 continue
             track = {'id': {'objectId': self.service.object_id('track', row['track'])},
@@ -288,8 +343,8 @@ class SonosRadio:
                 track['durationMillis'] = metadata['duration'] * 1000
             items.append({'id': row['occurrence'], 'track': track,
                           'policies': {key: value for key, value in self.policies().items() if key != 'limitedSkips'}})
-        result = {**versions, 'includesBeginningOfQueue': snapshot['beginning'],
-                  'includesEndOfQueue': snapshot['end'], 'items': items}
+        result = {**versions, 'includesBeginningOfQueue': beginning,
+                  'includesEndOfQueue': end, 'items': items}
         if start and ticket and self.service.unpack(state['content_id'])[0] == 'alexa-program':
             scoped = self.service.program_handoffs.resolve(user, state['content_id'])
             with self.a.lock:
@@ -297,6 +352,7 @@ class SonosRadio:
                                             (queue, ticket)).fetchone()
             first = snapshot['items'][0] if snapshot['items'] else None
             if (receipt and receipt['sequence'] == 1 and first and first['ordinal'] == 0
+                    and first['track'] not in unavailable
                     and first['track'] == scoped['firstTrack'] and self.auth.now() < scoped['initialAdmissionUntil']):
                 position = scoped['initialPositionMillis']
                 if type(position) is int and 0 <= position < durations.get(first['track'], 86400) * 1000:

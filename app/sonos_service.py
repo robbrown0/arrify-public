@@ -294,7 +294,7 @@ class SonosService:
             row.get('artwork'), row.get('artworks'), self.curated_ids(row)], separators=(',', ':')))
             for row in self.curated_collections()]
         fingerprints = {'catalog': [getattr(self.s.library, 'last_refresh_success', None), len(self.s.library.tracks),
-                                    'browse-presentation:3', curated],
+                                    'browse-presentation:4', curated],
                         'favorites': [[(p['id'], p['edit_revision']) for p in self.visible_playlists(user).values()],
                                       self.radio.channels(user)]}
         result = {}
@@ -413,10 +413,12 @@ class SonosService:
             return {'mediaMetadata': self.track(user, int(selected), technical=True),
                     'relatedText': {'id': ident, 'type': 'ARRIFY_AUDIO_FORMAT'}}
         if kind == 'channel':
-            return {'mediaMetadata': self.radio.program(user, self.radio.definition(user, ident))}
+            return {'mediaMetadata': self.radio.program(user, self.radio.definition(user, ident)),
+                    'relatedText': {'id': ident, 'type': 'ARRIFY_AUDIO_FORMAT'}}
         if kind == 'alexa-program':
             try:
-                return {'mediaMetadata': self.program_handoffs.program(user, ident)}
+                return {'mediaMetadata': self.program_handoffs.program(user, ident),
+                        'relatedText': {'id': ident, 'type': 'ARRIFY_AUDIO_FORMAT'}}
             except PermissionError:
                 raise SonosAuthError() from None
         if kind == 'playlist':

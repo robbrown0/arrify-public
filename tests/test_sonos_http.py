@@ -14,6 +14,7 @@ import test_alexa
 from app import sonos_http
 from app.native_auth import NativeSessions
 from app.sonos_service import SonosService, NS
+from app.sonos_radio import DurationPending
 from test_sonos_service import request
 from test_sonos_artwork import WEBP
 
@@ -21,6 +22,8 @@ from test_sonos_artwork import WEBP
 class SonosHTTPTests(test_alexa.AlexaHTTPTests):
     def setUp(self):
         super().setUp()
+        for row in self.library.tracks.values():
+            row['duration'] = 120
         self.http.sonos = SonosService(self.http, test_alexa.CONFIG['origin'], now=lambda: self.clock)
         self.home = 'Sonos_test-home'
 
@@ -269,9 +272,35 @@ class SonosHTTPTests(test_alexa.AlexaHTTPTests):
         item = json.loads(window)['items'][0]['id']
         report = {'items': [{'id': item, 'type': 'final', 'durationPlayedMillis': 30000}]}
         for _ in range(2):
-            self.assertEqual(self.request('POST', base + '/timePlayed', report, headers)[0], 200)
+            self.assertEqual(self.request('POST', base + '/timePlayed', report, headers), (204, b''))
         self.assertEqual(self.a.db.execute('SELECT count(*) FROM sonos_radio_sessions').fetchone()[0], 1)
         self.assertEqual(self.a.db.execute('SELECT count(*) FROM sonos_usage_reports').fetchone()[0], 1)
+
+    def test_pending_radio_metadata_uses_the_documented_retry_response_without_resetting_the_queue(self):
+        self.library.music = SimpleNamespace(
+            playlist_definitions=[{'slug': 'the-spectrum', 'name': 'The Spectrum', 'section': 'channels'}],
+            collection_section=lambda slug: 'channels', playback_channel_tracks=lambda slug: [1, 2, 3],
+            radio_pick=lambda slug, history, candidates: history[-1] % 3 + 1 if history else 1)
+        login = self.linked_sonos()
+        radio = self.http.sonos.radio
+        user = self.http.sonos.auth.identity(login['token'], self.home)
+        container = radio.program(user, radio.channels(user)[0])['id']
+        path = '/api/v1/sonos/radio/v2.1/' + quote(container, safe='') + '/itemWindow'
+        headers = {'Authorization': 'Bearer ' + login['token'], 'X-Sonos-Playback-Id': 'stable-cold-window'}
+        with patch.object(radio, 'window', side_effect=DurationPending(future=True)):
+            for _ in range(2):
+                status, body = self.request('GET', path, headers=headers)
+                self.assertEqual(status, 503)
+                self.assertEqual(self.last_headers['Retry-After'], '5')
+                error = json.loads(body)['error']
+                self.assertEqual(error['code'], 503)
+                self.assertEqual(error['errors'][0]['reason'], 'backendError')
+        status, body = self.request('GET', path, headers=headers)
+        self.assertEqual(status, 200)
+        self.assertTrue(all(item['track']['durationMillis'] > 0 for item in json.loads(body)['items']))
+        self.assertEqual(self.a.db.execute('SELECT count(*) FROM sonos_radio_sessions').fetchone()[0], 1)
+        self.assertEqual(self.a.db.execute('SELECT count(*) FROM speaker_queues').fetchone()[0], 1)
+        self.assertEqual(self.a.db.execute('SELECT count(*) FROM history').fetchone()[0], 0)
 
     def test_channel_images_are_public_pngs_versioned_from_existing_instance_artwork(self):
         artwork = self.http.sonos.artwork

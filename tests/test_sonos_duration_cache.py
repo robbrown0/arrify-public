@@ -59,7 +59,7 @@ class SonosDurationCacheTests(SonosDurationFixture):
         metadata = self.media.metadata(1)
         self.assertEqual(metadata['duration'], 209)
         self.assertNotIn('quality', metadata)
-        window = self.radio.window(self.user, self.queue, {})
+        window = self.radio.window(self.user, self.queue, {'upcomingWindowSize': '0'})
         for item in window['items']:
             track = item['track']
             if self.item_tid(item) == 1:
@@ -78,7 +78,7 @@ class SonosDurationCacheTests(SonosDurationFixture):
             return {'duration': 214.7}
         self.library.technical = Mock(side_effect=technical)
         self.assertEqual(self.service.track(self.user, 1, technical=True)['trackMetadata']['duration'], 215)
-        window = self.radio.window(self.user, self.queue, {})
+        window = self.radio.window(self.user, self.queue, {'upcomingWindowSize': '0'})
         self.assertTrue(all(item['track']['durationMillis'] == 215000
             for item in window['items'] if self.item_tid(item) == 1))
         self.library.technical.assert_called_once_with(1)
@@ -105,7 +105,7 @@ class SonosDurationCacheTests(SonosDurationFixture):
         self.library.technical.assert_not_called()
 
     def test_duration_warming_changes_only_the_relevant_queue_metadata_version(self):
-        self.radio.window(self.user, self.queue, {})
+        self.radio.queues.window(self.user, self.queue, upcoming=9)
         before = self.radio.versions(self.user, self.queue)
         self.cache(4, 37)
         self.assertEqual(self.radio.versions(self.user, self.queue), before)
@@ -117,27 +117,32 @@ class SonosDurationCacheTests(SonosDurationFixture):
         self.assertEqual(self.radio.versions(self.user, self.queue), warmed)
 
     def test_cache_warming_during_window_serialization_does_not_mislabel_its_version(self):
-        before = self.radio.window(self.user, self.queue, {})
+        self.cache(1, 201)
+        self.cache(2, 202)
+        params = {'upcomingWindowSize': '2'}
+        before = self.radio.window(self.user, self.queue, params)
         original = self.media.metadata
         warmed = False
         def metadata(tid, **kwargs):
             nonlocal warmed
             result = original(tid, **kwargs)
             if not warmed:
-                self.cache(1, 209.3)
+                self.cache(3, 209.3)
                 warmed = True
             return result
         with patch.object(self.media, 'metadata', side_effect=metadata):
-            during = self.radio.window(self.user, self.queue, {})
+            during = self.radio.window(self.user, self.queue, params)
         self.assertEqual(during['queueVersion'], before['queueVersion'])
-        self.assertTrue(all('durationMillis' not in item['track'] for item in during['items']))
+        self.assertEqual(during['items'], before['items'])
+        self.assertEqual([self.item_tid(item) for item in during['items']], [1, 2])
         next_version = self.radio.versions(self.user, self.queue)
         self.assertNotEqual(next_version['queueVersion'], during['queueVersion'])
-        after = self.radio.window(self.user, self.queue, {})
+        after = self.radio.window(self.user, self.queue, params)
         self.assertEqual(after['queueVersion'], next_version['queueVersion'])
-        self.assertEqual([row['id'] for row in after['items']], [row['id'] for row in before['items']])
+        self.assertEqual(after['items'][:2], before['items'])
+        self.assertEqual([self.item_tid(item) for item in after['items']], [1, 2, 3])
         self.assertTrue(all(row['track']['durationMillis'] == 209000
-            for row in after['items'] if self.item_tid(row) == 1))
+            for row in after['items'] if self.item_tid(row) == 3))
         self.library.technical.assert_not_called()
 
     def test_busy_catalog_lock_does_not_wait_or_read_files(self):
@@ -266,7 +271,8 @@ class SonosDurationWarmupTests(SonosDurationFixture):
         first = self.radio.window(self.user, self.queue, {'upcomingWindowSize': '2'})
         self.assertEqual(first['items'][0]['track']['durationMillis'], 272000)
         self.assertEqual(first['items'][1]['track']['durationMillis'], 218000)
-        next_current = first['items'][2]['id']
+        next_current = self.a.db.execute('SELECT occurrence FROM speaker_queue_items WHERE queue=? AND ordinal=2',
+                                       (self.queue,)).fetchone()[0]
         advanced = self.radio.window(self.user, self.queue,
             {'itemId': next_current, 'previousWindowSize': '1', 'upcomingWindowSize': '0'})
         current = next(row for row in advanced['items'] if row['id'] == next_current)

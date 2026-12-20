@@ -149,13 +149,13 @@ def validate_reference(observer, binding, base_household, *, user_id, historical
 
 
 def target(observer, binding, program, base_household, *, user_id, instance_id=None,
-           account_reference=False, clock=time.time):
+           canonical_base_id=None, account_reference=False, clock=time.time):
     """Build a reference from captured account values; send no transport write."""
     service, now = observer.service, clock()
     if not account_reference and (not isinstance(binding, NativeProgramBinding) or not 0 <= now - binding.seen < FRESH_SECONDS):
         raise PermissionError('The native playback observation is no longer fresh.')
     validate_reference(observer, binding, base_household, user_id=user_id, historical=account_reference)
-    kind, key = service.unpack(program.get('id'))
+    kind, key = service.unpack(canonical_base_id or program.get('id'))
     title = program.get('title')
     if (program.get('itemType') != 'program' or kind != 'channel' or not re.fullmatch(r'[a-f0-9]{32}', key)
             or not isinstance(title, str) or not 1 <= len(title) <= 200
@@ -164,8 +164,19 @@ def target(observer, binding, program, base_household, *, user_id, instance_id=N
     artwork = public_artwork(program.get('streamMetadata', {}).get('logo'), service.auth.origin)
     if instance_id is not None:
         instance_kind, instance_key = service.unpack(instance_id)
-        if instance_kind != 'alexa-program' or not re.fullmatch(r'[a-f0-9]{32}', instance_key):
+        if (instance_kind != 'alexa-program' or not re.fullmatch(r'[a-f0-9]{32}', instance_key)
+                or canonical_base_id is None or program.get('id') != instance_id):
             raise ValueError('Invalid scoped native program instance.')
+        store = getattr(service, 'program_handoffs', None)
+        if store is None:
+            raise PermissionError('The scoped native program is unavailable.')
+        resolved = store.resolve({'id': binding.user_id, 'family': binding.family}, instance_id, preparing=True)
+        expected_base = service.object_id('channel', service.radio.channel_key(resolved['definition']['slug']))
+        from .sonos_program_handoffs import scoped_program_label
+        if canonical_base_id != expected_base or title != scoped_program_label(resolved['definition']['name']):
+            raise PermissionError('The scoped programme does not match its selected channel.')
+    elif canonical_base_id is not None:
+        raise ValueError('A scoped base requires its exact program instance.')
     encoded = quote(instance_id or program['id'], safe='')
     root = E.Element('{' + DIDL + '}DIDL-Lite')
     item = E.SubElement(root, '{' + DIDL + '}item', {'id': binding.item_prefix + encoded,

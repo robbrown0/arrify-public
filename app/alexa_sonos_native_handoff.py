@@ -7,6 +7,7 @@ but cannot replay the operation or renew its original intent deadline.
 import http.client
 import json
 from contextlib import contextmanager
+import math
 import threading
 import time
 from urllib.parse import urlsplit
@@ -103,6 +104,51 @@ class NativeProgramController:
     def store(self):
         service = getattr(self.p.s, 'sonos', None)
         return getattr(service, 'program_handoffs', None)
+
+    def warm_duration(self, tid):
+        store = self.store()
+        if store is None:
+            return False
+        try:
+            store.service.playback.warm_durations([tid], wait_seconds=0)
+            return True
+        except (OSError, ValueError, TypeError, KeyError, LookupError):
+            # Optional metadata preparation must not discard the already
+            # committed ordinary Alexa Play response.
+            return False
+
+    def duration_ready(self, tid):
+        value = self.store().service.playback.cached_durations([tid]).get(tid)
+        return type(value) in (int, float) and math.isfinite(value) and 0 < value <= 86400
+
+    def warm_after_play(self, user, data, reply):
+        """Schedule the verified first item after command transactions end."""
+        if (self.store() is None or data.get('action') != 'play' or data.get('kind') != 'channel'
+                or not isinstance(reply, dict) or reply.get('behavior') != 'REPLACE_ALL'
+                or getattr(self.a.lock, '_is_owned', lambda: False)()):
+            return False
+        played = reply.get('play') or {}
+        token, request = played.get('token'), data.get('request_id')
+        if not isinstance(token, str) or not isinstance(request, str) or not 1 <= len(request) <= 256:
+            return False
+        with self.a.lock:
+            rows = self.a.db.execute('''SELECT device,state FROM alexa_playback WHERE family=?
+                AND json_extract(state,'$.current.token')=? LIMIT 2''', (user['family'], token)).fetchall()
+            if len(rows) != 1 or not self.p.auth.family_valid(user['id'], user['family']):
+                return False
+            state = json.loads(rows[0]['state'])
+            current, control = state.get('current') or {}, state.get('last_control') or {}
+            cached = state.get('requests', {}).get(self.a.digest(request), {})
+            tid = current.get('id')
+            claims = {'u': user['id'], 'f': user['family'], 'd': rows[0]['device'], 't': tid, 'item': token}
+            if (type(tid) is not int or tid <= 0 or state.get('selection_kind') != 'channel'
+                    or control.get('action') != 'play' or not 0 <= self.clock() - control.get('at', 0) < 30
+                    or cached.get('behavior') != 'REPLACE_ALL' or cached.get('play', {}).get('token') != token
+                    or not self.p.item_valid(claims)):
+                return False
+        # Media's bounded worker does all file/tag work asynchronously, after
+        # this account read and the original Play transaction have released.
+        return self.warm_duration(tid)
 
     def observer(self):
         store = self.store()
@@ -203,6 +249,9 @@ class NativeProgramController:
         if existing:
             self.advance(store.read(existing['id']))
             return True
+        if not self.duration_ready(claims['t']):
+            self.warm_duration(claims['t'])
+            return True
         proof = self.owner.read({'coordinator': player['coordinator']})
         route = {'uid': claims['u'], 'family': claims['f'], 'device': claims['d'],
                  'coordinator': player['coordinator'], 'legacy_claims': claims}
@@ -221,10 +270,10 @@ class NativeProgramController:
         record = store.reserve(claims, binding, channel, player['coordinator'], evidence)
         try:
             native_user = {'id': binding.user_id, 'family': binding.family}
-            definition = store.service.radio.definition(native_user, channel)
-            program = store.service.radio.program(native_user, definition)
+            program = store.program(native_user, store.container(record), preparing=True)
             values = target(self.observer(), binding, program, base, user_id=claims['u'],
-                            instance_id=store.container(record), account_reference=True, clock=self.clock)
+                            instance_id=store.container(record), canonical_base_id=channel,
+                            account_reference=True, clock=self.clock)
             record = store.attach_target(record['id'], values)
             self.advance(record, allow_select=True)
         except FAILURES:
@@ -259,6 +308,9 @@ class NativeProgramController:
         if record['phase'] == 'armed':
             if not allow_select:
                 return
+            if not self.duration_ready(evidence['track']):
+                self.warm_duration(evidence['track'])
+                return
             proof = self.owner.read({'coordinator': record['coordinator']})
             store.fresh(record)
             if source_fingerprint(proof) != evidence['before']:
@@ -274,6 +326,9 @@ class NativeProgramController:
             if source_fingerprint(self.owner.read({'coordinator': record['coordinator']})) != evidence['before']:
                 store.fail(record['id'])
                 return
+            if not self.duration_ready(evidence['track']):
+                self.warm_duration(evidence['track'])
+                return
             if not store.spend(record['id'], 'armed', 'uri_sent'):
                 return
             try:
@@ -286,6 +341,9 @@ class NativeProgramController:
             return  # Observe only: do not infer ownership from any changed source.
         if record['phase'] == 'uri_sent':
             if self.monotonic() >= self.owner.local.deadline:
+                return
+            if not self.duration_ready(evidence['track']):
+                self.warm_duration(evidence['track'])
                 return
             store.fresh(record)
             if not store.spend(record['id'], 'uri_sent', 'play_sent'):

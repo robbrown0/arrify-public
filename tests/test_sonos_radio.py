@@ -3,6 +3,7 @@ import json
 import re
 from types import SimpleNamespace
 from unittest.mock import patch
+from app import sonos_radio
 from app.sonos_service import SonosService
 from app.speaker_queues import SpeakerQueueError
 from test_sonos_auth import SonosFixture
@@ -11,11 +12,14 @@ from test_sonos_auth import SonosFixture
 class SonosRadioFixture(SonosFixture):
     def setUp(self):
         super().setUp()
+        for tid, row in self.library.tracks.items():
+            row['duration'] = 200 + tid
         self.library.music = SimpleNamespace(
             playlist_definitions=[{'slug': 'the-spectrum', 'name': 'The Spectrum', 'section': 'channels'}],
             collection_section=lambda slug: 'channels', playback_channel_tracks=lambda slug: [1, 2, 3],
             radio_pick=lambda slug, history, candidates: history[-1] % 3 + 1 if history else 1)
         self.service = SonosService(self.s, 'https://music.example.com', now=lambda: self.clock)
+        self.addCleanup(self.service.close)
         credentials = self.connect()
         self.credentials = credentials
         self.user = self.sonos.identity(credentials['authToken'], self.household)
@@ -47,7 +51,7 @@ class SonosRadioTests(SonosRadioFixture):
         queue = self.radio.session(self.user, self.container, 'existing-session')
         before = self.radio.window(self.user, queue, {})
         self.assertNotEqual(before['contextVersion'], 'ctx:' + queue)
-        with patch('app.sonos_radio.CONTEXT_METADATA_REVISION', 3):
+        with patch('app.sonos_radio.CONTEXT_METADATA_REVISION', sonos_radio.CONTEXT_METADATA_REVISION + 1):
             version = self.radio.versions(self.user, queue)
             context = self.radio.context(self.user, queue)
             after = self.radio.window(self.user, queue, {})

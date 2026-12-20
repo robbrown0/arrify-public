@@ -1677,8 +1677,11 @@ class OwnedSonosQueues:
             if prior or prior_control or len(routes) > 1:
                 return dict(UNCONFIRMED)
             if routes:
-                return self.new_legacy_selection(routes[0], token, data, preserve_migration=False)
-            return self.p.command(token, data)
+                reply = self.new_legacy_selection(routes[0], token, data, preserve_migration=False)
+            else:
+                reply = self.p.command(token, data)
+            native_programs.warm_after_play(user, data, reply)
+            return reply
         if not routes and data.get('action') == 'resume':
             self.adopt_for_resume(user, device)
             routes = [route for route in self.load_routes() if route['family'] == user['family']

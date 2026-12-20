@@ -10,6 +10,8 @@ from test_sonos_auth import SonosFixture
 class SonosRadioLoadTests(SonosFixture):
     def setUp(self):
         super().setUp()
+        for tid, row in self.library.tracks.items():
+            row['duration'] = 200 + tid
         self.picks = []
         def pick(slug, history, candidates):
             self.picks.append((slug, list(history), list(candidates)))
@@ -20,6 +22,7 @@ class SonosRadioLoadTests(SonosFixture):
             collection_section=lambda slug: 'channels', playback_channel_tracks=lambda slug: [1, 2, 3],
             radio_pick=pick)
         self.service = SonosService(self.s, 'https://music.example.com', now=lambda: self.clock)
+        self.addCleanup(self.service.close)
         credentials = self.connect()
         self.user = self.sonos.identity(credentials['authToken'], self.household)
         self.radio = self.service.radio
@@ -147,6 +150,12 @@ class SonosRadioLoadTests(SonosFixture):
         self.assertEqual(self.active(), bridge)
         self.assertEqual(before, {queue: self.items(queue) for queue in self.queues})
         self.assertEqual(returned, self.load(bridge, returned_context))
+        # An older metadata revision still addresses its exact consumed
+        # receipt, even after /version advertises a newer context revision.
+        old_context = dict(first_context, contextVersion='ctx:2:load:' + first_context['contextVersion'].rsplit(':', 1)[-1])
+        self.assertEqual(first['items'], self.load(bridge, old_context)['items'])
+        self.assertEqual(self.active(), bridge)
+        self.assertEqual(before, {queue: self.items(queue) for queue in self.queues})
 
     def test_nonempty_resume_refresh_and_nonexplicit_loads_do_not_consume_or_promote(self):
         bridge, spectrum = self.queues

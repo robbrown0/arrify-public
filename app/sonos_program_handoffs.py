@@ -17,6 +17,14 @@ FRESH_SECONDS = 30
 RESOLVABLE = ('uri_sent', 'play_sent', 'confirmed')
 
 
+def scoped_program_label(canonical_name):
+    """Factual origin belongs to the ephemeral programme, not track/service."""
+    if not isinstance(canonical_name, str) or not canonical_name.strip():
+        raise ValueError('A canonical channel name is required.')
+    suffix = ' · via Alexa'
+    return canonical_name[:200 - len(suffix)] + suffix
+
+
 class SonosProgramHandoffs:
     def __init__(self, service, *, clock=time.time):
         self.service, self.a, self.clock = service, service.a, clock
@@ -276,17 +284,22 @@ class SonosProgramHandoffs:
         if row is None or row['household'] != record['household']:
             raise PermissionError('The native handoff household changed.')
 
-    def resolve(self, user, container):
+    def resolve(self, user, container, *, preparing=False):
         kind, ident = self.service.unpack(container)
         if kind != KIND or not re.fullmatch(r'[a-f0-9]{32}', ident):
             raise LookupError('Unknown native handoff program.')
         record = self.read(ident)
-        if (record is None or record['phase'] not in RESOLVABLE or self.clock() >= record['expires']
+        allowed = RESOLVABLE + (('armed',) if preparing is True else ())
+        if (record is None or record['phase'] not in allowed or self.clock() >= record['expires']
                 or user.get('id') != record['uid'] or user.get('family') != record['native_family']
                 or not self.service.auth.family_valid(record['uid'], record['native_family'])
                 or not self.legacy.auth.family_valid(record['uid'], record['family'])):
             raise PermissionError('The native handoff program is no longer authorized.')
         self.authorized(record)
+        if record['phase'] == 'armed':
+            # Internal metadata construction cannot authorize a radio session.
+            # Public callers use the unchanged strict resolver by default.
+            self.fresh(record)
         definition = self.service.radio.definition(user, record['channel'])
         evidence = json.loads(record['evidence'])
         return {'definition': definition, 'container': container, 'firstTrack': evidence['track'],
@@ -294,6 +307,7 @@ class SonosProgramHandoffs:
                 'positionAt': evidence.get('position_at', record['created']),
                 'initialAdmissionUntil': record['admit_until']}
 
-    def program(self, user, container):
-        resolved = self.resolve(user, container)
-        return dict(self.service.radio.program(user, resolved['definition']), id=resolved['container'])
+    def program(self, user, container, *, preparing=False):
+        resolved = self.resolve(user, container, preparing=preparing)
+        program = self.service.radio.program(user, resolved['definition'])
+        return dict(program, id=resolved['container'], title=scoped_program_label(program['title']))
