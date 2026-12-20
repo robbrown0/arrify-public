@@ -78,6 +78,13 @@ and presentation resources, and their source/license information. The redirect
 without a linking code shows instructions; actual linking starts in Sonos and
 uses the short-lived URL returned by `getAppLink`.
 
+The localization file includes `common.service-summary` (up to 160 characters),
+`common.service-description` and `common.service-promo`, plus integration labels.
+The portal currently requires the summary even though the public documentation's
+example omits it. Reupload the corrected file when replacing an older bundle,
+save Localization Resources, then Refresh and Send Service Configuration so
+the portal submits the updated strings.
+
 Sonos's native quality badge is intended for qualifying lossless/Atmos content;
 the app removes it for lossy audio. Configure its text as **Lossless** for
 qualifying streams. The current media path delivers MP3, so it does not earn that

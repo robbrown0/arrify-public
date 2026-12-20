@@ -84,12 +84,21 @@ class SonosHTTPTests(test_alexa.AlexaHTTPTests):
         status, art = self.request('GET', '/sonos-assets/logo.png')
         self.assertEqual(status, 200)
         self.assertTrue(art.startswith(b'\x89PNG'))
+        status, raw = self.request('GET', '/sonos-assets/localization.json')
+        self.assertEqual(status, 200)
+        localization = json.loads(raw)
+        for locale in localization.values():
+            for key in ('service-summary', 'service-description', 'service-promo'):
+                self.assertTrue(locale['common'][key].strip())
+            self.assertLessEqual(len(locale['common']['service-summary']), 160)
+            self.assertTrue({'ARRIFY_LINK', 'ARRIFY_LIBRARY', 'ARRIFY_AUDIO_FORMAT'} <= locale['integration'].keys())
         status, data = self.request('GET', '/sonos-assets/arrify-brand-assets.zip')
         self.assertEqual(status, 200)
         with ZipFile(BytesIO(data)) as archive:
             self.assertIn('Arrify Sonos/full-logo.svg', archive.namelist())
             self.assertIn('Arrify Sonos/outfit-OFL.txt', archive.namelist())
             self.assertEqual(len(archive.namelist()), 8)
+            self.assertEqual(json.loads(archive.read('Arrify Sonos/localization.json')), localization)
 
     def test_usage_endpoint_requires_native_authentication_and_refreshes_without_browser_credentials(self):
         route = '/api/v1/sonos/reporting/v2.1/timePlayed'
