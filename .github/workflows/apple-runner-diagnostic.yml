@@ -1,0 +1,45 @@
+name: Isolated Apple runner health
+on:
+  push:
+    branches: ['diagnose/apple-runner-health-20261220']
+    paths: ['.github/workflows/apple-runner-diagnostic.yml']
+permissions:
+  contents: read
+jobs:
+  health:
+    runs-on: xcode-27
+    timeout-minutes: 6
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
+    steps:
+      - name: Bound and time basic Apple toolchain operations
+        run: |
+          python3 -u - <<'PY'
+          import os, platform, subprocess, tempfile, time
+          print('PLATFORM', platform.platform(), platform.machine(), flush=True)
+          print('LOAD', os.getloadavg(), flush=True)
+          failures = []
+          def check(args, timeout=45):
+              started = time.monotonic()
+              print('START', args, flush=True)
+              try:
+                  result = subprocess.run(args, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
+                  print(result.stdout[-12000:], flush=True)
+                  print('FINISH', args[0], 'exit', result.returncode, 'seconds', round(time.monotonic()-started, 3), flush=True)
+                  if result.returncode: failures.append(args)
+              except subprocess.TimeoutExpired:
+                  print('TIMEOUT', args[0], 'seconds', round(time.monotonic()-started, 3), flush=True)
+                  failures.append(args)
+          check(['sysctl', '-n', 'hw.memsize', 'hw.logicalcpu'], 10)
+          check(['xcodebuild', '-version'])
+          check(['swift', '--version'])
+          with tempfile.TemporaryDirectory() as work:
+              source = os.path.join(work, 'probe.swift')
+              binary = os.path.join(work, 'probe')
+              with open(source, 'w') as stream: stream.write('print("SWIFT_PROBE_OK")\n')
+              check(['swiftc', source, '-o', binary], 60)
+              if os.path.isfile(binary): check([binary], 5)
+          check(['xcrun', 'simctl', 'list', 'runtimes'], 45)
+          print('DIAGNOSTIC_FAILURES', len(failures), flush=True)
+          raise SystemExit(bool(failures))
+          PY
