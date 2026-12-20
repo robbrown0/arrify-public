@@ -76,7 +76,7 @@ def startup_log(action, status, client, *, link_state=None, service_id=None):
     # All fields are allowlisted labels/numbers. Never log SOAP arguments,
     # callbacks, device identifiers, credentials, or raw HTTP headers.
     LOG.warning('Sonos SMAPI startup: operation=%s status=%d client=%s link=%s service_id=%s',
-                action, 200 if status == 200 else 500,
+                action, status if status in (200, 401, 500) else 500,
                 client if client in CLIENT_TYPES else 'other',
                 link_state if link_state in ('issued', 'reused') else '-',
                 service_id if type(service_id) is int and 1 <= service_id <= 2147483647 else '-')
@@ -528,7 +528,10 @@ class SonosService:
             # With request-header authentication Sonos cannot receive a SOAP
             # refresh key on ordinary calls. An expired bearer must be an HTTP
             # 401 so Sonos invokes refreshAuthToken and retries the request.
-            status = 401 if bearer is not None and error.code == 'AuthTokenExpired' else 500
+            # An older controller token may have been pruned after another
+            # player refreshed. Challenge all ordinary bearer auth failures;
+            # refreshAuthToken still validates the private key and household.
+            status = 401 if bearer is not None and action not in STARTUP_OPERATIONS else 500
             if error.code != 'NOT_LINKED_RETRY':
                 LOG.warning('Sonos SMAPI rejected: operation=%s code=%s reason=%s',
                             action if action in OPERATIONS else 'unknown', error.code, error.reason)
