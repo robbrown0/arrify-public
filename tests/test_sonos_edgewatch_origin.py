@@ -41,14 +41,18 @@ class SonosOriginTests(SonosRadioFixture):
         self.ident = 'a' * 32
         self.scoped = self.service.object_id('alexa-program', self.ident)
         program = self.service.radio.program(self.user, self.service.radio.channels(self.user)[0])
-        self.media = target(self.observer, binding, program, self.base, user_id=self.uid,
-                            instance_id=self.scoped, clock=lambda: self.clock)
-        self.ordinary = target(self.observer, binding, program, self.base, user_id=self.uid, clock=lambda: self.clock)
-        self.evidence = {'binding': asdict(binding), 'target': self.media, 'track': 1}
+        self.evidence = {'binding': asdict(binding), 'track': 1}
         self.a.db.execute('INSERT INTO sonos_program_handoffs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
             (self.ident, legacy['family'], 'original-alexa-device', 'original-request', self.uid,
              self.user['family'], seeded, self.container, native.ONE, self.clock,
              self.clock + 86400, self.clock + 30, 'confirmed', json.dumps(self.evidence)))
+        scoped = self.service.program_handoffs.program(self.user, self.scoped)
+        self.media = target(self.observer, binding, scoped, self.base, user_id=self.uid,
+                            instance_id=self.scoped, canonical_base_id=self.container, clock=lambda: self.clock)
+        self.ordinary = target(self.observer, binding, program, self.base, user_id=self.uid, clock=lambda: self.clock)
+        self.evidence['target'] = self.media
+        self.a.db.execute('UPDATE sonos_program_handoffs SET evidence=? WHERE id=?',
+                          (json.dumps(self.evidence), self.ident))
         self.legacy_family = legacy['family']
         self.position = self.position_for(2)  # Origin survives progression beyond the handoff's first track.
 
