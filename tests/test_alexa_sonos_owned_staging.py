@@ -306,7 +306,16 @@ class StagedQueueTests(Fixture):
             if action == 'Seek' and values.get('Unit') == 'REL_TIME':
                 self.renderer.state = 'PAUSED_PLAYBACK'
         self.renderer.before = receiver_pause
-        route = self.complete()
+        for _ in range(80):
+            route = self.turn()
+            if route.get('preparation', {}).get('waiting_for_intent'):
+                break
+        else:
+            self.fail('The physical Pause did not cancel pending setup.')
         self.assertEqual(route['mode'], 'paused')
+        self.assertFalse(route['setup_complete'])
         self.assertEqual(self.renderer.state, 'PAUSED_PLAYBACK')
         self.assertFalse(any(a == 'Play' for a, _ in self.renderer.calls))
+        self.renderer.before = None
+        self.assertNotIn('control_unconfirmed', self.command('resume'))
+        self.assertTrue(self.complete()['setup_complete'])

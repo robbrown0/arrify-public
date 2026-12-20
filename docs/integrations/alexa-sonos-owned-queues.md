@@ -97,6 +97,33 @@ history. Actual PLAYING observations count each occurrence once.
 
 ## Media and qualification
 
+Transport completion has a separate durable command intent, independent of the
+queue-mutation journal. It binds the request hash, action, desired state, exact
+queue/epoch/occurrence, source and owner/content proof to a fixed 30-second deadline.
+Its one-use transmission marker commits before the receiver RPC. A missing reply
+or TRANSITIONING state remains pending; duplicates, polling and restart only
+observe the receiver and never retransmit Play or Seek. Exact desired-state proof
+completes the same request. Timeout, cancellation and ownership/current drift
+return an unconfirmed result without compensation. A fresh Pause, Stop or other
+command cancels the older intent before its new receiver guards run.
+
+Final preparation Play uses the same one-use engine. Internally observed PLAYING
+does not publish success until setup_complete, the completed request and removal
+of the preparation checkpoint commit atomically. A paused or cancelled setup
+cannot resurrect a previously observed goal.
+
+Transport result tombstones survive logical queue replacement, cache eviction
+and Basic fallback. Known hashes are checked across the family before routing,
+so losing or reassigning a renderer alias cannot grant a replay new authority.
+Cached IDs from older versions are imported as inert terminal results: known
+mode acknowledgements retain their duplicate response, while other cached IDs
+become denials, without AudioPlayer directives or media URLs. This includes accepted
+already-satisfied Pause/Stop/Resume requests. A historical request cannot start
+a new paused generation. The family retains at most 8192 command records; new
+transmissions are refused when full rather than evicting old replay fences.
+Family revocation cascades those records. Media requests cannot settle commands
+or extend their deadlines.
+
 The separate `alexa-sonos` media scope uses opaque digest-only stored grants.
 Unexpired grants also need a recent exact physical ownership lease. Fetches and
 prefetches neither renew the lease nor count listening history. Trusted readback

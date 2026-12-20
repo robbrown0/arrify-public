@@ -28,6 +28,8 @@ from .alexa_sonos_owned_media import OwnedSonosMedia
 from .alexa_sonos_slots import OwnedQueueSlots
 
 LEASE_SECONDS = 90
+TRANSPORT_SECONDS = 30
+MAX_TRANSPORT_REQUESTS = 8192
 OWNER_PREFIX = 'com.robnets.arrify.alexa.'
 UNCONFIRMED = {'message': 'I could not confirm the speaker control. Please try again if needed.',
                'control_unconfirmed': True}
@@ -80,7 +82,19 @@ class OwnedSonosQueues:
               CREATE TABLE IF NOT EXISTS alexa_sonos_owned_history(
                 queue TEXT NOT NULL REFERENCES speaker_queues(id) ON DELETE CASCADE,
                 occurrence TEXT NOT NULL, PRIMARY KEY(queue,occurrence));
+              CREATE TABLE IF NOT EXISTS alexa_sonos_transport_requests(
+                family TEXT NOT NULL REFERENCES native_families(id) ON DELETE CASCADE,
+                device TEXT NOT NULL, request TEXT NOT NULL, queue TEXT NOT NULL,
+                epoch TEXT NOT NULL, result TEXT NOT NULL,
+                PRIMARY KEY(family,device,request));
+              CREATE INDEX IF NOT EXISTS alexa_sonos_transport_family_request
+                ON alexa_sonos_transport_requests(family,request);
             ''')
+        # Older versions kept only a route-local cache. Preserve known IDs as
+        # inert denials before any alias or route can disappear on this runtime.
+        for route in self.load_routes():
+            with self.a.transaction():
+                self.import_cached_requests(route)
         self.playback = OwnedSonosMedia(playback.s, playback.auth, lease=self.lease,
             channel_track=playback.channel_track, now=clock)
         self.slots = OwnedQueueSlots(self.a, rpc=self.rpc, guard=self.source_same, now=clock)
@@ -147,6 +161,10 @@ class OwnedSonosQueues:
         return {key: route[key] for key in ('device', 'coordinator', 'epoch')}
 
     def detach(self, route, reason):
+        with self.a.transaction():
+            self.deny_preparation_request(route)
+            self.import_cached_requests(route)
+        self.cancel_transport_intent(route, persist=False)
         route.update(mode='detached', lease=0, pending=None)
         with self.a.transaction():
             # Revocation can cascade-delete the family while a read is in
@@ -155,6 +173,215 @@ class OwnedSonosQueues:
                 WHERE family=? AND device=? AND queue=?''',
                 (json.dumps(route, separators=(',', ':')), route['family'], route['device'], route['queue']))
         logging.warning('Alexa Sonos owned queue detached: reason=%s', reason)
+
+    def cancel_transport_intent(self, route, *, persist=True):
+        """Cancel one command without changing its source or sending transport."""
+        intent = route.pop('transport_intent', None)
+        if intent:
+            if isinstance(intent, dict) and re.fullmatch(r'[a-f0-9]{64}', str(intent.get('request', ''))):
+                route['requests'][intent['request']] = dict(UNCONFIRMED)
+                with self.a.transaction():
+                    self.transport_result(route, intent, UNCONFIRMED)
+            if persist:
+                self.save(route)
+
+    def transport_record(self, family, device, request):
+        with self.a.lock:
+            row = self.a.db.execute('''SELECT device,queue,epoch,result FROM alexa_sonos_transport_requests
+                WHERE family=? AND device=? AND request=?''', (family, device, digest(request))).fetchone()
+            if row:
+                return dict(row)
+            rows = list(self.a.db.execute('''SELECT device,queue,epoch,result FROM alexa_sonos_transport_requests
+                WHERE family=? AND request=?''', (family, digest(request))))
+            if len(rows) == 1:
+                return dict(rows[0])
+            return ({'device': None, 'queue': None, 'epoch': None, 'result': json.dumps(UNCONFIRMED)}
+                    if rows else None)
+
+    def import_cached_requests(self, route, *, exclude=()):
+        """Import hashes only, never cached AudioPlayer directives or URLs."""
+        if not self.a.db.execute('SELECT 1 FROM native_families WHERE id=?', (route['family'],)).fetchone():
+            return True
+        for request in route.get('requests', {}):
+            if request in exclude or not re.fullmatch(r'[a-f0-9]{64}', request):
+                continue
+            if self.a.db.execute('SELECT 1 FROM alexa_sonos_transport_requests WHERE family=? AND request=?',
+                                 (route['family'], request)).fetchone():
+                continue
+            count = self.a.db.execute('SELECT count(*) FROM alexa_sonos_transport_requests WHERE family=?',
+                                      (route['family'],)).fetchone()[0]
+            if count >= MAX_TRANSPORT_REQUESTS:
+                return False  # Do not discard the only remaining cache evidence.
+            cached = route['requests'][request]
+            # These fixed mode acknowledgements grant no transport authority.
+            # Preserve their exact duplicate response, but import unknown text,
+            # URLs, directives and unfinished controls only as terminal denial.
+            mode_messages = {'Loop off will apply after the songs already queued.'}
+            mode_messages.update(action + ' will apply after the song already queued.'
+                                 for action in ('Loop on', 'Shuffle on', 'Shuffle off'))
+            inert_mode = (isinstance(cached, dict) and set(cached) == {'message', 'mode_pending'}
+                and isinstance(cached['message'], str) and cached['message'] in mode_messages
+                and type(cached['mode_pending']) is bool)
+            self.a.db.execute('INSERT INTO alexa_sonos_transport_requests VALUES(?,?,?,?,?,?)',
+                (route['family'], route['device'], request, route['queue'], route['epoch'],
+                 json.dumps(cached if inert_mode else UNCONFIRMED)))
+        return True
+
+    def deny_preparation_request(self, route, request=None):
+        request = request or route.get('preparation', {}).get('request')
+        if not isinstance(request, str) or not request or not self.a.db.execute(
+                'SELECT 1 FROM native_families WHERE id=?', (route['family'],)).fetchone():
+            return
+        _, result = self.remember_transport(route, request, UNCONFIRMED)
+        old = self.transport_record(route['family'], route['device'], request)
+        if old and old['queue'] == route['queue'] and old['epoch'] == route['epoch']:
+            self.transport_result(route, {'request': digest(request), 'queue': route['queue'],
+                'epoch': route['epoch']}, UNCONFIRMED)
+        route['requests'][digest(request)] = dict(UNCONFIRMED)
+
+    @staticmethod
+    def cached_control(result):
+        allowed = {'message', 'control_pending', 'control_unconfirmed', 'mode_pending'}
+        return result if isinstance(result, dict) and not set(result) - allowed else dict(UNCONFIRMED)
+
+    def transport_result(self, route, intent, result):
+        self.a.db.execute('''UPDATE alexa_sonos_transport_requests SET result=?
+            WHERE family=? AND device=? AND request=? AND queue=? AND epoch=?
+              AND json_extract(result,'$.control_pending')=1''',
+            (json.dumps(result), route['family'], route['device'], intent['request'], intent.get('queue'), intent.get('epoch')))
+
+    def remember_transport(self, route, request, result):
+        """Keep accepted IDs across generations without evicting old fences."""
+        old = self.transport_record(route['family'], route['device'], request)
+        if old:
+            return False, (json.loads(old['result']) if old['device'] == route['device'] else dict(UNCONFIRMED))
+        count = self.a.db.execute('SELECT count(*) FROM alexa_sonos_transport_requests WHERE family=?',
+                                  (route['family'],)).fetchone()[0]
+        if count >= MAX_TRANSPORT_REQUESTS:
+            return False, dict(UNCONFIRMED)
+        self.a.db.execute('INSERT INTO alexa_sonos_transport_requests VALUES(?,?,?,?,?,?)',
+            (route['family'], route['device'], digest(request), route['queue'], route['epoch'], json.dumps(result)))
+        return True, dict(result)
+
+    def settle_transport(self, route, actual, entry):
+        """Read-only completion of an already-consumed transmission permission."""
+        intent = route.get('transport_intent')
+        if not intent:
+            return None
+        if not isinstance(intent, dict):
+            self.cancel_transport_intent(route)
+            return dict(UNCONFIRMED)
+        with self.a.lock:
+            holder = self.a.db.execute('SELECT queue,state FROM alexa_sonos_owned_routes WHERE family=? AND device=?',
+                                      (route['family'], route['device'])).fetchone()
+            current = json.loads(holder['state']) if holder else {}
+        if (not holder or holder['queue'] != route['queue'] or current.get('epoch') != route['epoch']
+                or current.get('mode') not in MODES
+                or current.get('transport_intent', {}).get('request') != intent.get('request')):
+            # An old in-memory callback cannot overwrite a newer/cancelled or
+            # permanently detached durable generation merely by observing it.
+            with self.a.transaction():
+                self.transport_result(route, intent, UNCONFIRMED)
+            route.pop('transport_intent', None)
+            return dict(UNCONFIRMED)
+        desired = {'resume': 'PLAYING', 'pause': 'PAUSED_PLAYBACK', 'stop': 'STOPPED'}
+        identity = ('queue', 'epoch', 'device', 'coordinator', 'native', 'owner', 'context')
+        valid = (route.get('mode') in MODES and intent.get('sent') is True
+            and isinstance(intent.get('action'), str) and intent['action'] in desired
+            and re.fullmatch(r'[a-f0-9]{64}', str(intent.get('request', ''))) is not None
+            and intent.get('desired') == desired[intent['action']]
+            and all(intent.get(key) == route.get(key) for key in identity)
+            and type(intent.get('created')) in (int, float) and type(intent.get('until')) in (int, float)
+            and 0 < intent['until'] - intent['created'] <= TRANSPORT_SECONDS
+            and intent['created'] <= self.clock() < intent['until']
+            and intent.get('source') == actual['source'] == self.queue_uri(route)
+            and intent.get('occurrence') == entry['occurrence']
+            and intent.get('uri_digest') == digest(actual['uri'])
+            and intent.get('fence') == actual.get('queue_fence') and not route.get('pending'))
+        if intent.get('preparing'):
+            prep = route.get('preparation', {})
+            valid = valid and (prep.get('phase') in ('play', 'complete')
+                and digest(prep.get('request', '')) == intent.get('request'))
+        if not valid:
+            self.cancel_transport_intent(route)
+            return dict(UNCONFIRMED)
+        if intent.get('goal_confirmed') and actual['state'] != intent['desired']:
+            self.cancel_transport_intent(route)
+            return dict(UNCONFIRMED)
+        if intent.get('observed_transition') and actual['state'] not in ('TRANSITIONING', intent['desired']):
+            self.cancel_transport_intent(route)
+            return dict(UNCONFIRMED)
+        route['mode'] = {'PLAYING': 'active', 'TRANSITIONING': 'active',
+            'PAUSED_PLAYBACK': 'paused', 'STOPPED': 'stopped'}[actual['state']]
+        if actual['state'] == intent['desired']:
+            if intent.get('preparing'):
+                # Setup and its public result must publish atomically later.
+                # Internal goal proof alone never completes the public request.
+                intent['goal_confirmed'] = True; self.save(route)
+                return dict(PENDING)
+            result = {'message': 'Okay.'}
+            with self.a.transaction():
+                self.transport_result(route, intent, result)
+                route['requests'][intent['request']] = result
+                route.pop('transport_intent'); self.save(route)
+            return result
+        # TRANSITIONING, the unchanged old state, and an unacknowledged write
+        # remain pending only until the ORIGINAL deadline. Never retransmit.
+        if actual['state'] == 'TRANSITIONING':
+            intent['observed_transition'] = True
+        self.save(route)
+        return dict(PENDING)
+
+    def start_transport(self, route, actual, entry, data, desired, *, preparing=False):
+        """Persist one-use transport permission before possibly transmitting."""
+        request = digest(data['request_id'])
+        intent = {key: route[key] for key in
+            ('queue', 'epoch', 'device', 'coordinator', 'native', 'owner', 'context')}
+        intent.update(request=request, action=data['action'], desired=desired,
+            occurrence=entry['occurrence'], source=actual['source'], uri_digest=digest(actual['uri']),
+            fence=actual['queue_fence'], created=self.clock(), until=self.clock() + TRANSPORT_SECONDS,
+            sent=True)
+        if preparing:
+            intent.update(preparing=True, until=min(intent['until'], route['preparation']['authorized_until']))
+        # A crash after this commit is an unknown outcome, even if no request
+        # reached the receiver. No future caller may spend this permission again.
+        with self.a.transaction():
+            holder = self.a.db.execute('SELECT queue,state FROM alexa_sonos_owned_routes WHERE family=? AND device=?',
+                                      (route['family'], route['device'])).fetchone()
+            current = json.loads(holder['state']) if holder else {}
+            if (not holder or holder['queue'] != route['queue'] or current.get('epoch') != route['epoch']
+                    or current.get('mode') not in MODES):
+                return dict(UNCONFIRMED)
+            created, result = self.remember_transport(route, data['request_id'], PENDING)
+            if not created:
+                route['requests'][request] = result; self.save(route)
+                return result
+            route['transport_intent'] = intent
+            self.save(route)
+        try:
+            self.source_same(route, actual)
+            if self.clock() >= intent['until']:
+                self.cancel_transport_intent(route)
+                return dict(UNCONFIRMED)
+        except FAILURES:
+            self.cancel_transport_intent(route)
+            try:
+                self.verify(route)
+            except FAILURES:
+                pass
+            raise
+        try:
+            self.rpc(route, {'resume': 'Play', 'pause': 'Pause', 'stop': 'Stop'}[data['action']],
+                     {'Speed': '1'} if data['action'] == 'resume' else {})
+        except FAILURES:
+            pass  # Unknown outcome: exact readback or the fixed deadline decides.
+        try:
+            after, current = self.verify(route)
+        except PermissionError:
+            return dict(UNCONFIRMED)
+        except FAILURES:
+            return dict(PENDING)
+        return self.settle_transport(route, after, current)
 
     def players(self):
         # Coordinator UUIDs come only from validated household topology, not
@@ -454,6 +681,11 @@ class OwnedSonosQueues:
 
     def install(self, user, device, coordinator, selection, proof, *, request, index=0,
                 legacy=None, aliases=(), play=True, offset=None, legacy_claims=None, legacy_requests=()):
+        old = next((row for row in self.load_routes() if row['family'] == user['family'] and row['device'] == device), None)
+        if old:
+            with self.a.transaction():
+                if not self.import_cached_requests(old, exclude={digest(request)}):
+                    raise PermissionError('The speaker command history is full.')
         epoch = secrets.token_hex(16)
         with self.a.transaction():
             # Remove only unowned/closed generations. A paused live route is
@@ -472,7 +704,6 @@ class OwnedSonosQueues:
         # Begin with the actual selected occurrence, never a retained Previous
         # item. A crash after SetAVTransportURI cannot expose the wrong song.
         window = self.playback.window(user, queue, center['occurrence'], previous=0, upcoming=1)
-        old = next((row for row in self.load_routes() if row['family'] == user['family'] and row['device'] == device), None)
         route = {'uid': user['id'], 'family': user['family'], 'device': device, 'coordinator': coordinator,
             'epoch': epoch, 'queue': queue, 'native': 0, 'update': 0, 'entries': [],
             'current': center['occurrence'], 'mode': 'preparing', 'lease': self.clock() + LEASE_SECONDS,
@@ -558,6 +789,9 @@ class OwnedSonosQueues:
             if (not holder or holder['queue'] != route['queue']
                     or json.loads(holder['state']).get('mode') not in MODES):
                 raise PermissionError('The speaker preparation is permanently fenced.')
+            self.deny_preparation_request(route)
+            if not self.import_cached_requests(route):
+                raise PermissionError('The speaker command history is full.')
             self.save(previous)
             row = self.a.db.execute('SELECT state FROM speaker_queues WHERE id=?', (route['queue'],)).fetchone()
             if row:
@@ -739,6 +973,10 @@ class OwnedSonosQueues:
                     # back by explicit Resume; polling cannot continue mutations.
                     if (prep.get('runtime') != self.runtime or prep.get('waiting_for_intent')
                             or self.clock() > prep['authorized_until']):
+                        if prep.get('waiting_for_intent') or self.clock() > prep['authorized_until']:
+                            with self.a.transaction():
+                                self.deny_preparation_request(route)
+                                self.save(route)
                         if not prep.get('irreversible'):
                             previous = self.rollback_preparation(route)
                             if previous:
@@ -805,7 +1043,11 @@ class OwnedSonosQueues:
                             or self.clock() > prep['authorized_until'] or actual['state'] != 'STOPPED'):
                         route['mode'] = {'PLAYING': 'active', 'TRANSITIONING': 'active',
                             'PAUSED_PLAYBACK': 'paused', 'STOPPED': 'stopped'}[actual['state']]
-                        prep['waiting_for_intent'] = True; self.save(route); return route
+                        prep['waiting_for_intent'] = True
+                        with self.a.transaction():
+                            self.deny_preparation_request(route)
+                            self.save(route)
+                        return route
                     offset = route['intent']['offset']
                     if offset and actual['position'] == 0:
                         self.before_write(route, 'Seek', {'Unit': 'REL_TIME', 'Target': clock_text(offset)}, proof=actual)
@@ -815,41 +1057,71 @@ class OwnedSonosQueues:
                     actual, entry = self.verify(route)
                     if entry['occurrence'] != route['intent']['occurrence']:
                         raise PermissionError('The selected speaker occurrence changed.')
-                    allowed = (prep.get('selected_runtime') == self.runtime and not prep.get('waiting_for_intent')
-                               and self.clock() <= prep['authorized_until'])
-                    if prep['play'] and not allowed:
-                        prep['waiting_for_intent'] = True; self.save(route); return route
-                    if prep['play'] and actual['state'] == 'STOPPED':
+                    transport = route.get('transport_intent')
+                    if transport:
+                        self.settle_transport(route, actual, entry)
+                    elif prep['play']:
+                        allowed = (prep.get('selected_runtime') == self.runtime and not prep.get('waiting_for_intent')
+                                   and self.clock() < prep['authorized_until'] and actual['state'] == 'STOPPED')
+                        if not allowed:
+                            route['mode'] = {'PLAYING': 'active', 'TRANSITIONING': 'active',
+                                'PAUSED_PLAYBACK': 'paused', 'STOPPED': 'stopped'}[actual['state']]
+                            prep['waiting_for_intent'] = True
+                            with self.a.transaction():
+                                self.deny_preparation_request(route)
+                                self.save(route)
+                            return route
                         try:
-                            self.before_write(route, 'Play', {'Speed': '1'}, proof=actual)
-                        except QueueWriteUncertain:
-                            after, _ = self.verify(route)
-                            if after['state'] not in ('PLAYING', 'TRANSITIONING'):
-                                raise
+                            self.start_transport(route, actual, entry,
+                                {'action': 'resume', 'request_id': prep['request']}, 'PLAYING', preparing=True)
                         except SourceStateChanged:
                             after, _ = self.verify(route)
                             route['mode'] = {'PLAYING': 'active', 'TRANSITIONING': 'active',
                                 'PAUSED_PLAYBACK': 'paused', 'STOPPED': 'stopped'}[after['state']]
-                            prep['waiting_for_intent'] = True; self.save(route); return route
+                            prep.update(waiting_for_intent=True, authorized_until=self.clock() - 1)
+                            with self.a.transaction():
+                                self.deny_preparation_request(route)
+                                self.save(route)
+                            return route
+                    if prep['play'] and not route.get('transport_intent', {}).get('goal_confirmed'):
+                        if not route.get('transport_intent'):
+                            prep.update(waiting_for_intent=True, authorized_until=self.clock() - 1)
+                        self.save(route); return route
                     prep['phase'] = 'complete'; self.save(route)
                 else:
-                    actual, _ = self.verify(route)
-                    route['mode'] = {'PLAYING': 'active', 'TRANSITIONING': 'active',
+                    actual, entry = self.verify(route)
+                    if entry['occurrence'] != route['intent']['occurrence']:
+                        raise PermissionError('The intended speaker occurrence changed before publication.')
+                    if prep['play']:
+                        self.settle_transport(route, actual, entry)
+                        if (actual['state'] != 'PLAYING'
+                                or not route.get('transport_intent', {}).get('goal_confirmed')):
+                            prep.update(waiting_for_intent=True, authorized_until=self.clock() - 1)
+                            self.save(route); return route
+                    # Work on a copy: a failed transaction must not later save
+                    # an in-memory-only setup_complete or erase recovery state.
+                    finished = json.loads(json.dumps(route))
+                    finished['mode'] = {'PLAYING': 'active', 'TRANSITIONING': 'active',
                         'PAUSED_PLAYBACK': 'paused', 'STOPPED': 'stopped'}[actual['state']]
-                    route['intent']['phase'] = 'complete'
-                    route['requests'][digest(prep['request'])] = ({'message': 'Playing ' + route['label'] + '.'}
-                        if actual['state'] in ('PLAYING', 'TRANSITIONING') else {'message': 'Okay.'})
-                    route['requests'] = dict(list(route['requests'].items())[-12:])
-                    route.update(pending=None, setup_complete=True)
-                    old_queue = prep.get('old_queue')
-                    route.pop('preparation'); self.save(route)
-                    if old_queue:
-                        with self.a.transaction():
+                    finished['intent']['phase'] = 'complete'
+                    result = ({'message': 'Playing ' + route['label'] + '.'}
+                              if actual['state'] == 'PLAYING' else {'message': 'Okay.'})
+                    finished['requests'][digest(prep['request'])] = result
+                    finished['requests'] = dict(list(finished['requests'].items())[-12:])
+                    finished.update(pending=None, setup_complete=True)
+                    finished.pop('preparation')
+                    transport = finished.pop('transport_intent', None)
+                    with self.a.transaction():
+                        if transport:
+                            self.transport_result(finished, transport, result)
+                        self.save(finished)
+                        old_queue = prep.get('old_queue')
+                        if old_queue:
                             row = self.a.db.execute('SELECT state FROM speaker_queues WHERE id=?', (old_queue,)).fetchone()
                             if row:
                                 state = json.loads(row[0]); state['closed'] = True
                                 self.a.db.execute('UPDATE speaker_queues SET state=? WHERE id=?', (json.dumps(state), old_queue))
-                    return route
+                    return finished
         except PermissionError as error:
             self.preparation_diagnostic(prep, error, 'cancelled')
             restored = False
@@ -955,6 +1227,11 @@ class OwnedSonosQueues:
         self.save(route)
         if actual['state'] == 'PLAYING':
             self.history(route, entry)
+        if route.get('transport_intent'):
+            # Completion is observation only. Even a cancelled/finished command
+            # must not combine settlement with a refill or another mutation.
+            self.settle_transport(route, actual, entry)
+            return
         if actual['state'] in ('STOPPED', 'TRANSITIONING'):
             if (actual['state'] == 'STOPPED' and previous_state == 'PLAYING'
                     and actual['duration'] and actual['position'] >= actual['duration'] - 2
@@ -1271,6 +1548,21 @@ class OwnedSonosQueues:
         routes = [route for route in self.load_routes() if route['family'] == user['family']
             and (device in route['aliases']
                 or data.get('token') in route['legacy'])]
+        remembered = (None if data.get('action') in PLAYBACK_EVENTS
+                      else self.transport_record(user['family'], device, request))
+        if remembered and remembered['device'] != device:
+            return dict(UNCONFIRMED)
+        if not remembered:
+            known = [row for row in self.load_routes() if row['family'] == user['family']
+                     and digest(request) in row.get('requests', {})]
+            if known and not any(row['queue'] == candidate['queue'] for row in known for candidate in routes):
+                return dict(UNCONFIRMED)
+        if remembered and (len(routes) != 1 or routes[0].get('queue') != remembered['queue']
+                or routes[0].get('epoch') != remembered['epoch'] or routes[0].get('mode') == 'detached'
+                or not isinstance(routes[0].get('transport_intent'), dict)
+                or routes[0]['transport_intent'].get('request') != digest(request)):
+            result = json.loads(remembered['result'])
+            return dict(UNCONFIRMED) if result.get('control_pending') else result
         if not routes and data.get('action') == 'resume':
             self.adopt_for_resume(user, device)
             routes = [route for route in self.load_routes() if route['family'] == user['family']
@@ -1303,6 +1595,17 @@ class OwnedSonosQueues:
                          and row['device'] == route['device'])
             if route['coordinator'] != locked_coordinator:
                 return dict(UNCONFIRMED)
+            transport = route.get('transport_intent')
+            if (transport and not route['requests'].get(digest(request))
+                    and (not isinstance(transport, dict) or transport.get('request') != digest(request))):
+                # Acceptance of a fresh command revokes the older permission
+                # BEFORE any receiver guard can time out. Cached retries do not.
+                self.cancel_transport_intent(route)
+            if (route.get('preparation') and not route['requests'].get(digest(request))
+                    and digest(route['preparation'].get('request', '')) != digest(request)):
+                with self.a.transaction():
+                    self.deny_preparation_request(route)
+                    self.save(route)
             # A previous physical source returning does not release a durable
             # detach fence. Only a new authenticated selection may do that.
             if route['mode'] == 'detached':
@@ -1312,7 +1615,7 @@ class OwnedSonosQueues:
             if route.get('preparation'):
                 cached = route['requests'].get(digest(request))
                 if cached:
-                    return cached
+                    return self.cached_control(cached)
                 prep = route['preparation']
                 if data['action'] == 'resume':
                     return self.resume_preparation(route, data)
@@ -1340,8 +1643,15 @@ class OwnedSonosQueues:
                             else self.p.command(token, data))
             actual, entry = self.verify(route)
             cached = route['requests'].get(digest(request))
+            transport = route.get('transport_intent')
+            if transport and not isinstance(transport, dict):
+                self.cancel_transport_intent(route)
+                route['requests'][digest(request)] = dict(UNCONFIRMED); self.save(route)
+                return dict(UNCONFIRMED)
+            if transport and transport.get('request') == digest(request):
+                return self.settle_transport(route, actual, entry)
             if cached:
-                return cached
+                return self.cached_control(cached)
             # Persist request idempotence before the first possible write.
             # A retry after a lost Seek/Play reply must not skip twice.
             route['requests'][digest(request)] = dict(PENDING)
@@ -1359,6 +1669,9 @@ class OwnedSonosQueues:
         except FAILURES as error:
             if data.get('action') == 'play' and route.get('mode') == 'detached':
                 return self.new_legacy_selection(route, token, data)
+            if data.get('action') in ('pause', 'stop', 'resume') and not route.get('transport_intent'):
+                with self.a.transaction():
+                    self.deny_preparation_request(route, request)
             logging.warning('Alexa Sonos owned control unconfirmed: action=%s error=%s',
                             data.get('action'), type(error).__name__)
             return dict(UNCONFIRMED)
@@ -1374,6 +1687,10 @@ class OwnedSonosQueues:
             # No matching historical transition grants no migration capability;
             # it must not block a legitimate ordinary Basic Play request.
             logging.warning('Alexa Sonos one-handle migration audit unavailable: error=%s', type(error).__name__)
+        with self.a.transaction():
+            self.deny_preparation_request(route)
+            if not self.import_cached_requests(route, exclude={digest(data['request_id'])}):
+                return dict(UNCONFIRMED)
         reply = self.p.command(token, data)
         with self.a.transaction():
             self.a.db.execute('DELETE FROM alexa_sonos_owned_routes WHERE family=? AND device=? AND queue=?',
@@ -1436,19 +1753,17 @@ class OwnedSonosQueues:
                         and intent.get('offset')):
                     self.before_write(route, 'Seek', {'Unit': 'REL_TIME', 'Target': clock_text(intent['offset'])})
                 route['intent']['phase'] = 'complete'; self.save(route)
+                actual, entry = self.verify(route)
             desired = {'pause': 'PAUSED_PLAYBACK', 'stop': 'STOPPED', 'resume': 'PLAYING'}[action]
             if actual['state'] != desired:
-                try:
-                    self.before_write(route, {'pause': 'Pause', 'stop': 'Stop', 'resume': 'Play'}[action],
-                                      {'Speed': '1'} if action == 'resume' else {})
-                except QueueWriteUncertain:
-                    pass  # Read back exactly once; never retry a missing reply.
-                after, _ = self.verify(route)
-                if after['state'] != desired:
-                    raise ValueError('The requested transport state is unconfirmed.')
+                # The command is accepted once. Transient or unknown completion
+                # is settled from exact later observations, never by replay.
+                return self.start_transport(route, actual, entry, data, desired)
             route['mode'] = {'PLAYING': 'active', 'PAUSED_PLAYBACK': 'paused', 'STOPPED': 'stopped'}[desired]
-            self.save(route)
-            return {'message': 'Okay.'}
+            with self.a.transaction():
+                _, result = self.remember_transport(route, data['request_id'], {'message': 'Okay.'})
+                self.save(route)
+            return result
         if action in ('start_over', 'repeat', 'next', 'previous'):
             self.fill(route, entry)
             actual, entry = self.verify(route)

@@ -4,6 +4,7 @@ import json
 import shutil
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 import test_alexa
 from test_alexa_sonos_owned import Renderer, COORDINATOR
@@ -434,3 +435,119 @@ class OwnedSonosHTTPTests(test_alexa.AlexaHTTPTests):
         self.bridge.playback.close(self.bridge.user(route), route['queue'])
         self.assertEqual(self.request('HEAD', self.path(uri)), (403, b''))
         self.assertEqual(self.request('GET', self.path(uri))[0], 403)
+
+    def delayed_public_resume(self):
+        route, uri = self.activate_owned()
+        self.command_http('pause', 'pause-before-delayed-resume')
+        def delayed(address, action, values, deadline, **kw):
+            reply = self.renderer.call(address, action, values, deadline, **kw)
+            if action == 'Play' and self.bridge.load_routes()[0].get('transport_intent'):
+                self.renderer.state = 'TRANSITIONING'
+            return reply
+        self.bridge.send = delayed
+        data = {'action': 'resume', 'device_id': 'echo-one', 'request_id': 'same-public-resume'}
+        headers = {'Authorization': 'Bearer ' + self.tokens['access_token']}
+        status, raw = self.request('POST', '/api/v1/alexa/playback', data, headers)
+        self.assertEqual(status, 200); self.assertTrue(json.loads(raw)['control_pending'])
+        return route, uri, data, headers, delayed
+
+    def test_public_delayed_resume_stays_pending_and_media_cannot_settle_it(self):
+        _, uri, data, headers, _ = self.delayed_public_resume()
+        intent = dict(self.bridge.load_routes()[0]['transport_intent'])
+        writes = list(self.renderer.calls)
+        status, raw = self.request('POST', '/api/v1/alexa/playback', data, headers)
+        self.assertEqual(status, 200); self.assertTrue(json.loads(raw)['control_pending'])
+        self.assertEqual(self.renderer.calls, writes)
+        self.renderer.state = 'PLAYING'
+        self.assertEqual(self.request('HEAD', self.path(uri))[0], 200)
+        self.assertEqual(self.request('GET', self.path(uri), headers={'Range': 'bytes=0-15'})[0], 206)
+        self.assertEqual(self.bridge.load_routes()[0]['transport_intent'], intent)
+        status, raw = self.request('POST', '/api/v1/alexa/playback', data, headers)
+        self.assertEqual(status, 200); self.assertEqual(json.loads(raw), {'message': 'Okay.'})
+        self.assertEqual(self.renderer.calls, writes)
+        self.assertNotIn('transport_intent', self.bridge.load_routes()[0])
+
+    def test_public_delayed_resume_restart_and_pause_keep_one_transmission(self):
+        _, _, data, headers, delayed = self.delayed_public_resume()
+        until = self.bridge.load_routes()[0]['transport_intent']['until']
+        self.bridge.close()
+        self.bridge = OwnedSonosQueues(self.http.alexa.playback, self.observer, send=delayed,
+            clock=lambda: self.clock, start=False)
+        self.addCleanup(self.bridge.close); self.http.alexa.sonos_continuity = self.bridge
+        writes = list(self.renderer.calls)
+        self.bridge.tick()
+        status, raw = self.request('POST', '/api/v1/alexa/playback', data, headers)
+        self.assertEqual(status, 200); self.assertTrue(json.loads(raw)['control_pending'])
+        self.assertEqual(self.renderer.calls, writes)
+        self.assertEqual(self.bridge.load_routes()[0]['transport_intent']['until'], until)
+        self.assertNotIn('control_unconfirmed', self.command_http('pause', 'new-pause-cancels-old-resume'))
+        writes = list(self.renderer.calls)
+        status, raw = self.request('POST', '/api/v1/alexa/playback', data, headers)
+        self.assertTrue(json.loads(raw)['control_unconfirmed']); self.assertEqual(status, 200)
+        self.assertEqual(self.renderer.calls, writes); self.assertEqual(self.renderer.state, 'PAUSED_PLAYBACK')
+
+    def test_public_delayed_resume_deadline_never_extends_after_duplicate_requests(self):
+        _, _, data, headers, _ = self.delayed_public_resume()
+        intent = self.bridge.load_routes()[0]['transport_intent']; writes = list(self.renderer.calls)
+        self.clock = intent['until'] + 1
+        status, raw = self.request('POST', '/api/v1/alexa/playback', data, headers)
+        self.assertEqual(status, 200); self.assertTrue(json.loads(raw)['control_unconfirmed'])
+        status, raw = self.request('POST', '/api/v1/alexa/playback', data, headers)
+        self.assertTrue(json.loads(raw)['control_unconfirmed']); self.assertEqual(status, 200)
+        self.assertEqual(self.renderer.calls, writes)
+
+    def delayed_public_preparation(self):
+        self.activate_owned()
+        def delayed(address, action, values, deadline, **kw):
+            reply = self.renderer.call(address, action, values, deadline, **kw)
+            if action == 'Play' and self.bridge.load_routes()[0].get('transport_intent', {}).get('preparing'):
+                self.renderer.state = 'TRANSITIONING'
+            return reply
+        self.bridge.send = delayed
+        data = {'action': 'play', 'kind': 'song', 'query': 'Other song', 'device_id': 'echo-one',
+                'request_id': 'same-delayed-preparation'}
+        headers = {'Authorization': 'Bearer ' + self.tokens['access_token']}
+        status, raw = self.request('POST', '/api/v1/alexa/playback', data, headers)
+        self.assertEqual(status, 200); self.assertTrue(json.loads(raw)['control_pending'])
+        self.assertFalse(self.bridge.load_routes()[0]['setup_complete'])
+        return data, headers, delayed
+
+    def test_public_preparation_play_survives_restart_pending_without_play_or_seek_replay(self):
+        data, headers, delayed = self.delayed_public_preparation()
+        self.bridge.close()
+        self.bridge = OwnedSonosQueues(self.http.alexa.playback, self.observer, send=delayed,
+            clock=lambda: self.clock, start=False)
+        self.addCleanup(self.bridge.close); self.http.alexa.sonos_continuity = self.bridge
+        writes = list(self.renderer.calls); self.bridge.tick()
+        status, raw = self.request('POST', '/api/v1/alexa/playback', data, headers)
+        self.assertEqual(status, 200); self.assertTrue(json.loads(raw)['control_pending'])
+        self.assertEqual(self.renderer.calls, writes)
+        self.renderer.state = 'PLAYING'; self.bridge.tick()
+        self.assertTrue(self.bridge.load_routes()[0]['setup_complete'])
+        status, raw = self.request('POST', '/api/v1/alexa/playback', data, headers)
+        self.assertEqual(status, 200); self.assertNotIn('control_pending', json.loads(raw))
+        self.assertEqual(self.renderer.calls, writes)
+
+    def test_public_internal_preparation_goal_stays_pending_until_setup_commit(self):
+        data, headers, _ = self.delayed_public_preparation()
+        self.renderer.state = 'PLAYING'; save = self.bridge.save
+        def checkpoint(route):
+            save(route)
+            if route.get('transport_intent', {}).get('goal_confirmed') and not route['setup_complete']:
+                self.bridge.local.deadline = self.bridge.monotonic()
+        with patch.object(self.bridge, 'save', checkpoint): self.bridge.tick()
+        self.assertFalse(self.bridge.load_routes()[0]['setup_complete'])
+        status, raw = self.request('POST', '/api/v1/alexa/playback', data, headers)
+        self.assertEqual(status, 200); self.assertTrue(json.loads(raw)['control_pending'])
+        self.bridge.tick()
+        status, raw = self.request('POST', '/api/v1/alexa/playback', data, headers)
+        self.assertEqual(status, 200); self.assertNotIn('control_pending', json.loads(raw))
+        self.assertTrue(self.bridge.load_routes()[0]['setup_complete'])
+
+    def test_public_pause_cancels_preparation_play_and_old_id_cannot_restart_it(self):
+        data, headers, _ = self.delayed_public_preparation()
+        self.assertNotIn('control_unconfirmed', self.command_http('pause', 'cancel-preparation-play'))
+        writes = list(self.renderer.calls); self.bridge.tick()
+        status, raw = self.request('POST', '/api/v1/alexa/playback', data, headers)
+        self.assertEqual(status, 200); self.assertTrue(json.loads(raw)['control_unconfirmed'])
+        self.assertEqual(self.renderer.calls, writes); self.assertEqual(self.renderer.state, 'PAUSED_PLAYBACK')
