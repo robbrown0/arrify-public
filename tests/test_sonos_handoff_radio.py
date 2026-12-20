@@ -34,6 +34,7 @@ class HandoffRadioTests(SonosRadioFixture):
         with patch.object(self.radio.selector, 'select_channel', side_effect=AssertionError('Must preserve current song')):
             queue = self.radio.session(self.user, self.scoped, 'handoff')
         params, first = self.start(queue)
+        self.assertEqual(self.a.db.execute('SELECT count(*) FROM sonos_radio_prepared').fetchone()[0], 0)
         self.assertEqual(self.service.unpack(first['items'][0]['track']['id']['objectId']), ('track', '2'))
         self.assertEqual(first['windowPlayhead'], {'itemId': first['items'][0]['id'], 'positionMillis': 2000})
         self.assertEqual(self.radio.window(self.user, queue, params), first)

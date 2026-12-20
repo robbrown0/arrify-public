@@ -21,8 +21,8 @@ class DurationPending(Exception):
     """Selected metadata is not ready; HTTP may request a bounded retry."""
     retry_after = 2
 
-    def __init__(self, *, future=False):
-        self.retry_after = 5 if future else 2
+    def __init__(self, *, future=False, context=False):
+        self.retry_after = 5 if future or context else 2
         super().__init__('Sonos track duration is preparing. Try again.')
 
 
@@ -56,6 +56,10 @@ class SonosRadio:
                 PRIMARY KEY(queue,ticket),UNIQUE(queue,sequence));
               CREATE UNIQUE INDEX IF NOT EXISTS sonos_radio_pending_load
                 ON sonos_radio_loads(queue) WHERE start IS NULL;
+              CREATE TABLE IF NOT EXISTS sonos_radio_prepared(
+                queue TEXT NOT NULL,ticket TEXT NOT NULL,occurrence TEXT NOT NULL,
+                PRIMARY KEY(queue,ticket),
+                FOREIGN KEY(queue,ticket) REFERENCES sonos_radio_loads(queue,ticket) ON DELETE CASCADE);
             ''')
 
     def channels(self, user):
@@ -165,7 +169,7 @@ class SonosRadio:
         latest = self.a.db.execute('SELECT * FROM sonos_radio_loads WHERE queue=? ORDER BY sequence DESC LIMIT 1',
                                   (queue,)).fetchone()
         if latest and (latest['start'] is None or active is None or active['queue'] == queue):
-            return
+            return latest
         count = self.a.db.execute('SELECT count(*) FROM sonos_radio_loads WHERE queue=?', (queue,)).fetchone()[0]
         if count >= MAX_DURATION_TRACKS + 2:
             raise ValueError('Too many retained Sonos station starts.')
@@ -175,8 +179,58 @@ class SonosRadio:
         # On upgrade there is no active pointer: conservatively reuse that
         # queue rather than interpreting an ordinary context read as a switch.
         fresh = active is not None and (latest is not None or first != last)
+        ticket = secrets.token_hex(16)
         self.a.db.execute('INSERT INTO sonos_radio_loads VALUES(?,?,?,?,NULL)',
-                          (queue, secrets.token_hex(16), latest['sequence'] + 1 if latest else 1, int(fresh)))
+                          (queue, ticket, latest['sequence'] + 1 if latest else 1, int(fresh)))
+        return self.a.db.execute('SELECT * FROM sonos_radio_loads WHERE queue=? AND ticket=?',
+                                 (queue, ticket)).fetchone()
+
+    def prepare_start(self, user, queue, receipt, state):
+        """Reserve one exact candidate without consuming a load or pruning."""
+        self.load_scope(user, queue)
+        if state.get('closed'):
+            raise ValueError('This speaker session ended.')
+        old = self.a.db.execute('SELECT occurrence FROM sonos_radio_prepared WHERE queue=? AND ticket=?',
+                                (queue, receipt['ticket'])).fetchone()
+        if old:
+            item = self.queues.current(queue, old['occurrence'])
+        elif receipt['fresh']:
+            tail = self.a.db.execute('SELECT ordinal FROM speaker_queue_items WHERE queue=? ORDER BY ordinal DESC LIMIT 1',
+                                     (queue,)).fetchone()
+            recent = [row[0] for row in self.a.db.execute(
+                'SELECT track FROM speaker_queue_items WHERE queue=? ORDER BY ordinal DESC LIMIT 64', (queue,))]
+            tid = self.queues.channel_track(state['channel'], list(reversed(recent)))
+            if type(tid) is not int or tid not in self.s.library.tracks:
+                raise ValueError('The channel has no available next song.')
+            item = {'ordinal': tail['ordinal'] + 1, 'occurrence': secrets.token_hex(16), 'track': tid}
+            # SpeakerQueues.window also prunes history. Context preparation
+            # must keep every existing occurrence until the actual load.
+            self.a.db.execute('INSERT INTO speaker_queue_items VALUES(?,?,?,?)',
+                              (queue, item['ordinal'], item['occurrence'], tid))
+        else:
+            item = dict(self.a.db.execute('SELECT * FROM speaker_queue_items WHERE queue=? ORDER BY ordinal LIMIT 1',
+                                          (queue,)).fetchone())
+        if not old:
+            self.a.db.execute('INSERT INTO sonos_radio_prepared VALUES(?,?,?)',
+                              (queue, receipt['ticket'], item['occurrence']))
+        return dict(item, ticket=receipt['ticket'])
+
+    def validate_prepared(self, user, queue, prepared):
+        """Fail closed after warming if the exact receipt or item changed."""
+        self.load_scope(user, queue)
+        row = self.a.db.execute('''SELECT l.start,p.occurrence FROM sonos_radio_loads l
+            JOIN sonos_radio_prepared p ON p.queue=l.queue AND p.ticket=l.ticket
+            WHERE l.queue=? AND l.ticket=?''', (queue, prepared['ticket'])).fetchone()
+        if (row is None or row['occurrence'] != prepared['occurrence']
+                or row['start'] not in (None, prepared['occurrence'])):
+            raise ValueError('The prepared Sonos start is unavailable.')
+        item = self.queues.current(queue, prepared['occurrence'])
+        if any(item[key] != prepared[key] for key in ('ordinal', 'track')):
+            raise ValueError('The prepared Sonos start changed.')
+        latest = self.a.db.execute('SELECT ticket FROM sonos_radio_loads WHERE queue=? ORDER BY sequence DESC LIMIT 1',
+                                   (queue,)).fetchone()
+        if latest is None or latest['ticket'] != prepared['ticket']:
+            raise DurationPending(context=True)
 
     def load_start(self, user, queue, params):
         if (params.get('reason') != 'load' or params.get('isExplicit') not in ('true', '1')
@@ -192,7 +246,11 @@ class SonosRadio:
         if receipt['start'] is not None:
             self.queues.current(queue, receipt['start'])
             return receipt['start'], receipt['ticket']
-        if receipt['fresh']:
+        prepared = self.a.db.execute('SELECT occurrence FROM sonos_radio_prepared WHERE queue=? AND ticket=?',
+                                     (queue, receipt['ticket'])).fetchone()
+        if prepared:
+            start = self.queues.current(queue, prepared['occurrence'])['occurrence']
+        elif receipt['fresh']:
             tail = self.a.db.execute('SELECT ordinal,occurrence FROM speaker_queue_items WHERE queue=? ORDER BY ordinal DESC LIMIT 1',
                                      (queue,)).fetchone()
             extended = self.queues.window(user, queue, tail['occurrence'], upcoming=1)
@@ -213,12 +271,20 @@ class SonosRadio:
             _, state = self.load(user, queue)
             last = self.a.db.execute('SELECT max(ordinal) FROM speaker_queue_items WHERE queue=?', (queue,)).fetchone()[0]
             retained = self.a.db.execute('''SELECT occurrence,track FROM speaker_queue_items
-                WHERE queue=? ORDER BY ordinal LIMIT ?''', (queue, MAX_DURATION_TRACKS + 1)).fetchall()
+                WHERE queue=? ORDER BY ordinal LIMIT ?''', (queue, MAX_DURATION_TRACKS + 2)).fetchall()
+            pending = self.a.db.execute('''SELECT p.occurrence FROM sonos_radio_prepared p
+                JOIN sonos_radio_loads l ON l.queue=p.queue AND l.ticket=p.ticket
+                WHERE p.queue=? AND l.start IS NULL AND l.fresh=1''', (queue,)).fetchall()
             latest = self.a.db.execute('SELECT ticket FROM sonos_radio_loads WHERE queue=? ORDER BY sequence DESC LIMIT 1',
                                       (queue,)).fetchone()
-        if len(retained) > MAX_DURATION_TRACKS:
+        extra = (len(retained) == MAX_DURATION_TRACKS + 1 and len(pending) == 1
+                 and pending[0]['occurrence'] == retained[-1]['occurrence'])
+        if len(retained) > MAX_DURATION_TRACKS and not extra:
             raise ValueError('The Sonos radio metadata window is too large.')
-        durations = self.service.playback.cached_durations(list(dict.fromkeys(row['track'] for row in retained)))
+        tids = list(dict.fromkeys(row['track'] for row in retained))
+        durations = {}
+        for offset in range(0, len(tids), MAX_DURATION_TRACKS):
+            durations.update(self.service.playback.cached_durations(tids[offset:offset + MAX_DURATION_TRACKS]))
         duration_version = self.a.digest(json.dumps([(row['occurrence'], durations.get(row['track']))
             for row in retained], separators=(',', ':')))[:12]
         catalog = self.a.digest(str(getattr(self.s.library, 'last_refresh_success', '')))[:12]
@@ -235,16 +301,37 @@ class SonosRadio:
                 'canSkipToItem': True, 'canSeek': True, 'canCrossfade': True}
 
     def context(self, user, queue, params=None):
+        prepared = None
         with self.a.transaction():
             _, state = self.load(user, queue)
             # Only the real GET's empty cached versions can prepare a load.
             # Direct metadata reads and /version never establish active state.
             if params is not None:
-                self.prepare_load(user, queue, params)
+                receipt = self.prepare_load(user, queue, params)
+                if (receipt is not None and receipt['start'] is None
+                        and self.service.unpack(state['content_id'])[0] == 'channel'):
+                    prepared = self.prepare_start(user, queue, receipt, state)
             first = self.a.db.execute('SELECT track FROM speaker_queue_items WHERE queue=? ORDER BY ordinal LIMIT 1',
                                       (queue,)).fetchone()
-        if first:
-            self.service.playback.warm_durations([first['track']], wait_seconds=0)
+        if prepared:
+            self.service.playback.warm_durations([prepared['track']], wait_seconds=.75)
+            with self.a.transaction():
+                _, state = self.load(user, queue)
+                if state.get('closed'):
+                    raise ValueError('This speaker session ended.')
+                self.validate_prepared(user, queue, prepared)
+                versions, durations = self.version_snapshot(user, queue)
+                try:
+                    metadata = self.service.playback.metadata(prepared['track'], durations=durations)
+                except LookupError:
+                    pass  # Preserve the removed occurrence's tombstone.
+                else:
+                    if not self.service.playback.duration(metadata.get('duration')):
+                        raise DurationPending(context=True)
+        else:
+            if first:
+                self.service.playback.warm_durations([first['track']], wait_seconds=0)
+            versions = self.versions(user, queue)
         # Both URLs are public: station artwork identifies the container,
         # while the Arrify mark identifies the service that supplies it.
         artwork = self.auth.origin + '/sonos-assets/service-logo-200.png?v=mark-v2'
@@ -252,7 +339,7 @@ class SonosRadio:
         name = state['label']
         if self.service.unpack(state['content_id'])[0] == 'alexa-program':
             name = self.service.program_handoffs.program(user, state['content_id'])['title']
-        return {**self.versions(user, queue), 'container': {'type': 'trackList.program',
+        return {**versions, 'container': {'type': 'trackList.program',
                 'name': name, 'id': {'objectId': state['content_id']},
                 'imageUrl': station_artwork, 'service': {'name': 'Arrify', 'imageUrl': artwork}},
                 'playbackPolicies': self.policies(),

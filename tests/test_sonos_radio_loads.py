@@ -63,7 +63,8 @@ class SonosRadioLoadTests(SonosFixture):
         self.load(spectrum)
         before = self.items(bridge)
         back_context = self.context(bridge)
-        self.assertEqual(before, self.items(bridge))  # Context alone reserves no song.
+        self.assertEqual(before, self.items(bridge)[:-1])  # Context reserves one, but does not make it active.
+        self.assertEqual(self.active(), spectrum)
         back = self.load(bridge, back_context)
         self.assertNotEqual(back['items'][0]['id'], first['items'][0]['id'])
         self.assertEqual(self.items(bridge)[:len(before)], before)
@@ -186,7 +187,7 @@ class SonosRadioLoadTests(SonosFixture):
         with ThreadPoolExecutor(max_workers=4) as pool:
             windows = list(pool.map(lambda _: self.load(bridge, context), range(8)))
         self.assertTrue(all(row == windows[0] for row in windows))
-        self.assertEqual(len(self.items(bridge)), len(before) + 11)
+        self.assertEqual(len(self.items(bridge)), len(before) + 10)
         self.assertEqual(self.a.db.execute('SELECT count(*) FROM sonos_radio_loads WHERE queue=? AND start IS NULL',
                                           (bridge,)).fetchone()[0], 0)
         self.assertEqual(self.active(), bridge)

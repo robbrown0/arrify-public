@@ -181,10 +181,15 @@ support HEAD/ranges, and check live revocation while streaming. Browsing and
 media downloads do not count as listening.
 
 Sonos can reuse one playback ID when switching channels. A versionless context
-request prepares a durable load ticket; an explicit `reason=load` request with
-an empty item ID consumes that ticket once. Returning from a different active
-channel reserves a fresh start through the existing Arrify picker in the same
-durable queue. Retried context/window requests reuse their saved start, while
+request prepares a durable load ticket and reserves its exact start; an explicit
+`reason=load` request with an empty item ID consumes that ticket once. Returning
+from a different active channel reserves a fresh start through the existing
+Arrify picker in the same durable queue, without pruning previous occurrences.
+Ordinary channel context requests return HTTP 503 with `Retry-After: 5` until
+that recording's duration is committed. Sonos retries context preparation before
+committing the load. Preparation does not change the active queue or listening
+history. Scoped Alexa programmes retain their separate first-song readiness gate
+and original admission deadline. Retried context/window requests reuse their saved start, while
 refresh, resume and nonempty-item requests preserve their occurrence. A repeat
 selection of the already active channel remains conservative because Sonos does
 not supply a distinct operation ID. Delayed paired versionless requests cannot
@@ -192,9 +197,12 @@ be distinguished from a new user selection. No elapsed-time heuristic resets a
 queue, and earlier retained occurrences remain valid.
 
 Radio windows include durations already committed to the current-file metadata
-cache. Unknown or busy cache rows remain unknown; window reads do not scan audio
-files. Duration changes update queue versions so a receiver can refresh its
-timeline. Track metadata also links artist/album objects and permits Sonos's own
+cache. A bounded asynchronous worker prepares the selected recording and
+lookahead outside account transactions. Windows publish only a contiguous set
+with known durations; cold edges return the documented retry response without
+skipping reservations or declaring the channel finished. Removed recordings
+remain tombstones. Duration changes update queue versions so a receiver can
+refresh its timeline. Track metadata also links artist/album objects and permits Sonos's own
 Favorites, without advertising service-side ratings or playlist editing.
 
 Usage receipts are asynchronous and can arrive after a source change. They are

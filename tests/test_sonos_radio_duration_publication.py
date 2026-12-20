@@ -51,7 +51,11 @@ class SonosRadioDurationPublicationTests(SonosDurationFixture):
     def test_cold_current_is_retryable_and_retry_reuses_the_load_receipt_and_occurrences(self):
         pending = sonos_radio.DurationPending
         self.cache(2, 202)
-        context = self.radio.context(self.user, self.queue, {'contextVersion': '', 'queueVersion': ''})
+        with self.assertRaises(pending):
+            self.radio.context(self.user, self.queue, {'contextVersion': '', 'queueVersion': ''})
+        # An older client may obtain the receipt from /version and reach
+        # itemWindow before the retryable context gate has become ready.
+        context = self.radio.context(self.user, self.queue)
         params = {'reason': 'load', 'isExplicit': 'true', 'itemId': '',
                   'contextVersion': context['contextVersion'], 'upcomingWindowSize': '1'}
         with self.assertRaises(pending) as caught:
