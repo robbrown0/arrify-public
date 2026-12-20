@@ -96,6 +96,14 @@ example omits it. Reupload the corrected file when replacing an older bundle,
 save Localization Resources, then Refresh and Send Service Configuration so
 the portal submits the updated strings.
 
+For a localization-only replacement, download the
+[localization ZIP](assets/arrify-sonos-localization-fix.zip) and upload its
+`arrify-sonos-localization-fix.json` file in Localization Resources. After Save
+and Service Configuration Refresh/Send, use Object Storage **Refresh** to verify
+that `string-resources.en-US.integration` contains `Error5Message` and
+`Error6Message` before retrying account setup. The archive is generated from the
+canonical JSON by `python3 tools/package_sonos_localization.py`.
+
 Sonos's native quality badge is intended for qualifying lossless/Atmos content;
 the app removes it for lossy audio. Configure its text as **Lossless** for
 qualifying streams. The current media path delivers MP3, so it does not earn that
