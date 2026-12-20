@@ -130,6 +130,22 @@ jobs:
       - name: Verify exact-symbol synthetic frame with real macOS tools
         if: matrix.suite == 'app' && matrix.device == 'iPhone'
         run: python3 -m unittest discover -s ios/tools -p test_release_diagnostics.py -v
+      - name: Record Apple toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+          sysctl hw.ncpu hw.memsize
+          vm_stat
+      - name: Test API contracts
+        if: matrix.suite != 'ui'
+        working-directory: ios
+        run: swift test --jobs 1
+      - name: Build for physical devices without signing
+        if: matrix.suite != 'ui' && !inputs.download_presentation_only && !inputs.book_artwork_only && !inputs.music_startup_only && !inputs.book_controls_only && (matrix.device == 'iPhone' || inputs.ipad_only || inputs.volume_alignment_only)
+        run: xcodebuild -jobs 1 -project ios/Arrify.xcodeproj -scheme Arrify -configuration Release -destination 'generic/platform=iOS' -derivedDataPath build/device CODE_SIGNING_ALLOWED=NO build
+      - name: Verify archive capability preservation
+        if: matrix.suite != 'ui' && !inputs.download_presentation_only && !inputs.book_artwork_only && !inputs.music_startup_only && !inputs.book_controls_only && (matrix.device == 'iPhone' || inputs.ipad_only || inputs.volume_alignment_only)
+        run: bash ios/tools/prepare_entitlements.sh build/device/Build/Products/Release-iphoneos/Arrify.app ios/App/Arrify.entitlements
       - name: Warm the selected simulator
         env:
           DEVICE_FAMILY: ${{ matrix.device }}
@@ -141,29 +157,13 @@ jobs:
             xcrun simctl erase "$DEVICE"
           fi
           xcrun simctl bootstatus "$DEVICE" -b
-      - name: Record Apple toolchain
-        run: |
-          xcodebuild -version
-          swift --version
-          sysctl hw.ncpu hw.memsize
-          vm_stat
-      - name: Test API contracts
-        if: matrix.suite != 'ui'
-        working-directory: ios
-        run: swift test
-      - name: Build for physical devices without signing
-        if: matrix.suite != 'ui' && !inputs.download_presentation_only && !inputs.book_artwork_only && !inputs.music_startup_only && !inputs.book_controls_only && (matrix.device == 'iPhone' || inputs.ipad_only || inputs.volume_alignment_only)
-        run: xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -configuration Release -destination 'generic/platform=iOS' -derivedDataPath build/device CODE_SIGNING_ALLOWED=NO build
-      - name: Verify archive capability preservation
-        if: matrix.suite != 'ui' && !inputs.download_presentation_only && !inputs.book_artwork_only && !inputs.music_startup_only && !inputs.book_controls_only && (matrix.device == 'iPhone' || inputs.ipad_only || inputs.volume_alignment_only)
-        run: bash ios/tools/prepare_entitlements.sh build/device/Build/Products/Release-iphoneos/Arrify.app ios/App/Arrify.entitlements
       - name: Qualify playback app regressions
         if: matrix.suite == 'app'
         env:
           DEVICE_FAMILY: ${{ matrix.device }}
         run: |
           DEVICE=$(xcrun simctl list devices available -j | python3 -c 'import json,os,sys; d=json.load(sys.stdin); print(next(x["udid"] for group in d["devices"].values() for x in group if x["name"].startswith(os.environ["DEVICE_FAMILY"])))')
-          xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator -resultBundlePath "build/${DEVICE_FAMILY}AppTests.xcresult" -only-testing:ArrifyAppTests CODE_SIGNING_ALLOWED=NO -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600 test
+          xcodebuild -jobs 1 -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator -resultBundlePath "build/${DEVICE_FAMILY}AppTests.xcresult" -only-testing:ArrifyAppTests CODE_SIGNING_ALLOWED=NO -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600 test
       - name: Qualify app and UI regressions
         if: matrix.suite != 'app'
         env:
@@ -298,7 +298,7 @@ jobs:
             ONLY_TESTS=(-only-testing:ArrifyAppTests/MusicCachePersistenceTests -only-testing:ArrifyAppTests/DurableMusicCacheFailureTests -only-testing:ArrifyAppTests/PlayHereAdmissionTests -only-testing:ArrifyAppTests/RemotePresentationCompatibilityTests -only-testing:ArrifyAppTests/PlaybackDiagnosticsTests -only-testing:ArrifyAppTests/PlaybackTransitionTests -only-testing:ArrifyAppTests/MusicStartupRecoveryTests -only-testing:ArrifyAppTests/NetworkResilienceCacheTests -only-testing:ArrifyAppTests/CachePartialRetentionTests -only-testing:ArrifyAppTests/CacheResumptionTests -only-testing:ArrifyAppTests/HomeScreenQuickActionTests -only-testing:ArrifyAppTests/AudiobookSessionTests -only-testing:ArrifyAppTests/AudiobookDownloadTests)
           fi
           set -o pipefail
-          xcodebuild -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator -resultBundlePath "build/${DEVICE_FAMILY}Tests.xcresult" "${ONLY_TESTS[@]}" CODE_SIGNING_ALLOWED=NO -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 900 test | tee build/ui-test.log
+          xcodebuild -jobs 1 -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator -resultBundlePath "build/${DEVICE_FAMILY}Tests.xcresult" "${ONLY_TESTS[@]}" CODE_SIGNING_ALLOWED=NO -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 900 test | tee build/ui-test.log
           if [ "$UI_SHARD" != "all" ]; then
             python3 ios/tools/ui_test_shards.py --shard "$UI_SHARD" --audit-log build/ui-test.log
           fi
