@@ -5,7 +5,11 @@ does not upload personal libraries or playlist names to Amazon. The existing
 custom skill remains available while a native provider is qualified.
 """
 import json
+import math
 import secrets
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from . import alexa_transport as transport
 from .alexa_auth import OAuthError
@@ -13,6 +17,8 @@ from .alexa_music_adapter import event_bytes, error_response
 from .speaker_queues import MEDIA_SECONDS, SpeakerQueues, SpeakerQueueError
 
 KINDS = {'TRACK': 'song', 'ALBUM': 'album', 'ARTIST': 'artist', 'PLAYLIST': 'playlist', 'STATION': 'channel'}
+DURATION_WAIT_SECONDS = 0.15
+MAX_DURATION_READS = 64
 
 
 def response(namespace, name, payload):
@@ -54,10 +60,72 @@ class NativeMusic:
             raise ValueError('Configure a bounded list of operator-owned native servers.')
         self.allowed_servers = frozenset([self.auth.origin] + [transport.origin(value) for value in allowed_servers])
         self.playback = SpeakerQueues(self.s, self.auth, 'alexa-music', channel_track=self.selector.channel_track)
+        self.duration_lock = threading.RLock()
+        self.duration_worker, self.duration_reads = None, {}
+        self.duration_closed = False
         with self.a.lock:
             self.a.db.execute('''CREATE TABLE IF NOT EXISTS alexa_music_content(
                 id TEXT PRIMARY KEY, family TEXT NOT NULL REFERENCES native_families(id) ON DELETE CASCADE,
                 selection TEXT NOT NULL, expires INTEGER NOT NULL)''')
+
+    def close(self):
+        with self.duration_lock:
+            self.duration_closed = True
+            if self.duration_worker:
+                self.duration_worker.shutdown(wait=False, cancel_futures=True)
+
+    @staticmethod
+    def duration_milliseconds(value):
+        if type(value) in (int, float) and math.isfinite(value) and 0 < value <= 86400:
+            milliseconds = round(value * 1000)
+            if milliseconds > 0:
+                return milliseconds
+        return None
+
+    def duration(self, tid, track, *, deadline=None):
+        """Read confirmed technical metadata without blocking on slow storage.
+
+        In-flight work is shared by track, with one worker and a bounded backlog.
+        Completed futures are removed: Library.technical owns its revision-aware
+        cache, rather than keeping a second unversioned duration cache here.
+        """
+        duration = self.duration_milliseconds(track.get('duration'))
+        if duration is not None:
+            return duration
+        reader = getattr(self.s.library, 'technical', None)
+        deadline = time.monotonic() + DURATION_WAIT_SECONDS if deadline is None else deadline
+        if not callable(reader) or time.monotonic() >= deadline:
+            return None
+        with self.duration_lock:
+            if self.duration_closed:
+                return None
+            future = self.duration_reads.get(tid)
+            if future is None:
+                if len(self.duration_reads) >= MAX_DURATION_READS:
+                    return None
+                try:
+                    if self.duration_worker is None:
+                        self.duration_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix='native-music-details')
+                    future = self.duration_worker.submit(reader, tid)
+                except (RuntimeError, OSError):
+                    # A failed thread start must not leave untracked queued work.
+                    self.duration_closed = True
+                    if self.duration_worker:
+                        self.duration_worker.shutdown(wait=False, cancel_futures=True)
+                    return None
+                self.duration_reads[tid] = future
+                def finished(job):
+                    with self.duration_lock:
+                        if self.duration_reads.get(tid) is job:
+                            self.duration_reads.pop(tid)
+                future.add_done_callback(finished)
+        try:
+            details = future.result(timeout=max(0, deadline - time.monotonic()))
+        except Exception:
+            # Metadata failures can contain private filenames. Keep them private
+            # and omit unavailable duration rather than guessing a value.
+            return None
+        return self.duration_milliseconds(details.get('duration')) if isinstance(details, dict) else None
 
     def gateway(self, event):
         try:
@@ -146,9 +214,12 @@ class NativeMusic:
         return self.render_item(user, queue, row,
                                 has_next=bool(snapshot.get('channel') or not snapshot['end']), offset=offset)
 
-    def render_item(self, user, queue, row, *, has_next, offset=0):
+    def render_item(self, user, queue, row, *, has_next, offset=0, duration_deadline=None):
         occurrence = row['occurrence']
         track = self.playback.metadata(row['track'])
+        duration = self.duration(row['track'], track, deadline=duration_deadline)
+        # Scoped media URLs recheck account, queue and occurrence authorization
+        # after the bounded technical read, before publishing any item response.
         metadata = {'type': 'TRACK', 'name': name(track['title']),
                     'authors': [{'name': name(track['artist'])}],
                     'art': {'sources': [{'url': self.playback.media_url(user, queue, occurrence, 'artwork'), 'size': 'LARGE'}]}}
@@ -162,8 +233,8 @@ class NativeMusic:
                 'stream': {'id': occurrence, 'uri': self.playback.media_url(user, queue, occurrence, 'audio'),
                            'offsetInMilliseconds': offset,
                            'validUntil': datetime.fromtimestamp(self.playback.now() + MEDIA_SECONDS, timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z')}}
-        if 'duration' in track:
-            item['durationInMilliseconds'] = round(track['duration'] * 1000)
+        if duration is not None:
+            item['durationInMilliseconds'] = duration
         return item
 
     def initiate(self, user, event):
@@ -205,8 +276,9 @@ class NativeMusic:
             # window. The view is look-ahead, never a playback observation.
             snapshot = self.playback.window(user, queue, occurrence, previous=0, upcoming=9)
             rows = snapshot['items']
+            duration_deadline = time.monotonic() + DURATION_WAIT_SECONDS
             return {'queueControls': [], 'items': [self.render_item(user, queue, row,
-                has_next=index + 1 < len(rows) or not snapshot['end'])
+                has_next=index + 1 < len(rows) or not snapshot['end'], duration_deadline=duration_deadline)
                 for index, row in enumerate(rows)]}
         row = self.playback.adjacent(user, queue, occurrence, 1 if action == 'GetNextItem' else -1)
         if row is None:

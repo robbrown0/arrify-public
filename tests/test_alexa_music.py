@@ -1,5 +1,7 @@
 """Native Music Skill API examples: finite/channel queues and tenant isolation."""
 import json
+import threading
+import time
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 from unittest.mock import patch
@@ -23,6 +25,7 @@ class NativeMusicTests(Fixture):
             'approved-track-1': {'kind': 'song', 'query': 'First song'},
             'approved-station-1': {'kind': 'channel', 'query': 'The Spectrum'},
         })
+        self.addCleanup(self.music.close)
         self.music.playback.now = lambda: self.clock
         self.sequence = 0
 
@@ -52,6 +55,130 @@ class NativeMusicTests(Fixture):
         return self.music.gateway(self.event('Alexa.Media.PlayQueue', 'GetView', currentItemReference={
             'namespace': 'Alexa.Audio.PlayQueue', 'name': 'item',
             'value': {'contentId': content, 'queueId': method['id'], 'id': occurrence}}))
+
+    def get_item(self, content, method, occurrence):
+        return self.music.gateway(self.event('Alexa.Media.PlayQueue', 'GetItem', targetItemReference={
+            'namespace': 'Alexa.Audio.PlayQueue', 'name': 'item',
+            'value': {'contentId': content, 'queueId': method['id'], 'id': occurrence}}))
+
+    def test_real_library_technical_durations_reach_initiate_get_item_and_view(self):
+        durations = {1: 344.093, 2: 110.420, 3: 217.574}
+        self.library.technical = lambda tid: {'duration': durations[tid]}
+        self.assertTrue(all('duration' not in row for row in self.library.tracks.values()))
+        content, method, _ = self.start()
+        first = method['firstItem']
+        item = self.get_item(content, method, first['id'])['payload']['item']
+        view = self.view(content, method, first['id'])['payload']['items']
+        self.assertEqual(first['durationInMilliseconds'], 110420)
+        self.assertEqual(item['durationInMilliseconds'], first['durationInMilliseconds'])
+        self.assertEqual(view[0]['id'], first['id'])
+        self.assertEqual([row['durationInMilliseconds'] for row in view], [110420, 344093, 217574])
+        self.assertEqual([row['metadata']['name']['display'] for row in view], ['Second song', 'First song', 'Other song'])
+        self.assertTrue(all('duration' not in row for row in self.library.tracks.values()))
+        self.assertEqual(self.a.db.execute('SELECT count(*) FROM history').fetchone()[0], 0)
+
+    def test_confirmed_row_duration_uses_fast_path_without_technical_io(self):
+        self.library.tracks[2]['duration'] = 43.2
+        with patch.object(self.library, 'technical', create=True, side_effect=AssertionError('Unexpected storage read')) as reader:
+            content, method, _ = self.start()
+            item = self.get_item(content, method, method['firstItem']['id'])['payload']['item']
+        self.assertEqual(item['durationInMilliseconds'], 43200)
+        reader.assert_not_called()
+        self.assertIsNone(self.music.duration_worker)
+
+    def test_invalid_technical_durations_are_omitted_without_guesses(self):
+        for details in (None, 'not metadata', {}, {'duration': None}, {'duration': True},
+                        {'duration': '43.2'}, {'duration': float('nan')}, {'duration': float('inf')},
+                        {'duration': -1}, {'duration': 0}, {'duration': 0.0001}, {'duration': 86401}):
+            with self.subTest(details=details):
+                self.library.technical = lambda tid, value=details: value
+                _, method, _ = self.start()
+                self.assertNotIn('durationInMilliseconds', method['firstItem'])
+                # Completion cleanup belongs to the worker, not the next caller.
+                self.music.duration_worker.submit(lambda: None).result(timeout=1)
+
+    def test_unavailable_technical_metadata_keeps_item_playable_and_errors_private(self):
+        def unavailable(tid):
+            raise OSError('/private/media/location/track.flac is unavailable')
+        self.library.technical = unavailable
+        with self.assertNoLogs(level='WARNING'):
+            _, method, _ = self.start()
+        self.assertNotIn('durationInMilliseconds', method['firstItem'])
+        self.assertNotIn('/private/media', json.dumps(method))
+        self.assertTrue(method['firstItem']['stream']['uri'].startswith(CONFIG['origin']))
+
+    def test_completed_technical_reads_are_not_an_unversioned_duration_cache(self):
+        duration = [31.25]
+        self.library.technical = lambda tid: {'duration': duration[0]}
+        content, method, _ = self.start()
+        self.music.duration_worker.submit(lambda: None).result(timeout=1)
+        with self.music.duration_lock:
+            self.assertEqual(self.music.duration_reads, {})
+        duration[0] = 47.125
+        item = self.get_item(content, method, method['firstItem']['id'])['payload']['item']
+        self.assertEqual(method['firstItem']['durationInMilliseconds'], 31250)
+        self.assertEqual(item['durationInMilliseconds'], 47125)
+
+    def test_slow_view_metadata_has_one_wait_budget_and_never_blocks_playback_on_nas(self):
+        release, entered = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        def slow(tid):
+            entered.set(); release.wait(2)
+            return {'duration': 60}
+        self.library.technical = slow
+        queue = self.music.playback.create(self.user, [1, 2, 3] * 6, label='Slow metadata',
+                                          request='slow-view', content_id='slow-content')
+        row = self.music.playback.window(self.user, queue, upcoming=0)['items'][0]
+        started = time.monotonic()
+        with patch('app.alexa_music.DURATION_WAIT_SECONDS', 0.03):
+            result = self.view('slow-content', {'id': queue}, row['occurrence'])
+        self.assertLess(time.monotonic() - started, 0.2)
+        self.assertTrue(entered.is_set())
+        items = result['payload']['items']
+        self.assertEqual(len(items), 10)
+        self.assertTrue(all('durationInMilliseconds' not in item for item in items))
+        self.assertEqual(self.a.db.execute('SELECT count(*) FROM history').fetchone()[0], 0)
+
+    def test_duration_backlog_is_bounded_and_uses_only_one_storage_reader(self):
+        release, entered = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        readers = set()
+        def slow(tid):
+            readers.add(threading.get_ident()); entered.set(); release.wait(2)
+            return {'duration': 60}
+        self.library.technical = slow
+        with patch('app.alexa_music.DURATION_WAIT_SECONDS', 0.001):
+            for tid in range(1, 67):
+                self.assertIsNone(self.music.duration(tid, {}))
+        self.assertTrue(entered.is_set())
+        self.assertEqual(len(readers), 1)
+        with self.music.duration_lock:
+            self.assertEqual(len(self.music.duration_reads), 64)
+        self.music.close()
+        self.assertIsNone(self.music.duration(100, {}))
+
+    def test_account_freeze_during_technical_read_prevents_item_publication(self):
+        def freeze(tid):
+            with self.a.transaction():
+                self.a.db.execute('UPDATE users SET frozen=1 WHERE id=?', (self.uid,))
+            return {'duration': 344.093}
+        self.library.technical = freeze
+        content = self.search()['payload']['content']['id']
+        reply = self.music.gateway(self.event('Alexa.Media.Playback', 'Initiate', contentId=content))
+        self.assertEqual(reply['payload']['type'], 'INVALID_AUTHORIZATION_CREDENTIAL')
+        self.assertNotIn('stream', json.dumps(reply))
+
+    def test_queue_close_during_technical_read_prevents_item_publication(self):
+        queue = self.music.playback.create(self.user, [1], label='Closed during metadata',
+                                          request='closing-view', content_id='closing-content')
+        row = self.music.playback.window(self.user, queue, upcoming=0)['items'][0]
+        def close(tid):
+            self.music.playback.close(self.user, queue)
+            return {'duration': 344.093}
+        self.library.technical = close
+        reply = self.get_item('closing-content', {'id': queue}, row['occurrence'])
+        self.assertEqual(reply['payload']['type'], 'ITEM_NOT_FOUND')
+        self.assertNotIn('stream', json.dumps(reply))
 
     def test_finite_playlist_plays_every_occurrence_then_ends_without_restarting(self):
         content, method, _ = self.start()
