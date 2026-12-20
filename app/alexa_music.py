@@ -44,10 +44,15 @@ def entities(value):
 
 
 class NativeMusic:
-    def __init__(self, integration, catalog=None):
+    def __init__(self, integration, catalog=None, *, allowed_servers=None):
         self.integration, self.s, self.auth = integration, integration.s, integration.auth
         self.a, self.selector = self.s.accounts, integration.playback
         self.catalog = entities(catalog or {})
+        if allowed_servers is None:
+            allowed_servers = []
+        if not isinstance(allowed_servers, list) or len(allowed_servers) > 8:
+            raise ValueError('Configure a bounded list of operator-owned native servers.')
+        self.allowed_servers = frozenset([self.auth.origin] + [transport.origin(value) for value in allowed_servers])
         self.playback = SpeakerQueues(self.s, self.auth, 'alexa-music', channel_track=self.selector.channel_track)
         with self.a.lock:
             self.a.db.execute('''CREATE TABLE IF NOT EXISTS alexa_music_content(
@@ -61,11 +66,18 @@ class NativeMusic:
             if not supplied:
                 return error_response('INVALID_AUTHORIZATION_CREDENTIAL')
             server, bearer = transport.unpack(supplied)
-            # A native adapter belongs to this server's operator. Other
-            # installations must use their own skill/relay and AWS account.
-            if server != self.auth.origin:
+            # The operator can approve its main/demo origins. Independent
+            # installations still need their own skill/relay and AWS account.
+            if server not in self.allowed_servers:
                 return error_response('INVALID_AUTHORIZATION_CREDENTIAL')
-            return self.local(event, self.auth.identity(bearer))
+            if server == self.auth.origin:
+                return self.local(event, self.auth.identity(bearer))
+            forwarded = json.loads(json.dumps(event))
+            forwarded['payload']['requestContext']['user'].pop('accessToken', None)
+            status, result = transport.request(server, '/api/v1/alexa/music/playback', data=forwarded, bearer=bearer)
+            if status in (401, 403):
+                return error_response('INVALID_AUTHORIZATION_CREDENTIAL')
+            return result if status == 200 else error_response()
         except OAuthError:
             return error_response('INVALID_AUTHORIZATION_CREDENTIAL')
         except (KeyError, TypeError, ValueError, OSError):

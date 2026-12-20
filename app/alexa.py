@@ -53,7 +53,7 @@ def configuration(value, public_origin):
         result['sonos_discovery'] = True
     if value.get('music_enabled') is True:
         result['music_enabled'] = True
-        for key in ('music_catalog_file', 'music_relay_secret_file'):
+        for key in ('music_catalog_file', 'music_relay_secret_file', 'music_allowed_servers'):
             if key in value:
                 result[key] = value[key]
     if value.get('broker_secret_file'):
@@ -96,7 +96,7 @@ class AlexaIntegration:
                 from .alexa_music import NativeMusic
                 from .alexa_music_relay import MusicRelayVerifier
                 catalog = json.loads(read_private(config['music_catalog_file'], 4 * 1024 * 1024)) if config.get('music_catalog_file') else {}
-                self.music = NativeMusic(self, catalog)
+                self.music = NativeMusic(self, catalog, allowed_servers=config.get('music_allowed_servers'))
                 if config.get('music_relay_secret_file'):
                     secret = read_private(config['music_relay_secret_file']).strip()
                     if secret == config.get('broker_secret'):

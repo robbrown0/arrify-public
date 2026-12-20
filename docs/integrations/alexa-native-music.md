@@ -26,9 +26,10 @@ and relay, pointing at their own Arrify HTTPS endpoint. The adapter source and
 CloudFormation renderer ship with Arrify so operators can deploy them in their
 own accounts. This project does not provision a shared native provider funded by the
 original developer's AWS account. The adapter and server reject token envelopes
-for other server origins; there is no native cross-server forwarding. Scoped
-tokens still require validation by the owning server, so the envelope alone
-does not grant access.
+for unapproved server origins. By default only the configured server is approved.
+An operator can explicitly add its own main/demo servers; requests then use the
+selected server's scoped account token. The envelope alone does not grant access,
+and the relay secret is never forwarded to another server.
 
 The current native provider remains a development-only integration for its
 operator's authorized test account. Publishing one skill for everybody would
@@ -84,6 +85,20 @@ The operator's fixed endpoint is `POST /api/v1/alexa/music`; it requires a valid
 single-use relay signature with a short clock window. The local
 `POST /api/v1/alexa/music/playback` endpoint requires the owning server's scoped
 OAuth access token. Relay secrets belong only to that server and its adapter.
+
+For two operator-owned servers, add the secondary HTTPS origin to
+`music_allowed_servers` on the gateway server:
+
+```json
+{"music_allowed_servers": ["https://demo.example.com"]}
+```
+
+Supply the same additional origins as a JSON list in the deployment template's
+`AllowedServerOrigins` parameter. The configured gateway origin is always
+included. Wildcards, private IPs, HTTP URLs and URL paths are rejected. The
+secondary server enables its native backend and validates its own user tokens;
+accounts, queues and media remain on the server selected during account linking.
+This allows an operator's main/demo pair without funding independent installs.
 
 Render the reviewable AWS template with:
 

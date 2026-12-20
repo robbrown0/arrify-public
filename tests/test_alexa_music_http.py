@@ -80,6 +80,11 @@ class NativeMusicHTTPTests(test_alexa.AlexaHTTPTests):
         self.assertIsNone(integration.music)
         self.assertTrue(integration.public()['enabled'])
         self.assertEqual(integration.auth.identity(self.tokens['access_token'])['id'], self.uid)
+        with patch('sys.stderr'):
+            invalid = AlexaIntegration(self.s, {**test_alexa.CONFIG, 'music_enabled': True,
+                                               'music_allowed_servers': ['http://demo.example.com']})
+        self.assertIsNone(invalid.music)
+        self.assertTrue(invalid.public()['enabled'])
 
     def test_disabled_native_endpoint_does_not_disable_custom_linking(self):
         self.http.alexa.music = None

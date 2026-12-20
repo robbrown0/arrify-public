@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 from unittest.mock import patch
 from app.alexa_music import NativeMusic, entities
+from app.alexa_auth import AlexaAuth, OAuthError
 from app.alexa_transport import envelope
 from app.playlists import Playlists
 from test_alexa import CONFIG, Fixture
@@ -145,3 +146,44 @@ class NativeMusicTests(Fixture):
             rejected = self.music.gateway(event)
         self.assertEqual(rejected['payload']['type'], 'INVALID_AUTHORIZATION_CREDENTIAL')
         remote.assert_not_called()
+
+    def test_approved_demo_routes_to_its_own_accounts_queues_and_media(self):
+        demo_origin = 'https://demo.example.com'
+        demo = Fixture()
+        demo.setUp()
+        self.addCleanup(demo.doCleanups)
+        demo.linked()
+        demo.auth = AlexaAuth(demo.a, {**CONFIG, 'origin': demo_origin}, now=lambda: demo.clock)
+        demo_music = NativeMusic(SimpleNamespace(s=demo.s, auth=demo.auth, playback=demo.playback), self.music.catalog)
+        self.music = NativeMusic(self.music.integration, self.music.catalog, allowed_servers=[demo_origin])
+
+        def route(server, path, *, data, bearer):
+            self.assertEqual((server, path), (demo_origin, '/api/v1/alexa/music/playback'))
+            self.assertNotIn('accessToken', data['payload']['requestContext']['user'])
+            try:
+                return 200, demo_music.local(data, demo.auth.identity(bearer))
+            except OAuthError:
+                return 401, {'error': 'invalid_token'}
+
+        event = self.event('Alexa.Media.Search', 'GetPlayableContent',
+                           selectionCriteria={'attributes': [{'type': 'TRACK', 'entityId': 'approved-track-1'}]})
+        event['payload']['requestContext']['user']['accessToken'] = envelope(demo_origin, demo.tokens['access_token'])
+        with patch('app.alexa_music.transport.request', side_effect=route):
+            content = self.music.gateway(event)['payload']['content']['id']
+            event['header'].update(namespace='Alexa.Media.Playback', name='Initiate', messageId='demo-start')
+            event['payload']['contentId'] = content
+            method = self.music.gateway(event)['payload']['playbackMethod']
+            event['payload']['requestContext']['user']['accessToken'] = envelope(demo_origin, self.tokens['access_token'])
+            self.assertEqual(self.music.gateway(event)['payload']['type'], 'INVALID_AUTHORIZATION_CREDENTIAL')
+        self.assertEqual(urlsplit(method['firstItem']['stream']['uri']).hostname, 'demo.example.com')
+        self.assertEqual(self.a.db.execute('SELECT count(*) FROM speaker_queues').fetchone()[0], 0)
+        self.assertEqual(demo.a.db.execute('SELECT count(*) FROM speaker_queues').fetchone()[0], 1)
+        self.assertEqual(self.a.db.execute('SELECT count(*) FROM alexa_music_content').fetchone()[0], 0)
+        self.assertEqual(self.next(content, method, method['firstItem']['id'])['payload']['type'], 'ITEM_NOT_FOUND')
+
+    def test_approved_demo_does_not_allow_an_unlisted_server(self):
+        self.music = NativeMusic(self.music.integration, self.music.catalog, allowed_servers=['https://demo.example.com'])
+        self.test_other_installation_cannot_use_this_operators_native_relay()
+        for values in ('*', ['http://demo.example.com'], ['https://demo.example.com/path'], ['https://127.0.0.1'], ['https://demo.example.com'] * 9):
+            with self.subTest(values=values), self.assertRaises(ValueError):
+                NativeMusic(self.music.integration, self.music.catalog, allowed_servers=values)

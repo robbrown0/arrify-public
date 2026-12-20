@@ -165,6 +165,26 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(output.getvalue(), '')
         self.assertNotIn('private-account-token', json.dumps(result))
 
+    def test_explicit_demo_origin_is_approved_without_opening_other_servers(self):
+        event = json.loads(json.dumps(EVENT))
+        event['payload']['requestContext']['user']['accessToken'] = envelope('https://demo.example.com', 'p' * 43)
+        connection = Connection()
+        result = adapter.forward(event, 'https://music.example.com' + adapter.PATH, SECRET,
+                                 connection=connection, allowed_servers='["https://demo.example.com"]')
+        self.assertEqual(result, RESPONSE)
+        self.assertEqual(connection.requested[1], adapter.PATH)
+        self.assertEqual(adapter.allowed_origins('music.example.com', '["https://demo.example.com"]'),
+                         {'https://music.example.com', 'https://demo.example.com'})
+        event['payload']['requestContext']['user']['accessToken'] = envelope('https://other.example.com', 'p' * 43)
+        with patch.object(adapter.http.client, 'HTTPSConnection') as network, self.assertRaises(PermissionError):
+            adapter.forward(event, 'https://music.example.com' + adapter.PATH, SECRET,
+                            allowed_servers='["https://demo.example.com"]')
+        network.assert_not_called()
+        for values in ('["*"]', '{}', '"*"', '["http://demo.example.com"]', '["https://demo.example.com/path"]',
+                       '["https://127.0.0.1"]', json.dumps(['https://demo.example.com'] * 9)):
+            with self.subTest(config=values), self.assertRaises(ValueError):
+                adapter.allowed_origins('music.example.com', values)
+
     def test_invalid_custom_skill_event_does_not_reach_network(self):
         with patch.object(adapter, 'forward') as forward:
             result = adapter.handler({'request': {'type': 'LaunchRequest'}}, None)
@@ -183,6 +203,7 @@ class AdapterTests(unittest.TestCase):
         self.assertTrue(template()['Parameters']['RelaySecret']['NoEcho'])
         actions = resources['Role']['Properties']['Policies'][0]['PolicyDocument']['Statement'][0]['Action']
         self.assertEqual(set(actions), {'logs:CreateLogStream', 'logs:PutLogEvents'})
+        self.assertEqual(template()['Parameters']['AllowedServerOrigins']['Default'], '[]')
 
     def test_standby_stack_cannot_execute_and_reuses_an_existing_account_budget(self):
         result = template(include_budget=False, standby=True)

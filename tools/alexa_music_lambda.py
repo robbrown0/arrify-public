@@ -15,6 +15,8 @@ def template(include_budget=True, *, standby=False):
         'Parameters': {
             'SkillId': {'Type': 'String', 'AllowedPattern': r'amzn1\.ask\.skill\.[A-Za-z0-9-]{8,128}'},
             'PublisherEndpoint': {'Type': 'String', 'AllowedPattern': r'https://[A-Za-z0-9.-]+/api/v1/alexa/music'},
+            'AllowedServerOrigins': {'Type': 'String', 'Default': '[]', 'MaxLength': 4096,
+                                     'Description': 'JSON list of additional operator-owned HTTPS origins, such as a demo server. Never a wildcard.'},
             'RelaySecret': {'Type': 'String', 'NoEcho': True, 'MinLength': 43, 'MaxLength': 128,
                             'AllowedPattern': '[A-Za-z0-9_-]+'},
             'AlertEmail': {'Type': 'String', 'NoEcho': True, 'AllowedPattern': r'[^\s@]+@[^\s@]+\.[^\s@]+'},
@@ -36,6 +38,7 @@ def template(include_budget=True, *, standby=False):
                 'MemorySize': 128, 'Timeout': 4, 'ReservedConcurrentExecutions': 0 if standby else 2,
                 'Role': {'Fn::GetAtt': ['Role', 'Arn']}, 'Code': {'ZipFile': code},
                 'Environment': {'Variables': {'ARRIFY_MUSIC_ENDPOINT': {'Ref': 'PublisherEndpoint'},
+                                             'ARRIFY_MUSIC_ALLOWED_SERVERS': {'Ref': 'AllowedServerOrigins'},
                                              'ARRIFY_MUSIC_RELAY_SECRET': {'Ref': 'RelaySecret'}}},
                 'Tags': [{'Key': 'Application', 'Value': 'Arrify Music'}]}},
             'AlexaInvoke': {'Type': 'AWS::Lambda::Permission', 'Properties': {
