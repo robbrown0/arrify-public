@@ -190,13 +190,17 @@ class SonosAuth:
             return self.result(access, private_key, row['user_id'])
 
     def bearer_identity(self, access):
-        """Cloud Queue uses the same household-bound token without SOAP headers."""
+        """Cloud Queue and HTTP-header SMAPI share the household-bound token."""
         if not isinstance(access, str) or not SECRET.fullmatch(access):
             raise SonosAuthError()
         with self.a.lock:
-            row = self.a.db.execute('''SELECT x.family,f.user_id FROM sonos_access x
-                JOIN native_families f ON f.id=x.family WHERE x.digest=? AND x.expires>?''',
-                (self.a.digest(access), int(self.now()))).fetchone()
+            row = self.a.db.execute('''SELECT x.family,f.user_id,x.expires FROM sonos_access x
+                JOIN native_families f ON f.id=x.family WHERE x.digest=?''',
+                (self.a.digest(access),)).fetchone()
             if not row or not self.family_valid(row['user_id'], row['family']):
                 raise SonosAuthError()
+            if row['expires'] <= int(self.now()):
+                # HTTP-header authentication requires a 401 challenge so Sonos
+                # can call refreshAuthToken and retry without user interaction.
+                raise SonosAuthError('AuthTokenExpired')
             return {'id': row['user_id'], 'family': row['family']}
