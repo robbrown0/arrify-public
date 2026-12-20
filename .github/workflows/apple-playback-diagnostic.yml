@@ -1,0 +1,42 @@
+name: Exact candidate playback regressions
+on:
+  push:
+    branches: ['diagnose/apple-runner-health-20261220']
+    paths: ['.github/workflows/apple-playback-diagnostic.yml']
+permissions:
+  contents: read
+jobs:
+  playback:
+    runs-on: xcode-27
+    timeout-minutes: 25
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 4f2851a0549b1b81a82572e24aaab4aaf7a4c389
+      - name: Build and execute the three new playback regressions
+        run: |
+          set -o pipefail
+          DEVICE=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(x["udid"] for group in d["devices"].values() for x in group if x["name"].startswith("iPhone")))')
+          ONLY=(
+            -only-testing:ArrifyAppTests/PlaybackTransitionTests/testPrematureEOFRecreatesEngineBeforeRetryingHealthyCachedAudio
+            -only-testing:ArrifyAppTests/PlaybackTransitionTests/testRepeatedPrematureEOFFallsThroughPromptlyAndBypassesExactCacheAfterRelaunch
+            -only-testing:ArrifyAppTests/PlaybackTransitionTests/testPrematureEOFOnStreamingRecoveryRetriesWithoutProgressTimeoutOrQueueAdvance
+          )
+          xcodebuild -jobs 1 -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/critical "${ONLY[@]}" CODE_SIGNING_ALLOWED=NO -parallel-testing-enabled NO build-for-testing
+          xcrun simctl bootstatus "$DEVICE" -b
+          xcodebuild -jobs 1 -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/critical -resultBundlePath build/CriticalPlayback.xcresult "${ONLY[@]}" CODE_SIGNING_ALLOWED=NO -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 120 -maximum-test-execution-time-allowance 180 test-without-building | tee critical-playback.log
+          python3 - <<'PY'
+          import re
+          text = open('critical-playback.log').read()
+          methods = (
+              'testPrematureEOFRecreatesEngineBeforeRetryingHealthyCachedAudio',
+              'testRepeatedPrematureEOFFallsThroughPromptlyAndBypassesExactCacheAfterRelaunch',
+              'testPrematureEOFOnStreamingRecoveryRetriesWithoutProgressTimeoutOrQueueAdvance',
+          )
+          for name in methods:
+              assert re.search(r"Test Case .*\b" + name + r"\]' passed", text), name + ' did not pass'
+          assert '** TEST SUCCEEDED **' in text
+          print('ALL_THREE_EXACT_CANDIDATE_PLAYBACK_REGRESSIONS_PASSED')
+          PY
