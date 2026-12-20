@@ -502,9 +502,9 @@ dialog.action-dialog{width:min(480px,calc(100vw - 32px));padding:28px;box-sizing
 /* Keep the main page scrollable without a visible browser scroll rail. */
 @media screen{html,body{scrollbar-width:none;-ms-overflow-style:none}html::-webkit-scrollbar,body::-webkit-scrollbar{display:none;width:0;height:0}}
 
-/* Monochrome station marks on black, retaining official artwork proportions. */
+/* Full-color official channel covers fill the tile, including their backgrounds. */
 .photo-cover.channel-logo{background:#000}
-.photo-cover.channel-logo img{object-fit:contain;width:100%;height:100%;padding:14%;filter:grayscale(1) invert(1) brightness(1.5)}
+.photo-cover.channel-logo img{object-fit:cover;width:100%;height:100%;padding:0;filter:none}
 
 .channel-credit{margin:28px 0 0;color:var(--muted);font-size:var(--read-caption)}
 .channel-credit a{display:inline-flex;align-items:center;gap:8px;min-height:44px}

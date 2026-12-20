@@ -6,6 +6,7 @@ No player controls, media fetches or credential-bearing URLs leave this module.
 """
 from concurrent.futures import CancelledError, ThreadPoolExecutor, wait
 import http.client
+import json
 import re
 import sqlite3
 import threading
@@ -15,22 +16,30 @@ from xml.etree import ElementTree as E
 
 from .alexa_sonos import query, seconds, PLAYER_TIMEOUT, FRESH_SECONDS, POLL_SECONDS
 from .alexa_sonos_discovery import address, MAX_PLAYERS, SonosDiscovery
+from .alexa_sonos_native_program import xml as program_xml, REFERENCE, RINCON
 
 DIDL = '{urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/}'
 UPNP = '{urn:schemas-upnp-org:metadata-1-0/upnp/}'
 UUID = re.compile(r'RINCON_[A-Fa-f0-9]{12,24}')
 ERRORS = (OSError, ValueError, TypeError, KeyError, LookupError, PermissionError,
-          http.client.HTTPException, E.ParseError, sqlite3.Error, CancelledError)
+          http.client.HTTPException, E.ParseError, sqlite3.Error, CancelledError, RecursionError)
 CREATION_LOCK = threading.Lock()
+
+
+def program_media(ip, deadline):
+    """One fixed read-only action, sharing the observer's original deadline."""
+    from .alexa_sonos_queue_client import call
+    return call(ip, 'GetMediaInfo', {}, deadline)
 
 
 class NativeSonosObserver:
     def __init__(self, service, discovery, *, get=query, clock=time.time,
-                 monotonic=time.monotonic, start=True, owns_discovery=False):
+                 monotonic=time.monotonic, start=True, owns_discovery=False, get_media=program_media):
         self.service, self.discovery = service, discovery
         self.owns_discovery = owns_discovery
         self.origin = urlsplit(service.auth.origin)
         self.get, self.clock, self.monotonic = get, clock, monotonic
+        self.get_media = get_media
         self.lock, self.closed = threading.Lock(), threading.Event()
         self.cached, self.cursor, self.inflight = [], 0, []
         self.workers = ThreadPoolExecutor(max_workers=4, thread_name_prefix='native-sonos-observe')
@@ -111,6 +120,121 @@ class NativeSonosObserver:
         user, proof = self.link(artwork[0].text or '', tid, 'artwork')
         return tid, user, proof, 'artwork'
 
+    def origin_candidate(self, user, coordinator, deadline):
+        legacy = getattr(getattr(getattr(self.service, 's', None), 'alexa', None), 'playback', None)
+        if getattr(self.service, 'program_handoffs', None) is None or legacy is None:
+            return False
+        if not self.service.a.lock.acquire(timeout=max(0, min(.05, deadline - self.monotonic()))):
+            return False
+        try:
+            return self.service.a.db.execute('''SELECT 1 FROM sonos_program_handoffs
+                WHERE native_family=? AND uid=? AND coordinator=?
+                AND phase IN ('uri_sent','play_sent','confirmed') AND expires>? LIMIT 1''',
+                (user['family'], user['id'], coordinator, self.clock())).fetchone() is not None
+        except ERRORS:
+            return False
+        finally:
+            self.service.a.lock.release()
+
+    def origin_record(self, ident, user, coordinator, deadline=None):
+        """Local provenance authorization; never a playback or control signal."""
+        store = getattr(self.service, 'program_handoffs', None)
+        wait = .05 if deadline is None else max(0, min(.05, deadline - self.monotonic()))
+        legacy = getattr(getattr(getattr(self.service, 's', None), 'alexa', None), 'playback', None)
+        if store is None or legacy is None or not self.service.a.lock.acquire(timeout=wait):
+            return None
+        try:
+            record = store.read(ident)
+            if (record is None or record['uid'] != user['id'] or record['native_family'] != user['family']
+                    or record['coordinator'] != coordinator):
+                return None
+            container = store.container(record)
+            store.resolve(user, container)
+            raw = record['evidence']
+            if not isinstance(raw, str) or len(raw) > 65536:
+                return None
+            evidence = json.loads(raw)
+            binding, target = evidence['binding'], evidence['target']
+            household = self.service.a.db.execute('SELECT household FROM sonos_families WHERE family=?',
+                                                 (user['family'],)).fetchone()
+            descriptor = REFERENCE.fullmatch(binding['descriptor'])
+            if (binding['user_id'] != user['id'] or binding['family'] != user['family']
+                    or household is None or household['household'] != record['household']
+                    or binding['seeded_household_digest'] != record['household']
+                    or descriptor is None or type(binding['service_id']) is not int
+                    or int(descriptor[1]) != int(descriptor[2])
+                    or int(descriptor[1]) != binding['service_id'] * 256 + 7):
+                return None
+            return container, binding, target
+        except ERRORS:
+            return None
+        finally:
+            self.service.a.lock.release()
+
+    def program_origin(self, user, coordinator, media, deadline):
+        raw = media.get('CurrentURI', '')
+        if not isinstance(raw, str) or not 1 <= len(raw) <= 4096:
+            return None
+        uri = urlsplit(raw)
+        if uri.scheme != 'x-sonosapi-radio' or uri.netloc or uri.fragment:
+            return None
+        container = unquote(uri.path)
+        kind, ident = self.service.unpack(container)
+        if kind != 'alexa-program' or not re.fullmatch(r'[a-f0-9]{32}', ident):
+            return None
+        resolved = self.origin_record(ident, user, coordinator, deadline)
+        if resolved is None:
+            return None
+        expected, binding, target = resolved
+        params = parse_qs(uri.query, keep_blank_values=True, strict_parsing=True, max_num_fields=4)
+        query = dict(binding['query'])
+        if (expected != container or raw != target['CurrentURI']
+                or set(params) != {'sid', 'flags', 'sn'} or len(binding['query']) != 3
+                or set(query) != set(params) or type(binding['serial']) is not int
+                or any(len(values) != 1 or values[0] != query[key]
+                    or not re.fullmatch(r'[0-9]{1,10}', values[0]) or int(values[0]) > 4294967295
+                    for key, values in params.items())
+                or int(params['sid'][0]) != binding['service_id']
+                or int(params['sn'][0]) != binding['serial']):
+            return None
+        item = program_xml(media.get('CurrentURIMetaData', ''))
+        descriptors = item.findall(DIDL + 'desc')
+        if (len(descriptors) != 1 or descriptors[0].attrib != {'id': 'cdudn', 'nameSpace': RINCON}
+                or descriptors[0].text != binding['descriptor']
+                or unquote(item.get('id', '')) != binding['item_prefix'] + container
+                or item.get('parentID') != binding['parent_id'] or item.get('restricted') != binding['restricted']
+                or item.findtext(UPNP + 'class') != 'object.item.audioItem.audioBroadcast'):
+            return None
+        return {'id': ident, 'uri': self.service.a.digest(raw),
+                'descriptor': self.service.a.digest(descriptors[0].text)}
+
+    def observed_origin(self, player, user, current, track_uri, deadline):
+        if self.monotonic() >= deadline or not self.origin_candidate(user, player['coordinator'], deadline):
+            return None
+        try:
+            first = self.program_origin(user, player['coordinator'], self.get_media(player['address'], deadline), deadline)
+            if first is None or self.monotonic() >= deadline:
+                return None
+            # A normal Sonos selection of the same recording can keep TrackURI
+            # unchanged. Fence the opaque programme source on both sides too.
+            position = self.get(player['address'], 'GetPositionInfo', deadline)
+            if (position.get('TrackURI') != track_uri or self.current(position) != current
+                    or self.monotonic() >= deadline):
+                return None
+            last = self.program_origin(user, player['coordinator'], self.get_media(player['address'], deadline), deadline)
+            return first if first == last and self.monotonic() < deadline else None
+        except ERRORS:
+            return None
+
+    def valid_origin(self, row):
+        try:
+            proof = row['origin']
+            resolved = self.origin_record(proof['id'], {'id': row['user_id'], 'family': row['family']}, row['coordinator'])
+            return bool(resolved and self.service.a.digest(resolved[2]['CurrentURI']) == proof['uri']
+                        and self.service.a.digest(resolved[1]['descriptor']) == proof['descriptor'])
+        except ERRORS:
+            return False
+
     def observe(self, player, deadline):
         deadline = min(deadline, self.monotonic() + PLAYER_TIMEOUT)
         first = self.get(player['address'], 'GetPositionInfo', deadline)
@@ -122,14 +246,19 @@ class NativeSonosObserver:
         last = self.get(player['address'], 'GetPositionInfo', deadline)
         if first.get('TrackURI') != last.get('TrackURI') or self.current(last) != (tid, user, proof, role):
             return None
+        seen = self.clock()
+        origin = self.observed_origin(player, user, (tid, user, proof, role), last.get('TrackURI'), deadline)
         current = self.players().get(player['coordinator'])
         if current is None or current['address'] != player['address']:
             return None
-        return {'user_id': user['id'], 'family': user['family'], 'track': tid,
+        result = {'user_id': user['id'], 'family': user['family'], 'track': tid,
                 'proof': proof, 'role': role, 'coordinator': player['coordinator'],
                 'address': player['address'], 'device': current['name'], 'state': state,
                 'position': seconds(last.get('RelTime')), 'duration': seconds(last.get('TrackDuration')),
-                'seen': self.clock()}
+                'seen': seen}
+        if origin:
+            result['origin'] = origin
+        return result
 
     def refresh(self):
         # A previous bounded batch may still be finishing local authorization.
@@ -177,6 +306,8 @@ class NativeSonosObserver:
             if (current and current['address'] == row['address']
                     and 0 <= now - row['seen'] < FRESH_SECONDS and self.valid(row)):
                 row['device'] = current['name']
+                if row.get('origin') and not self.valid_origin(row):
+                    row.pop('origin')
                 result.append(row)
         return result
 
@@ -229,7 +360,8 @@ def sessions(server):
             track.get('album'), observed['device'], observed['state'], observed['position'],
             observed['duration'] or track.get('duration'), observed['seen'], MUSIC_WINDOW,
             identity, f'{PREFIX}/artwork/{user["id"]}/music/{track["id"]}', 'Sonos')
-        row.update(client_type='sonos', client_ip=observed['address'], client_ip_source='sonos_receiver',
+        row.update(client_type='alexa' if observed.get('origin') else 'sonos',
+                   client_ip=observed['address'], client_ip_source='sonos_receiver',
                    encoding='MP3', encoding_source='delivery_format')
         result.append(row)
     return result

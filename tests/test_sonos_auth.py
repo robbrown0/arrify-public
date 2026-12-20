@@ -81,6 +81,7 @@ class SonosAuthenticationTests(SonosFixture):
 
     def test_expired_access_refreshes_without_invalidating_another_household_player(self):
         issued = self.connect()
+        original = self.sonos.identity(issued['authToken'], self.household)
         self.clock += ACCESS_SECONDS + 1
         with self.assertRaises(SonosAuthError) as caught:
             self.sonos.identity(issued['authToken'], self.household)
@@ -91,6 +92,9 @@ class SonosAuthenticationTests(SonosFixture):
         self.clock += ACCESS_SECONDS
         newer = self.sonos.refresh(issued['privateKey'], self.household)
         self.assertNotEqual(newer['authToken'], fresh['authToken'])
+        self.assertEqual(self.sonos.identity(newer['authToken'], self.household), original)
+        self.assertEqual(newer['userInfo'], issued['userInfo'])
+        self.assertEqual(self.a.db.execute('SELECT count(*) FROM sonos_families').fetchone()[0], 1)
 
     def test_revocation_cannot_be_undone_by_link_polling_or_refresh(self):
         issued = self.connect()

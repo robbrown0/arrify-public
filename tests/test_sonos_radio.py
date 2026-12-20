@@ -8,7 +8,7 @@ from app.speaker_queues import SpeakerQueueError
 from test_sonos_auth import SonosFixture
 
 
-class SonosRadioTests(SonosFixture):
+class SonosRadioFixture(SonosFixture):
     def setUp(self):
         super().setUp()
         self.library.music = SimpleNamespace(
@@ -17,10 +17,13 @@ class SonosRadioTests(SonosFixture):
             radio_pick=lambda slug, history, candidates: history[-1] % 3 + 1 if history else 1)
         self.service = SonosService(self.s, 'https://music.example.com', now=lambda: self.clock)
         credentials = self.connect()
+        self.credentials = credentials
         self.user = self.sonos.identity(credentials['authToken'], self.household)
         self.radio = self.service.radio
         self.container = self.radio.program(self.user, self.radio.channels(self.user)[0])['id']
 
+
+class SonosRadioTests(SonosRadioFixture):
     def test_context_identifies_arrify_with_public_art_without_account_or_technical_labels(self):
         queue = self.radio.session(self.user, self.container, 'attribution')
         context = self.radio.context(self.user, queue)

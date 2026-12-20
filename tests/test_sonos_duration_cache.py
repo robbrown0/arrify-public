@@ -7,18 +7,18 @@ import time
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from app.sonos_media import MAX_DURATION_TRACKS
+from app.sonos_media import MAX_DURATION_TRACKS, MAX_DURATION_READS, MAX_DURATION_FAILURES
 from app.sonos_service import SonosService
 from test_sonos_auth import SonosFixture
 
 
-class SonosDurationCacheTests(SonosFixture):
+class SonosDurationFixture(SonosFixture):
     def setUp(self):
         super().setUp()
         self.credentials = self.connect()
         self.user = self.sonos.identity(self.credentials['authToken'], self.household)
         path = Path(self.directory.name) / 'duration-catalog.db'
-        self.catalog = sqlite3.connect(path, isolation_level=None)
+        self.catalog = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
         self.addCleanup(self.catalog.close)
         self.catalog.executescript('''PRAGMA journal_mode=WAL;
             CREATE TABLE tracks(id INTEGER PRIMARY KEY,modified_ns INTEGER,available INTEGER);
@@ -33,6 +33,7 @@ class SonosDurationCacheTests(SonosFixture):
         self.library.technical = Mock(side_effect=AssertionError('A window must not scan audio tags.'))
         self.service = SonosService(self.s, 'https://music.example.com', now=lambda: self.clock)
         self.media, self.radio = self.service.playback, self.service.radio
+        self.addCleanup(self.media.close)
         self.container = self.radio.program(self.user, self.radio.channels(self.user)[0])['id']
         self.queue = self.radio.session(self.user, self.container, 'duration-cache-session')
 
@@ -44,6 +45,14 @@ class SonosDurationCacheTests(SonosFixture):
         kind, tid = self.service.unpack(item['track']['id']['objectId'])
         self.assertEqual(kind, 'track')
         return int(tid)
+
+
+class SonosDurationCacheTests(SonosDurationFixture):
+    def setUp(self):
+        super().setUp()
+        # These cases isolate committed snapshot/version behavior. Background
+        # reads are exercised separately below, including Radio integration.
+        self.media.warm_durations = Mock(return_value={})
 
     def test_warmed_cache_is_used_without_media_files_or_quality_labels(self):
         self.cache(1, 209.3, sample_rate=96000, bit_depth=24, quality='Lossless')
@@ -142,12 +151,30 @@ class SonosDurationCacheTests(SonosFixture):
         self.assertTrue(acquired.wait(1))
         try:
             start = time.monotonic()
-            self.assertEqual(self.media.cached_durations([1]), {})
+            self.assertEqual(self.media.cached_durations([1]), {1: 209})
             self.assertLess(time.monotonic() - start, .5)
         finally:
             release.set(); worker.join(1)
         self.assertFalse(worker.is_alive())
         self.assertEqual(self.media.cached_durations([1]), {1: 209})
+        self.library.technical.assert_not_called()
+
+    def test_busy_index_lock_does_not_hide_committed_cached_duration(self):
+        self.cache(1, 209.3)
+        acquired, release = threading.Event(), threading.Event()
+        def hold():
+            with self.library.index_lock:
+                acquired.set(); release.wait(5)
+        worker = threading.Thread(target=hold)
+        worker.start()
+        self.assertTrue(acquired.wait(1))
+        try:
+            start = time.monotonic()
+            self.assertEqual(self.media.cached_durations([1]), {1: 209})
+            self.assertLess(time.monotonic() - start, .5)
+        finally:
+            release.set(); worker.join(1)
+        self.assertFalse(worker.is_alive())
         self.library.technical.assert_not_called()
 
     def test_exclusive_sqlite_writer_does_not_make_cache_reads_wait(self):
@@ -196,3 +223,211 @@ class SonosDurationCacheTests(SonosFixture):
         with patch('app.sonos_media.sqlite3.connect', side_effect=AssertionError('Unbounded cache I/O.')):
             with self.assertRaises(ValueError):
                 self.media.cached_durations([1] * (MAX_DURATION_TRACKS + 1))
+
+
+class SonosDurationWarmupTests(SonosDurationFixture):
+    def add_tracks(self, count):
+        for tid in range(4, count + 1):
+            self.library.tracks[tid] = {'id': tid, 'title': 'Track ' + str(tid), 'artist': 'Artist', 'album': 'Album'}
+            self.catalog.execute('INSERT OR IGNORE INTO tracks VALUES(?,1,1)', (tid,))
+
+    def test_fast_first_recording_is_committed_before_the_coherent_window_snapshot(self):
+        before = self.radio.versions(self.user, self.queue)
+        calls = []
+        def technical(tid):
+            self.assertFalse(self.a.lock._is_owned())
+            self.assertFalse(self.library.index_lock._is_owned())
+            self.assertFalse(self.library.music.lock._is_owned())
+            calls.append(tid)
+            self.cache(tid, 200 + tid)
+            return {'duration': 200 + tid}
+        self.library.technical = Mock(side_effect=technical)
+        result = self.media.warm_durations([1, 2, 3], wait_seconds=.75)
+        self.assertEqual(result[1], 201)
+        self.assertEqual(calls[0], 1)
+        after = self.radio.versions(self.user, self.queue)
+        self.assertNotEqual(before['queueVersion'], after['queueVersion'])
+        window = self.radio.window(self.user, self.queue, {'upcomingWindowSize': '0'})
+        self.assertEqual(window['items'][0]['track']['durationMillis'], 201000)
+        self.assertEqual(window['queueVersion'], self.radio.versions(self.user, self.queue)['queueVersion'])
+        self.assertEqual(self.a.db.execute('SELECT count(*) FROM history').fetchone()[0], 0)
+
+    def test_radio_handoff_warms_a_cold_current_before_serializing_its_duration(self):
+        self.library.tracks[1]['title'] = 'Shower The People'
+        self.library.tracks[2]['title'] = 'Little Lies'
+        self.library.tracks[3]['title'] = 'Someone Saved My Life Tonight'
+        self.cache(2, 218.0702)
+        durations = {1: 271.9086, 3: 407.458}
+        def technical(tid):
+            self.assertFalse(self.a.lock._is_owned())
+            self.cache(tid, durations[tid])
+            return {'duration': durations[tid]}
+        self.library.technical = Mock(side_effect=technical)
+        first = self.radio.window(self.user, self.queue, {'upcomingWindowSize': '2'})
+        self.assertEqual(first['items'][0]['track']['durationMillis'], 272000)
+        self.assertEqual(first['items'][1]['track']['durationMillis'], 218000)
+        next_current = first['items'][2]['id']
+        advanced = self.radio.window(self.user, self.queue,
+            {'itemId': next_current, 'previousWindowSize': '1', 'upcomingWindowSize': '0'})
+        current = next(row for row in advanced['items'] if row['id'] == next_current)
+        self.assertEqual(current['track']['durationMillis'], 407000)
+        self.assertEqual(advanced['queueVersion'], self.radio.versions(self.user, self.queue)['queueVersion'])
+
+    def test_slow_current_read_has_a_bounded_wait_and_is_coalesced(self):
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        def technical(tid):
+            entered.set(); release.wait(5)
+            self.cache(tid, 217)
+            return {'duration': 217}
+        self.library.technical = Mock(side_effect=technical)
+        start = time.monotonic()
+        self.assertEqual(self.media.warm_durations([1], wait_seconds=.03), {})
+        self.assertLess(time.monotonic() - start, .4)
+        self.assertTrue(entered.wait(1))
+        self.assertEqual(self.media.warm_durations([1], wait_seconds=.01), {})
+        start = time.monotonic()
+        self.assertEqual(self.media.warm_durations([1], wait_seconds=10), {})
+        self.assertLess(time.monotonic() - start, 1.25)  # Caller cannot widen the .75s wait budget.
+        self.library.technical.assert_called_once_with(1)
+        release.set()
+        self.media.close()
+        self.assertEqual(self.media.cached_durations([1]), {1: 217})
+
+    def test_new_current_moves_ahead_of_queued_lookahead_without_unbounded_jobs(self):
+        self.add_tracks(40)
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        calls = []
+        def technical(tid):
+            calls.append(tid)
+            if tid == 1:
+                entered.set(); release.wait(5)
+            self.cache(tid, 100 + tid)
+            return {'duration': 100 + tid}
+        self.library.technical = Mock(side_effect=technical)
+        self.media.warm_durations(list(range(1, 31)), wait_seconds=0)
+        self.assertTrue(entered.wait(1))
+        for _ in range(50):
+            self.media.warm_durations(list(range(30, 41)), wait_seconds=0)
+            with self.media.duration_lock:
+                self.assertLessEqual(len(self.media.duration_reads), MAX_DURATION_READS)
+                self.assertLessEqual(len(self.media.duration_queue), MAX_DURATION_READS - 1)
+        release.set()
+        self.assertEqual(self.media.warm_durations([30], wait_seconds=.75), {30: 130})
+        self.assertEqual(calls[:2], [1, 30])
+
+    def test_global_lock_owners_cannot_start_background_file_reads(self):
+        self.library.technical = Mock(return_value={'duration': 200})
+        for lock in (self.a.lock, self.library.index_lock, self.library.music.lock):
+            with lock:
+                self.assertEqual(self.media.warm_durations([1], wait_seconds=.75), {})
+        self.library.technical.assert_not_called()
+        self.assertIsNone(self.media.duration_thread)
+
+    def test_failed_read_is_cooled_down_but_a_new_file_revision_can_retry(self):
+        self.library.technical = Mock(side_effect=ValueError('private source path'))
+        self.assertEqual(self.media.warm_durations([1], wait_seconds=.75), {})
+        for _ in range(5):
+            self.assertEqual(self.media.warm_durations([1], wait_seconds=.01), {})
+        self.library.technical.assert_called_once_with(1)
+        self.catalog.execute('UPDATE tracks SET modified_ns=2 WHERE id=1')
+        def technical(tid):
+            self.cache(tid, 230, modified=2)
+            return {'duration': 230}
+        self.library.technical = Mock(side_effect=technical)
+        self.assertEqual(self.media.warm_durations([1], wait_seconds=.75), {1: 230})
+        self.library.technical.assert_called_once_with(1)
+
+    def test_file_revision_change_during_read_never_publishes_the_old_duration(self):
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        def technical(tid):
+            entered.set(); release.wait(5)
+            self.cache(tid, 180, modified=1)
+            return {'duration': 180}
+        self.library.technical = Mock(side_effect=technical)
+        self.assertEqual(self.media.warm_durations([1], wait_seconds=.01), {})
+        self.assertTrue(entered.wait(1))
+        self.catalog.execute('UPDATE tracks SET modified_ns=2 WHERE id=1')
+        release.set()
+        self.media.close()
+        self.assertEqual(self.media.cached_durations([1]), {})
+
+    def test_close_drains_the_active_reader_and_cancels_queued_reads_before_database_close(self):
+        entered, release, closed = threading.Event(), threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        calls = []
+        def technical(tid):
+            calls.append(tid); entered.set(); release.wait(5)
+            self.cache(tid, 180)
+            return {'duration': 180}
+        self.library.technical = Mock(side_effect=technical)
+        self.media.warm_durations([1, 2, 3], wait_seconds=0)
+        self.assertTrue(entered.wait(1))
+        def close():
+            self.media.close(); closed.set()
+        closer = threading.Thread(target=close)
+        closer.start()
+        self.assertFalse(closed.wait(.03))
+        release.set(); closer.join(1)
+        self.assertTrue(closed.is_set())
+        self.assertEqual(calls, [1])
+        self.assertFalse(self.media.duration_reads)
+        self.assertFalse(self.media.duration_queue)
+        self.assertFalse(self.media.duration_thread.is_alive())
+        self.assertEqual(self.media.warm_durations([2], wait_seconds=.75), {})
+        self.assertEqual(calls, [1])
+
+    def test_unavailable_tracks_and_invalid_waits_do_not_schedule_or_guess(self):
+        self.catalog.execute('UPDATE tracks SET available=0 WHERE id=1')
+        self.library.technical = Mock(return_value={'duration': 200})
+        self.assertEqual(self.media.warm_durations([1], wait_seconds=.75), {})
+        self.library.technical.assert_not_called()
+        for value in (-1, True, None, float('nan'), float('inf')):
+            with self.assertRaises(ValueError):
+                self.media.warm_durations([2], wait_seconds=value)
+        with self.assertRaises(ValueError):
+            self.media.warm_durations([2] * (MAX_DURATION_TRACKS + 1))
+
+    def test_worker_start_failure_leaves_no_queued_work_or_lifecycle_hazard(self):
+        with patch('app.sonos_media.threading.Thread.start', side_effect=RuntimeError('no worker available')):
+            self.assertEqual(self.media.warm_durations([1, 2], wait_seconds=.75), {})
+        self.assertFalse(self.media.duration_reads)
+        self.assertFalse(self.media.duration_queue)
+        self.assertTrue(self.media.duration_closed)
+        self.assertIsNone(self.media.duration_thread)
+        self.library.technical.assert_not_called()
+        self.media.close()
+
+    def test_negative_cache_remains_bounded_and_never_returns_invalid_duration(self):
+        self.add_tracks(MAX_DURATION_FAILURES + 5)
+        self.library.technical = Mock(return_value={'duration': None})
+        for tid in range(1, MAX_DURATION_FAILURES + 6):
+            self.assertEqual(self.media.warm_durations([tid], wait_seconds=.75), {})
+        self.assertLessEqual(len(self.media.duration_failures), MAX_DURATION_FAILURES)
+        self.assertFalse(self.media.duration_reads)
+
+    def test_real_library_technical_read_warms_cache_without_global_lock_file_work(self):
+        import wave
+        from app.library import Library
+        from types import MethodType
+        filename = Path(self.directory.name) / 'one-second.wav'
+        with wave.open(str(filename), 'wb') as audio:
+            audio.setnchannels(1); audio.setsampwidth(2); audio.setframerate(8000)
+            audio.writeframes(b'\0\0' * 8000)
+        self.library.music.db = self.catalog
+        self.library.music._track_file = Mock(return_value=({'modified_ns': 1}, str(filename)))
+        self.library.music.track_quality = Mock(return_value={})
+        self.library.technical = MethodType(Library.technical, self.library)
+        from app.library import TinyTag
+        original = TinyTag.get
+        def read(*args, **kwargs):
+            self.assertFalse(self.a.lock._is_owned())
+            self.assertFalse(self.library.index_lock._is_owned())
+            self.assertFalse(self.library.music.lock._is_owned())
+            return original(*args, **kwargs)
+        with patch('app.library.TinyTag.get', side_effect=read) as scan:
+            self.assertEqual(self.media.warm_durations([1], wait_seconds=.75), {1: 1})
+        self.assertEqual(scan.call_count, 1)
+        self.assertEqual(self.media.cached_durations([1]), {1: 1})

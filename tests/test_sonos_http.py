@@ -61,6 +61,70 @@ class SonosHTTPTests(test_alexa.AlexaHTTPTests):
         login = self.linked_sonos()
         self.assertEqual(self.soap('getMetadata', {'id': 'root'}, login)[0], 200)
 
+    def test_root_browse_uses_native_tokens_and_never_starts_playback(self):
+        path = '/api/v1/sonos/browse'
+        for token in (None, self.tokens['access_token'], 'invalid'):
+            headers = {'Authorization': 'Bearer ' + token} if token else {}
+            self.assertEqual(self.request('GET', path, headers=headers)[0], 401)
+        login = self.linked_sonos()
+        headers = {'Authorization': 'Bearer ' + login['token'], 'X-Sonos-Device-Id': self.home}
+        status, raw = self.request('GET', path, headers=headers)
+        self.assertEqual(status, 200)
+        page = json.loads(raw)
+        self.assertEqual(page['id'], {'objectId': 'root'})
+        self.assertEqual(page['views'][0]['displayType'], 'arrifyGrid')
+        self.assertEqual(len(page['views'][0]['items']), 5)
+        self.assertEqual(self.last_headers['Cache-Control'], 'no-store')
+        self.assertEqual(self.a.db.execute('SELECT count(*) FROM speaker_queues').fetchone()[0], 0)
+        self.assertEqual(self.a.db.execute('SELECT count(*) FROM history').fetchone()[0], 0)
+        self.assertEqual(self.request('GET', path, headers={**headers, 'X-Sonos-Device-Id': 'another-household'})[0], 401)
+        self.clock += 3601
+        self.assertEqual(self.request('GET', path, headers=headers)[0], 401)
+        status, response = self.soap('refreshAuthToken', login=login)
+        self.assertEqual(status, 200)
+        headers['Authorization'] = 'Bearer ' + response.findtext('.//{' + NS + '}authToken')
+        self.assertEqual(self.request('GET', path, headers=headers)[0], 200)
+        family = self.http.sonos.auth.bearer_identity(headers['Authorization'][7:])['family']
+        NativeSessions(self.a).revoke(self.uid, family)
+        self.assertEqual(self.request('GET', path, headers=headers)[0], 401)
+
+    def test_smapi_header_tokens_preserve_household_and_duplicate_credential_checks(self):
+        login = self.linked_sonos()
+        headers = {'Authorization': 'Bearer ' + login['token'], 'X-Sonos-Device-Id': self.home}
+        self.assertEqual(self.soap('getMetadata', {'id': 'root'}, headers=headers)[0], 200)
+        self.assertEqual(self.soap('getMetadata', {'id': 'root'}, login, headers=headers)[0], 200)
+        self.assertEqual(self.soap('getMetadata', {'id': 'root'}, login,
+            headers={**headers, 'X-Sonos-Device-Id': 'another-household'})[0], 500)
+        self.assertEqual(self.soap('getMetadata', {'id': 'root'}, login,
+            headers={'Authorization': 'Bearer invalid'})[0], 500)
+        other_home = 'another-household'
+        auth = self.http.sonos.auth
+        link = auth.begin(other_home)
+        web = self.a.login('bobby', test_alexa.PASSWORD)
+        auth.approve(link['linkCode'], web)
+        other = auth.poll(link['linkCode'], link['linkDeviceId'], other_home)
+        status, root = self.soap('getMetadata', {'id': 'root'}, login,
+            headers={'Authorization': 'Bearer ' + other['authToken']})
+        self.assertEqual(status, 500)
+        self.assertEqual(root.findtext('.//faultcode'), 'Client.LoginUnauthorized')
+
+    def test_expired_smapi_header_token_keeps_the_documented_refresh_response(self):
+        login = self.linked_sonos()
+        self.clock += 3601
+        status, root = self.soap('getMetadata', {'id': 'root'},
+            {'key': login['key'], 'householdId': self.home}, headers={'Authorization': 'Bearer ' + login['token']})
+        self.assertEqual(status, 500)
+        self.assertEqual(root.findtext('.//faultcode'), 'Client.TokenRefreshRequired')
+        fresh = root.findtext('.//{' + NS + '}authToken')
+        self.assertEqual(self.soap('getMetadata', {'id': 'root'}, headers={'Authorization': 'Bearer ' + fresh})[0], 200)
+
+    def test_category_images_are_public_native512px_tiles(self):
+        for name in ('tracks', 'artists', 'albums', 'playlists', 'channels'):
+            status, raw = self.request('GET', '/sonos-assets/category-' + name + '.png?v=browse-v1')
+            self.assertEqual(status, 200)
+            self.assertEqual(raw[:8], b'\x89PNG\r\n\x1a\n')
+            self.assertEqual(struct.unpack('>II', raw[16:24]), (512, 512))
+
     def test_native_media_supports_head_range_and_revocation_without_queue_replacement(self):
         audio = Path(self.directory.name) / 'sonos.mp3'
         audio.write_bytes(b'ID3' + b'a' * 253)

@@ -159,6 +159,8 @@ class SonosService:
                 fingerprint TEXT NOT NULL,version TEXT NOT NULL)''')
         from .sonos_radio import SonosRadio
         self.radio = SonosRadio(self)
+        from .sonos_program_handoffs import SonosProgramHandoffs
+        self.program_handoffs = SonosProgramHandoffs(self, clock=self.auth.now)
         from .sonos_reporting import SonosReporting
         self.reporting = SonosReporting(self)
 
@@ -183,6 +185,9 @@ class SonosService:
         if len(result) > 128:
             raise ValueError('Sonos object ID too long.')
         return result
+
+    def close(self):
+        self.playback.close()
 
     def unpack(self, value):
         if not isinstance(value, str) or len(value) > 128 or not value.startswith(self.prefix):
@@ -218,7 +223,7 @@ class SonosService:
                 'mimeType': 'audio/mpeg', 'trackMetadata': details}
 
     def collection(self, user, kind, ident, label, *, tid=None):
-        result = {'id': self.object_id(kind, ident), 'itemType': {'playlist': 'playlist', 'album': 'album', 'artist': 'artist'}[kind],
+        result = {'id': self.object_id(kind, ident), 'itemType': {'playlist': 'playlist', 'curated': 'playlist', 'album': 'album', 'artist': 'artist'}[kind],
                   'title': str(label)[:200], 'canPlay': True, 'canEnumerate': True, 'readOnly': True}
         if tid is not None:
             result['_art_tid'] = tid
@@ -238,9 +243,58 @@ class SonosService:
         playlists = Playlists(self.a, self.s.library)
         return {p['id']: p for p in playlists.rows(user['id']) + playlists.rows(user['id'], 'shared')}
 
+    def curated_collections(self):
+        # Match Arrify's finite collection inventory. Personal station hiding
+        # applies to channels, which remain in the separate radio namespace.
+        return [dict(row) for row in self.s.library.collections()
+                if row.get('section', 'playlists') in ('playlists', 'moods')
+                and not row.get('hidden') and row.get('slug') != 'jazz-for-sleep'
+                and isinstance(row.get('slug'), str)
+                and re.fullmatch(r'[a-z0-9][a-z0-9-]{0,71}', row['slug'])]
+
+    def curated_selection(self, slug):
+        row = next((row for row in self.curated_collections() if row['slug'] == slug), None)
+        if row is None:
+            raise LookupError('Unknown Sonos curated collection.')
+        return row
+
+    def curated_ids(self, row):
+        # Use the installed library's committed/cached selection helper. Do
+        # not shuffle, deduplicate, scan files or borrow personal playlist IDs.
+        ids = self.s.library.collection_ids(row['slug'])
+        with self.s.library.index_lock:
+            return [tid for tid in ids if type(tid) is int and tid in self.s.library.tracks]
+
+    def curated_entry(self, user, row):
+        # Library cover URLs require app login. Resolve only a known local
+        # track reference, then mint the existing household-scoped Sonos URL.
+        covers = [row.get('artwork')]
+        if isinstance(row.get('artworks'), (list, tuple)):
+            covers.extend(row['artworks'])
+        tid = None
+        for cover in covers:
+            if not isinstance(cover, str) or len(cover) > 2048:
+                continue
+            try:
+                parsed = urlsplit(cover)
+            except ValueError:
+                continue
+            match = re.fullmatch(r'/api/v1/artwork/([0-9]+)', parsed.path)
+            if parsed.scheme or parsed.netloc or not match:
+                continue
+            candidate = int(match[1])
+            with self.s.library.index_lock:
+                if candidate in self.s.library.tracks:
+                    tid = candidate
+                    break
+        return self.collection(user, 'curated', row['slug'], row['name'], tid=tid)
+
     def last_update(self, user):
+        curated = [self.a.digest(json.dumps([row['slug'], row['name'], row.get('section'),
+            row.get('artwork'), row.get('artworks'), self.curated_ids(row)], separators=(',', ':')))
+            for row in self.curated_collections()]
         fingerprints = {'catalog': [getattr(self.s.library, 'last_refresh_success', None), len(self.s.library.tracks),
-                                    'browse-presentation:2'],
+                                    'browse-presentation:3', curated],
                         'favorites': [[(p['id'], p['edit_revision']) for p in self.visible_playlists(user).values()],
                                       self.radio.channels(user)]}
         result = {}
@@ -256,28 +310,38 @@ class SonosService:
         result['pollInterval'] = 120
         return result
 
+    def folder(self, key, title, kind):
+        result = {'id': key, 'itemType': kind}
+        if key != 'tracks':
+            result['displayType'] = 'arrifyGrid'
+        result.update(title=title, canPlay=False,
+                      albumArtURI=self.auth.origin + '/sonos-assets/category-' + key + '.png?v=browse-v1')
+        return result
+
     def browse(self, user, ident, index=0, count=100, recursive=False, term=None):
         if type(index) is not int or type(count) is not int or not 0 <= index <= 1000000 or not 1 <= count <= 100:
             raise ValueError('Choose a bounded Sonos page.')
         entries, tracks = [], False
-        rows = [] if ident in ('root', 'search', 'playlists', 'channels', 'stations') else self.rows()
+        rows = []
         if ident == 'root':
-            entries = [{'id': key, 'itemType': kind, 'title': title, 'canPlay': False}
-                       for key, title, kind in ROOT_COLLECTIONS]
+            entries = [self.folder(key, title, kind) for key, title, kind in ROOT_COLLECTIONS]
         elif ident == 'search':
             entries = [{'id': key, 'itemType': 'search', 'title': title} for key, title in
                        (('tracks', 'Songs'), ('artists', 'Artists'), ('albums', 'Albums'),
                         ('playlists', 'Playlists'), ('stations', 'Stations'))]
         elif ident in ('artists', 'albums'):
+            rows = self.rows()
             kind = ident[:-1]
             groups = {}
             for row in rows:
                 groups.setdefault(self.group_id(row, kind), row)
             entries = [self.collection(user, kind, key, row.get(kind) or 'Unknown ' + kind, tid=row['id']) for key, row in groups.items()]
         elif ident == 'playlists':
-            entries = [self.collection(user, 'playlist', row['id'], row['name'],
-                                       tid=row['track_ids'][0] if row['track_ids'] else None)
-                       for row in self.visible_playlists(user).values()]
+            personal = [self.collection(user, 'playlist', row['id'], row['name'],
+                                        tid=row['track_ids'][0] if row['track_ids'] else None)
+                        for row in self.visible_playlists(user).values()]
+            personal.sort(key=lambda row: (row['title'].casefold(), row['id']))
+            entries = [self.curated_entry(user, row) for row in self.curated_collections()] + personal
         elif ident in ('channels', 'stations'):
             programs = [self.radio.program(user, definition) for definition in self.radio.channels(user)]
             if term is not None:
@@ -289,12 +353,16 @@ class SonosService:
         else:
             tracks = True
             if ident == 'tracks':
+                rows = self.rows()
                 ids = [row['id'] for row in sorted(rows, key=lambda row: (str(row.get('title', '')).casefold(), row['id']))]
             else:
                 kind, selected = self.unpack(ident)
                 if kind == 'playlist':
                     ids = Playlists(self.a, self.s.library).get(user['id'], int(selected))['track_ids']
+                elif kind == 'curated':
+                    ids = self.curated_ids(self.curated_selection(selected))
                 elif kind in ('artist', 'album'):
+                    rows = self.rows()
                     ids = [row['id'] for row in rows if self.group_id(row, kind) == selected]
                     if not ids:
                         raise LookupError('Unknown Sonos collection.')
@@ -329,7 +397,7 @@ class SonosService:
         if not tracks:
             if term is not None:
                 entries = [row for row in entries if term.casefold() in row['title'].casefold()]
-            if ident not in ('root', 'search'):
+            if ident not in ('root', 'search', 'playlists'):
                 entries.sort(key=lambda row: (row['title'].casefold(), row['id']))
             total = len(entries)
             entries = self.present_collections(user, entries[index:index + count])
@@ -339,18 +407,24 @@ class SonosService:
     def extended(self, user, ident):
         folder = next((row for row in ROOT_COLLECTIONS if row[0] == ident), None)
         if folder:
-            return {'mediaCollection': {'id': folder[0], 'itemType': folder[2],
-                                       'title': folder[1], 'canPlay': False}}
+            return {'mediaCollection': self.folder(folder[0], folder[1], folder[2])}
         kind, selected = self.unpack(ident)
         if kind == 'track':
             return {'mediaMetadata': self.track(user, int(selected), technical=True),
                     'relatedText': {'id': ident, 'type': 'ARRIFY_AUDIO_FORMAT'}}
         if kind == 'channel':
             return {'mediaMetadata': self.radio.program(user, self.radio.definition(user, ident))}
+        if kind == 'alexa-program':
+            try:
+                return {'mediaMetadata': self.program_handoffs.program(user, ident)}
+            except PermissionError:
+                raise SonosAuthError() from None
         if kind == 'playlist':
             row = Playlists(self.a, self.s.library).get(user['id'], int(selected))
             result = self.collection(user, kind, selected, row['name'],
                                      tid=row['track_ids'][0] if row['track_ids'] else None)
+        elif kind == 'curated':
+            result = self.curated_entry(user, self.curated_selection(selected))
         elif kind in ('artist', 'album'):
             row = next((row for row in self.rows() if self.group_id(row, kind) == selected), None)
             if row is None:
@@ -360,7 +434,21 @@ class SonosService:
             raise LookupError('Unknown Sonos item.')
         return {'mediaCollection': self.present_collections(user, [result])[0]}
 
-    def dispatch(self, raw, soap_action, *, playback_id='smapi', client='other'):
+    def request_identity(self, login, bearer=None, household_id=None):
+        """Accept Sonos' configured HTTP token transport with the same fences."""
+        if bearer is None:
+            return self.auth.identity(login.get('token'), login.get('householdId'))
+        households = list(dict.fromkeys(value for value in (login.get('householdId'), household_id) if value))
+        user = (self.auth.identity(bearer, households[0]) if households
+                else self.auth.bearer_identity(bearer))
+        for household in households[1:]:
+            if self.auth.identity(bearer, household) != user:
+                raise SonosAuthError()
+        if login.get('token') and self.auth.identity(login['token'], login.get('householdId')) != user:
+            raise SonosAuthError()
+        return user
+
+    def dispatch(self, raw, soap_action, *, playback_id='smapi', client='other', bearer=None, household_id=None):
         action = 'unknown'
         diagnostics, service_id = {}, None
         try:
@@ -383,7 +471,7 @@ class SonosService:
                 result = None
             else:
                 try:
-                    user = self.auth.identity(login.get('token'), login.get('householdId'))
+                    user = self.request_identity(login, bearer, household_id)
                 except SonosAuthError as error:
                     if error.code == 'AuthTokenExpired' and login.get('key'):
                         startup_log(action, 500, client)
@@ -415,6 +503,12 @@ class SonosService:
                     kind, ident = self.unpack(args.get('id'))
                     if kind == 'channel' and action == 'getMediaMetadata':
                         result = self.radio.program(user, self.radio.definition(user, args['id']))
+                        return 200, reply(action, result)
+                    if kind == 'alexa-program' and action == 'getMediaMetadata':
+                        try:
+                            result = self.program_handoffs.program(user, args['id'])
+                        except PermissionError:
+                            raise SonosAuthError() from None
                         return 200, reply(action, result)
                     if kind != 'track':
                         raise LookupError('Unknown Sonos track.')

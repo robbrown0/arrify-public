@@ -18,6 +18,7 @@ AV_ACTIONS = {
     'GetPositionInfo': (), 'GetTransportInfo': (), 'GetMediaInfo': (),
     'SetAVTransportURI': ('CurrentURI', 'CurrentURIMetaData'),
     'Play': ('Speed',), 'Pause': (), 'Stop': (), 'Seek': ('Unit', 'Target'),
+    'Next': (), 'Previous': (),
 }
 QUEUE_ACTIONS = {
     'CreateQueue': ('QueueOwnerID', 'QueueOwnerContext', 'QueuePolicy'),

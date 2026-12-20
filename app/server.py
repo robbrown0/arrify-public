@@ -917,6 +917,7 @@ def main():
     try:server.serve_forever()
     finally:
         if server.audiobooks:server.audiobooks.close()
+        if server.sonos:server.sonos.close()
         server.live_activities.close();server.native_media.close();server.server_close()
 
 if __name__=='__main__': main()

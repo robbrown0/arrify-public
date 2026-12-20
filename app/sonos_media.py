@@ -1,5 +1,7 @@
 """Household-scoped Sonos media links, independent of Alexa and phone queues."""
 import base64
+from collections import OrderedDict, deque
+from concurrent.futures import Future
 from contextlib import closing
 import hmac
 import json
@@ -7,6 +9,8 @@ import math
 from pathlib import Path
 import secrets
 import sqlite3
+import threading
+import time
 from urllib.parse import urlencode
 from .sonos_auth import SECRET, SonosAuthError
 
@@ -15,11 +19,20 @@ MAX_LINKS = 8192
 # Programmed radio retains up to 128 previous occurrences plus the requested
 # occurrence and a maximum 32-item lookahead. Never scan the entire catalog.
 MAX_DURATION_TRACKS = 161
+MAX_DURATION_READS = 16
+MAX_DURATION_FAILURES = 128
+DURATION_WAIT_SECONDS = .15
+MAX_DURATION_WAIT_SECONDS = .75
+DURATION_FAILURE_SECONDS = 30
 
 
 class SonosMedia:
     def __init__(self, server, auth):
         self.s, self.a, self.auth = server, server.accounts, auth
+        self.duration_lock = threading.Condition(threading.RLock())
+        self.duration_reads, self.duration_queue = {}, deque()
+        self.duration_failures = OrderedDict()
+        self.duration_thread, self.duration_closed = None, False
         with self.a.lock:
             self.a.db.execute('''CREATE TABLE IF NOT EXISTS sonos_media_links(
                 id TEXT PRIMARY KEY, family TEXT NOT NULL REFERENCES native_families(id) ON DELETE CASCADE,
@@ -29,45 +42,44 @@ class SonosMedia:
     def cached_durations(self, tids):
         """Read only committed, current-file cache rows; never touch audio files.
 
-        Both Python locks are nonblocking and the separate read-only SQLite
-        connection has no busy wait. A busy/missing/invalid cache remains unknown
-        rather than delaying a window or borrowing an unfinished writer batch.
+        The optional in-memory snapshot is nonblocking. Committed SQLite rows
+        remain readable while another thread owns the catalog's Python lock;
+        the separate connection never borrows that writer's pending batch.
         """
+        return self._duration_snapshot(tids)[0]
+
+    def _duration_snapshot(self, tids):
         if (not isinstance(tids, (list, tuple)) or len(tids) > MAX_DURATION_TRACKS
                 or any(type(tid) is not int or tid <= 0 for tid in tids)):
             raise ValueError('Choose a bounded Sonos duration snapshot.')
         tids = list(dict.fromkeys(tids))
         if not tids:
-            return {}
+            return {}, {}
         library = self.s.library
-        durations = {}
-        if not library.index_lock.acquire(blocking=False):
-            return durations
-        try:
-            for tid in tids:
-                duration = library.tracks.get(tid, {}).get('duration')
-                if self.duration(duration):
-                    durations[tid] = max(1, round(duration))
-        finally:
-            library.index_lock.release()
+        durations, revisions = {}, {}
+        if library.index_lock.acquire(blocking=False):
+            try:
+                for tid in tids:
+                    duration = library.tracks.get(tid, {}).get('duration')
+                    if self.duration(duration):
+                        durations[tid] = max(1, round(duration))
+            finally:
+                library.index_lock.release()
         music = getattr(library, 'music', None)
-        lock, path = getattr(music, 'lock', None), getattr(music, 'database_path', None)
-        if not lock or not isinstance(path, (str, Path)) or not Path(path).is_absolute():
-            return durations
-        if not lock.acquire(blocking=False):
-            return durations
+        path = getattr(music, 'database_path', None)
+        if not isinstance(path, (str, Path)) or not Path(path).is_absolute():
+            return durations, revisions
         try:
             with closing(sqlite3.connect(Path(path).as_uri() + '?mode=ro', uri=True,
                     timeout=0, isolation_level=None)) as reader:
                 reader.execute('PRAGMA trusted_schema=OFF')
-                rows = reader.execute('''SELECT d.track_id,d.payload FROM arrify_audio_details d
-                    JOIN tracks t ON t.id=d.track_id AND t.modified_ns=d.modified_ns
+                rows = reader.execute('''SELECT t.id,t.modified_ns,d.payload FROM tracks t
+                    LEFT JOIN arrify_audio_details d ON d.track_id=t.id AND t.modified_ns=d.modified_ns
                     WHERE t.available=1 AND t.id IN (''' + ','.join('?' for _ in tids) + ')', tids).fetchall()
         except (sqlite3.DatabaseError, OSError):
-            return durations
-        finally:
-            lock.release()
-        for tid, raw in rows:
+            return durations, revisions
+        for tid, revision, raw in rows:
+            revisions[tid] = revision
             if not isinstance(raw, str) or len(raw) > 16384:
                 continue
             try:
@@ -77,7 +89,119 @@ class SonosMedia:
             duration = details.get('duration') if isinstance(details, dict) else None
             if self.duration(duration):
                 durations[tid] = max(1, round(duration))
+        return durations, revisions
+
+    def _duration_finished(self, key, future):
+        with self.duration_lock:
+            if self.duration_reads.get(key) is future:
+                self.duration_reads.pop(key)
+            if not future.cancelled():
+                try:
+                    details = future.result()
+                    valid = isinstance(details, dict) and self.duration(details.get('duration'))
+                except BaseException:
+                    valid = False
+                if not valid:
+                    self.duration_failures[key] = time.monotonic() + DURATION_FAILURE_SECONDS
+                    self.duration_failures.move_to_end(key)
+                    while len(self.duration_failures) > MAX_DURATION_FAILURES:
+                        self.duration_failures.popitem(last=False)
+            self.duration_lock.notify_all()
+
+    def _duration_worker(self):
+        while True:
+            with self.duration_lock:
+                while not self.duration_queue and not self.duration_closed:
+                    self.duration_lock.wait()
+                if self.duration_closed:
+                    return
+                key, future, reader = self.duration_queue.popleft()
+                if not future.set_running_or_notify_cancel():
+                    continue
+            # Library.technical owns its revision-aware cache. No scheduler,
+            # accounts, index or music lock is held across its file/tag reads.
+            try:
+                future.set_result(reader(key[0]))
+            except BaseException as error:
+                future.set_exception(error)
+
+    def warm_durations(self, tids, *, wait_seconds=DURATION_WAIT_SECONDS):
+        """Warm a bounded selected window, prioritizing its first recording.
+
+        Only the first recording may consume the bounded wait; lookahead runs
+        asynchronously. Returned values always come from a fresh committed
+        cache snapshot, never directly from an unversioned worker result.
+        """
+        if (type(wait_seconds) not in (int, float) or wait_seconds < 0
+                or (type(wait_seconds) is float and not math.isfinite(wait_seconds))):
+            raise ValueError('Choose a bounded Sonos duration wait.')
+        deadline = time.monotonic() + min(wait_seconds, MAX_DURATION_WAIT_SECONDS)
+        durations, revisions = self._duration_snapshot(tids)
+        tids = list(dict.fromkeys(tids))
+        reader = getattr(self.s.library, 'technical', None)
+        locks = (self.a.lock, self.s.library.index_lock, getattr(getattr(self.s.library, 'music', None), 'lock', None))
+        if (not callable(reader) or any(getattr(lock, '_is_owned', lambda: False)() for lock in locks)):
+            return durations
+        first = None
+        with self.duration_lock:
+            if self.duration_closed:
+                return durations
+            now = time.monotonic()
+            for key, expires in list(self.duration_failures.items()):
+                if expires <= now:
+                    self.duration_failures.pop(key)
+            for index, tid in enumerate(tids):
+                if tid in durations or tid not in revisions:
+                    continue
+                key = (tid, revisions[tid])
+                if key in self.duration_failures:
+                    continue
+                future = self.duration_reads.get(key)
+                if index == 0 and future is not None:
+                    queued = next((row for row in self.duration_queue if row[0] == key), None)
+                    if queued:
+                        self.duration_queue.remove(queued)
+                        self.duration_queue.appendleft(queued)
+                if future is None:
+                    if index == 0 and len(self.duration_reads) >= MAX_DURATION_READS and self.duration_queue:
+                        _, dropped, _ = self.duration_queue.pop()
+                        dropped.cancel()
+                    if len(self.duration_reads) >= MAX_DURATION_READS:
+                        continue
+                    future = Future()
+                    self.duration_reads[key] = future
+                    future.add_done_callback(lambda done, key=key: self._duration_finished(key, done))
+                    entry = (key, future, reader)
+                    self.duration_queue.appendleft(entry) if index == 0 else self.duration_queue.append(entry)
+                if index == 0:
+                    first = future
+            if self.duration_queue and self.duration_thread is None:
+                self.duration_thread = threading.Thread(target=self._duration_worker, name='sonos-duration', daemon=True)
+                try:
+                    self.duration_thread.start()
+                except (RuntimeError, OSError):
+                    self.duration_closed, self.duration_thread = True, None
+                    while self.duration_queue:
+                        self.duration_queue.popleft()[1].cancel()
+            self.duration_lock.notify_all()
+        if first is not None and time.monotonic() < deadline:
+            try:
+                first.result(timeout=max(0, deadline - time.monotonic()))
+            except Exception:
+                pass
+            return self.cached_durations(tids)
         return durations
+
+    def close(self):
+        """Drain the active read before the owning Library/catalog is closed."""
+        with self.duration_lock:
+            self.duration_closed = True
+            while self.duration_queue:
+                self.duration_queue.popleft()[1].cancel()
+            worker = self.duration_thread
+            self.duration_lock.notify_all()
+        if worker is not None and worker is not threading.current_thread():
+            worker.join()
 
     def metadata(self, tid, *, technical=False, durations=None):
         with self.s.library.index_lock:

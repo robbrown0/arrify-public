@@ -91,6 +91,7 @@ class SonosQueueClientTests(unittest.TestCase):
             'GetPositionInfo': {}, 'GetTransportInfo': {}, 'GetMediaInfo': {},
             'SetAVTransportURI': {'CurrentURI': 'x-rincon-queue:RINCON_123#7', 'CurrentURIMetaData': ''},
             'Play': {'Speed': '1'}, 'Pause': {}, 'Stop': {}, 'Seek': {'Unit': 'REL_TIME', 'Target': '0:00:05'},
+            'Next': {}, 'Previous': {},
             'CreateQueue': {'QueueOwnerID': 'opaque', 'QueueOwnerContext': 'generation', 'QueuePolicy': ''},
             'AttachQueue': {'QueueOwnerID': 'opaque'},
             'AddURI': {'QueueID': 7, 'UpdateID': 2, 'EnqueuedURI': 'private-media',

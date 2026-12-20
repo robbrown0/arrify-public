@@ -99,6 +99,8 @@ class OwnedSonosQueues:
         self.playback = OwnedSonosMedia(playback.s, playback.auth, lease=self.lease,
             channel_track=playback.channel_track, now=clock)
         self.slots = OwnedQueueSlots(self.a, rpc=self.rpc, guard=self.source_same, now=clock)
+        from .alexa_sonos_native_handoff import NativeProgramController
+        self.native_programs = NativeProgramController(self)
         if start:
             threading.Thread(target=self.run, name='alexa-sonos-owned', daemon=True).start()
 
@@ -1235,6 +1237,14 @@ class OwnedSonosQueues:
                 or (not authorized and observed['state'] == 'paused' and not fresh_control)
                 or observed['state'] not in ('playing', 'paused')):
             return
+        native_programs = getattr(self, 'native_programs', None)
+        if (native_programs is not None and native_programs.store() is not None
+                and state.get('selection_kind') == 'channel' and recent.get('action') == 'play'):
+            if started:
+                native_programs.admit(player, observed)
+            # Missing account proof is never permission to allocate a private
+            # queue. Ordinary Alexa playback remains until a fresh selection.
+            return
         old = [route for route in self.load_routes() if
                ((route['family'], route['device']) == (claims['f'], claims['d']) or
                 route['mode'] in MODES and route['coordinator'] == player['coordinator'])]
@@ -1446,6 +1456,10 @@ class OwnedSonosQueues:
                 logging.warning('Alexa Sonos owned queue unavailable: %s', type(error).__name__)
 
     def tick(self):
+        native_programs = getattr(self, 'native_programs', None)
+        if native_programs is not None:
+            native_programs.refresh()
+            native_programs.settle()
         routes = self.load_routes()
         for route in routes:
             key = route['coordinator']
@@ -1641,6 +1655,30 @@ class OwnedSonosQueues:
                 or routes[0]['transport_intent'].get('request') != digest(request)):
             result = json.loads(remembered['result'])
             return dict(UNCONFIRMED) if result.get('control_pending') else result
+        native_programs = getattr(self, 'native_programs', None)
+        if native_programs is not None and native_programs.store() is not None:
+            native_reply = native_programs.control(user, device, data)
+            if native_reply is not None:
+                return native_reply
+            if data.get('action') in PLAYBACK_EVENTS and native_programs.store().current_for(user['family'], device):
+                # Keep ordinary event bookkeeping, but an evicted AudioPlayer
+                # session cannot enqueue or replace the selected native source.
+                self.p.command(token, data)
+                return {}
+        if (native_programs is not None and native_programs.store() is not None
+                and data.get('action') == 'play' and data.get('kind') == 'channel'):
+            # A new native program is admitted only after its actual Started
+            # item identifies the receiver. Never prepare a private slot here.
+            with self.a.lock:
+                prior = self.a.db.execute('SELECT 1 FROM sonos_program_handoffs WHERE family=? AND request=?',
+                                         (user['family'], digest(request))).fetchone()
+                prior_control = self.a.db.execute('SELECT 1 FROM sonos_program_controls WHERE family=? AND request=?',
+                                                 (user['family'], digest(request))).fetchone()
+            if prior or prior_control or len(routes) > 1:
+                return dict(UNCONFIRMED)
+            if routes:
+                return self.new_legacy_selection(routes[0], token, data, preserve_migration=False)
+            return self.p.command(token, data)
         if not routes and data.get('action') == 'resume':
             self.adopt_for_resume(user, device)
             routes = [route for route in self.load_routes() if route['family'] == user['family']
@@ -1757,14 +1795,15 @@ class OwnedSonosQueues:
             self.local.deadline = float('inf')
             lock.release()
 
-    def new_legacy_selection(self, route, token, data):
+    def new_legacy_selection(self, route, token, data, *, preserve_migration=True):
         """Only an explicit new selection releases a detached-device fence."""
-        try:
-            self.slots.preserve_migration(route)
-        except FAILURES as error:
-            # No matching historical transition grants no migration capability;
-            # it must not block a legitimate ordinary Basic Play request.
-            logging.warning('Alexa Sonos one-handle migration audit unavailable: error=%s', type(error).__name__)
+        if preserve_migration:
+            try:
+                self.slots.preserve_migration(route)
+            except FAILURES as error:
+                # No matching historical transition grants no migration capability;
+                # it must not block a legitimate ordinary Basic Play request.
+                logging.warning('Alexa Sonos one-handle migration audit unavailable: error=%s', type(error).__name__)
         with self.a.transaction():
             self.deny_preparation_request(route)
             if not self.import_cached_requests(route, exclude={digest(data['request_id'])}):

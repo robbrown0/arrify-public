@@ -20,6 +20,25 @@ ASSETS = {**{'service-logo-' + str(size) + '.png': 'image/png' for size in (20, 
           'service-logo-40.svg': 'image/svg+xml', 'service-logo-400.svg': 'image/svg+xml',
           'full-logo.svg': 'image/svg+xml', 'badge.svg': 'image/svg+xml',
           'localization.json': 'application/json', 'presentation.xml': 'text/xml'}
+CATEGORY_ASSETS = {'category-' + name + '.png' for name in ('tracks', 'artists', 'albums', 'playlists', 'channels')}
+
+
+def bearer(handler):
+    value = handler.headers.get('Authorization')
+    if value is None:
+        return None
+    return value[7:] if value[:7].lower() == 'bearer ' else ''
+
+
+def browse(handler, current):
+    try:
+        user = current.request_identity({}, bearer(handler) or '', handler.headers.get('X-Sonos-Device-Id'))
+    except SonosAuthError:
+        handler.json({'error': 'authorization_required'}, 401)
+        return
+    current.a.rate_limit(('sonos-browse', user['id']), 180, 60)
+    from .sonos_browse import page
+    handler.json(page(current, user))
 
 
 def service(handler):
@@ -64,6 +83,8 @@ def radio(handler, current, match, query, *, writing=False):
         handler.json(result)
     except LookupError:
         raise Error(404, 'Sonos queue item not found.') from None
+    except PermissionError:
+        handler.json({'error': 'authorization_required'}, 401)
     except (ValueError, TypeError, KeyError):
         raise Error(400, 'Sonos queue request unavailable. Try again.') from None
 
@@ -113,8 +134,8 @@ def get(handler, path, query):
                       'Cache-Control': 'public, max-age=3600'})
         return True
     asset = path.removeprefix('/sonos-assets/') if path.startswith('/sonos-assets/') else None
-    if asset in ASSETS:
-        handler.send(200, (WEB / 'assets/sonos' / asset).read_bytes(), ASSETS[asset],
+    if asset in ASSETS or asset in CATEGORY_ASSETS:
+        handler.send(200, (WEB / 'assets/sonos' / asset).read_bytes(), ASSETS.get(asset, 'image/png'),
                      {'Cache-Control': 'public, max-age=3600'})
         return True
     if path == '/sonos-assets/logo.png':
@@ -126,6 +147,8 @@ def get(handler, path, query):
     match = radio_route(path)
     if match:
         radio(handler, current, match, query)
+    elif path == PREFIX + 'browse':
+        browse(handler, current)
     elif path == PREFIX + 'config':
         handler.json({'service': 'arrify', 'sonos_version': 1, 'enabled': True, 'origin': current.auth.origin})
     elif path == '/sonos/link':
@@ -198,7 +221,8 @@ def post(handler, path):
         raw = handler.rfile.read(size)
         soap_action = handler.headers.get('SOAPAction', '')
         status, payload = current.dispatch(raw, soap_action,
-                                           playback_id=handler.headers.get('X-Sonos-Playback-Id', 'smapi'), client=client)
+                                           playback_id=handler.headers.get('X-Sonos-Playback-Id', 'smapi'), client=client,
+                                           bearer=bearer(handler), household_id=handler.headers.get('X-Sonos-Device-Id'))
         action = soap_action.strip('"').removeprefix(NS + '#')
         action = action if soap_action.strip('"') == NS + '#' + action and action in STARTUP_OPERATIONS else None
         try:
