@@ -49,3 +49,28 @@ jobs:
           print('DIAGNOSTIC_FAILURES', len(failures), flush=True)
           raise SystemExit(bool(failures))
           PY
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 42006b484afe37893c2775d02b8361c95f12fd51
+      - name: Diagnose core tests with one compiler job and no simulator
+        working-directory: ios
+        run: |
+          python3 -u - <<'PY'
+          import os, signal, subprocess, time
+          started = time.monotonic()
+          with open('core-diagnostic.log', 'w') as output:
+              process = subprocess.Popen(['swift', 'test', '--jobs', '1'], stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
+              while process.poll() is None and time.monotonic()-started < 240:
+                  time.sleep(15)
+                  print('CORE_PROGRESS seconds', round(time.monotonic()-started, 1), 'load', os.getloadavg(), flush=True)
+              if process.poll() is None:
+                  print('CORE_DIAGNOSTIC_TIMEOUT', flush=True)
+                  os.killpg(process.pid, signal.SIGTERM)
+                  try: process.wait(timeout=5)
+                  except subprocess.TimeoutExpired:
+                      os.killpg(process.pid, signal.SIGKILL)
+                      process.wait()
+          print(open('core-diagnostic.log').read()[-20000:], flush=True)
+          print('CORE_EXIT', process.returncode, 'seconds', round(time.monotonic()-started, 1), flush=True)
+          raise SystemExit(process.returncode != 0)
+          PY
