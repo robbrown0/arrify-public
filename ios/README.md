@@ -335,6 +335,14 @@ cancellation, expiry or their 30-second deadline; no silent audio keeps the app 
 Fifteen seconds of advancing audio is required before another automatic recovery
 cycle is permitted. Explicit Retry starts a new bounded cycle.
 
+A premature end notification can leave an item reporting `readyToPlay`. Recovery
+first recreates the player engine and retries available local bytes. If the
+replacement also ends prematurely, that attempt fails immediately instead of
+waiting for the no-progress watchdog. The exact failing cache instance is bypassed
+and excluded from relaunch restoration; other completed files remain available.
+Streaming recovery retains the same song and saved position. This does not classify
+an ordinary stall as damaged media or advance an unfinished song.
+
 Recovery retains the current track, owner epoch and play identity. Pause is local
 and immediate even during a server command. Control changes, interruptions,
 logout, ownership changes and track changes invalidate pending recovery. Late
