@@ -37,6 +37,6 @@ jobs:
           )
           for name in methods:
               assert re.search(r"Test Case .*\b" + name + r"\]' passed", text), name + ' did not pass'
-          assert '** TEST SUCCEEDED **' in text
+          assert '** TEST EXECUTE SUCCEEDED **' in text
           print('ALL_THREE_EXACT_CANDIDATE_PLAYBACK_REGRESSIONS_PASSED')
           PY
