@@ -47,6 +47,16 @@ confirms the requested result. A bounded old snapshot retains the old media
 scope through a guarded Stop. Source, owner, full URI hashes, UpdateID and actual
 current occurrence are proved again while STOPPED.
 
+Some receivers reset a private queue to its first retained item at zero seconds
+when Stop succeeds. The preparation records a one-use Stop intent before any
+possible transmission. Within that same fresh runtime, request and generation,
+it accepts either the unchanged current item or exactly that first-item reset,
+only with the unchanged source, owner, context, full contents and UpdateID.
+The actual stopped item becomes the durable preparation proof; no seek restores
+the earlier item. A lost reply, duplicate request, poll or restart cannot send
+Stop again. Cancellation or expiry before clearing preserves only the actual
+readback, including a confirmed stopped first item.
+
 Before transmitting the first destructive RemoveTrackRange, one SQLite
 transaction records an irreversible boundary and transfers the reservation to
 the new logical epoch. This revokes the old epoch before the network write.

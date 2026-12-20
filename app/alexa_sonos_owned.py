@@ -953,6 +953,51 @@ class OwnedSonosQueues:
             outcome, phase, action, code, type(error).__name__,
             self.monotonic() >= getattr(self.local, 'deadline', float('inf')))
 
+    def stop_identity(self, route, proof):
+        """Bind one pre-boundary Stop to its exact old retained queue."""
+        prep = route['preparation']; previous = prep['previous']
+        before = prep['before_uris']; fence = proof.get('queue_fence')
+        if (not before or len(before) != len(previous['entries']) or not isinstance(fence, dict)
+                or any(fence.get(key) != previous.get(key) for key in ('native', 'owner', 'context', 'update'))
+                or fence.get('digests') != [digest(uri) for uri in before]
+                or proof['source'] != self.queue_uri(previous)
+                or type(proof.get('track')) is not int or not 1 <= proof['track'] <= len(before)
+                or proof['uri'] != before[proof['track'] - 1]):
+            raise PermissionError('The previous speaker list is unavailable.')
+        return dict(sent=True, runtime=self.runtime, request=digest(prep['request']),
+            queue=route['queue'], epoch=route['epoch'], family=route['family'], device=route['device'],
+            coordinator=route['coordinator'], native=previous['native'], owner=previous['owner'],
+            context=previous['context'], source=proof['source'], before_uri_digest=digest(proof['uri']),
+            first_uri_digest=digest(before[0]), first_occurrence=previous['entries'][0]['occurrence'],
+            fence=fence, authorized_until=prep['authorized_until'])
+
+    def fresh_stop(self, route, proof):
+        """Read-only validation; a spent or uncertain Stop is never resent."""
+        prep = route['preparation']; marker = prep.get('stop_intent')
+        expected = self.stop_identity(route, proof); now = self.clock()
+        if (not isinstance(marker, dict) or marker.get('sent') is not True
+                or any(marker.get(key) != value for key, value in expected.items())
+                or type(marker.get('created')) not in (int, float)
+                or not marker['created'] <= now < marker['authorized_until']
+                or not 0 < marker['authorized_until'] - marker['created'] <= 30
+                or prep.get('runtime') != self.runtime or prep.get('waiting_for_intent')):
+            raise PermissionError('The one-use speaker stop intent is no longer fresh.')
+        with self.a.lock:
+            row = self.a.db.execute('SELECT state FROM alexa_sonos_owned_routes WHERE family=? AND device=?',
+                (route['family'], route['device'])).fetchone()
+            durable = json.loads(row[0]) if row else {}
+            live = durable.get('preparation', {})
+            live_marker = live.get('stop_intent')
+            if (durable.get('queue') != route['queue'] or durable.get('epoch') != route['epoch']
+                    or durable.get('mode') not in MODES or durable.get('intent', {}).get('phase') != 'staging'
+                    or live.get('phase') != 'stop' or not isinstance(live_marker, dict)
+                    or live_marker.get('sent') is not True or live_marker != marker
+                    or live.get('runtime') != self.runtime or live.get('waiting_for_intent')
+                    or live.get('authorized_until') != marker['authorized_until']
+                    or digest(live.get('request', '')) != marker['request']):
+                raise PermissionError('The durable speaker stop generation changed.')
+        return marker
+
     def prepare(self, route):
         """Advance the same single-handle generation within a bounded turn."""
         prep = route['preparation']
@@ -992,15 +1037,32 @@ class OwnedSonosQueues:
                     self.save(route)
                 if phase == 'stop':
                     proof = prep['proof']
-                    self.source_same(route, proof)
                     if proof['state'] != 'STOPPED':
-                        try:
-                            self.before_write(route, 'Stop', {}, proof=proof)
-                        except QueueWriteUncertain:
-                            pass
+                        if prep.get('stop_intent') is None:
+                            self.source_same(route, proof)
+                            # Spend the one-use permission BEFORE a possible
+                            # transmission. A lost ACK/poll/restart cannot Stop
+                            # again, even when the first write was unapplied.
+                            prep['stop_intent'] = dict(self.stop_identity(route, proof), created=self.clock())
+                            self.save(route)
+                            self.fresh_stop(route, proof)
+                            try:
+                                self.before_write(route, 'Stop', {}, proof=proof)
+                            except QueueWriteUncertain:
+                                pass
+                        marker = self.fresh_stop(route, proof)
+                    else:
+                        self.source_same(route, proof)
+                        marker = None
                     actual = self.previous_actual(route)
-                    if actual['state'] != 'STOPPED' or actual['uri'] != proof['uri']:
+                    same_current = actual['uri'] == proof['uri']
+                    reset_first = (marker is not None and actual['track'] == 1 and actual['position'] == 0
+                        and digest(actual['uri']) == marker['first_uri_digest']
+                        and actual.get('queue_fence') == marker['fence'])
+                    if actual['state'] != 'STOPPED' or not (same_current or reset_first):
                         raise ValueError('The requested speaker stop is unconfirmed.')
+                    if marker is not None:
+                        self.fresh_stop(route, proof)
                     route['pending'] = None
                     prep.update(phase='clear', proof=actual, position_at=self.clock())
                     self.save(route)
