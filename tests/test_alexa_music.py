@@ -61,6 +61,82 @@ class NativeMusicTests(Fixture):
             'namespace': 'Alexa.Audio.PlayQueue', 'name': 'item',
             'value': {'contentId': content, 'queueId': method['id'], 'id': occurrence}}))
 
+    def test_content_album_metadata_includes_the_required_confirmed_author(self):
+        self.music.catalog['approved-album-1'] = {'kind': 'album', 'query': 'First album'}
+        self.library.tracks[1]['album_artist'] = 'Album Artist'
+        with patch.object(self.library, 'technical', create=True) as probe:
+            reply = self.search('approved-album-1', 'ALBUM')
+        metadata = reply['payload']['content']['metadata']
+        self.assertEqual(metadata['type'], 'ALBUM')
+        self.assertEqual(metadata['name']['display'], 'First album')
+        self.assertEqual(metadata['authors'], [{'name': {
+            'display': 'Album Artist', 'speech': {'type': 'PLAIN_TEXT', 'text': 'Album Artist'}}}])
+        self.assertEqual(metadata['art']['sources'][0]['url'], CONFIG['origin'] + '/assets/icon-512.png')
+        probe.assert_not_called()
+        selected = json.loads(self.a.db.execute('SELECT selection FROM alexa_music_content WHERE id=?',
+            (reply['payload']['content']['id'],)).fetchone()[0])
+        self.assertEqual(selected['ids'], [1, 2])
+        self.assertEqual(self.a.db.execute('SELECT count(*) FROM speaker_queues').fetchone()[0], 0)
+
+    def test_content_track_metadata_includes_confirmed_artist_and_album(self):
+        with patch.object(self.library, 'technical', create=True) as probe:
+            metadata = self.search('approved-track-1', 'TRACK')['payload']['content']['metadata']
+        self.assertEqual(metadata['authors'][0]['name']['display'], 'Artist One')
+        self.assertEqual(metadata['album']['name']['display'], 'First album')
+        probe.assert_not_called()
+
+    def test_content_track_metadata_omits_unavailable_optional_credits(self):
+        for value in (None, '', '   '):
+            with self.subTest(value=value):
+                self.library.tracks[1].update(artist=value, album=value)
+                with patch.object(self.library, 'technical', create=True) as probe:
+                    metadata = self.search('approved-track-1', 'TRACK')['payload']['content']['metadata']
+                self.assertEqual(set(metadata), {'type', 'name', 'art'})
+                probe.assert_not_called()
+        self.library.tracks[1].update(artist='Unknown artist', album='Unknown album')
+        metadata = self.search('approved-track-1', 'TRACK')['payload']['content']['metadata']
+        self.assertNotIn('authors', metadata)
+        self.assertNotIn('album', metadata)
+
+    def test_content_album_uses_track_artist_when_album_artist_is_unavailable(self):
+        self.music.catalog['approved-album-1'] = {'kind': 'album', 'query': 'First album'}
+        metadata = self.search('approved-album-1', 'ALBUM')['payload']['content']['metadata']
+        self.assertEqual(metadata['authors'][0]['name']['display'], 'Artist One')
+
+    def test_content_album_with_no_confirmed_author_returns_invalid_item_without_side_effects(self):
+        self.music.catalog['approved-album-1'] = {'kind': 'album', 'query': 'First album'}
+        for tid in (1, 2):
+            self.library.tracks[tid].update(artist='', album_artist='')
+        before = self.a.db.execute('SELECT count(*) FROM alexa_music_content').fetchone()[0]
+        reply = self.search('approved-album-1', 'ALBUM')
+        self.assertEqual(reply['header']['namespace'], 'Alexa.Media')
+        self.assertEqual(reply['payload']['type'], 'INVALID_ITEM')
+        self.assertEqual(self.a.db.execute('SELECT count(*) FROM alexa_music_content').fetchone()[0], before)
+        self.assertEqual(self.a.db.execute('SELECT count(*) FROM speaker_queues').fetchone()[0], 0)
+
+    def test_known_album_credit_waits_for_the_existing_short_cache_lock(self):
+        ready, completed = threading.Event(), threading.Event()
+        replies = []
+        def selected(*args):
+            ready.set()
+            return {'ids': [1], 'label': 'First album', 'kind': 'album'}
+        def search():
+            try:
+                replies.append(self.search('unused', 'ALBUM'))
+            finally:
+                completed.set()
+        with patch.object(self.music, 'selection', side_effect=selected), \
+                patch.object(self.library, 'technical', create=True) as probe:
+            with self.library.index_lock:
+                worker = threading.Thread(target=search)
+                worker.start()
+                self.assertTrue(ready.wait(1))
+                self.assertFalse(completed.wait(.03))
+            worker.join(2)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(replies[0]['payload']['content']['metadata']['authors'][0]['name']['display'], 'Artist One')
+            probe.assert_not_called()
+
     def test_real_library_technical_durations_reach_initiate_get_item_and_view(self):
         durations = {1: 344.093, 2: 110.420, 3: 217.574}
         self.library.technical = lambda tid: {'duration': durations[tid]}

@@ -21,6 +21,10 @@ DURATION_WAIT_SECONDS = 0.15
 MAX_DURATION_READS = 64
 
 
+class MetadataUnavailable(ValueError):
+    """Found content cannot currently satisfy the native metadata contract."""
+
+
 def response(namespace, name, payload):
     return {'header': {'namespace': namespace, 'name': name + '.Response',
                       'messageId': secrets.token_hex(16), 'payloadVersion': '1.0'}, 'payload': payload}
@@ -195,6 +199,7 @@ class NativeMusic:
 
     def search(self, user, payload):
         selection = self.selection(user, payload)
+        metadata = self.content_metadata(selection)
         content = secrets.token_hex(16)
         with self.a.transaction():
             self.playback.valid_user(user)
@@ -205,8 +210,34 @@ class NativeMusic:
                 raise SpeakerQueueError('Too many pending native music selections.')
             self.a.db.execute('INSERT INTO alexa_music_content VALUES(?,?,?,?)',
                               (content, user['family'], json.dumps(selection), now + 600))
+        return {'content': {'id': content, 'metadata': metadata}}
+
+    def content_metadata(self, selection):
+        # BaseMetadata requires art; ALBUM also requires authors. Use the
+        # public brand placeholder until Initiate supplies scoped album art.
+        # https://developer.amazon.com/en-US/docs/alexa/music-skills/api-components-reference.html
         kind = {value: key for key, value in KINDS.items()}[selection['kind']]
-        return {'content': {'id': content, 'metadata': {'type': kind, 'name': name(selection['label'])}}}
+        metadata = {'type': kind, 'name': name(selection['label']),
+                    'art': {'sources': [{'url': self.auth.origin + '/assets/icon-512.png', 'size': 'LARGE'}]}}
+        if kind not in ('ALBUM', 'TRACK'):
+            return metadata
+        with self.s.library.index_lock:
+            source = dict(self.s.library.tracks.get(selection['ids'][0], {}))
+        def confirmed(value, field):
+            if not isinstance(value, str) or not value.strip() or value.strip().casefold() == 'unknown ' + field:
+                return None
+            return value.strip()[:200]
+        author = confirmed(source.get('album_artist'), 'artist') if kind == 'ALBUM' else None
+        author = author or confirmed(source.get('artist'), 'artist')
+        if author:
+            metadata['authors'] = [{'name': name(author)}]
+        elif kind == 'ALBUM':
+            # Do not invent a credit or assume an empty required list is valid.
+            raise MetadataUnavailable('Album author is unavailable.')
+        album = confirmed(source.get('album'), 'album')
+        if kind == 'TRACK' and album:
+            metadata['album'] = {'name': name(album)}
+        return metadata
 
     def item(self, user, queue, occurrence, *, offset=0):
         snapshot = self.playback.window(user, queue, occurrence, previous=0, upcoming=0)
@@ -307,6 +338,8 @@ class NativeMusic:
             return response('Alexa.Audio.PlayQueue' if action in ('GetItem', 'GetView') else namespace, action, result)
         except (OAuthError, PermissionError):
             return error_response('INVALID_AUTHORIZATION_CREDENTIAL')
+        except MetadataUnavailable:
+            return media_error('INVALID_ITEM')
         except SpeakerQueueError:
             return media_error('CONTENT_NOT_FOUND' if event['header']['name'] in ('GetPlayableContent', 'Initiate') else 'ITEM_NOT_FOUND')
         except (ValueError, TypeError, KeyError, AttributeError):

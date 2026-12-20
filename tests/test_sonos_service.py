@@ -104,6 +104,9 @@ class SonosServiceTests(SonosFixture):
         self.assertEqual(self.find(root, 'duration'), '31')
         self.assertEqual(self.find(root, 'artistId'), self.service.object_id('artist', 'artist-one'))
         self.assertEqual(self.find(root, 'albumId'), self.service.object_id('album', 'album-one'))
+        details = root.find('.//{' + NS + '}trackMetadata')
+        self.assertEqual([node.tag.removeprefix('{' + NS + '}') for node in details][:4],
+                         ['artistId', 'artist', 'albumId', 'album'])
         self.assertEqual(self.find(root, 'canAddToFavorites'), 'true')
         self.assertTrue(self.find(root, 'albumArtURI').startswith('https://music.example.com/api/v1/sonos/artwork/1?'))
 

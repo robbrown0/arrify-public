@@ -204,10 +204,12 @@ class SonosService:
 
     def track(self, user, tid, *, technical=False):
         row = self.playback.metadata(tid, technical=technical)
-        details = {'artist': row['artist'], 'album': row['album']}
+        # SMAPI requires each ID before its corresponding display label.
+        details = {}
         for kind in ('artist', 'album'):
             if row.get(kind + '_id'):
                 details[kind + 'Id'] = self.object_id(kind, row[kind + '_id'])
+            details[kind] = row[kind]
         if 'duration' in row:
             details['duration'] = row['duration']
         details.update(albumArtURI=self.playback.media_url(user, tid, 'artwork'),
