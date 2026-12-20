@@ -62,19 +62,29 @@ def get(handler, path, query):
         mime = 'text/javascript' if path.endswith('.js') else 'text/css'
         handler.send(200, (WEB / path.lstrip('/')).read_bytes(), mime)
     else:
-        match = re.fullmatch(re.escape(PREFIX) + r'(music/)?(audio|artwork)/([0-9]+)(\.mp3)?', path)
+        match = re.fullmatch(re.escape(PREFIX) + r'(music/|sonos/)?(audio|artwork)/([0-9]+)(\.mp3)?', path)
         if not match:
             raise Error(404, 'Alexa endpoint not found.')
-        owner = getattr(integration, 'music', None) if match.group(1) else integration
+        owner = getattr(integration, 'music', None) if match.group(1) == 'music/' else (
+            getattr(integration, 'sonos_continuity', None) if match.group(1) == 'sonos/' else integration)
+        if match.group(1) == 'sonos/' and getattr(getattr(owner, 'playback', None), 'protocol', None) != 'alexa-sonos':
+            owner = None
         if owner is None:
-            raise Error(503, 'Native Alexa Music is not enabled.')
+            raise Error(503, 'This Alexa media service is not enabled.')
         role, tid = match.group(2), int(match.group(3))
         logging.warning('Alexa media request: %s', json.dumps({'role': role, 'track': tid,
             'method': handler.command}, separators=(',', ':')))
         if (role == 'audio') != bool(match.group(4)) or set(query) != {'grant'} or len(query['grant']) != 1:
             raise Error(403, 'Invalid Alexa media link.')
         token = query['grant'][0]
-        user = owner.playback.stream_identity(token, tid, role)
+        try:
+            user = owner.playback.stream_identity(token, tid, role)
+        except PermissionError:
+            # Fixed reason labels only; credentials/URLs and user IDs are never
+            # included. A denial cannot authorize a grant renewal or LAN write.
+            logging.warning('Alexa media denied: scope=%s role=%s track=%s reason=authorization',
+                            match.group(1) or 'legacy', role, tid)
+            raise
         logging.warning('Alexa media authorized: %s', json.dumps({'role': role, 'track': tid,
             'method': handler.command}, separators=(',', ':')))
         handler.server.accounts.rate_limit(('alexa-media', user['id']), 180, 60)

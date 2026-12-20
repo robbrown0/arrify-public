@@ -161,6 +161,12 @@ callback state, native ownership, listening history or playback queues.
 
 ### Optional Sonos queue continuity
 
+The separate experimental `"sonos_owned_queues": true` option uses account-owned,
+non-default Sonos queues for the first track and subsequent metadata. It implies
+coordinator discovery and replaces the next-URI compatibility controller. See
+[owned queue behavior and qualification](alexa-sonos-owned-queues.md) before
+enabling it. It remains off by default pending actual spoken-path acceptance.
+
 For name-independent coverage on the server's LAN, use:
 
 ```json

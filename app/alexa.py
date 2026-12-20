@@ -49,6 +49,9 @@ def configuration(value, public_origin):
         result['sonos_players'] = value['sonos_players']
     if value.get('sonos_continuity') is True:
         result['sonos_continuity'] = True
+    if value.get('sonos_owned_queues') is True:
+        # Queue ownership requires stable, freshly verified coordinator UUIDs.
+        result.update(sonos_owned_queues=True, sonos_discovery=True)
     if value.get('sonos_discovery') is True:
         result['sonos_discovery'] = True
     if value.get('music_enabled') is True:
@@ -87,7 +90,10 @@ class AlexaIntegration:
         self.verifier = RequestVerifier(config['skill_id'], on_fetch=lambda:
             server.accounts.rate_limit(('alexa-certificate-fetch',), 12, 60)) if config.get('skill_id') else None
         self.sonos_continuity = None
-        if config.get('sonos_continuity') is True and (self.sonos.players or self.sonos.discovery):
+        if config.get('sonos_owned_queues') is True and self.sonos.discovery:
+            from .alexa_sonos_owned import OwnedSonosQueues
+            self.sonos_continuity = OwnedSonosQueues(self.playback, self.sonos)
+        elif config.get('sonos_continuity') is True and (self.sonos.players or self.sonos.discovery):
             from .alexa_sonos_continuity import SonosContinuity
             self.sonos_continuity = SonosContinuity(self.playback, self.sonos)
         self.music, self.music_relay = None, None

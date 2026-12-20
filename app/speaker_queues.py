@@ -27,7 +27,7 @@ class SpeakerQueueError(ValueError):
 
 class SpeakerQueues:
     def __init__(self, server, auth, protocol, *, now=time.time, channel_track=None):
-        if protocol not in ('alexa-music', 'sonos'):
+        if protocol not in ('alexa-music', 'alexa-sonos', 'sonos'):
             raise ValueError('Choose a native speaker protocol.')
         self.s, self.a, self.auth = server, server.accounts, auth
         self.protocol, self.now, self.channel_track = protocol, now, channel_track
@@ -79,7 +79,10 @@ class SpeakerQueues:
         request = hashlib.sha256(request.encode()).hexdigest()
         with self.a.transaction():
             self.valid_user(user)
-            self.a.db.execute('DELETE FROM speaker_queues WHERE expires<=?', (int(self.now()),))
+            # Locally owned queues can remain paused on a receiver across a
+            # restart. Their controller must prove ownership before renewal;
+            # unrelated queue creation cannot erase that durable proof.
+            self.a.db.execute("DELETE FROM speaker_queues WHERE expires<=? AND protocol<>'alexa-sonos'", (int(self.now()),))
             old = self.a.db.execute('SELECT id,selection FROM speaker_queues WHERE protocol=? AND family=? AND request=?',
                                    (self.protocol, user['family'], request)).fetchone()
             if old:
@@ -88,7 +91,7 @@ class SpeakerQueues:
                 return old['id']
             count = self.a.db.execute('SELECT count(*) FROM speaker_queues WHERE protocol=? AND family=?',
                                      (self.protocol, user['family'])).fetchone()[0]
-            if count >= MAX_QUEUES:
+            if count >= (64 if self.protocol == 'alexa-sonos' else MAX_QUEUES):
                 raise SpeakerQueueError('Too many active speaker queues.')
             queue = secrets.token_hex(16)
             state = {'label': label, 'content_id': content_id, 'channel': channel, 'closed': False}
@@ -179,7 +182,8 @@ class SpeakerQueues:
             row = self.current(queue, occurrence)
         claims = {'v': 1, 'p': self.protocol, 'u': user['id'], 'f': user['family'], 'q': queue,
                   'i': occurrence, 't': row['track'], 'r': role, 'x': int(self.now()) + MEDIA_SECONDS}
-        prefix = '/api/v1/alexa/music/' if self.protocol == 'alexa-music' else '/api/v1/sonos/'
+        prefix = {'alexa-music': '/api/v1/alexa/music/', 'alexa-sonos': '/api/v1/alexa/sonos/',
+                  'sonos': '/api/v1/sonos/'}[self.protocol]
         return self.auth.origin + prefix + role + '/' + str(row['track']) + ('.mp3' if role == 'audio' else '') + '?' + urlencode({'grant': self.sign(claims)})
 
     def stream_identity(self, token, tid, role, check_expiry=True):
