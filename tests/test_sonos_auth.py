@@ -1,8 +1,9 @@
 """Real account/session tests for household-bound Sonos browser authentication."""
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 from app.alexa_auth import OAuthError
 from app.native_auth import NativeSessions
-from app.sonos_auth import SonosAuth, SonosAuthError, ACCESS_SECONDS, LINK_SECONDS, REFRESH_SECONDS
+from app.sonos_auth import SonosAuth, SonosAuthError, ACCESS_SECONDS, LINK_SECONDS, LINK_EXPIRES
 from test_alexa import Fixture, CONFIG
 
 
@@ -117,12 +118,51 @@ class SonosAuthenticationTests(SonosFixture):
             with self.assertRaises(SonosAuthError):
                 action()
 
-    def test_freeze_and_family_inactivity_expiry_revoke_sonos_credentials(self):
+    def test_link_survives_years_without_browser_login_or_activity(self):
+        issued = self.connect()
+        original = self.sonos.identity(issued['authToken'], self.household)
+        for days in (400, 800):
+            self.clock += days * 86400
+            # Account login runs generic expiry cleanup. It must preserve the
+            # Sonos anchor even when the approving browser is long expired.
+            with patch('app.accounts.time.time', return_value=self.clock):
+                self.a.login('bobby', 'correct horse battery staple')
+            self.assertIsNone(self.a.db.execute('SELECT 1 FROM sessions WHERE digest=?',
+                              (self.a.digest(self.web),)).fetchone())
+            restarted = SonosAuth(self.a, CONFIG['origin'], now=lambda: self.clock)
+            fresh = restarted.refresh(issued['privateKey'], self.household)
+            self.assertEqual(fresh['privateKey'], issued['privateKey'])
+            self.assertEqual(restarted.identity(fresh['authToken'], self.household), original)
+            self.assertEqual(fresh['userInfo'], issued['userInfo'])
+        NativeSessions(self.a).revoke(self.uid, original['family'])
+        with self.assertRaises(SonosAuthError):
+            restarted.refresh(issued['privateKey'], self.household)
+
+    def test_existing_live_links_migrate_but_expired_links_do_not_revive(self):
+        issued = self.connect()
+        family = self.sonos.identity(issued['authToken'], self.household)['family']
+        anchor = self.a.digest(issued['privateKey'])
+        for table, column in (('native_families', 'id'), ('sessions', 'digest')):
+            value = family if table == 'native_families' else anchor
+            self.a.db.execute('UPDATE ' + table + ' SET expires=? WHERE ' + column + '=?',
+                              (self.clock + 30 * 86400, value))
+        SonosAuth(self.a, CONFIG['origin'], now=lambda: self.clock)
+        self.assertEqual(self.a.db.execute('SELECT expires FROM sessions WHERE digest=?',
+                         (anchor,)).fetchone()[0], LINK_EXPIRES)
+        self.a.db.execute('UPDATE sessions SET expires=? WHERE digest=?', (self.clock - 1, anchor))
+        restarted = SonosAuth(self.a, CONFIG['origin'], now=lambda: self.clock)
+        with self.assertRaises(SonosAuthError):
+            restarted.refresh(issued['privateKey'], self.household)
+        self.assertEqual(self.a.db.execute('SELECT expires FROM sessions WHERE digest=?',
+                         (anchor,)).fetchone()[0], self.clock - 1)
+
+    def test_security_actions_still_revoke_long_lived_links(self):
         issued = self.connect()
         self.a.db.execute('UPDATE users SET frozen=1 WHERE id=?', (self.uid,))
         with self.assertRaises(SonosAuthError):
             self.sonos.refresh(issued['privateKey'], self.household)
         self.a.db.execute('UPDATE users SET frozen=0 WHERE id=?', (self.uid,))
-        self.clock += REFRESH_SECONDS + 1
+        self.a.db.execute('DELETE FROM sessions WHERE user_id=?', (self.uid,))
+        restarted = SonosAuth(self.a, CONFIG['origin'], now=lambda: self.clock)
         with self.assertRaises(SonosAuthError):
-            self.sonos.refresh(issued['privateKey'], self.household)
+            restarted.refresh(issued['privateKey'], self.household)
