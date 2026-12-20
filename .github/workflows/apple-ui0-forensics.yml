@@ -1,0 +1,284 @@
+name: Exact candidate UI0 runner forensics
+on:
+  push:
+    branches: ['diagnose/apple-runner-health-20261220']
+    paths: ['.github/workflows/apple-ui0-forensics.yml']
+permissions:
+  contents: read
+jobs:
+  ui0:
+    runs-on: xcode-27
+    timeout-minutes: 90
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 4f2851a0549b1b81a82572e24aaab4aaf7a4c389
+      - name: Prepare the same iPhone simulator and complete UI0 selection
+        run: |
+          mkdir -p build
+          DEVICE=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(x["udid"] for group in d["devices"].values() for x in group if x["name"].startswith("iPhone")))')
+          printf '%s\n' "$DEVICE" > build/ui-forensic-device
+          python3 ios/tools/ui_test_shards.py --shard 0 > build/ui-test-selection.txt
+          xcrun simctl shutdown all
+          xcrun simctl erase "$DEVICE"
+          xcrun simctl bootstatus "$DEVICE" -b
+      - name: Start the bounded diagnostic test process
+        run: |
+          cat > build/ui-diagnostic-runner.sh <<'RUNNER'
+          #!/bin/bash
+          set -e -o pipefail
+          finish() {
+            code=$?
+            trap - EXIT
+            printf '%s\n' "$code" > build/forensic-ui.exit.tmp
+            mv build/forensic-ui.exit.tmp build/forensic-ui.exit
+          }
+          trap finish EXIT
+          DEVICE=$(cat build/ui-forensic-device)
+          ONLY_TESTS=()
+          while IFS= read -r flag; do ONLY_TESTS+=("$flag"); done < build/ui-test-selection.txt
+          xcodebuild -jobs 1 -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/forensic-simulator -resultBundlePath build/ForensicUI0.xcresult "${ONLY_TESTS[@]}" CODE_SIGNING_ALLOWED=NO -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 900 test 2>&1 | tee build/forensic-ui.log
+          python3 ios/tools/ui_test_shards.py --shard 0 --audit-log build/forensic-ui.log
+          RUNNER
+          nohup bash build/ui-diagnostic-runner.sh > build/ui-diagnostic-runner.log 2>&1 < /dev/null &
+          printf '%s\n' "$!" > build/ui-diagnostic.pid
+      - name: Wait and snapshot 01
+        id: snapshot01
+        run: |
+          python3 -u - <<'SNAPSHOT'
+          import os, shutil, time
+          from pathlib import Path
+          base=Path('build')
+          if (base/'forensic-ui.exit').exists() and (base/'forensic-final-snapshot').exists():
+              with open(os.environ['GITHUB_OUTPUT'],'a') as stream: stream.write('upload=false\n')
+              raise SystemExit(0)
+          deadline=time.monotonic()+600
+          while not (base/'forensic-ui.exit').exists() and time.monotonic()<deadline:
+              time.sleep(15)
+          target=base/'ui-snapshot-01';target.mkdir()
+          for name in ('forensic-ui.log','ui-diagnostic-runner.log','ui-test-selection.txt','forensic-ui.exit'):
+              if (base/name).exists():shutil.copyfile(base/name,target/name)
+          (target/'time.txt').write_text(str(time.time()))
+          if (base/'forensic-ui.exit').exists():(base/'forensic-final-snapshot').touch()
+          with open(os.environ['GITHUB_OUTPUT'],'a') as stream:stream.write('upload=true\n')
+          print('Snapshot 01 preserved; test process completed:',(base/'forensic-ui.exit').exists())
+          SNAPSHOT
+      - name: Preserve snapshot 01 independently of test completion
+        if: steps.snapshot01.outputs.upload == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ui0-progress-${{ github.run_id }}-${{ github.run_attempt }}-01
+          path: build/ui-snapshot-01
+          retention-days: 1
+          if-no-files-found: error
+      - name: Wait and snapshot 02
+        id: snapshot02
+        run: |
+          python3 -u - <<'SNAPSHOT'
+          import os, shutil, time
+          from pathlib import Path
+          base=Path('build')
+          if (base/'forensic-ui.exit').exists() and (base/'forensic-final-snapshot').exists():
+              with open(os.environ['GITHUB_OUTPUT'],'a') as stream: stream.write('upload=false\n')
+              raise SystemExit(0)
+          deadline=time.monotonic()+600
+          while not (base/'forensic-ui.exit').exists() and time.monotonic()<deadline:
+              time.sleep(15)
+          target=base/'ui-snapshot-02';target.mkdir()
+          for name in ('forensic-ui.log','ui-diagnostic-runner.log','ui-test-selection.txt','forensic-ui.exit'):
+              if (base/name).exists():shutil.copyfile(base/name,target/name)
+          (target/'time.txt').write_text(str(time.time()))
+          if (base/'forensic-ui.exit').exists():(base/'forensic-final-snapshot').touch()
+          with open(os.environ['GITHUB_OUTPUT'],'a') as stream:stream.write('upload=true\n')
+          print('Snapshot 02 preserved; test process completed:',(base/'forensic-ui.exit').exists())
+          SNAPSHOT
+      - name: Preserve snapshot 02 independently of test completion
+        if: steps.snapshot02.outputs.upload == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ui0-progress-${{ github.run_id }}-${{ github.run_attempt }}-02
+          path: build/ui-snapshot-02
+          retention-days: 1
+          if-no-files-found: error
+      - name: Wait and snapshot 03
+        id: snapshot03
+        run: |
+          python3 -u - <<'SNAPSHOT'
+          import os, shutil, time
+          from pathlib import Path
+          base=Path('build')
+          if (base/'forensic-ui.exit').exists() and (base/'forensic-final-snapshot').exists():
+              with open(os.environ['GITHUB_OUTPUT'],'a') as stream: stream.write('upload=false\n')
+              raise SystemExit(0)
+          deadline=time.monotonic()+600
+          while not (base/'forensic-ui.exit').exists() and time.monotonic()<deadline:
+              time.sleep(15)
+          target=base/'ui-snapshot-03';target.mkdir()
+          for name in ('forensic-ui.log','ui-diagnostic-runner.log','ui-test-selection.txt','forensic-ui.exit'):
+              if (base/name).exists():shutil.copyfile(base/name,target/name)
+          (target/'time.txt').write_text(str(time.time()))
+          if (base/'forensic-ui.exit').exists():(base/'forensic-final-snapshot').touch()
+          with open(os.environ['GITHUB_OUTPUT'],'a') as stream:stream.write('upload=true\n')
+          print('Snapshot 03 preserved; test process completed:',(base/'forensic-ui.exit').exists())
+          SNAPSHOT
+      - name: Preserve snapshot 03 independently of test completion
+        if: steps.snapshot03.outputs.upload == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ui0-progress-${{ github.run_id }}-${{ github.run_attempt }}-03
+          path: build/ui-snapshot-03
+          retention-days: 1
+          if-no-files-found: error
+      - name: Wait and snapshot 04
+        id: snapshot04
+        run: |
+          python3 -u - <<'SNAPSHOT'
+          import os, shutil, time
+          from pathlib import Path
+          base=Path('build')
+          if (base/'forensic-ui.exit').exists() and (base/'forensic-final-snapshot').exists():
+              with open(os.environ['GITHUB_OUTPUT'],'a') as stream: stream.write('upload=false\n')
+              raise SystemExit(0)
+          deadline=time.monotonic()+600
+          while not (base/'forensic-ui.exit').exists() and time.monotonic()<deadline:
+              time.sleep(15)
+          target=base/'ui-snapshot-04';target.mkdir()
+          for name in ('forensic-ui.log','ui-diagnostic-runner.log','ui-test-selection.txt','forensic-ui.exit'):
+              if (base/name).exists():shutil.copyfile(base/name,target/name)
+          (target/'time.txt').write_text(str(time.time()))
+          if (base/'forensic-ui.exit').exists():(base/'forensic-final-snapshot').touch()
+          with open(os.environ['GITHUB_OUTPUT'],'a') as stream:stream.write('upload=true\n')
+          print('Snapshot 04 preserved; test process completed:',(base/'forensic-ui.exit').exists())
+          SNAPSHOT
+      - name: Preserve snapshot 04 independently of test completion
+        if: steps.snapshot04.outputs.upload == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ui0-progress-${{ github.run_id }}-${{ github.run_attempt }}-04
+          path: build/ui-snapshot-04
+          retention-days: 1
+          if-no-files-found: error
+      - name: Wait and snapshot 05
+        id: snapshot05
+        run: |
+          python3 -u - <<'SNAPSHOT'
+          import os, shutil, time
+          from pathlib import Path
+          base=Path('build')
+          if (base/'forensic-ui.exit').exists() and (base/'forensic-final-snapshot').exists():
+              with open(os.environ['GITHUB_OUTPUT'],'a') as stream: stream.write('upload=false\n')
+              raise SystemExit(0)
+          deadline=time.monotonic()+600
+          while not (base/'forensic-ui.exit').exists() and time.monotonic()<deadline:
+              time.sleep(15)
+          target=base/'ui-snapshot-05';target.mkdir()
+          for name in ('forensic-ui.log','ui-diagnostic-runner.log','ui-test-selection.txt','forensic-ui.exit'):
+              if (base/name).exists():shutil.copyfile(base/name,target/name)
+          (target/'time.txt').write_text(str(time.time()))
+          if (base/'forensic-ui.exit').exists():(base/'forensic-final-snapshot').touch()
+          with open(os.environ['GITHUB_OUTPUT'],'a') as stream:stream.write('upload=true\n')
+          print('Snapshot 05 preserved; test process completed:',(base/'forensic-ui.exit').exists())
+          SNAPSHOT
+      - name: Preserve snapshot 05 independently of test completion
+        if: steps.snapshot05.outputs.upload == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ui0-progress-${{ github.run_id }}-${{ github.run_attempt }}-05
+          path: build/ui-snapshot-05
+          retention-days: 1
+          if-no-files-found: error
+      - name: Wait and snapshot 06
+        id: snapshot06
+        run: |
+          python3 -u - <<'SNAPSHOT'
+          import os, shutil, time
+          from pathlib import Path
+          base=Path('build')
+          if (base/'forensic-ui.exit').exists() and (base/'forensic-final-snapshot').exists():
+              with open(os.environ['GITHUB_OUTPUT'],'a') as stream: stream.write('upload=false\n')
+              raise SystemExit(0)
+          deadline=time.monotonic()+600
+          while not (base/'forensic-ui.exit').exists() and time.monotonic()<deadline:
+              time.sleep(15)
+          target=base/'ui-snapshot-06';target.mkdir()
+          for name in ('forensic-ui.log','ui-diagnostic-runner.log','ui-test-selection.txt','forensic-ui.exit'):
+              if (base/name).exists():shutil.copyfile(base/name,target/name)
+          (target/'time.txt').write_text(str(time.time()))
+          if (base/'forensic-ui.exit').exists():(base/'forensic-final-snapshot').touch()
+          with open(os.environ['GITHUB_OUTPUT'],'a') as stream:stream.write('upload=true\n')
+          print('Snapshot 06 preserved; test process completed:',(base/'forensic-ui.exit').exists())
+          SNAPSHOT
+      - name: Preserve snapshot 06 independently of test completion
+        if: steps.snapshot06.outputs.upload == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ui0-progress-${{ github.run_id }}-${{ github.run_attempt }}-06
+          path: build/ui-snapshot-06
+          retention-days: 1
+          if-no-files-found: error
+      - name: Wait and snapshot 07
+        id: snapshot07
+        run: |
+          python3 -u - <<'SNAPSHOT'
+          import os, shutil, time
+          from pathlib import Path
+          base=Path('build')
+          if (base/'forensic-ui.exit').exists() and (base/'forensic-final-snapshot').exists():
+              with open(os.environ['GITHUB_OUTPUT'],'a') as stream: stream.write('upload=false\n')
+              raise SystemExit(0)
+          deadline=time.monotonic()+600
+          while not (base/'forensic-ui.exit').exists() and time.monotonic()<deadline:
+              time.sleep(15)
+          target=base/'ui-snapshot-07';target.mkdir()
+          for name in ('forensic-ui.log','ui-diagnostic-runner.log','ui-test-selection.txt','forensic-ui.exit'):
+              if (base/name).exists():shutil.copyfile(base/name,target/name)
+          (target/'time.txt').write_text(str(time.time()))
+          if (base/'forensic-ui.exit').exists():(base/'forensic-final-snapshot').touch()
+          with open(os.environ['GITHUB_OUTPUT'],'a') as stream:stream.write('upload=true\n')
+          print('Snapshot 07 preserved; test process completed:',(base/'forensic-ui.exit').exists())
+          SNAPSHOT
+      - name: Preserve snapshot 07 independently of test completion
+        if: steps.snapshot07.outputs.upload == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ui0-progress-${{ github.run_id }}-${{ github.run_attempt }}-07
+          path: build/ui-snapshot-07
+          retention-days: 1
+          if-no-files-found: error
+      - name: Wait and snapshot 08
+        id: snapshot08
+        run: |
+          python3 -u - <<'SNAPSHOT'
+          import os, shutil, time
+          from pathlib import Path
+          base=Path('build')
+          if (base/'forensic-ui.exit').exists() and (base/'forensic-final-snapshot').exists():
+              with open(os.environ['GITHUB_OUTPUT'],'a') as stream: stream.write('upload=false\n')
+              raise SystemExit(0)
+          deadline=time.monotonic()+600
+          while not (base/'forensic-ui.exit').exists() and time.monotonic()<deadline:
+              time.sleep(15)
+          target=base/'ui-snapshot-08';target.mkdir()
+          for name in ('forensic-ui.log','ui-diagnostic-runner.log','ui-test-selection.txt','forensic-ui.exit'):
+              if (base/name).exists():shutil.copyfile(base/name,target/name)
+          (target/'time.txt').write_text(str(time.time()))
+          if (base/'forensic-ui.exit').exists():(base/'forensic-final-snapshot').touch()
+          with open(os.environ['GITHUB_OUTPUT'],'a') as stream:stream.write('upload=true\n')
+          print('Snapshot 08 preserved; test process completed:',(base/'forensic-ui.exit').exists())
+          SNAPSHOT
+      - name: Preserve snapshot 08 independently of test completion
+        if: steps.snapshot08.outputs.upload == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ui0-progress-${{ github.run_id }}-${{ github.run_attempt }}-08
+          path: build/ui-snapshot-08
+          retention-days: 1
+          if-no-files-found: error
+      - name: Require the complete diagnostic test and coverage audit to pass
+        run: |
+          test -f build/forensic-ui.exit
+          RESULT=$(cat build/forensic-ui.exit)
+          test "$RESULT" = 0
+          python3 ios/tools/ui_test_shards.py --shard 0 --audit-log build/forensic-ui.log
