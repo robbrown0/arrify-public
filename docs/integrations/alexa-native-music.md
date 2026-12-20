@@ -5,11 +5,37 @@ custom skill continues to use its existing HTTPS endpoint. This is not a native
 music-provider publication, a Sonos content service, or a cross-platform hardware
 qualification.
 
-The Lambda function only authenticates and forwards Music Skill requests to a
-fixed Arrify publisher. The selected personal server retains accounts, catalog
+The Lambda function only authenticates and forwards Music Skill requests to the
+operator's fixed Arrify server. That server retains accounts, catalog
 resolution, queues, artwork and audio. A deployment needs Northern Virginia,
 a dedicated relay secret, and an invocation permission pinned to the exact native
 skill ID. There is no public function URL or music hosting in AWS.
+
+## Hosting and independent installations
+
+Amazon requires `music.endpoint.uri` to be a Lambda ARN for its native Music
+Skill API. This does not require moving Arrify into AWS. The adapter is only a
+small request relay; accounts, search, queues, artwork and audio stay on the
+operator's existing compute. Speakers fetch media directly from that server.
+The existing custom skill supports an HTTPS endpoint without Lambda.
+
+Basic Alexa remains included through the existing HTTPS custom-skill integration;
+it does not depend on AWS or the optional native adapter. For native Music, each
+independent self-hosted operator supplies their own Alexa Music skill, AWS account
+and relay, pointing at their own Arrify HTTPS endpoint. The adapter source and
+CloudFormation renderer ship with Arrify so operators can deploy them in their
+own accounts. This project does not provision a shared native provider funded by the
+original developer's AWS account. The adapter and server reject token envelopes
+for other server origins; there is no native cross-server forwarding. Scoped
+tokens still require validation by the owning server, so the envelope alone
+does not grant access.
+
+The current native provider remains a development-only integration for its
+operator's authorized test account. Publishing one skill for everybody would
+require a separately funded shared backend and an explicit distribution plan.
+Do not publish a native provider backed by a personal AWS account as a free
+shared service. The existing live custom skill is separate from this native
+rollout.
 
 ## Implemented protocol
 
@@ -54,16 +80,23 @@ containing a dedicated 43–128 character URL-safe secret, distinct from the OAu
 broker secret. Invalid optional music configuration leaves the custom skill
 enabled and disables the native endpoints.
 
-The fixed publisher endpoint is `POST /api/v1/alexa/music`; it requires a valid
-single-use relay signature with a short clock window. The selected owner's
-`POST /api/v1/alexa/music/playback` instead requires that owner's scoped OAuth
-access token. The publisher's relay secret is never sent to a personal server.
+The operator's fixed endpoint is `POST /api/v1/alexa/music`; it requires a valid
+single-use relay signature with a short clock window. The local
+`POST /api/v1/alexa/music/playback` endpoint requires the owning server's scoped
+OAuth access token. Relay secrets belong only to that server and its adapter.
 
 Render the reviewable AWS template with:
 
 ```sh
 python3 tools/alexa_music_lambda.py --output /private/path/native-music-stack.json
 ```
+
+The standalone function source is `app/alexa_music_adapter.py`; the rendered
+template embeds it as `index.handler`, with no third-party Python dependencies.
+Creating an AWS account, skill and deployment is optional for basic Alexa users.
+The template contains no built-in developer account, skill ID or server hostname.
+Operators supply their own values during deployment and keep the relay secret
+private. Do not publish credentials or share a populated deployment parameter file.
 
 Use `--existing-account-budget` when an account/organization budget is already
 configured. The template uses a 128 MB on-demand function, bounded concurrency,

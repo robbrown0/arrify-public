@@ -4,6 +4,7 @@ Only the pinned Alexa skill may invoke the deployed function (resource policy).
 No function URL, SDK, media proxy, request logging or persistent credentials are
 needed. The server separately verifies each authenticated, single-use relay.
 """
+import base64
 import hashlib
 import hmac
 import http.client
@@ -78,9 +79,27 @@ def endpoint_host(value):
     return parsed.hostname
 
 
+def account_matches_host(event, host):
+    """Only the server operator's linked accounts may use this AWS adapter."""
+    try:
+        supplied = event['payload']['requestContext']['user']['accessToken']
+        if not isinstance(supplied, str) or not 1 <= len(supplied) <= 8192:
+            return False
+        data = json.loads(base64.b64decode(supplied + '=' * (-len(supplied) % 4),
+                                           altchars=b'-_', validate=True))
+        return (isinstance(data, dict) and set(data) == {'v', 'server', 'token'}
+                and data['v'] == 1 and data['server'] == 'https://' + host.lower()
+                and isinstance(data['token'], str)
+                and re.fullmatch(r'[A-Za-z0-9_-]{43}', data['token']) is not None)
+    except (ValueError, TypeError, KeyError, UnicodeError, RecursionError):
+        return False
+
+
 def forward(event, endpoint, secret, *, timeout=2.5, connection=None):
     raw = event_bytes(event)
     host = endpoint_host(endpoint)
+    if not account_matches_host(event, host):
+        raise PermissionError('Link an account on this Arrify server.')
     headers = relay_headers(secret, raw)
     if connection is None:
         context = ssl.create_default_context()
@@ -118,6 +137,8 @@ def handler(event, context):
             raise TimeoutError()
         return forward(event, os.environ.get('ARRIFY_MUSIC_ENDPOINT'),
                        os.environ.get('ARRIFY_MUSIC_RELAY_SECRET'), timeout=min(2.5, remaining))
+    except PermissionError:
+        return error_response('INVALID_AUTHORIZATION_CREDENTIAL')
     except (OSError, http.client.HTTPException, ValueError, TypeError, RecursionError):
         # Error text, raw events, account tokens and URLs never enter AWS logs.
         return error_response()

@@ -61,18 +61,11 @@ class NativeMusic:
             if not supplied:
                 return error_response('INVALID_AUTHORIZATION_CREDENTIAL')
             server, bearer = transport.unpack(supplied)
-            if server == self.auth.origin:
-                return self.local(event, self.auth.identity(bearer))
-            # The owner's request uses an ordinary, scoped Bearer header. Never
-            # forward the Lambda relay secret or raw publisher authorization.
-            forwarded = json.loads(json.dumps(event))
-            forwarded['payload']['requestContext']['user'].pop('accessToken', None)
-            status, result = transport.request(server, '/api/v1/alexa/music/playback', data=forwarded, bearer=bearer)
-            if status in (401, 403):
+            # A native adapter belongs to this server's operator. Other
+            # installations must use their own skill/relay and AWS account.
+            if server != self.auth.origin:
                 return error_response('INVALID_AUTHORIZATION_CREDENTIAL')
-            if status != 200:
-                return error_response()
-            return result
+            return self.local(event, self.auth.identity(bearer))
         except OAuthError:
             return error_response('INVALID_AUTHORIZATION_CREDENTIAL')
         except (KeyError, TypeError, ValueError, OSError):

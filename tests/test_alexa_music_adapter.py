@@ -11,12 +11,13 @@ from contextlib import redirect_stdout, redirect_stderr
 
 from app import alexa_music_adapter as adapter
 from app.alexa_music_relay import MusicRelayVerifier
+from app.alexa_transport import envelope
 from tools.alexa_music_lambda import template
 
 SECRET = 'a' * 43
 EVENT = {'header': {'namespace': 'Alexa.Audio.PlayQueue', 'name': 'GetNextItem',
                    'payloadVersion': '1.0', 'messageId': 'request-123'},
-         'payload': {'requestContext': {'user': {'accessToken': 'private-account-token'}},
+         'payload': {'requestContext': {'user': {'accessToken': envelope('https://music.example.com', 'p' * 43)}},
                      'currentItemReference': {'id': 'item-1', 'queueId': 'queue-1'}}}
 RESPONSE = {'header': {'namespace': 'Alexa.Audio.PlayQueue', 'name': 'GetNextItem.Response',
                      'payloadVersion': '1.0', 'messageId': 'response-123'},
@@ -133,6 +134,23 @@ class AdapterTests(unittest.TestCase):
                          'https://music.internal' + adapter.PATH):
             with self.subTest(endpoint=endpoint), self.assertRaises(ValueError):
                 adapter.endpoint_host(endpoint)
+
+    def test_other_servers_and_invalid_link_tokens_do_not_reach_the_network(self):
+        context = type('Context', (), {'get_remaining_time_in_millis': lambda _: 4000})()
+        tokens = [envelope('https://other.example.com', 'p' * 43),
+                  envelope('https://music.example.com.evil.com', 'p' * 43),
+                  envelope('https://music.example.com', 'not-an-access-token'),
+                  'not-an-envelope', '', None]
+        for token in tokens:
+            event = json.loads(json.dumps(EVENT))
+            event['payload']['requestContext']['user']['accessToken'] = token
+            with self.subTest(token=type(token).__name__), \
+                    patch.dict('os.environ', {'ARRIFY_MUSIC_ENDPOINT': 'https://music.example.com' + adapter.PATH,
+                                              'ARRIFY_MUSIC_RELAY_SECRET': SECRET}), \
+                    patch.object(adapter.http.client, 'HTTPSConnection') as network:
+                result = adapter.handler(event, context)
+            self.assertEqual(result['payload']['type'], 'INVALID_AUTHORIZATION_CREDENTIAL')
+            network.assert_not_called()
 
     def test_lambda_uses_remaining_deadline_and_never_logs_payload_or_exception(self):
         context = type('Context', (), {'get_remaining_time_in_millis': lambda _: 1000})()

@@ -138,13 +138,10 @@ class NativeMusicTests(Fixture):
         self.a.db.execute('DELETE FROM sessions WHERE user_id=?', (self.uid,))
         self.assertEqual(self.search()['payload']['type'], 'INVALID_AUTHORIZATION_CREDENTIAL')
 
-    def test_remote_personal_server_uses_its_access_token_and_not_relay_credentials(self):
+    def test_other_installation_cannot_use_this_operators_native_relay(self):
         event = self.event('Alexa.Media.Search', 'GetPlayableContent', selectionCriteria={'attributes': []})
         event['payload']['requestContext']['user']['accessToken'] = envelope('https://personal.example.com', 'x' * 43)
-        expected = {'header': {'name': 'GetPlayableContent.Response'}, 'payload': {}}
-        with patch('app.alexa_music.transport.request', return_value=(200, expected)) as remote:
-            self.assertEqual(self.music.gateway(event), expected)
-        args, kwargs = remote.call_args
-        self.assertEqual(args, ('https://personal.example.com', '/api/v1/alexa/music/playback'))
-        self.assertEqual(kwargs['bearer'], 'x' * 43)
-        self.assertNotIn('accessToken', kwargs['data']['payload']['requestContext']['user'])
+        with patch('app.alexa_music.transport.request') as remote:
+            rejected = self.music.gateway(event)
+        self.assertEqual(rejected['payload']['type'], 'INVALID_AUTHORIZATION_CREDENTIAL')
+        remote.assert_not_called()
