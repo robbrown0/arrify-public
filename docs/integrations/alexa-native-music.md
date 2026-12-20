@@ -88,7 +88,7 @@ OAuth access token. Relay secrets belong only to that server and its adapter.
 Render the reviewable AWS template with:
 
 ```sh
-python3 tools/alexa_music_lambda.py --output /private/path/native-music-stack.json
+python3 tools/alexa_music_lambda.py --standby --output /private/path/native-music-stack.json
 ```
 
 The standalone function source is `app/alexa_music_adapter.py`; the rendered
@@ -102,7 +102,17 @@ Use `--existing-account-budget` when an account/organization budget is already
 configured. The template uses a 128 MB on-demand function, bounded concurrency,
 short timeout, seven-day logs, a skill-pinned invocation policy and a log-only
 execution role. Budget alerts account for applied credits. They are not a hard
-spending cap. Check the account's concurrency quota before deployment.
+spending cap. `--standby` sets concurrency to zero, so the function cannot execute
+while its settings are being prepared. Omitting that flag reserves two concurrent
+executions; this is an execution limit, not provisioned concurrency or a monthly
+compute reservation.
+
+Check the account's concurrency quota before enabling the adapter. A newly created
+AWS account can have a quota of ten with a minimum of ten unreserved executions,
+so reserving two is rejected. A private live API qualification confirmed zero
+concurrency is accepted and the budget stop role can set it. Keep such an
+installation in standby until a suitable quota is available; do not silently
+request a large quota or remove the execution limit to get deployment working.
 
 ## Remaining release gates
 

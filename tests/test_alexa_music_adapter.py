@@ -184,6 +184,13 @@ class AdapterTests(unittest.TestCase):
         actions = resources['Role']['Properties']['Policies'][0]['PolicyDocument']['Statement'][0]['Action']
         self.assertEqual(set(actions), {'logs:CreateLogStream', 'logs:PutLogEvents'})
 
+    def test_standby_stack_cannot_execute_and_reuses_an_existing_account_budget(self):
+        result = template(include_budget=False, standby=True)
+        self.assertEqual(result['Resources']['Adapter']['Properties']['ReservedConcurrentExecutions'], 0)
+        self.assertNotIn('CostAlert', result['Resources'])
+        self.assertNotIn('AlertEmail', result['Parameters'])
+        self.assertEqual(result['Resources']['AlexaInvoke']['Properties']['EventSourceToken'], {'Ref': 'SkillId'})
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -7,7 +7,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def template(include_budget=True):
+def template(include_budget=True, *, standby=False):
     code = (ROOT / 'app/alexa_music_adapter.py').read_text()
     result = {
         'AWSTemplateFormatVersion': '2010-09-09',
@@ -33,7 +33,7 @@ def template(include_budget=True):
                 'FunctionName': {'Fn::Sub': '${AWS::StackName}-adapter'},
                 'Description': 'Native Alexa Music request relay. No media hosting.',
                 'Runtime': 'python3.13', 'Handler': 'index.handler', 'Architectures': ['arm64'],
-                'MemorySize': 128, 'Timeout': 4, 'ReservedConcurrentExecutions': 2,
+                'MemorySize': 128, 'Timeout': 4, 'ReservedConcurrentExecutions': 0 if standby else 2,
                 'Role': {'Fn::GetAtt': ['Role', 'Arn']}, 'Code': {'ZipFile': code},
                 'Environment': {'Variables': {'ARRIFY_MUSIC_ENDPOINT': {'Ref': 'PublisherEndpoint'},
                                              'ARRIFY_MUSIC_RELAY_SECRET': {'Ref': 'RelaySecret'}}},
@@ -64,6 +64,8 @@ if __name__ == '__main__':
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--existing-account-budget', action='store_true',
                         help='Use an already configured account/organization budget; do not create a duplicate.')
+    parser.add_argument('--standby', action='store_true',
+                        help='Render the adapter disabled with zero concurrency for initial setup and qualification.')
     args = parser.parse_args()
-    args.output.write_text(json.dumps(template(not args.existing_account_budget), indent=2) + '\n')
+    args.output.write_text(json.dumps(template(not args.existing_account_budget, standby=args.standby), indent=2) + '\n')
     print('Rendered native Alexa Music adapter stack; no AWS resources changed.')
