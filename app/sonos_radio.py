@@ -4,6 +4,7 @@ Sonos supplies a playback ID constant for the session, including coordinator
 changes. Window prefetch and asynchronous usage reports do not move its cursor
 or assert that a speaker is currently playing.
 """
+import base64
 import hashlib
 import json
 import re
@@ -108,7 +109,9 @@ class SonosRadio:
 
     @staticmethod
     def context_version(queue, ticket=None):
-        return 'ctx:' + str(CONTEXT_METADATA_REVISION) + ':' + queue + (':load:' + ticket if ticket else '')
+        # Firmware echoes at most 64 characters. The request's queue and the
+        # receipt lookup provide scope; retain the full random ticket here.
+        return 'ctx:' + str(CONTEXT_METADATA_REVISION) + ':' + ('load:' + ticket if ticket else queue)
 
     def load_scope(self, user, queue):
         row = self.a.db.execute('SELECT family,playback FROM sonos_radio_sessions WHERE family=? AND queue=?',
@@ -154,8 +157,8 @@ class SonosRadio:
                 or params.get('itemId')):
             return None, None
         version = params.get('contextVersion')
-        match = re.fullmatch(r'ctx:[0-9]{1,6}:' + re.escape(queue) + r':load:([a-f0-9]{32})',
-                             version) if isinstance(version, str) and len(version) <= 128 else None
+        match = re.fullmatch(r'ctx:[0-9]{1,6}:load:([a-f0-9]{32})',
+                             version) if isinstance(version, str) and len(version) <= 64 else None
         receipt = self.a.db.execute('SELECT * FROM sonos_radio_loads WHERE queue=? AND ticket=?',
                                    (queue, match[1])).fetchone() if match else None
         if receipt is None:
@@ -193,8 +196,12 @@ class SonosRadio:
         duration_version = self.a.digest(json.dumps([(row['occurrence'], durations.get(row['track']))
             for row in retained], separators=(',', ':')))[:12]
         catalog = self.a.digest(str(getattr(self.s.library, 'last_refresh_success', '')))[:12]
+        queue_version = 'q:' + queue + ':' + str(last) + ':' + catalog + ':d:' + duration_version
+        # Hash the complete existing change state, retaining all invalidation
+        # inputs while staying within the same firmware string-length limit.
+        queue_version = base64.urlsafe_b64encode(hashlib.sha256(queue_version.encode()).digest()).decode().rstrip('=')
         return ({'contextVersion': self.context_version(queue, latest['ticket'] if latest else None),
-                'queueVersion': 'q:' + queue + ':' + str(last) + ':' + catalog + ':d:' + duration_version}, durations)
+                'queueVersion': 'q:' + queue_version}, durations)
 
     @staticmethod
     def policies():

@@ -73,6 +73,62 @@ class SonosRadioLoadTests(SonosFixture):
         self.assertEqual(self.a.db.execute('SELECT count(*) FROM speaker_queues').fetchone()[0], 2)
         self.assertEqual(self.a.db.execute('SELECT count(*) FROM history').fetchone()[0], 0)
 
+    def test_load_survives_the_observed_sonos_64_character_context_echo_limit(self):
+        bridge = self.queues[0]
+        context = self.context(bridge)
+        params = self.load_params(context)
+        # Firmware echoed exactly the first 64 characters of the deployed
+        # 76-character version, causing all four retries to fail with HTTP400.
+        params['contextVersion'] = params['contextVersion'][:64]
+        first = self.radio.window(self.user, bridge, params)
+        self.assertLessEqual(len(context['contextVersion']), 64)
+        self.assertEqual(context['contextVersion'], params['contextVersion'])
+        self.assertEqual(first, self.radio.window(self.user, bridge, params))
+        self.assertEqual(self.active(), bridge)
+
+    def test_existing_pending_long_version_gets_a_short_version_without_a_receipt_reset(self):
+        bridge = self.queues[0]
+        self.context(bridge)
+        row = self.a.db.execute('SELECT * FROM sonos_radio_loads WHERE queue=?', (bridge,)).fetchone()
+        before = dict(row)
+        old_version = 'ctx:2:' + bridge + ':load:' + row['ticket']
+        self.assertEqual(len(old_version), 76)
+        before_items = self.items(bridge)
+        version = self.radio.versions(self.user, bridge)
+        context = self.context(bridge, {'contextVersion': old_version[:64], 'queueVersion': version['queueVersion']})
+        self.assertLessEqual(len(version['contextVersion']), 64)
+        self.assertEqual(context['contextVersion'], version['contextVersion'])
+        self.assertNotEqual(context['contextVersion'], old_version[:64])
+        self.assertEqual(dict(self.a.db.execute('SELECT * FROM sonos_radio_loads WHERE queue=?', (bridge,)).fetchone()), before)
+        self.assertEqual(self.items(bridge), before_items)
+        # The old incomplete token cannot authorize an arbitrary first-item fallback.
+        with self.assertRaises(ValueError):
+            self.radio.window(self.user, bridge, self.load_params(context, contextVersion=old_version[:64]))
+        self.assertEqual(self.items(bridge), before_items)
+        first = self.load(bridge, context)
+        self.assertEqual(first['items'][0]['id'], before_items[0][1])
+        self.assertEqual(self.a.db.execute('SELECT count(*) FROM sonos_radio_loads WHERE queue=?', (bridge,)).fetchone()[0], 1)
+
+    def test_versions_fit_the_firmware_limit_after_ordinals_reach_two_digits(self):
+        bridge = self.queues[0]
+        context = self.context(bridge)
+        first = self.load(bridge, context, upcomingWindowSize='10')
+        self.assertEqual(self.items(bridge)[-1][0], 10)
+        for response in (context, first, self.radio.versions(self.user, bridge)):
+            self.assertLessEqual(len(response['contextVersion']), 64)
+            self.assertLessEqual(len(response['queueVersion']), 64)
+            self.assertRegex(response['queueVersion'], r'^q:[A-Za-z0-9_-]{43}$')
+        advanced = self.radio.window(self.user, bridge,
+            {'itemId': first['items'][-1]['id'], 'upcomingWindowSize': '1'})
+        self.assertNotEqual(first['queueVersion'], advanced['queueVersion'])
+        self.assertEqual(first['contextVersion'], advanced['contextVersion'])
+        before_refresh = self.items(bridge)
+        self.library.last_refresh_success = 'new committed catalog'
+        refreshed = self.radio.versions(self.user, bridge)
+        self.assertNotEqual(advanced['queueVersion'], refreshed['queueVersion'])
+        self.assertEqual(self.items(bridge), before_refresh)
+        self.assertLessEqual(len(refreshed['queueVersion']), 64)
+
     def test_lost_context_and_window_responses_and_old_consumed_tickets_replay(self):
         bridge, spectrum = self.queues
         first_context = self.context(bridge)
