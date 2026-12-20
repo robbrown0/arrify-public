@@ -67,11 +67,17 @@ editing, ratings, DRM, content filtering or other unimplemented capabilities.
 Universal Search requires Sonos Preview qualification; a Sandbox cannot establish
 that it works in the mobile app.
 
-The supplied Sonos SVG assets are available under `/sonos-assets/`:
+The supplied Sonos assets are available under `/sonos-assets/`:
 
-- `service-logo-40.svg` and `service-logo-400.svg`: solid-background service logos.
-- `full-logo.svg`: white outlined wordmark, 20 px high.
-- `badge.svg`: white outlined badge, 40 by 40 px.
+- `service-logo-20.png`, `service-logo-40.png`, `service-logo-80.png`,
+  `service-logo-112.png`, `service-logo-200.png` and `service-logo-400.png`:
+  full-color service icons using the actual Arrify A/music-note/cutlass artwork
+  on a solid square background, at 72 DPI. Use these for the colored service
+  listing. Remove older service SVG uploads if Sonos prefers them over the PNGs.
+- `service-logo-40.svg` and `service-logo-400.svg`: monochrome service-icon
+  alternatives using the same recognizable mark.
+- `full-logo.svg`: the white mark and Arrify name, 20 px high.
+- `badge.svg`: the white mark, 40 by 40 px, on transparency.
 
 Download `/sonos-assets/arrify-brand-assets.zip` for these files, the localization
 and presentation resources, and their source/license information. The redirect
@@ -80,6 +86,10 @@ uses the short-lived URL returned by `getAppLink`.
 
 The localization file includes `common.service-summary` (up to 160 characters),
 `common.service-description` and `common.service-promo`, plus integration labels.
+`Error5Message` and `Error6Message` cover the required linking retry/failure
+responses. Keep them with the linking label and audio-format label when updating
+the uploaded file; missing error strings can turn normal polling into a generic
+Sonos setup error.
 The portal currently requires the summary even though the public documentation's
 example omits it. Reupload the corrected file when replacing an older bundle,
 save Localization Resources, then Refresh and Send Service Configuration so
@@ -94,10 +104,11 @@ lossless because the original file was FLAC. Bitrate is intentionally omitted.
 [Sonos audio badging](https://docs.sonos.com/docs/high-definition-audio-badging),
 [related text actions](https://docs.sonos.com/docs/related-text).
 
-They use the repository's licensed Outfit typeface and contain no embedded fonts,
-scripts, external resources, text elements or masks. Add legacy PNG variants
-before qualifying legacy desktop/S1 controllers. The normal Arrify app icon is
-unchanged. See the asset `SOURCES.txt` and Outfit license.
+The SVGs faithfully trace the owner-supplied Arrify mark; the name uses the
+repository's licensed Outfit typeface. They contain no embedded fonts, scripts,
+external resources, text elements or masks. Legacy controller behavior still
+needs hardware qualification. The normal Arrify app icon is unchanged. See the
+asset `SOURCES.txt` and Outfit license.
 
 Save each section. Add the **Sonos ID** from the test controller to Service
 Deployment Settings, save, then use Service Configuration **Refresh** and **Send**.
@@ -106,6 +117,13 @@ selected test controllers. Keep the integration in Sandbox until acceptance is
 complete; do not convert an unqualified draft to Production.
 
 ## Account and queue ownership
+
+New browser link codes fit Sonos's 32-character limit. Hidden device proofs,
+access credentials and refresh credentials remain separate. In-flight codes from
+the earlier version can complete within their original seven-minute expiry.
+SOAP retry/failure details use the Sonos namespace; fault diagnostics log only
+the allowlisted operation, fault code and internal reason, without credentials
+or browser-link URLs.
 
 The browser signs into this Arrify instance and obtains explicit consent. The
 hidden device proof stays with the requesting Sonos player. Tokens are bound to

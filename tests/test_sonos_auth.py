@@ -22,10 +22,26 @@ class SonosAuthenticationTests(SonosFixture):
     def test_browser_never_receives_device_proof_and_pending_poll_has_retry_fault(self):
         query = parse_qs(urlsplit(self.link['regUrl']).query)
         self.assertEqual(query, {'code': [self.link['linkCode']]})
+        self.assertEqual(len(self.link['linkCode']), 32)
+        self.assertEqual(len(self.link['linkDeviceId']), 43)
         self.assertFalse(self.link['showLinkCode'])
         with self.assertRaises(SonosAuthError) as caught:
             self.sonos.poll(self.link['linkCode'], self.link['linkDeviceId'], self.household)
         self.assertEqual(caught.exception.code, 'NOT_LINKED_RETRY')
+
+    def test_existing_long_link_codes_work_until_their_original_expiration(self):
+        code, device = 'c' * 43, 'd' * 43
+        self.a.db.execute('INSERT INTO sonos_links(digest,device,household,expires) VALUES(?,?,?,?)',
+            (self.a.digest(code), self.a.digest(device), self.a.digest(self.household), int(self.clock) + LINK_SECONDS))
+        self.sonos.approve(code, self.web)
+        issued = self.sonos.poll(code, device, self.household)
+        self.assertEqual(self.sonos.identity(issued['authToken'], self.household)['id'], self.uid)
+        self.clock += LINK_SECONDS + 1
+        with self.assertRaises(SonosAuthError):
+            self.sonos.poll(code, device, self.household)
+        for invalid in ('c' * 31, 'c' * 33, 'c' * 44, 'c' * 31 + '/'):
+            with self.assertRaises(SonosAuthError):
+                self.sonos.pending(invalid)
 
     def test_issuing_and_retrying_one_link_creates_one_revocable_household_session(self):
         issued = self.connect()

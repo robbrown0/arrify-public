@@ -2,6 +2,7 @@
 import http.client
 from io import BytesIO
 import json
+import struct
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import urlsplit
@@ -92,13 +93,23 @@ class SonosHTTPTests(test_alexa.AlexaHTTPTests):
                 self.assertTrue(locale['common'][key].strip())
             self.assertLessEqual(len(locale['common']['service-summary']), 160)
             self.assertTrue({'ARRIFY_LINK', 'ARRIFY_LIBRARY', 'ARRIFY_AUDIO_FORMAT'} <= locale['integration'].keys())
+            for key in ('Error5Message', 'Error6Message'):
+                self.assertTrue(locale['integration'][key].strip())
+                self.assertLessEqual(len(locale['integration'][key]), 125)
         status, data = self.request('GET', '/sonos-assets/arrify-brand-assets.zip')
         self.assertEqual(status, 200)
         with ZipFile(BytesIO(data)) as archive:
             self.assertIn('Arrify Sonos/full-logo.svg', archive.namelist())
             self.assertIn('Arrify Sonos/outfit-OFL.txt', archive.namelist())
-            self.assertEqual(len(archive.namelist()), 8)
+            self.assertEqual(len(archive.namelist()), 14)
             self.assertEqual(json.loads(archive.read('Arrify Sonos/localization.json')), localization)
+            for size in (20, 40, 80, 112, 200, 400):
+                filename = 'service-logo-' + str(size) + '.png'
+                status, image = self.request('GET', '/sonos-assets/' + filename)
+                self.assertEqual(status, 200)
+                self.assertTrue(image.startswith(b'\x89PNG\r\n\x1a\n'))
+                self.assertEqual(struct.unpack('>II', image[16:24]), (size, size))
+                self.assertEqual(archive.read('Arrify Sonos/' + filename), image)
 
     def test_usage_endpoint_requires_native_authentication_and_refreshes_without_browser_credentials(self):
         route = '/api/v1/sonos/reporting/v2.1/timePlayed'

@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import json
+import logging
 import os
 import secrets
 import sys
@@ -13,6 +14,11 @@ from .sonos_media import SonosMedia
 SOAP = 'http://schemas.xmlsoap.org/soap/envelope/'
 NS = 'http://www.sonos.com/Services/1.1'
 MAX_REQUEST = 128 * 1024
+OPERATIONS = frozenset(('getAppLink', 'getDeviceAuthToken', 'refreshAuthToken',
+                       'getMetadata', 'search', 'getLastUpdate', 'getUserInfo',
+                       'getExtendedMetadata', 'getExtendedMetadataText',
+                       'getMediaMetadata', 'getMediaURI'))
+LOG = logging.getLogger(__name__)
 
 
 def element(parent, tag, value):
@@ -48,8 +54,8 @@ def fault(code, data=None):
         element(detail, 'refreshAuthTokenResult', data)
     elif code in ('NOT_LINKED_RETRY', 'NOT_LINKED_FAILURE'):
         detail = E.SubElement(node, 'detail')
-        E.SubElement(detail, 'ExceptionInfo').text = code
-        E.SubElement(detail, 'SonosError').text = '5' if code == 'NOT_LINKED_RETRY' else '6'
+        element(detail, 'ExceptionInfo', code)
+        element(detail, 'SonosError', '5' if code == 'NOT_LINKED_RETRY' else '6')
     return E.tostring(root, encoding='utf-8', xml_declaration=True)
 
 
@@ -280,6 +286,7 @@ class SonosService:
         return {'mediaCollection': self.present_collections(user, [result])[0]}
 
     def dispatch(self, raw, soap_action, *, playback_id='smapi'):
+        action = 'unknown'
         try:
             action, args, login = parse(raw, soap_action)
             if action == 'getAppLink':
@@ -335,8 +342,15 @@ class SonosService:
                     raise ValueError('Unsupported Sonos operation.')
             return 200, reply(action, result)
         except SonosAuthError as error:
+            if error.code != 'NOT_LINKED_RETRY':
+                LOG.warning('Sonos SMAPI rejected: operation=%s code=%s reason=%s',
+                            action if action in OPERATIONS else 'unknown', error.code, error.reason)
             return 500, fault(error.code)
         except LookupError:
+            LOG.warning('Sonos SMAPI rejected: operation=%s code=ItemNotFound',
+                        action if action in OPERATIONS else 'unknown')
             return 500, fault('ItemNotFound')
         except (ValueError, TypeError, KeyError, E.ParseError, UnicodeError):
+            LOG.warning('Sonos SMAPI rejected: operation=%s code=InvalidRequest',
+                        action if action in OPERATIONS else 'unknown')
             return 500, fault('InvalidRequest')

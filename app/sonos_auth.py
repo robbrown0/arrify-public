@@ -12,11 +12,15 @@ LINK_SECONDS = 420
 ACCESS_SECONDS = 3600
 REFRESH_SECONDS = 30 * 86400
 SECRET = re.compile(r'[A-Za-z0-9_-]{43}')
+# Sonos caps the browser link code at 32 characters. Accept earlier codes only
+# for their existing short lifetime; device/access/refresh secrets stay separate.
+LINK_CODE = re.compile(r'(?:[A-Za-z0-9_-]{32}|[A-Za-z0-9_-]{43})')
 
 
 class SonosAuthError(PermissionError):
-    def __init__(self, code='LoginUnauthorized'):
+    def __init__(self, code='LoginUnauthorized', *, reason='credentials'):
         self.code = code
+        self.reason = reason
         super().__init__('Link your Arrify account in Sonos again.')
 
 
@@ -55,7 +59,7 @@ class SonosAuth:
 
     def begin(self, household_id):
         target = self.a.digest(household(household_id))
-        code, device = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+        code, device = secrets.token_urlsafe(24), secrets.token_urlsafe(32)
         with self.a.transaction():
             self.a.db.execute('DELETE FROM sonos_links WHERE expires<=?', (int(self.now()),))
             self.a.db.execute('INSERT INTO sonos_links(digest,device,household,expires) VALUES(?,?,?,?)',
@@ -66,12 +70,12 @@ class SonosAuth:
                 'linkCode': code, 'showLinkCode': False, 'linkDeviceId': device}
 
     def pending(self, code):
-        if not isinstance(code, str) or not SECRET.fullmatch(code):
-            raise SonosAuthError('NOT_LINKED_FAILURE')
+        if not isinstance(code, str) or not LINK_CODE.fullmatch(code):
+            raise SonosAuthError('NOT_LINKED_FAILURE', reason='link-code-format')
         row = self.a.db.execute('SELECT * FROM sonos_links WHERE digest=? AND expires>?',
                                 (self.a.digest(code), int(self.now()))).fetchone()
         if not row:
-            raise SonosAuthError('NOT_LINKED_FAILURE')
+            raise SonosAuthError('NOT_LINKED_FAILURE', reason='link-code-expired')
         return row
 
     def approve(self, code, web_token):
@@ -95,13 +99,14 @@ class SonosAuth:
 
     def poll(self, code, device, household_id):
         if not isinstance(device, str) or not SECRET.fullmatch(device):
-            raise SonosAuthError('NOT_LINKED_FAILURE')
+            raise SonosAuthError('NOT_LINKED_FAILURE', reason='device-proof-format')
         target = self.a.digest(household(household_id))
         with self.a.transaction():
             row = self.pending(code)
-            if (not hmac.compare_digest(row['device'], self.a.digest(device))
-                    or not hmac.compare_digest(row['household'], target)):
-                raise SonosAuthError('NOT_LINKED_FAILURE')
+            if not hmac.compare_digest(row['device'], self.a.digest(device)):
+                raise SonosAuthError('NOT_LINKED_FAILURE', reason='device-proof-mismatch')
+            if not hmac.compare_digest(row['household'], target):
+                raise SonosAuthError('NOT_LINKED_FAILURE', reason='household-mismatch')
             if row['user_id'] is None:
                 raise SonosAuthError('NOT_LINKED_RETRY')
             access, refresh = (derive(device, label + ':' + code) for label in ('access', 'refresh'))

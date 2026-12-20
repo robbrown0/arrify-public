@@ -157,6 +157,31 @@ class SonosServiceTests(SonosFixture):
         self.assertEqual(categories, {'artists', 'albums', 'tracks', 'playlists', 'stations'})
         self.assertEqual(mappings, {key: key for key in categories})
 
+    def test_browser_link_polling_has_documented_faults_then_retries_successfully(self):
+        status, root = self.call('getAppLink', {'householdId': self.household})
+        self.assertEqual(status, 200)
+        code, device = self.find(root, 'linkCode'), self.find(root, 'linkDeviceId')
+        self.assertEqual(len(code), 32)
+        args = {'householdId': self.household, 'linkCode': code, 'linkDeviceId': device}
+        status, pending = self.call('getDeviceAuthToken', args)
+        self.assertEqual(status, 500)
+        self.assertEqual(pending.findtext('.//faultcode'), 'Client.NOT_LINKED_RETRY')
+        self.assertEqual(self.find(pending, 'SonosError'), '5')
+        self.assertEqual(self.find(pending, 'ExceptionInfo'), 'NOT_LINKED_RETRY')
+        self.service.auth.approve(code, self.web)
+        status, first = self.call('getDeviceAuthToken', args)
+        self.assertEqual(status, 200)
+        status, second = self.call('getDeviceAuthToken', args)
+        self.assertEqual(status, 200)
+        self.assertEqual(self.find(first, 'authToken'), self.find(second, 'authToken'))
+        with self.assertLogs('app.sonos_service', level='WARNING') as logged:
+            status, denied = self.call('getDeviceAuthToken', {**args, 'linkDeviceId': 'x' * 43})
+        self.assertEqual(status, 500)
+        self.assertEqual(self.find(denied, 'SonosError'), '6')
+        self.assertIn('device-proof-mismatch', logged.output[0])
+        for secret in (code, device, self.find(first, 'authToken')):
+            self.assertNotIn(secret, ''.join(logged.output))
+
     def test_station_search_filters_before_paging_without_changing_browse_order_or_playback(self):
         self.library.music = SimpleNamespace(playlist_definitions=[
             {'slug': 'the-spectrum', 'name': 'The Spectrum'},

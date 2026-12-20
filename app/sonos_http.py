@@ -12,7 +12,8 @@ from .sonos_service import MAX_REQUEST
 
 PREFIX = '/api/v1/sonos/'
 WEB = Path(__file__).resolve().parent.parent / 'web'
-ASSETS = {'service-logo-40.svg': 'image/svg+xml', 'service-logo-400.svg': 'image/svg+xml',
+ASSETS = {**{'service-logo-' + str(size) + '.png': 'image/png' for size in (20, 40, 80, 112, 200, 400)},
+          'service-logo-40.svg': 'image/svg+xml', 'service-logo-400.svg': 'image/svg+xml',
           'full-logo.svg': 'image/svg+xml', 'badge.svg': 'image/svg+xml',
           'localization.json': 'application/json', 'presentation.xml': 'text/xml'}
 

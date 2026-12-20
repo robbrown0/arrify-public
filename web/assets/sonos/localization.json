@@ -8,7 +8,9 @@
     "integration": {
       "ARRIFY_LINK": "Connect to Arrify",
       "ARRIFY_LIBRARY": "Your Arrify library",
-      "ARRIFY_AUDIO_FORMAT": "Audio format"
+      "ARRIFY_AUDIO_FORMAT": "Audio format",
+      "Error5Message": "Finish connecting your account in the browser.",
+      "Error6Message": "This connection expired. Start adding Arrify again."
     }
   }
 }
