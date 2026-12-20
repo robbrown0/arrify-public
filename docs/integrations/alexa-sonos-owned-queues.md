@@ -23,6 +23,8 @@ paused migration itself sends no Play; an explicit Resume sends Play only after
 the new owned queue and source are proved.
 An intervening Pause or Stop intent vetoes playing-source adoption until actual
 paused state or a later authenticated start is observed.
+The receiver-advertised QueuePolicy field is a string; allocation uses its empty
+default. A queue-only receiver probe rejected the string `"0"` with UPnP 402.
 The controller prepares a new QueueID greater than zero, copies the current
 occurrence and one upcoming item with music-track title, artist, album, artwork
 and parser-confirmed duration, selects the queue and preserves the observed

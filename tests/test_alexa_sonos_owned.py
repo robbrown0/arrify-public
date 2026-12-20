@@ -48,6 +48,10 @@ class Renderer:
         if action == 'GetTransportInfo':
             return {'CurrentTransportState': self.state}
         if action == 'CreateQueue':
+            if values['QueuePolicy'] != '':
+                # The advertised field is a string. The receiver accepts the
+                # empty default and rejects "0" with UPnP ArgumentValueInvalid.
+                raise ValueError('Unsupported receiver queue policy.')
             qid = max(self.queues) + 1
             self.queues[qid] = {'owner': values['QueueOwnerID'], 'context': values['QueueOwnerContext'], 'items': [], 'update': 0}
             result = {'QueueID': str(qid)}

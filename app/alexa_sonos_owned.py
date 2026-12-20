@@ -401,7 +401,7 @@ class OwnedSonosQueues:
             route['pending'] = 'CreateQueue'
             self.save(route)
             result = self.rpc(route, 'CreateQueue', {'QueueOwnerID': OWNER_PREFIX + epoch,
-                'QueueOwnerContext': route['context'], 'QueuePolicy': '0'}, queue=True)
+                'QueueOwnerContext': route['context'], 'QueuePolicy': ''}, queue=True)
             route.update(native=number(result.get('QueueID', ''), positive=True), pending=None)
             self.save(route)
             self.owner(route)
