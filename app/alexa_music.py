@@ -143,6 +143,11 @@ class NativeMusic:
     def item(self, user, queue, occurrence, *, offset=0):
         snapshot = self.playback.window(user, queue, occurrence, previous=0, upcoming=0)
         row = snapshot['items'][0]
+        return self.render_item(user, queue, row,
+                                has_next=bool(snapshot.get('channel') or not snapshot['end']), offset=offset)
+
+    def render_item(self, user, queue, row, *, has_next, offset=0):
+        occurrence = row['occurrence']
         track = self.playback.metadata(row['track'])
         metadata = {'type': 'TRACK', 'name': name(track['title']),
                     'authors': [{'name': name(track['artist'])}],
@@ -150,7 +155,7 @@ class NativeMusic:
         if track['album']:
             metadata['album'] = {'name': name(track['album'])}
         item = {'id': occurrence, 'playbackInfo': {'type': 'DEFAULT'}, 'metadata': metadata,
-                'controls': [{'type': 'COMMAND', 'name': 'NEXT', 'enabled': bool(snapshot.get('channel') or not snapshot['end'])},
+                'controls': [{'type': 'COMMAND', 'name': 'NEXT', 'enabled': has_next},
                              {'type': 'COMMAND', 'name': 'PREVIOUS', 'enabled': row['ordinal'] > 0},
                              {'type': 'ADJUST', 'name': 'SEEK_POSITION', 'enabled': True}],
                 'rules': {'feedbackEnabled': False},
@@ -176,13 +181,13 @@ class NativeMusic:
         queue = self.playback.create(user, selection['ids'], label=selection['label'],
             request=event['header']['messageId'], content_id=payload['contentId'], channel=selection.get('channel'))
         first = self.playback.window(user, queue, upcoming=0)['items'][0]
-        return {'playbackMethod': {'type': 'ALEXA_AUDIO_PLAYER_QUEUE', 'id': queue, 'controls': [],
+        return {'playbackMethod': {'type': 'ALEXA_AUDIO_PLAYER_QUEUE', 'id': queue, 'controls': [], 'rules': {},
                                   'firstItem': self.item(user, queue, first['occurrence'])}}
 
     def queue_request(self, user, action, payload):
         reference = payload.get('currentItemReference')
-        if action == 'GetItem':
-            target = payload.get('targetItemReference')
+        if action in ('GetItem', 'GetView'):
+            target = payload.get('targetItemReference' if action == 'GetItem' else 'currentItemReference')
             if (not isinstance(target, dict) or target.get('namespace') != 'Alexa.Audio.PlayQueue'
                     or target.get('name') != 'item'):
                 raise ValueError('An audio queue item reference is required.')
@@ -195,6 +200,14 @@ class NativeMusic:
             raise SpeakerQueueError('Queue content does not match.')
         if action == 'GetItem':
             return {'item': self.item(user, queue, occurrence)}
+        if action == 'GetView':
+            # Validate family, occurrence and content before reserving a channel
+            # window. The view is look-ahead, never a playback observation.
+            snapshot = self.playback.window(user, queue, occurrence, previous=0, upcoming=9)
+            rows = snapshot['items']
+            return {'queueControls': [], 'items': [self.render_item(user, queue, row,
+                has_next=index + 1 < len(rows) or not snapshot['end'])
+                for index, row in enumerate(rows)]}
         row = self.playback.adjacent(user, queue, occurrence, 1 if action == 'GetNextItem' else -1)
         if row is None:
             if action == 'GetNextItem':
@@ -215,11 +228,11 @@ class NativeMusic:
             elif (namespace, action) == ('Alexa.Media.Playback', 'Initiate'):
                 result = self.initiate(user, event)
             elif ((namespace == 'Alexa.Audio.PlayQueue' and action in ('GetNextItem', 'GetPreviousItem'))
-                    or (namespace == 'Alexa.Media.PlayQueue' and action == 'GetItem')):
+                    or (namespace == 'Alexa.Media.PlayQueue' and action in ('GetItem', 'GetView'))):
                 result = self.queue_request(user, action, event['payload'])
             else:
                 return error_response('INVALID_DIRECTIVE')
-            return response('Alexa.Audio.PlayQueue' if action == 'GetItem' else namespace, action, result)
+            return response('Alexa.Audio.PlayQueue' if action in ('GetItem', 'GetView') else namespace, action, result)
         except (OAuthError, PermissionError):
             return error_response('INVALID_AUTHORIZATION_CREDENTIAL')
         except SpeakerQueueError:

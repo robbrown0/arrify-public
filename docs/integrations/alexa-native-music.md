@@ -42,8 +42,14 @@ rollout.
 
 `Alexa.Media.Search.GetPlayableContent`, `Alexa.Media.Playback.Initiate`,
 `Alexa.Audio.PlayQueue.GetNextItem`, `GetPreviousItem`, and
-`Alexa.Media.PlayQueue.GetItem` are implemented. Refreshed item responses use the
-documented `Alexa.Audio.PlayQueue` namespace and `targetItemReference` wrapper.
+`Alexa.Media.PlayQueue.GetItem` and `GetView` are implemented. Refreshed item and
+queue-view responses use the documented `Alexa.Audio.PlayQueue` namespace.
+`GetItem` accepts the documented `targetItemReference` wrapper.
+`GetView` accepts the documented `currentItemReference` wrapper and returns the
+current occurrence followed by at most nine upcoming occurrences. Opening or
+refreshing the view preserves occurrence IDs, queue order and listening history.
+Unsupported shuffle/loop controls are omitted. Queue initiation includes the
+required queue `rules` object with feedback unsupported.
 
 Each selection belongs to a linked family. Every queue occurrence has its own
 stable ID, including repeated tracks. Retried requests retain the same occurrence;
@@ -131,7 +137,7 @@ request a large quota or remove the execution limit to get deployment working.
 
 ## Remaining release gates
 
-Native shuffle/loop/repeat, queue view, playback reporting, resume semantics,
+Native shuffle/loop/repeat, playback reporting, resume semantics,
 catalog ingestion and native Sonos content/household authorization still need
 implementation and qualification. Unimplemented controls are not advertised.
 Do not publish this provider or replace the working custom skill based on the
@@ -145,5 +151,6 @@ registered Sonos content service, and does not prove the Sonos or iPhone UI.
 
 References: [Music Skill build requirements](https://developer.amazon.com/en-US/docs/alexa/music-skills/steps-to-create-a-music-skill.html),
 [queue item refresh](https://developer.amazon.com/en-US/docs/alexa/device-apis/alexa-media-playqueue.html),
+[queue rules](https://developer.amazon.com/en-US/docs/alexa/music-skills/api-components-reference.html#queuerules),
 [queue progression](https://developer.amazon.com/en-US/docs/alexa/device-apis/alexa-audio-playqueue.html),
 [catalog ingestion](https://developer.amazon.com/en-US/docs/alexa/music-skills/upload-catalogs.html).

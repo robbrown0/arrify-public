@@ -48,6 +48,11 @@ class NativeMusicTests(Fixture):
         return self.music.gateway(self.event('Alexa.Audio.PlayQueue', 'GetPreviousItem' if previous else 'GetNextItem',
             currentItemReference={'contentId': content, 'queueId': method['id'], 'id': occurrence}, isUserInitiated=False))
 
+    def view(self, content, method, occurrence):
+        return self.music.gateway(self.event('Alexa.Media.PlayQueue', 'GetView', currentItemReference={
+            'namespace': 'Alexa.Audio.PlayQueue', 'name': 'item',
+            'value': {'contentId': content, 'queueId': method['id'], 'id': occurrence}}))
+
     def test_finite_playlist_plays_every_occurrence_then_ends_without_restarting(self):
         content, method, _ = self.start()
         item = method['firstItem']
@@ -101,6 +106,69 @@ class NativeMusicTests(Fixture):
         fresh = refreshed['payload']['item']
         self.assertEqual(fresh['id'], first['id'])
         self.assertNotEqual(fresh['stream']['uri'], first['stream']['uri'])
+
+    def test_view_uses_documented_reference_and_response_namespace_with_native_metadata(self):
+        self.library.tracks[2]['duration'] = 43.2
+        content, method, _ = self.start()
+        result = self.view(content, method, method['firstItem']['id'])
+        self.assertEqual((result['header']['namespace'], result['header']['name']),
+                         ('Alexa.Audio.PlayQueue', 'GetView.Response'))
+        self.assertEqual(method['rules'], {})
+        self.assertEqual(result['payload']['queueControls'], [])
+        items = result['payload']['items']
+        self.assertEqual(items[0]['id'], method['firstItem']['id'])
+        self.assertEqual([item['metadata']['name']['display'] for item in items],
+                         ['Second song', 'First song', 'Other song'])
+        self.assertEqual(items[0]['metadata']['authors'][0]['name']['display'], 'Artist One')
+        self.assertEqual(items[0]['durationInMilliseconds'], 43200)
+        self.assertTrue(items[0]['metadata']['art']['sources'][0]['url'].startswith(CONFIG['origin']))
+        self.assertEqual(self.a.db.execute('SELECT count(*) FROM history').fetchone()[0], 0)
+
+    def test_view_caps_total_at_ten_starting_with_current_and_marks_the_actual_finite_end(self):
+        queue = self.music.playback.create(self.user, [1, 2, 3] * 6, label='Long queue',
+                                          request='long-view', content_id='long-content')
+        rows = self.music.playback.window(self.user, queue, upcoming=32)['items']
+        method = {'id': queue}
+        result = self.view('long-content', method, rows[5]['occurrence'])['payload']['items']
+        self.assertEqual(len(result), 10)
+        self.assertEqual([item['id'] for item in result], [row['occurrence'] for row in rows[5:15]])
+        self.assertTrue(next(control['enabled'] for control in result[-1]['controls'] if control['name'] == 'NEXT'))
+        last = self.view('long-content', method, rows[-1]['occurrence'])['payload']['items']
+        self.assertEqual(len(last), 1)
+        self.assertFalse(next(control['enabled'] for control in last[0]['controls'] if control['name'] == 'NEXT'))
+
+    def test_channel_view_retries_reserve_one_bounded_window_without_listening_or_extra_progression(self):
+        self.playback.select_channel = lambda uid, query: {'ids': [1], 'label': 'The Spectrum', 'channel': 'the-spectrum'}
+        calls = []
+        def select(slug, history):
+            calls.append((slug, list(history)))
+            return history[-1] % 3 + 1
+        self.music.playback.channel_track = select
+        content = self.search('approved-station-1', 'STATION')['payload']['content']['id']
+        method = self.music.gateway(self.event('Alexa.Media.Playback', 'Initiate', contentId=content))['payload']['playbackMethod']
+        first = self.view(content, method, method['firstItem']['id'])['payload']
+        repeated = self.view(content, method, method['firstItem']['id'])['payload']
+        self.assertEqual(first, repeated)
+        self.assertEqual(len(first['items']), 10)
+        self.assertEqual(len({item['id'] for item in first['items']}), 10)
+        self.assertEqual(len(calls), 9)
+        self.assertEqual(self.next(content, method, method['firstItem']['id'])['payload']['item']['id'], first['items'][1]['id'])
+        self.assertEqual(len(calls), 9)
+        self.assertEqual(self.a.db.execute('SELECT count(*) FROM history').fetchone()[0], 0)
+
+    def test_view_rejects_malformed_other_content_other_family_and_closed_queues(self):
+        content, method, _ = self.start()
+        occurrence = method['firstItem']['id']
+        malformed = self.event('Alexa.Media.PlayQueue', 'GetView',
+            currentItemReference={'id': occurrence, 'queueId': method['id'], 'contentId': content})
+        self.assertEqual(self.music.gateway(malformed)['payload']['type'], 'INVALID_DIRECTIVE')
+        self.assertEqual(self.view('another-content', method, occurrence)['payload']['type'], 'ITEM_NOT_FOUND')
+        old = self.tokens
+        self.tokens = self.exchange()
+        self.assertEqual(self.view(content, method, occurrence)['payload']['type'], 'ITEM_NOT_FOUND')
+        self.tokens = old
+        self.music.playback.close(self.user, method['id'])
+        self.assertEqual(self.view(content, method, occurrence)['payload']['type'], 'ITEM_NOT_FOUND')
 
     def test_unregistered_entities_do_not_enumerate_or_export_private_playlists(self):
         reply = self.search('private-playlist-not-approved')
@@ -173,6 +241,12 @@ class NativeMusicTests(Fixture):
             event['header'].update(namespace='Alexa.Media.Playback', name='Initiate', messageId='demo-start')
             event['payload']['contentId'] = content
             method = self.music.gateway(event)['payload']['playbackMethod']
+            event['header'].update(namespace='Alexa.Media.PlayQueue', name='GetView', messageId='demo-view')
+            event['payload']['currentItemReference'] = {'namespace': 'Alexa.Audio.PlayQueue', 'name': 'item',
+                'value': {'contentId': content, 'queueId': method['id'], 'id': method['firstItem']['id']}}
+            view = self.music.gateway(event)['payload']['items']
+            self.assertEqual(view[0]['id'], method['firstItem']['id'])
+            self.assertEqual(urlsplit(view[0]['stream']['uri']).hostname, 'demo.example.com')
             event['payload']['requestContext']['user']['accessToken'] = envelope(demo_origin, self.tokens['access_token'])
             self.assertEqual(self.music.gateway(event)['payload']['type'], 'INVALID_AUTHORIZATION_CREDENTIAL')
         self.assertEqual(urlsplit(method['firstItem']['stream']['uri']).hostname, 'demo.example.com')

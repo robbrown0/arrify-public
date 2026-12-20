@@ -56,7 +56,15 @@ class NativeMusicHTTPTests(test_alexa.AlexaHTTPTests):
         content = json.loads(result)['payload']['content']['id']
         status, result = self.relay(self.event('Alexa.Media.Playback', 'Initiate', contentId=content))
         self.assertEqual(status, 200)
-        item = json.loads(result)['payload']['playbackMethod']['firstItem']
+        method = json.loads(result)['payload']['playbackMethod']
+        item = method['firstItem']
+        status, viewed = self.relay(self.event('Alexa.Media.PlayQueue', 'GetView', currentItemReference={
+            'namespace': 'Alexa.Audio.PlayQueue', 'name': 'item',
+            'value': {'contentId': content, 'queueId': method['id'], 'id': item['id']}}))
+        self.assertEqual(status, 200)
+        viewed = json.loads(viewed)
+        self.assertEqual(viewed['header']['namespace'], 'Alexa.Audio.PlayQueue')
+        self.assertEqual([row['id'] for row in viewed['payload']['items']], [item['id']])
         url = urlsplit(item['stream']['uri'])
         path = url.path + '?' + url.query
         self.assertEqual(self.request('GET', path, headers={'Range': 'bytes=0-9'}), (206, audio.read_bytes()[:10]))
