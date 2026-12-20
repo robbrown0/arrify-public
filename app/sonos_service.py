@@ -531,7 +531,8 @@ class SonosService:
             # An older controller token may have been pruned after another
             # player refreshed. Challenge all ordinary bearer auth failures;
             # refreshAuthToken still validates the private key and household.
-            status = 401 if bearer is not None and action not in STARTUP_OPERATIONS else 500
+            status = 401 if bearer is not None and action not in (
+                'getAppLink', 'getDeviceAuthToken', 'refreshAuthToken', 'reportAccountAction') else 500
             if error.code != 'NOT_LINKED_RETRY':
                 LOG.warning('Sonos SMAPI rejected: operation=%s code=%s reason=%s',
                             action if action in OPERATIONS else 'unknown', error.code, error.reason)
