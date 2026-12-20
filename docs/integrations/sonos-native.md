@@ -53,8 +53,9 @@ and `/timePlayed`. The reporting endpoint accepts a direct POST and a
 Do not enter
 a specific container ID, signed media URL or browser link code in the portal.
 
-Enable the manifest support, Extended Metadata, Extended Metadata for playlists
-and programs, `userInfo`, and Search capabilities. Use the standard search
+Enable Extended Metadata, Extended Metadata for Playlists, and Extended Metadata
+for Streams. The current portal does not expose separate manifest or `userInfo`
+switches on this page. Configure Search Capabilities using the standard search
 categories `artists`, `albums`, `tracks`, `playlists` and `stations`, each mapped
 to the same identifier in this service. Use the Personal catalog for the linked
 user's Arrify library. Stations searches the user's visible Arrify channels and
@@ -124,6 +125,13 @@ the earlier version can complete within their original seven-minute expiry.
 SOAP retry/failure details use the Sonos namespace; fault diagnostics log only
 the allowlisted operation, fault code and internal reason, without credentials
 or browser-link URLs.
+Startup diagnostics also distinguish newly issued credentials from a repeated
+player request. They record the response status, a bounded client category and,
+when supplied in a recognized callback, only the numeric service ID. Raw headers,
+callbacks, household IDs and tokens are excluded. Client categories are diagnostic
+hints and never affect authorization. Pending polling and successful browsing
+remain quiet. Browser consent alone does not establish successful Sonos setup;
+the user must return to Sonos to finish adding the account.
 
 The browser signs into this Arrify instance and obtains explicit consent. The
 hidden device proof stays with the requesting Sonos player. Tokens are bound to

@@ -2,15 +2,17 @@
 from contextlib import nullcontext
 from io import BytesIO
 from pathlib import Path
+import logging
 import re
 from zipfile import ZipFile, ZIP_DEFLATED
 from . import alexa_http
 from .http_client import rate_limit_client, secure_transport
 from .errors import HTTPError as Error
 from .sonos_auth import SonosAuthError
-from .sonos_service import MAX_REQUEST
+from .sonos_service import MAX_REQUEST, client_type
 
 PREFIX = '/api/v1/sonos/'
+LOG = logging.getLogger(__name__)
 WEB = Path(__file__).resolve().parent.parent / 'web'
 ASSETS = {**{'service-logo-' + str(size) + '.png': 'image/png' for size in (20, 40, 80, 112, 200, 400)},
           'service-logo-40.svg': 'image/svg+xml', 'service-logo-400.svg': 'image/svg+xml',
@@ -147,20 +149,34 @@ def get(handler, path, query):
 def post(handler, path):
     if not path.startswith(PREFIX):
         return False
-    current = service(handler)
+    try:
+        current = service(handler)
+    except Error as error:
+        if path == PREFIX + 'smapi':
+            LOG.warning('Sonos SMAPI HTTP rejected: status=%d reason=%s client=%s',
+                        error.status, 'disabled' if error.status == 503 else 'https-required',
+                        client_type(handler.headers.get('User-Agent', '')))
+        raise
     match = radio_route(path)
     if path in (PREFIX + 'reporting/v2.1', PREFIX + 'reporting/v2.1/timePlayed'):
         reporting(handler, current)
     elif match:
         radio(handler, current, match, {}, writing=True)
     elif path == PREFIX + 'smapi':
-        size = int(handler.headers.get('Content-Length', '0'))
-        if not 1 <= size <= MAX_REQUEST or handler.headers.get_content_type() != 'text/xml':
+        client = client_type(handler.headers.get('User-Agent', ''))
+        try:
+            size = int(handler.headers.get('Content-Length', '0'))
+        except (TypeError, ValueError):
+            size = 0
+        reason = ('content-length' if not 1 <= size <= MAX_REQUEST else
+                  'content-type' if handler.headers.get_content_type() != 'text/xml' else None)
+        if reason:
+            LOG.warning('Sonos SMAPI HTTP rejected: status=400 reason=%s client=%s', reason, client)
             raise Error(400, 'Invalid Sonos request.')
         current.a.rate_limit(('sonos-smapi', rate_limit_client(handler)), 180, 60)
         raw = handler.rfile.read(size)
         status, payload = current.dispatch(raw, handler.headers.get('SOAPAction', ''),
-                                           playback_id=handler.headers.get('X-Sonos-Playback-Id', 'smapi'))
+                                           playback_id=handler.headers.get('X-Sonos-Playback-Id', 'smapi'), client=client)
         handler.send(status, payload, 'text/xml; charset=utf-8', {'Cache-Control': 'private, no-store'})
     elif path == PREFIX + 'authorize':
         user = handler.identity(write=True)

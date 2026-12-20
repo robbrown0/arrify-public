@@ -4,8 +4,10 @@ import hashlib
 import json
 import logging
 import os
+import re
 import secrets
 import sys
+from urllib.parse import parse_qs, urlsplit
 from xml.etree import ElementTree as E
 from .playlists import Playlists
 from .sonos_auth import SonosAuth, SonosAuthError
@@ -19,6 +21,59 @@ OPERATIONS = frozenset(('getAppLink', 'getDeviceAuthToken', 'refreshAuthToken',
                        'getExtendedMetadata', 'getExtendedMetadataText',
                        'getMediaMetadata', 'getMediaURI'))
 LOG = logging.getLogger(__name__)
+STARTUP_OPERATIONS = frozenset(('getAppLink', 'getDeviceAuthToken', 'getUserInfo', 'refreshAuthToken'))
+CLIENT_TYPES = frozenset(('controller', 'player', 'cloud', 'other'))
+
+
+def client_type(user_agent):
+    """A bounded diagnostic hint, never an authentication or routing decision."""
+    if not isinstance(user_agent, str) or len(user_agent) > 512:
+        return 'other'
+    agent = user_agent.casefold()
+    if any(token in agent for token in ('icru', 'acr_', 'mdcr', 'wdcr', 'sonosapp/')):
+        return 'controller'
+    if 'sonos/' in agent and any(token in agent for token in ('iphone', 'ipad', 'android', 'macintosh', 'windows')):
+        return 'controller'
+    if 'sonos/' in agent and re.search(r'\((?:zp[a-z0-9]+|s[0-9]{1,3})\)', agent):
+        return 'player'
+    if any(token in agent for token in ('sonoscloud/', 'sonos-cloud/', 'sonos cloud/', 'sonos-smapi/')):
+        return 'cloud'
+    return 'other'
+
+
+def callback_service_id(callback):
+    """Extract only a numeric SID; do not retain the callback or encoded state."""
+    if (not isinstance(callback, str) or not 1 <= len(callback) <= 2048
+            or any(ord(char) < 33 or ord(char) == 127 for char in callback)):
+        return None
+    try:
+        parsed = urlsplit(callback)
+        if (not re.fullmatch(r'sonos(?:-[12](?:-(?:alpha|beta|dev))?)?', parsed.scheme)
+                or parsed.netloc != 'x-callback-url' or parsed.fragment
+                or parsed.path not in ('/addAccount', '/reauthorizeAccount')):
+            return None
+        query = parse_qs(parsed.query, keep_blank_values=True, strict_parsing=True, max_num_fields=16)
+        if len(query.get('state', ())) != 1:
+            return None
+        state = parse_qs(query['state'][0], keep_blank_values=True, strict_parsing=True, max_num_fields=16)
+        if len(state.get('sid', ())) != 1 or not re.fullmatch(r'[1-9][0-9]{0,9}', state['sid'][0]):
+            return None
+        sid = int(state['sid'][0])
+        return sid if sid <= 2147483647 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def startup_log(action, status, client, *, link_state=None, service_id=None):
+    if action not in STARTUP_OPERATIONS:
+        return
+    # All fields are allowlisted labels/numbers. Never log SOAP arguments,
+    # callbacks, device identifiers, credentials, or raw HTTP headers.
+    LOG.warning('Sonos SMAPI startup: operation=%s status=%d client=%s link=%s service_id=%s',
+                action, 200 if status == 200 else 500,
+                client if client in CLIENT_TYPES else 'other',
+                link_state if link_state in ('issued', 'reused') else '-',
+                service_id if type(service_id) is int and 1 <= service_id <= 2147483647 else '-')
 
 
 def element(parent, tag, value):
@@ -285,15 +340,18 @@ class SonosService:
             raise LookupError('Unknown Sonos item.')
         return {'mediaCollection': self.present_collections(user, [result])[0]}
 
-    def dispatch(self, raw, soap_action, *, playback_id='smapi'):
+    def dispatch(self, raw, soap_action, *, playback_id='smapi', client='other'):
         action = 'unknown'
+        diagnostics, service_id = {}, None
         try:
             action, args, login = parse(raw, soap_action)
             if action == 'getAppLink':
+                service_id = callback_service_id(args.get('callbackPath'))
                 result = {'authorizeAccount': {'appUrlStringId': 'ARRIFY_LINK',
                                               'deviceLink': self.auth.begin(args.get('householdId'))}}
             elif action == 'getDeviceAuthToken':
-                result = self.auth.poll(args.get('linkCode'), args.get('linkDeviceId'), args.get('householdId'))
+                result = self.auth.poll(args.get('linkCode'), args.get('linkDeviceId'), args.get('householdId'),
+                                        diagnostics=diagnostics)
             elif action == 'refreshAuthToken':
                 result = self.auth.refresh(login.get('key'), login.get('householdId'))
             else:
@@ -301,6 +359,7 @@ class SonosService:
                     user = self.auth.identity(login.get('token'), login.get('householdId'))
                 except SonosAuthError as error:
                     if error.code == 'AuthTokenExpired' and login.get('key'):
+                        startup_log(action, 500, client)
                         return 500, fault('TokenRefreshRequired', self.auth.refresh(login['key'], login['householdId']))
                     raise
                 if action in ('getMetadata', 'search'):
@@ -340,17 +399,21 @@ class SonosService:
                         result = self.playback.media_url(user, tid, 'audio', playback_id)
                 else:
                     raise ValueError('Unsupported Sonos operation.')
+            startup_log(action, 200, client, link_state=diagnostics.get('link_state'), service_id=service_id)
             return 200, reply(action, result)
         except SonosAuthError as error:
             if error.code != 'NOT_LINKED_RETRY':
                 LOG.warning('Sonos SMAPI rejected: operation=%s code=%s reason=%s',
                             action if action in OPERATIONS else 'unknown', error.code, error.reason)
+                startup_log(action, 500, client, service_id=service_id)
             return 500, fault(error.code)
         except LookupError:
+            startup_log(action, 500, client, service_id=service_id)
             LOG.warning('Sonos SMAPI rejected: operation=%s code=ItemNotFound',
                         action if action in OPERATIONS else 'unknown')
             return 500, fault('ItemNotFound')
         except (ValueError, TypeError, KeyError, E.ParseError, UnicodeError):
+            startup_log(action, 500, client, service_id=service_id)
             LOG.warning('Sonos SMAPI rejected: operation=%s code=InvalidRequest',
                         action if action in OPERATIONS else 'unknown')
             return 500, fault('InvalidRequest')

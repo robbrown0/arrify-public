@@ -78,6 +78,22 @@ class SonosHTTPTests(test_alexa.AlexaHTTPTests):
     def test_sonos_cannot_use_plaintext_or_disable_existing_alexa(self):
         self.assertEqual(self.soap('getAppLink', {'householdId': self.home}, headers={'X-Forwarded-Proto': 'http'})[0], 400)
 
+    def test_smapi_transport_diagnostics_do_not_log_raw_headers_or_body(self):
+        cases = (({'Content-Type': 'private-invalid-type'}, 'content-type'),
+                 ({'Content-Length': 'private-invalid-length'}, 'content-length'),
+                 ({'X-Forwarded-Proto': 'http'}, 'https-required'))
+        for headers, reason in cases:
+            with self.subTest(reason=reason):
+                with self.assertLogs('app.sonos_http', level='WARNING') as logged:
+                    status, root = self.soap('getAppLink', {'householdId': 'private-body-household'},
+                        headers={**headers, 'User-Agent': 'private-user-agent'})
+                self.assertEqual(status, 400)
+                text = '\n'.join(logged.output)
+                self.assertIn('status=400 reason=' + reason + ' client=other', text)
+                for secret in ('private-user-agent', 'private-body-household',
+                               'private-invalid-type', 'private-invalid-length'):
+                    self.assertNotIn(secret, text)
+
     def test_disabled_sonos_preserves_basic_alexa_and_brand_assets(self):
         self.http.sonos = None
         self.assertEqual(self.request('GET', '/api/v1/sonos/config')[0], 503)

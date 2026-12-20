@@ -2,10 +2,11 @@
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import urlencode
 from unittest.mock import patch
 from xml.etree import ElementTree as E
 from app.playlists import Playlists
-from app.sonos_service import SonosService, SOAP, NS
+from app.sonos_service import SonosService, SOAP, NS, callback_service_id, client_type
 from test_sonos_auth import SonosFixture
 
 
@@ -181,6 +182,71 @@ class SonosServiceTests(SonosFixture):
         self.assertIn('device-proof-mismatch', logged.output[0])
         for secret in (code, device, self.find(first, 'authToken')):
             self.assertNotIn(secret, ''.join(logged.output))
+
+    def test_startup_diagnostics_accept_only_bounded_client_labels_and_numeric_service_ids(self):
+        agents = {'Linux UPnP/1.0 Sonos/26.7-48310 (ZP120)': 'player',
+                  'Linux UPnP/1.0 Sonos/80.1 (S38)': 'player',
+                  'Linux UPnP/1.0 Sonos/31.3 (ICRU_iPhone3,1)': 'controller',
+                  'Sonos/80.1 (iPad; iOS 18)': 'controller',
+                  'SonosCloud/1.0': 'cloud', 'private-user-agent': 'other',
+                  'SonosCloud/' + 'a' * 513: 'other'}
+        for agent, expected in agents.items():
+            with self.subTest(agent=agent[:40]):
+                self.assertEqual(client_type(agent), expected)
+        callback = 'sonos-2://x-callback-url/addAccount?' + urlencode({'state':
+            urlencode({'sid': 3079, 'OAuthDeviceID': 'private-device', 'callbackPath': '/addAccount'})})
+        self.assertEqual(callback_service_id(callback), 3079)
+        self.assertEqual(callback_service_id(callback.replace('sonos-2:', 'sonos:')), 3079)
+        for state in ('sid=0', 'sid=-1', 'sid=0003079', 'sid=2147483648',
+                      'sid=3079&sid=3080', 'sid=private-secret', 'sid=１２３'):
+            with self.subTest(state=state):
+                self.assertIsNone(callback_service_id('sonos-2://x-callback-url/addAccount?' +
+                                                    urlencode({'state': state})))
+        for invalid in (None, '', callback.replace('sonos-2:', 'https:'),
+                        callback.replace('x-callback-url', 'private.example.com'),
+                        callback + '&state=sid%3D123', callback + '#private-secret',
+                        callback + '\nprivate-secret', 'x' * 2049):
+            self.assertIsNone(callback_service_id(invalid))
+
+    def test_startup_diagnostics_distinguish_issuance_and_retry_without_exposing_inputs(self):
+        callback = 'sonos-2://x-callback-url/addAccount?' + urlencode({'state':
+            urlencode({'sid': 3079, 'OAuthDeviceID': 'private-device', 'callbackPath': '/addAccount'})})
+        with self.assertLogs('app.sonos_service', level='WARNING') as logged:
+            status, raw = self.service.dispatch(request('getAppLink',
+                {'householdId': self.household, 'callbackPath': callback}), NS + '#getAppLink', client='controller')
+            root = E.fromstring(raw)
+            code, device = (self.find(root, name) for name in ('linkCode', 'linkDeviceId'))
+            self.service.auth.approve(code, self.web)
+            args = {'householdId': self.household, 'linkCode': code, 'linkDeviceId': device}
+            status, first = self.service.dispatch(request('getDeviceAuthToken', args),
+                                                 NS + '#getDeviceAuthToken', client='controller')
+            status, repeated = self.service.dispatch(request('getDeviceAuthToken', args),
+                                                    NS + '#getDeviceAuthToken', client='player')
+        self.assertEqual(first, repeated)
+        text = '\n'.join(logged.output)
+        self.assertIn('operation=getAppLink status=200 client=controller link=- service_id=3079', text)
+        self.assertIn('operation=getDeviceAuthToken status=200 client=controller link=issued', text)
+        self.assertIn('operation=getDeviceAuthToken status=200 client=player link=reused', text)
+        first = E.fromstring(first)
+        for secret in (callback, self.household, code, device, self.web, 'private-device',
+                       self.find(first, 'authToken'), self.find(first, 'privateKey'),
+                       self.find(first, 'userIdHashCode')):
+            self.assertNotIn(secret, text)
+        with self.assertNoLogs('app.sonos_service', level='WARNING'):
+            self.call('getMetadata', {'id': 'root'})
+
+    def test_startup_diagnostics_report_terminal_failures_but_do_not_log_pending_polls(self):
+        link = self.service.auth.begin(self.household)
+        args = {'householdId': self.household, 'linkCode': link['linkCode'], 'linkDeviceId': link['linkDeviceId']}
+        with self.assertNoLogs('app.sonos_service', level='WARNING'):
+            status, raw = self.service.dispatch(request('getDeviceAuthToken', args), NS + '#getDeviceAuthToken')
+        self.assertEqual(status, 500)
+        with self.assertLogs('app.sonos_service', level='WARNING') as logged:
+            self.service.dispatch(request('getDeviceAuthToken', {**args, 'linkDeviceId': 'bad-secret'}),
+                                  NS + '#getDeviceAuthToken', client='raw-private-header')
+        self.assertIn('operation=getDeviceAuthToken status=500 client=other', '\n'.join(logged.output))
+        self.assertNotIn('raw-private-header', '\n'.join(logged.output))
+        self.assertNotIn('bad-secret', '\n'.join(logged.output))
 
     def test_station_search_filters_before_paging_without_changing_browse_order_or_playback(self):
         self.library.music = SimpleNamespace(playlist_definitions=[

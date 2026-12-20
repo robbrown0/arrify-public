@@ -97,7 +97,7 @@ class SonosAuth:
                 AND u.approved=1 AND u.frozen=0 AND u.deleted_at=0''',
                 (family, uid, int(self.now()), int(self.now()))).fetchone())
 
-    def poll(self, code, device, household_id):
+    def poll(self, code, device, household_id, *, diagnostics=None):
         if not isinstance(device, str) or not SECRET.fullmatch(device):
             raise SonosAuthError('NOT_LINKED_FAILURE', reason='device-proof-format')
         target = self.a.digest(household(household_id))
@@ -132,7 +132,12 @@ class SonosAuth:
                 self.a.db.execute('INSERT INTO sonos_access VALUES(?,?,?)',
                     (self.a.digest(access), family, now + ACCESS_SECONDS))
                 self.a.db.execute('UPDATE sonos_links SET family=?,issued=1 WHERE digest=?', (family, row['digest']))
-            return self.result(access, refresh, row['user_id'])
+            result = self.result(access, refresh, row['user_id'])
+            if diagnostics is not None:
+                # Controlled state only; determine this under the issuance lock
+                # so simultaneous controller/player polls cannot both claim it.
+                diagnostics['link_state'] = 'reused' if row['issued'] else 'issued'
+            return result
 
     def result(self, access, refresh, uid):
         return {'authToken': access, 'privateKey': refresh, 'userInfo': self.user_info(uid)}
