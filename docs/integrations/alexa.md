@@ -190,6 +190,15 @@ evidence. Discovery does not extend control to other sources or users' queues.
 This is a LAN compatibility path; an internet-hosted server cannot discover a
 customer's private network. A native Sonos service is needed for that experience.
 
+Local continuity handoffs include parser-confirmed track duration in native
+metadata when available. One bounded metadata worker reads only authorized queue
+occurrences, and controls wait at most 150 ms for it. A delayed result refreshes
+the upcoming item's metadata without advancing the queue or recording listening.
+Source and account authorization are checked again after metadata work. Missing
+or invalid duration is omitted. This does not change the first AudioPlayer track's
+handoff eligibility, establish the Sonos app's Now Playing display, or supply a
+registered-service provider badge.
+
 Some Sonos Alexa renderers acknowledge track completion but do not fetch the
 next `AudioPlayer.ENQUEUE` item. This differs from an Echo playing through its
 own speaker or a Bluetooth/line-out connection. A preferred Sonos output can

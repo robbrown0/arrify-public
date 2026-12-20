@@ -1,6 +1,8 @@
 """Physical-renderer protocol, source fencing, and opt-in LAN handoffs."""
 import http.client
 import json
+import threading
+import time
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 from app.alexa_sonos import SonosObserver
@@ -79,6 +81,80 @@ class SonosContinuityTests(Fixture):
     def command(self, action, **values):
         return self.bridge.command(self.tokens['access_token'], {'action': action, 'device_id': 'echo-one',
             'request_id': 'user-' + str(len(self.renderer.calls)), 'token': self.first['token'], **values})
+
+    def test_duration_from_library_details_is_included_in_current_and_upcoming_native_metadata(self):
+        self.library.technical = lambda tid: {'duration': 61.6}
+        self.addCleanup(self.bridge.close)
+        self.activate()
+        from xml.etree import ElementTree
+        durations = []
+        for action, values in self.renderer.calls:
+            if action in ('SetAVTransportURI', 'SetNextAVTransportURI'):
+                raw = values.get('CurrentURIMetaData') or values.get('NextURIMetaData')
+                if raw:
+                    durations.append(ElementTree.fromstring(raw).find('{*}item/{*}res').get('duration'))
+        self.assertGreaterEqual(len(durations), 2)
+        self.assertEqual(set(durations), {'0:01:02'})
+
+    def test_slow_duration_read_is_bounded_and_refreshes_next_metadata_without_advancing(self):
+        release = threading.Event()
+        calls = []
+        def technical(tid):
+            calls.append(tid)
+            release.wait(3)
+            return {'duration': 120}
+        self.library.technical = technical
+        self.addCleanup(self.bridge.close)
+        self.addCleanup(release.set)
+        started = time.monotonic()
+        self.activate()
+        self.assertLess(time.monotonic() - started, 1.5)
+        before = self.state()['current']['token']
+        history = self.a.db.execute('SELECT count(*) FROM history').fetchone()[0]
+        count = sum(action == 'SetNextAVTransportURI' for action, _ in self.renderer.calls)
+        release.set()
+        self.bridge.tick()
+        rewritten = [(action, values) for action, values in self.renderer.calls if action == 'SetNextAVTransportURI']
+        self.assertEqual(len(rewritten), count + 1)
+        from xml.etree import ElementTree
+        resource = ElementTree.fromstring(rewritten[-1][1]['NextURIMetaData']).find('{*}item/{*}res')
+        self.assertEqual(resource.get('duration'), '0:02:00')
+        self.bridge.tick()
+        self.assertEqual(sum(action == 'SetNextAVTransportURI' for action, _ in self.renderer.calls), len(rewritten))
+        self.assertEqual(self.state()['current']['token'], before)
+        self.assertEqual(self.a.db.execute('SELECT count(*) FROM history').fetchone()[0], history)
+        self.assertEqual(len(calls), 2)
+
+    def test_source_change_during_duration_read_prevents_metadata_controls(self):
+        def technical(tid):
+            self.renderer.uri = 'https://other.example.com/radio'
+            return {'duration': 120}
+        self.library.technical = technical
+        self.addCleanup(self.bridge.close)
+        self.activate()
+        self.assertEqual(self.renderer.calls, [])
+        self.assertEqual(self.renderer.uri, 'https://other.example.com/radio')
+
+    def test_revocation_during_duration_read_prevents_metadata_controls(self):
+        def technical(tid):
+            self.a.db.execute('DELETE FROM sessions WHERE user_id=?', (self.uid,))
+            return {'duration': 120}
+        self.library.technical = technical
+        self.addCleanup(self.bridge.close)
+        with self.assertRaises(PermissionError):
+            self.bridge.metadata_item(self.first)
+        self.assertEqual(self.renderer.calls, [])
+
+    def test_unavailable_or_invalid_duration_does_not_guess_or_break_playback(self):
+        self.library.technical = lambda tid: {'duration': float('nan')}
+        self.addCleanup(self.bridge.close)
+        self.activate()
+        self.assertEqual(self.renderer.state, 'PLAYING')
+        from xml.etree import ElementTree
+        for action, values in self.renderer.calls:
+            if action == 'SetAVTransportURI':
+                resource = ElementTree.fromstring(values['CurrentURIMetaData']).find('{*}item/{*}res')
+                self.assertIsNone(resource.get('duration'))
 
     def test_four_tracks_advance_and_final_track_stops_without_restarting(self):
         self.activate()
