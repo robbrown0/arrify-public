@@ -25,6 +25,7 @@ from .alexa_sonos_continuity import SonosContinuity, FAILURES, CONTROLS
 from .alexa_sonos_control import metadata
 from .alexa_sonos_queue_client import call, QueueWriteUncertain
 from .alexa_sonos_owned_media import OwnedSonosMedia
+from .alexa_sonos_slots import OwnedQueueSlots
 
 LEASE_SECONDS = 90
 OWNER_PREFIX = 'com.robnets.arrify.alexa.'
@@ -76,6 +77,7 @@ class OwnedSonosQueues:
             ''')
         self.playback = OwnedSonosMedia(playback.s, playback.auth, lease=self.lease,
             channel_track=playback.channel_track, now=clock)
+        self.slots = OwnedQueueSlots(self.a, rpc=self.rpc, guard=self.source_same, now=clock)
         if start:
             threading.Thread(target=self.run, name='alexa-sonos-owned', daemon=True).start()
 
@@ -122,6 +124,7 @@ class OwnedSonosQueues:
                 or (occurrence is not None and not any(entry['occurrence'] == occurrence
                     for entry in route.get('entries', [])))):
             raise PermissionError('The owned speaker lease is unavailable.')
+        self.slots.check(route)
         return {key: route[key] for key in ('device', 'coordinator', 'epoch')}
 
     def detach(self, route, reason):
@@ -158,7 +161,7 @@ class OwnedSonosQueues:
                 'track': number(position.get('Track', '0')), 'state': state}
 
     def owner(self, route):
-        reply = self.rpc(route, 'AttachQueue', {'QueueOwnerID': OWNER_PREFIX + route['epoch']}, queue=True)
+        reply = self.rpc(route, 'AttachQueue', {'QueueOwnerID': route.get('owner', OWNER_PREFIX + route['epoch'])}, queue=True)
         if (number(reply.get('QueueID', ''), positive=True) != route['native']
                 or reply.get('QueueOwnerContext') != route['context']):
             raise PermissionError('The Sonos queue owner changed.')
@@ -198,6 +201,13 @@ class OwnedSonosQueues:
         if (digest(actual['uri']) != digest(proof['uri']) or actual['source'] != proof['source']
                 or actual['state'] != proof['state']):
             raise PermissionError('The Sonos source changed.')
+        fence = proof.get('queue_fence')
+        if fence:
+            selected = dict(route, native=fence['native'], owner=fence['owner'], context=fence['context'])
+            self.owner(selected)
+            uris, update = self.browse(selected)
+            if update != fence['update'] or [digest(uri) for uri in uris] != fence['digests']:
+                raise PermissionError('The selected Sonos queue changed during preparation.')
         return actual
 
     def verify(self, route):
@@ -223,11 +233,14 @@ class OwnedSonosQueues:
             raise PermissionError('The Sonos queue was edited.')
         if not 1 <= actual['track'] <= len(route['entries']) or actual['uri'] != uris[actual['track'] - 1]:
             raise PermissionError('The Sonos item is unavailable.')
+        self.slots.confirm(route, uris, update)
         entry = route['entries'][actual['track'] - 1]
         route.update(current=entry['occurrence'], seen=self.clock(), lease=self.clock() + LEASE_SECONDS,
             offset=actual['position'], duration=actual['duration'], transport=actual['state'])
         self.save(route)
         self.playback.renew(self.user(route), route['queue'])
+        actual['queue_fence'] = {'native': route['native'], 'owner': route['owner'],
+            'context': route['context'], 'update': update, 'digests': [digest(uri) for uri in uris]}
         return actual, entry
 
     def reconcile(self, route, uris, update):
@@ -241,7 +254,8 @@ class OwnedSonosQueues:
                     for entry in entries]
         if uris == urls(before) and update == pending['update']:
             chosen = before
-        elif uris == urls(after) and update == (pending['update'] + 1) % 4294967296:
+        elif uris == urls(after) and (update == (pending['update'] + 1) % 4294967296
+                or type(pending.get('acknowledged_update')) is int and update == pending['acknowledged_update']):
             chosen = after
         else:
             raise PermissionError('The interrupted Sonos write cannot be reconciled.')
@@ -271,6 +285,9 @@ class OwnedSonosQueues:
             route['pending'].update(before=list(route['entries']), after=list(after_entries), update=route['update'])
             if logical_cutoff is not None:
                 route['pending']['logical_cutoff'] = logical_cutoff
+            self.slots.begin(route, action, self.expected(route),
+                [self.playback.retained_url(self.user(route), route['queue'], entry['occurrence'], 'audio')
+                 for entry in after_entries], route['update'])
         self.save(route)
         reply = self.rpc(route, action, values, queue=queue)
         # Queue mutation acknowledgement is applied atomically by its caller.
@@ -278,6 +295,27 @@ class OwnedSonosQueues:
             route['pending'] = None
         self.save(route)
         return reply
+
+    def confirm_write(self, route, entries, update, *, acknowledged=True):
+        """Remember only the exact physical result, independent of logical GC."""
+        try:
+            self.owner(route)
+            uris, actual_update = self.browse(route)
+            expected = [self.playback.retained_url(self.user(route), route['queue'], entry['occurrence'], 'audio')
+                        for entry in entries]
+            if uris != expected or actual_update != update:
+                raise PermissionError('The Sonos queue write changed unexpectedly.')
+            with self.a.transaction():
+                self.slots.confirm(route, uris, actual_update, acknowledged=acknowledged)
+                if acknowledged and isinstance(route.get('pending'), dict):
+                    # Save the validated ACK and physical result atomically.
+                    # Restart need not guess a one-step UpdateID increment if
+                    # the receiver acknowledged a different exact value.
+                    route['pending']['acknowledged_update'] = actual_update
+                    self.save(route)
+        except PermissionError:
+            self.detach(route, 'queue-write')
+            raise
 
     def rich_item(self, route, entry):
         row = self.playback.metadata(entry['track'])
@@ -339,12 +377,14 @@ class OwnedSonosQueues:
             values = {'QueueID': route['native'], 'UpdateID': route['update'], 'EnqueuedURI': uri,
                 'EnqueuedURIMetaData': metadata(item),
                 'DesiredFirstTrackNumberEnqueued': len(route['entries']), 'EnqueueAsNext': 0}
+            self.slots.begin(route, 'AddURI', old_expected, self.expected(route), route['update'])
             reply = self.rpc(route, 'AddURI', values, queue=True)
             update = number(reply.get('NewUpdateID', ''))
             if (number(reply.get('NumTracksAdded', '')) != 1
                     or number(reply.get('NewQueueLength', '')) != len(route['entries'])
                     or number(reply.get('FirstTrackNumberEnqueued', '')) != len(route['entries'])):
                 raise QueueWriteUncertain('AddURI')
+            self.confirm_write(route, route['entries'], update)
         except QueueWriteUncertain:
             # An exact bounded readback can reconcile a missing AddURI reply.
             # An absent or duplicated row must never trigger a blind retry.
@@ -352,6 +392,7 @@ class OwnedSonosQueues:
             uris, update = self.browse(route)
             if uris != self.expected(route):
                 raise
+            self.slots.confirm(route, uris, update)
         route.update(update=update, pending=None)
         self.save(route)
 
@@ -394,15 +435,15 @@ class OwnedSonosQueues:
         route['intent'] = {'occurrence': center['occurrence'],
                            'offset': proof['position'] if offset is None else offset,
                            'play': play, 'phase': 'staging'}
-        route['context'] = json.dumps({'application': 'arrify-alexa-sonos', 'epoch': epoch, 'queue': queue}, separators=(',', ':'))
         self.save(route)
         try:
             self.source_same(route, proof)
-            route['pending'] = 'CreateQueue'
+            route['pending'] = 'PrepareQueueSlot'
             self.save(route)
-            result = self.rpc(route, 'CreateQueue', {'QueueOwnerID': OWNER_PREFIX + epoch,
-                'QueueOwnerContext': route['context'], 'QueuePolicy': ''}, queue=True)
-            route.update(native=number(result.get('QueueID', ''), positive=True), pending=None)
+            direct = (legacy_claims is not None and proof['source'] == proof['uri']
+                      and proof['source'].startswith(self.p.auth.origin + '/api/v1/alexa/audio/'))
+            route.update(self.slots.prepare(route, proof, direct=direct))
+            route['pending'] = None
             self.save(route)
             self.owner(route)
             uris, route['update'] = self.browse(route)
@@ -556,6 +597,7 @@ class OwnedSonosQueues:
                 result = self.before_write(route, 'RemoveTrackRange', {'QueueID': route['native'],
                     'UpdateID': route['update'], 'StartingIndex': 0, 'NumberOfTracks': count},
                     queue=True, after_entries=route['entries'][count:])
+                self.confirm_write(route, route['entries'][count:], number(result.get('NewUpdateID', '')))
                 route.update(entries=route['entries'][count:], update=number(result.get('NewUpdateID', '')), pending=None)
                 self.save(route)
             route['entries'].append(next_item)
@@ -575,6 +617,7 @@ class OwnedSonosQueues:
             'UpdateID': route['update'], 'StartingIndex': current_index + 1,
             'NumberOfTracks': len(tail)}, queue=True, after_entries=kept,
             logical_cutoff=entry['ordinal'])
+        self.confirm_write(route, kept, number(result.get('NewUpdateID', '')))
         with self.a.transaction():
             route.update(entries=kept, update=number(result.get('NewUpdateID', '')), pending=None)
             self.a.db.execute('DELETE FROM speaker_queue_items WHERE queue=? AND ordinal>?',

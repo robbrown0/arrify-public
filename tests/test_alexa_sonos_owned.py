@@ -24,6 +24,7 @@ class Renderer:
         self.current, self.native = 1, None
         self.queues = {0: {'owner': 'user', 'context': 'untouched', 'items': [], 'update': 7}}
         self.calls, self.before, self.lose = [], None, None
+        self.update_step = 1
 
     def observed(self, address, action, deadline):
         return self.call(address, action, {}, deadline)
@@ -50,13 +51,16 @@ class Renderer:
         if action == 'CreateQueue':
             if values['QueuePolicy'] != '':
                 # The advertised field is a string. The receiver accepts the
-                # empty default and rejects "0" with UPnP ArgumentValueInvalid.
+                # empty default and rejects "0" with UPnP 402 (Invalid Args).
                 raise ValueError('Unsupported receiver queue policy.')
             qid = max(self.queues) + 1
-            self.queues[qid] = {'owner': values['QueueOwnerID'], 'context': values['QueueOwnerContext'], 'items': [], 'update': 0}
+            self.queues[qid] = {'owner': values['QueueOwnerID'], 'context': values['QueueOwnerContext'], 'items': [], 'update': 1}
             result = {'QueueID': str(qid)}
         elif action == 'AttachQueue':
-            qid, row = next((qid, row) for qid, row in self.queues.items() if row['owner'] == values['QueueOwnerID'])
+            found = [(qid, row) for qid, row in reversed(list(self.queues.items())) if row['owner'] == values['QueueOwnerID']]
+            if not found:
+                raise QueueWriteUncertain(action)
+            qid, row = found[0]
             result = {'QueueID': str(qid), 'QueueOwnerContext': row['context']}
         elif action == 'Browse':
             row = self.queues[values['QueueID']]
@@ -70,7 +74,7 @@ class Renderer:
             if values['UpdateID'] != row['update']:
                 raise QueueWriteUncertain(action)
             row['items'].append((values['EnqueuedURI'], values['EnqueuedURIMetaData']))
-            row['update'] += 1
+            row['update'] += self.update_step
             result = {'FirstTrackNumberEnqueued': str(len(row['items'])), 'NumTracksAdded': '1',
                       'NewQueueLength': str(len(row['items'])), 'NewUpdateID': str(row['update'])}
         elif action == 'RemoveTrackRange':
@@ -79,7 +83,13 @@ class Renderer:
             del row['items'][start:start + count]
             if self.native == values['QueueID'] and start < self.current - 1:
                 self.current -= count
-            row['update'] += 1
+            row['update'] += self.update_step
+            result = {'NewUpdateID': str(row['update'])}
+        elif action == 'RemoveAllTracks':
+            row = self.queues[values['QueueID']]
+            if values['UpdateID'] != row['update']:
+                raise QueueWriteUncertain(action)
+            row['items'].clear(); row['update'] += self.update_step
             result = {'NewUpdateID': str(row['update'])}
         elif action == 'SetAVTransportURI':
             self.source = values['CurrentURI']
@@ -270,6 +280,149 @@ class OwnedQueueTests(Fixture):
         self.assertEqual(first, second); self.assertEqual(len(self.renderer.calls), count)
         self.assertEqual(self.bridge.load_routes()[0]['entries'][0]['track'], 3)
 
+    def test_over_one_hundred_selections_reuse_exactly_two_physical_slots(self):
+        self.activate()
+        allocated = {qid for qid in self.renderer.queues if qid > 0}
+        self.assertEqual(len(allocated), 2)
+        seen = set()
+        for index in range(105):
+            if index == 50:
+                self.bridge.close()
+                self.bridge = OwnedSonosQueues(self.playback, self.observer, send=self.renderer.call,
+                                               clock=lambda: self.clock, start=False)
+                self.addCleanup(self.bridge.close)
+                self.bridge.tick()
+            old = self.bridge.load_routes()[0]
+            old_uri = self.renderer.queues[old['native']]['items'][self.renderer.current - 1][0]
+            result = self.command('play', kind='song', query='Other song' if index % 2 else 'First song')
+            self.assertNotIn('control_unconfirmed', result)
+            route = self.bridge.load_routes()[0]
+            seen.add(route['native'])
+            self.assertIn(route['native'], allocated)
+            with self.assertRaises(PermissionError):
+                self.uri_claims(old_uri)
+            self.bridge.tick()
+        self.assertEqual(seen, allocated)
+        self.assertEqual(sum(action == 'CreateQueue' for action, _ in self.renderer.calls), 2)
+        self.assertEqual(len(self.renderer.queues), 3)
+        self.assertEqual(self.renderer.queues[0]['update'], 7)
+        self.assertTrue(all(action != 'CreateQueue' or values['QueuePolicy'] == '' for action, values in self.renderer.calls))
+
+    def test_lost_create_reply_is_recovered_by_attach_without_new_allocation(self):
+        self.renderer.lose = 'CreateQueue'
+        route = self.activate()
+        self.assertGreater(route['native'], 0)
+        self.assertEqual(sum(action == 'CreateQueue' for action, _ in self.renderer.calls), 2)
+        self.assertEqual(len(self.renderer.queues), 3)
+
+    def test_unresolved_create_is_never_blindly_retried(self):
+        attempts = []
+        def lose_before_apply(action, values):
+            if action == 'CreateQueue':
+                attempts.append(action)
+                raise QueueWriteUncertain(action)
+        self.renderer.before = lose_before_apply
+        self.bridge.tick()
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(self.bridge.load_routes()[0]['mode'], 'uncertain')
+        self.renderer.before = None
+        for _ in range(3):
+            self.bridge.tick()
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(len(self.renderer.queues), 1)
+        self.assertFalse(any(action in ('SetAVTransportURI', 'Play') for action, _ in self.renderer.calls))
+
+    def test_lost_inactive_clear_reply_is_reconciled_without_repeating_clear(self):
+        first = self.activate()
+        self.command('play', kind='song', query='Other song')
+        self.renderer.lose = 'RemoveAllTracks'
+        result = self.command('play', kind='song', query='First song')
+        self.assertNotIn('control_unconfirmed', result)
+        route = self.bridge.load_routes()[0]
+        self.assertEqual(route['native'], first['native'])
+        self.assertEqual(sum(action == 'RemoveAllTracks' for action, _ in self.renderer.calls), 1)
+        self.assertEqual(sum(action == 'CreateQueue' for action, _ in self.renderer.calls), 2)
+
+    def test_lost_clear_with_unavailable_proof_recovers_after_restart_and_fresh_selection(self):
+        self.activate()
+        self.command('play', kind='song', query='Other song')
+        self.renderer.lose = 'RemoveAllTracks'
+        failed = False
+        def unavailable(action, values):
+            nonlocal failed
+            if (action == 'Browse' and not failed and self.renderer.calls[-1][0] == 'RemoveAllTracks'):
+                failed = True
+                raise OSError('unavailable readback')
+        self.renderer.before = unavailable
+        self.assertTrue(self.command('play', kind='song', query='First song')['control_unconfirmed'])
+        self.assertTrue(failed)
+        self.renderer.before = None
+        self.bridge.close()
+        self.bridge = OwnedSonosQueues(self.playback, self.observer, send=self.renderer.call,
+                                       clock=lambda: self.clock, start=False)
+        self.addCleanup(self.bridge.close)
+        # An explicit new selection releases the uncertain route. Simulate only
+        # the fake renderer applying its ordinary AudioPlayer response.
+        result = self.command('play', kind='song', query='First song')
+        self.assertIn('play', result)
+        self.renderer.native = None
+        self.renderer.uri = self.renderer.source = result['play']['url']
+        self.renderer.state = 'PLAYING'
+        self.bridge.tick()
+        route = self.bridge.load_routes()[0]
+        self.assertEqual(route['mode'], 'active')
+        self.assertEqual(sum(action == 'RemoveAllTracks' for action, _ in self.renderer.calls), 1)
+        self.assertEqual(sum(action == 'CreateQueue' for action, _ in self.renderer.calls), 2)
+
+    def test_inactive_slot_edit_is_never_cleared_or_replaced_by_a_third_allocation(self):
+        first = self.activate()
+        self.command('play', kind='song', query='Other song')
+        inactive = self.renderer.queues[first['native']]
+        inactive['items'].append(('https://other.example.com/user-item', inactive['items'][0][1]))
+        inactive['update'] += 1
+        count = len(self.renderer.calls)
+        result = self.command('play', kind='song', query='First song')
+        self.assertTrue(result['control_unconfirmed'])
+        self.assertEqual(self.renderer.calls[count:], [])
+        self.assertEqual(len(inactive['items']), 3)
+        self.assertEqual(sum(action == 'CreateQueue' for action, _ in self.renderer.calls), 2)
+
+    def test_user_selecting_the_inactive_slot_during_preflight_prevents_clear(self):
+        first = self.activate()
+        self.command('play', kind='song', query='Other song')
+        owner = self.renderer.queues[first['native']]['owner']
+        switched = False
+        def select_slot(action, values):
+            nonlocal switched
+            if action == 'AttachQueue' and values.get('QueueOwnerID') == owner and not switched:
+                switched = True
+                self.renderer.native, self.renderer.current = first['native'], 1
+                self.renderer.source = 'x-rincon-queue:' + COORDINATOR + '#' + str(first['native'])
+        self.renderer.before = select_slot
+        count = len(self.renderer.calls)
+        self.assertTrue(self.command('play', kind='song', query='First song')['control_unconfirmed'])
+        self.assertTrue(switched)
+        self.assertFalse(any(action in ('RemoveAllTracks', 'SetAVTransportURI', 'Play')
+                             for action, _ in self.renderer.calls[count:]))
+
+    def test_selected_queue_edit_during_standby_preflight_prevents_clear(self):
+        first = self.activate()
+        self.command('play', kind='song', query='Other song')
+        owner = self.renderer.queues[first['native']]['owner']
+        current = self.renderer.native
+        edited = False
+        def edit_selected(action, values):
+            nonlocal edited
+            if action == 'AttachQueue' and values.get('QueueOwnerID') == owner and not edited:
+                edited = True
+                self.renderer.queues[current]['update'] += 1
+        self.renderer.before = edit_selected
+        count = len(self.renderer.calls)
+        self.assertTrue(self.command('play', kind='song', query='First song')['control_unconfirmed'])
+        self.assertTrue(edited)
+        self.assertFalse(any(action in ('RemoveAllTracks', 'SetAVTransportURI', 'Play')
+                             for action, _ in self.renderer.calls[count:]))
+
     def test_ambiguous_copied_legacy_source_never_selects_a_room(self):
         self.rooms += ({'address': '192.168.1.51', 'name': 'Another room',
                         'coordinator': 'RINCON_AABBCCDDEEFF01400'},)
@@ -319,6 +472,36 @@ class OwnedQueueTests(Fixture):
         self.bridge.tick()
         route = self.bridge.load_routes()[0]
         self.assertEqual(route['mode'], 'active'); self.assertIsNone(route['pending'])
+        self.assertEqual(additions, sum(action == 'AddURI' for action, _ in self.renderer.calls))
+        self.uri_claims(self.renderer.queues[route['native']]['items'][-1][0])
+
+    def test_validated_ack_update_survives_crash_before_logical_completion_save(self):
+        original = self.activate()
+        self.renderer.advance()
+        self.renderer.update_step = 4
+        expected_update = original['update'] + 4
+        original_save = self.bridge.save
+        failed = False
+        def crash_after_physical_commit(route):
+            nonlocal failed
+            if not failed and route['pending'] is None and route['update'] == expected_update:
+                failed = True
+                raise OSError('interrupted logical completion')
+            original_save(route)
+        self.bridge.save = crash_after_physical_commit
+        self.bridge.tick()
+        self.assertTrue(failed)
+        saved = self.bridge.load_routes()[0]
+        self.assertEqual(saved['pending']['acknowledged_update'], expected_update)
+        additions = sum(action == 'AddURI' for action, _ in self.renderer.calls)
+        self.bridge.close()
+        self.bridge = OwnedSonosQueues(self.playback, self.observer, send=self.renderer.call,
+                                       clock=lambda: self.clock, start=False)
+        self.addCleanup(self.bridge.close)
+        self.bridge.tick()
+        route = self.bridge.load_routes()[0]
+        self.assertEqual(route['mode'], 'active'); self.assertIsNone(route['pending'])
+        self.assertEqual(route['update'], expected_update)
         self.assertEqual(additions, sum(action == 'AddURI' for action, _ in self.renderer.calls))
         self.uri_claims(self.renderer.queues[route['native']]['items'][-1][0])
 
@@ -441,7 +624,8 @@ class OwnedQueueTests(Fixture):
             if (action == 'GetPositionInfo' and not changed and self.renderer.native is None
                     and sum(name == 'AddURI' for name, _ in self.renderer.calls) == 2):
                 changed = True
-                queue = self.renderer.queues[max(self.renderer.queues)]
+                qid = next(values['QueueID'] for name, values in reversed(self.renderer.calls) if name == 'AddURI')
+                queue = self.renderer.queues[qid]
                 queue['context'] = 'unexpected-owner'
                 queue['update'] += 1
         self.renderer.before = edit

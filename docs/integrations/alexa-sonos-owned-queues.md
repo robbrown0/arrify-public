@@ -25,8 +25,10 @@ An intervening Pause or Stop intent vetoes playing-source adoption until actual
 paused state or a later authenticated start is observed.
 The receiver-advertised QueuePolicy field is a string; allocation uses its empty
 default. A queue-only receiver probe rejected the string `"0"` with UPnP 402.
-The controller prepares a new QueueID greater than zero, copies the current
-occurrence and one upcoming item with music-track title, artist, album, artwork
+The controller allocates a pair of QueueIDs greater than zero while the fresh
+authorized legacy source is still direct HTTPS. Later selections reuse the
+verified inactive slot; CreateQueue is never called with an owned queue selected.
+The prepared slot contains the current occurrence and one upcoming item with title, artist, album, artwork
 and parser-confirmed duration, selects the queue and preserves the observed
 offset. Account and exact source checks repeat after metadata work and directly
 before writes. Missing duration is omitted; no duration is guessed.
@@ -44,6 +46,23 @@ and bounded interrupted-write journal. Queue edits, a different current source,
 an invalid account, a different owner or ambiguous destination cancel or suspend
 control. Expired discovery suspends controls until fresh topology returns.
 
+Each family/device/coordinator has two persistent physical slots with separate
+opaque owner/context markers. A new logical epoch reserves the inactive slot.
+Its previous contents are cleared only after owner, exact URI digests, UpdateID
+and the unchanged selected source are proved. Digests and interrupted writes
+remain available after retired logical queues are removed. Late writes and old
+media links fail the logical reservation check even when a physical slot is reused.
+A missing CreateQueue reply is reconciled through AttachQueue; it never triggers
+a second Create attempt for the same slot. Same-owner Create is not reuse: the
+receiver probe allocated another ID. Known-owner Attach preserved ID and context.
+
+Slots live for the linked family's lifetime. Relinking into a new family can
+allocate another pair. The advertised service has no physical queue-destroy
+operation, so backend family revocation cancels grants and ledger access while
+the device may retain its old allocations. Missing physical owners or changed
+slot contents suspend reuse and require operator review; a third slot is not
+allocated to bypass that uncertainty.
+
 The separate `alexa-sonos` media scope uses opaque, digest-only stored grants.
 The URI remains stable through authenticated renewal. New fetches require an
 unexpired media grant and a fresh, exact physical ownership lease. Active
@@ -57,7 +76,9 @@ explicit authenticated Resume.
 Intent is persisted before network writes. A missing AddURI or prune reply is
 reconciled from its exact before/after occurrence lists and one update-ID
 transition. Unknown edits are fenced; writes are never blindly replayed. The
-first track in a new native queue is the actual selected occurrence, so a crash
+acknowledged update is saved atomically with physical confirmation, preserving
+that exact result through a crash before logical completion. The first track
+in a new native queue is the actual selected occurrence, so a crash
 cannot leave a Previous item selected. Duplicate request IDs cannot skip twice
 after a missing Seek or Play reply. Late AudioPlayer lifecycle events are
 discarded before legacy state or its request cache can change an owned route.
@@ -79,11 +100,15 @@ state, and omit URLs, grants, owner IDs and raw Alexa device IDs.
 
 Unit and local fake-HTTP tests cover metadata, continuity, signed media, bounded
 windows, paused restart, revocation, generation/source changes and missing-write
-recovery. Before enabling a deployment, qualify a real spoken invocation or
+recovery, including more than one hundred selections across a restart with two
+physical allocations. Before enabling a deployment, qualify a real spoken invocation or
 configured Alexa routine, then confirm the first track's title/artwork/timeline,
 several transitions, native app pause/resume and Previous/Next, a long pause and
 process restart, source takeover and group/coordinator changes. Preserve the
 operator's normal queue and control only the expressly authorized test room.
+Physical Attach/clear/refill behavior with an owned queue selected still requires
+that qualification. An earlier queue-only probe observed an unexplained source
+transition after allocation and stopped without restoring or selecting a source.
 
 The earlier bounded Office experiment demonstrated rich Sonos UI from an owned
 nonzero queue holding actual Alexa-origin audio. That experiment does not
