@@ -111,6 +111,21 @@ class SonosHTTPTests(test_alexa.AlexaHTTPTests):
         self.assertEqual(status, 500)
         self.assertEqual(root.findtext('.//faultcode'), 'Client.LoginUnauthorized')
 
+    def test_expired_bearer_only_smapi_returns_http_refresh_challenge(self):
+        login = self.linked_sonos()
+        self.clock += 3601
+        status, root = self.soap('getMetadata', {'id': 'root'},
+            headers={'Authorization': 'Bearer ' + login['token'],
+                     'X-Sonos-Device-Id': self.home})
+        self.assertEqual(status, 401)
+        self.assertEqual(root.findtext('.//faultcode'), 'Client.AuthTokenExpired')
+        status, response = self.soap('refreshAuthToken', login=login)
+        self.assertEqual(status, 200)
+        refreshed = response.findtext('.//{' + NS + '}authToken')
+        self.assertEqual(self.soap('getMetadata', {'id': 'root'},
+            headers={'Authorization': 'Bearer ' + refreshed,
+                     'X-Sonos-Device-Id': self.home})[0], 200)
+
     def test_expired_smapi_header_token_keeps_the_documented_refresh_response(self):
         login = self.linked_sonos()
         self.clock += 3601
