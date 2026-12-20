@@ -42,6 +42,45 @@ class QueueWriteUncertain(OSError):
         super().__init__('Sonos write outcome is unconfirmed: ' + action + '.')
 
 
+class QueueActionRejected(ValueError):
+    """A bounded, parsed Queue SOAP fault; never includes player text/URLs."""
+
+    def __init__(self, action, code):
+        self.action, self.code = action, code
+        super().__init__('Sonos queue action was rejected: ' + action + ' (' + str(code) + ').')
+
+
+def _rejection(raw, action):
+    # Missing-queue recovery needs an actual SOAP rejection, not an HTTP status,
+    # proxy page, timeout or malformed acknowledgement. Only read-only lookup
+    # actions can provide this evidence; write faults remain conservative.
+    if action not in ('AttachQueue', 'Browse') or (len(raw) > XML_LIMIT or b'\x00' in raw
+            or b'<!DOCTYPE' in raw.upper() or b'<!ENTITY' in raw.upper()):
+        return None
+    try:
+        root = ElementTree.fromstring(raw)
+        bodies = root.findall('{' + SOAP + '}Body')
+        if root.tag != '{' + SOAP + '}Envelope' or len(bodies) != 1 or len(bodies[0]) != 1:
+            return None
+        fault = bodies[0][0]
+        if fault.tag != '{' + SOAP + '}Fault':
+            return None
+        details = fault.findall('detail')
+        if len(details) != 1 or len(details[0]) != 1:
+            return None
+        error = details[0][0]
+        if error.tag != '{urn:schemas-upnp-org:control-1-0}UPnPError':
+            return None
+        codes = error.findall('{urn:schemas-upnp-org:control-1-0}errorCode')
+        text = (codes[0].text or '') if len(codes) == 1 else ''
+        if len(codes) != 1 or len(codes[0]) or len(text) != 3 or not text.isascii() or not text.isdigit():
+            return None
+        code = int(text)
+        return code if 100 <= code <= 999 else None
+    except (ElementTree.ParseError, ValueError):
+        return None
+
+
 def _address(value):
     try:
         if not isinstance(value, str):
@@ -170,6 +209,9 @@ def call(address, action, values, deadline, *, queue=False):
         except NETWORK_ERRORS:
             pass
     if response.status != 200:
+        code = _rejection(raw, action) if queue and response.status == 500 else None
+        if code is not None:
+            raise QueueActionRejected(action, code)
         if action not in READ_ACTIONS:
             # HTTP failure alone is not a verified SOAP rejection: the action
             # could have run before a proxy or the player lost its reply.

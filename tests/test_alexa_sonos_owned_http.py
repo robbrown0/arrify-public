@@ -1,5 +1,6 @@
 """Owned Sonos HTTP media authorization with real accounts and a fake LAN."""
 from pathlib import Path
+import json
 import shutil
 from types import SimpleNamespace
 import unittest
@@ -12,6 +13,8 @@ from app.alexa_sonos_owned import OwnedSonosQueues, LEASE_SECONDS
 from app.alexa_sonos_owned_media import MEDIA_SECONDS
 from app.native_auth import NativeSessions
 from app.speaker_queues import SpeakerQueues
+from app.alexa_sonos_queue_client import QueueWriteUncertain, READ_ACTIONS
+from app import alexa_skill, alexa_transport
 
 
 class OwnedSonosHTTPTests(test_alexa.AlexaHTTPTests):
@@ -60,6 +63,268 @@ class OwnedSonosHTTPTests(test_alexa.AlexaHTTPTests):
         uri = self.renderer.queues[route['native']]['items'][self.renderer.current - 1][0]
         self.assertTrue(urlsplit(uri).path.startswith('/api/v1/alexa/sonos/audio/'))
         return route, uri
+
+    def test_authenticated_public_selection_reports_pending_and_same_request_does_not_reinstall(self):
+        self.activate_owned()
+        elapsed = [0.0]
+        def slow(address, action, values, deadline, **kw):
+            elapsed[0] += 0.05
+            if elapsed[0] >= deadline:
+                if action not in READ_ACTIONS:
+                    raise QueueWriteUncertain(action)
+                raise TimeoutError('Finite fake LAN deadline.')
+            return self.renderer.call(address, action, values, deadline, **kw)
+        self.bridge.send = slow; self.bridge.monotonic = lambda: elapsed[0]
+        headers = {'Authorization': 'Bearer ' + self.tokens['access_token']}
+        data = {'action': 'play', 'kind': 'song', 'query': 'Other song',
+                'device_id': 'echo-one', 'request_id': 'same-public-staged-request'}
+        status, raw = self.request('POST', '/api/v1/alexa/playback', data, headers)
+        pending = json.loads(raw)
+        self.assertEqual(status, 200); self.assertTrue(pending['control_pending'])
+        generation = self.bridge.load_routes()[0]['queue']
+        writes = list(self.renderer.calls)
+        status, raw = self.request('POST', '/api/v1/alexa/playback', data, headers)
+        self.assertEqual(json.loads(raw), pending)
+        self.assertEqual(self.bridge.load_routes()[0]['queue'], generation)
+        self.assertEqual(self.renderer.calls, writes)
+        # The skill adapter preserves honest pending speech and emits no new
+        # AudioPlayer start. This is an offline protocol test, never voice proof.
+        event = {'context': {'System': {'user': {'accessToken': alexa_transport.envelope(
+            test_alexa.CONFIG['origin'], self.tokens['access_token'])},
+            'device': {'deviceId': 'echo-one', 'supportedInterfaces': {'AudioPlayer': {}}}}},
+            'request': {'type': 'IntentRequest', 'requestId': data['request_id'],
+                'intent': {'name': 'PlaySongIntent', 'slots': {'song': {'value': 'Other song'}}}}}
+        answer = alexa_skill.handle(event, lambda *a, **kw: (status, pending))['response']
+        self.assertEqual(answer['outputSpeech']['text'], pending['message'])
+        self.assertNotIn('directives', answer)
+        for _ in range(80):
+            route = self.bridge.load_routes()[0]
+            if not route.get('preparation'):
+                break
+            self.bridge.poll(route)
+        self.assertEqual(self.bridge.load_routes()[0]['queue'], generation)
+        self.assertNotIn('preparation', self.bridge.load_routes()[0])
+        status, raw = self.request('POST', '/api/v1/alexa/playback', data, headers)
+        self.assertEqual(status, 200); self.assertNotIn('control_pending', json.loads(raw))
+        self.assertEqual(self.bridge.load_routes()[0]['queue'], generation)
+        self.assertEqual(sum(a == 'CreateQueue' for a, _ in self.renderer.calls), 2)
+
+    def test_retry_of_initial_public_legacy_play_never_reissues_legacy_uri_after_owned_adoption(self):
+        self.initial_public_replay(lost_ack=False)
+
+    def test_initial_public_play_retry_after_lost_selection_ack_never_returns_legacy_uri(self):
+        self.initial_public_replay(lost_ack=True)
+
+    def initial_public_replay(self, *, lost_ack):
+        headers = {'Authorization': 'Bearer ' + self.tokens['access_token']}
+        data = {'action': 'play', 'kind': 'artist', 'query': 'Artist One',
+                'device_id': 'echo-one', 'request_id': 'initial-public-legacy-request'}
+        status, raw = self.request('POST', '/api/v1/alexa/playback', data, headers)
+        first = json.loads(raw)
+        self.assertEqual(status, 200); self.assertIn('play', first)
+        # Only the fake receiver applies the real returned AudioPlayer item.
+        # This test does not inject a lifecycle event or claim voice acceptance.
+        self.renderer.uri = first['play']['url']
+        if lost_ack:
+            self.renderer.lose = 'SetAVTransportURI'
+        self.bridge.tick()
+        route = self.bridge.load_routes()[0]
+        self.assertEqual(route['mode'], 'uncertain' if lost_ack else 'active')
+        source, writes = self.renderer.source, list(self.renderer.calls)
+        status, raw = self.request('POST', '/api/v1/alexa/playback', data, headers)
+        retried = json.loads(raw)
+        self.assertEqual(status, 200); self.assertNotIn('play', retried)
+        self.assertNotIn('stop', retried)
+        self.assertEqual(self.renderer.source, source)
+        self.assertEqual(self.renderer.calls, writes)
+        self.assertEqual(self.bridge.load_routes()[0]['queue'], route['queue'])
+
+    def pending_replacement(self):
+        old, uri = self.activate_owned()
+        elapsed = [0.0]
+        def slow(address, action, values, deadline, **kw):
+            elapsed[0] += 0.05
+            if elapsed[0] >= deadline:
+                if action not in READ_ACTIONS:
+                    raise QueueWriteUncertain(action)
+                raise TimeoutError('Finite fake LAN deadline.')
+            return self.renderer.call(address, action, values, deadline, **kw)
+        self.bridge.send = slow; self.bridge.monotonic = lambda: elapsed[0]
+        headers = {'Authorization': 'Bearer ' + self.tokens['access_token']}
+        data = {'action': 'play', 'kind': 'song', 'query': 'Other song',
+                'device_id': 'echo-one', 'request_id': 'pending-old-audio-retained'}
+        status, raw = self.request('POST', '/api/v1/alexa/playback', data, headers)
+        self.assertEqual(status, 200); self.assertTrue(json.loads(raw)['control_pending'])
+        self.assertEqual(self.renderer.source, self.bridge.queue_uri(old))
+        return old, uri, headers
+
+    def test_old_public_audio_and_artwork_survive_every_preselection_step_and_cap_pruning(self):
+        old, uri, _ = self.pending_replacement()
+        user = self.bridge.user(old)
+        art = self.bridge.playback.retained_url(user, old['queue'], old['current'], 'artwork')
+        for _ in range(80):
+            route = self.bridge.load_routes()[0]
+            if self.renderer.source != self.bridge.queue_uri(old):
+                break
+            self.assertEqual(self.request('HEAD', self.path(uri))[0], 200)
+            with self.a.transaction():
+                self.bridge.playback._prune(user)  # the real MAX_LINKS pruning verifier
+            self.assertEqual(self.request('HEAD', self.path(uri))[0], 200)
+            parsed = urlsplit(art)
+            self.bridge.playback.claims(parse_qs(parsed.query)['grant'][0],
+                int(parsed.path.rsplit('/', 1)[1]), 'artwork')
+            self.bridge.poll(route)
+        else:
+            self.fail('The bounded staged selection did not reach its physical switch.')
+        self.assertEqual(self.request('HEAD', self.path(uri))[0], 403)
+        self.assertEqual(sum(a == 'CreateQueue' for a, _ in self.renderer.calls), 2)
+
+    def test_cancel_before_select_restores_old_epoch_and_pause_resume_controls_old_track(self):
+        old, uri, headers = self.pending_replacement()
+        aborted = self.bridge.load_routes()[0]['queue']
+        before = len(self.renderer.calls)
+        data = {'action': 'pause', 'device_id': 'echo-one', 'request_id': 'cancel-before-select'}
+        status, raw = self.request('POST', '/api/v1/alexa/playback', data, headers)
+        self.assertEqual(status, 200); self.assertNotIn('control_unconfirmed', json.loads(raw))
+        restored = self.bridge.load_routes()[0]
+        self.assertEqual((restored['queue'], restored['epoch']), (old['queue'], old['epoch']))
+        self.assertEqual(self.renderer.source, self.bridge.queue_uri(old))
+        self.assertEqual(self.renderer.state, 'PAUSED_PLAYBACK')
+        self.assertFalse(any(a == 'Play' for a, _ in self.renderer.calls[before:]))
+        closed = json.loads(self.a.db.execute('SELECT state FROM speaker_queues WHERE id=?', (aborted,)).fetchone()[0])
+        self.assertTrue(closed['closed'])
+        self.assertEqual(self.request('HEAD', self.path(uri))[0], 200)
+        data.update(action='resume', request_id='explicit-old-track-resume')
+        status, raw = self.request('POST', '/api/v1/alexa/playback', data, headers)
+        self.assertEqual(status, 200); self.assertNotIn('control_unconfirmed', json.loads(raw))
+        self.assertEqual(self.renderer.state, 'PLAYING')
+        self.assertEqual(self.renderer.source, self.bridge.queue_uri(old))
+
+    def test_previous_snapshot_is_never_restored_after_foreign_source(self):
+        old, uri, _ = self.pending_replacement()
+        route = self.bridge.load_routes()[0]
+        self.renderer.source = self.renderer.uri = 'https://other.example.com/user-choice'
+        before = list(self.renderer.calls)
+        self.bridge.poll(route)
+        self.assertEqual(self.bridge.load_routes()[0]['mode'], 'detached')
+        self.assertNotEqual(self.bridge.load_routes()[0]['queue'], old['queue'])
+        self.assertEqual(self.request('HEAD', self.path(uri))[0], 403)
+        self.assertEqual(self.renderer.calls, before)
+
+    def test_previous_snapshot_cannot_survive_linked_account_revocation(self):
+        old, uri, _ = self.pending_replacement()
+        route = self.bridge.load_routes()[0]
+        before = list(self.renderer.calls)
+        self.a.db.execute('DELETE FROM sessions WHERE user_id=?', (self.uid,))
+        self.bridge.poll(route)
+        self.assertEqual(self.request('HEAD', self.path(uri))[0], 403)
+        self.assertFalse(any(row['queue'] == old['queue'] for row in self.bridge.load_routes()))
+        self.assertEqual(self.renderer.calls, before)
+
+    def test_expired_preselection_intent_restores_exact_old_source_without_play(self):
+        old, uri, _ = self.pending_replacement()
+        before = list(self.renderer.calls)
+        count = self.a.db.execute('SELECT count(*) FROM alexa_sonos_media_links WHERE queue=?', (old['queue'],)).fetchone()[0]
+        self.clock += 31
+        with self.a.transaction():
+            self.bridge.playback._prune(self.bridge.user(old))
+        self.assertEqual(self.a.db.execute('SELECT count(*) FROM alexa_sonos_media_links WHERE queue=?',
+                                         (old['queue'],)).fetchone()[0], count)
+        self.assertEqual(self.request('HEAD', self.path(uri))[0], 200)
+        self.bridge.poll(self.bridge.load_routes()[0])
+        self.assertEqual(self.bridge.load_routes()[0]['queue'], old['queue'])
+        self.assertEqual(self.renderer.calls, before)
+        self.assertEqual(self.request('HEAD', self.path(uri))[0], 200)
+
+    def test_expired_old_physical_lease_denies_public_fetch_but_retains_trusted_rollback_links(self):
+        old, uri, _ = self.pending_replacement()
+        count = self.a.db.execute('SELECT count(*) FROM alexa_sonos_media_links WHERE queue=?', (old['queue'],)).fetchone()[0]
+        self.clock += LEASE_SECONDS + 1
+        self.assertEqual(self.request('HEAD', self.path(uri))[0], 403)
+        with self.a.transaction():
+            self.bridge.playback._prune(self.bridge.user(old))
+        self.assertEqual(self.a.db.execute('SELECT count(*) FROM alexa_sonos_media_links WHERE queue=?',
+                                         (old['queue'],)).fetchone()[0], count)
+        before = list(self.renderer.calls)
+        self.bridge.poll(self.bridge.load_routes()[0])
+        self.assertEqual(self.bridge.load_routes()[0]['queue'], old['queue'])
+        self.assertEqual(self.renderer.calls, before)
+        self.assertEqual(self.request('HEAD', self.path(uri))[0], 200)
+
+    def old_receiver_action_cancels_replacement(self, action):
+        old, uri, _ = self.pending_replacement()
+        route = self.bridge.load_routes()[0]
+        if action == 'pause':
+            self.renderer.state = 'PAUSED_PLAYBACK'
+        elif action == 'seek':
+            self.renderer.position = 37
+        else:
+            self.renderer.advance()
+        expected_position, expected_track = self.renderer.position, self.renderer.current
+        before = list(self.renderer.calls)
+        self.bridge.poll(route)
+        self.assertEqual(self.renderer.calls, before)
+        restored = self.bridge.load_routes()[0]
+        self.assertEqual((restored['queue'], restored['epoch']), (old['queue'], old['epoch']))
+        self.assertEqual(restored['current'], old['entries'][expected_track - 1]['occurrence'])
+        self.assertEqual(restored['offset'], expected_position)
+        self.assertEqual(self.renderer.source, self.bridge.queue_uri(old))
+        self.assertEqual(self.request('HEAD', self.path(uri))[0], 200)
+
+    def command_http(self, action, request):
+        status, raw = self.request('POST', '/api/v1/alexa/playback',
+            {'action': action, 'device_id': 'echo-one', 'request_id': request},
+            {'Authorization': 'Bearer ' + self.tokens['access_token']})
+        self.assertEqual(status, 200)
+        return json.loads(raw)
+
+    def test_receiver_pause_on_old_source_restores_paused_generation_without_play(self):
+        self.old_receiver_action_cancels_replacement('pause')
+
+    def test_receiver_seek_position_survives_preselection_cancellation_without_rewind(self):
+        self.old_receiver_action_cancels_replacement('seek')
+
+    def test_receiver_next_on_old_source_restores_actual_retained_occurrence(self):
+        self.old_receiver_action_cancels_replacement('next')
+
+    def test_detached_replacement_cannot_resurrect_old_epoch_when_its_physical_source_returns(self):
+        old, uri, _ = self.pending_replacement()
+        route = self.bridge.load_routes()[0]
+        self.renderer.source = 'https://other.example.com/user-choice'
+        self.bridge.poll(route)
+        self.assertEqual(self.bridge.load_routes()[0]['mode'], 'detached')
+        self.renderer.source = self.bridge.queue_uri(old)
+        before = list(self.renderer.calls)
+        with self.assertRaises(PermissionError):
+            self.bridge.rollback_preparation(route)  # stale in-memory pre-detach checkpoint
+        self.assertEqual(self.renderer.calls, before)
+        for action in ('pause', 'stop', 'resume', 'start_over', 'next', 'previous'):
+            with self.subTest(action=action):
+                reply = self.command_http(action, 'after-detach-' + action)
+                self.assertTrue(reply['control_unconfirmed'])
+                self.assertEqual(self.bridge.load_routes()[0]['mode'], 'detached')
+                self.assertNotEqual(self.bridge.load_routes()[0]['epoch'], old['epoch'])
+                self.assertEqual(self.request('HEAD', self.path(uri))[0], 403)
+                self.assertEqual(self.renderer.calls, before)
+        status, raw = self.request('POST', '/api/v1/alexa/playback',
+            {'action': 'play', 'kind': 'song', 'query': 'Other song', 'device_id': 'echo-one',
+             'request_id': 'fresh-selection-after-permanent-detach'},
+            {'Authorization': 'Bearer ' + self.tokens['access_token']})
+        response = json.loads(raw)
+        self.assertEqual(status, 200); self.assertIn('play', response)
+        self.renderer.native = None
+        self.renderer.source = self.renderer.uri = response['play']['url']
+        self.renderer.state = 'PLAYING'
+        self.bridge.tick()
+        for _ in range(80):
+            current = self.bridge.load_routes()[0]
+            if not current.get('preparation'):
+                break
+            self.bridge.poll(current)
+        current = self.bridge.load_routes()[0]
+        self.assertEqual(current['mode'], 'active')
+        self.assertNotEqual(current['epoch'], old['epoch'])
+        self.assertEqual(self.request('HEAD', self.path(uri))[0], 403)
 
     def test_owned_audio_supports_head_ranges_without_renewal_history_or_lan_writes(self):
         route, uri = self.activate_owned()

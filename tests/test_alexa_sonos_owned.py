@@ -197,7 +197,7 @@ class OwnedQueueTests(Fixture):
         result = self.command('resume')
         self.assertNotIn('control_unconfirmed', result)
         route = self.bridge.load_routes()[0]
-        self.assertEqual(route['mode'], 'paused')  # next physical poll promotes actual state
+        self.assertEqual(route['mode'], 'active')  # explicit Resume confirmed actual PLAYING
         self.assertEqual(self.renderer.state, 'PLAYING')
         self.assertEqual(sum(action == 'Play' for action, _ in self.renderer.calls), 1)
 
@@ -361,13 +361,11 @@ class OwnedQueueTests(Fixture):
         self.bridge = OwnedSonosQueues(self.playback, self.observer, send=self.renderer.call,
                                        clock=lambda: self.clock, start=False)
         self.addCleanup(self.bridge.close)
-        # An explicit new selection releases the uncertain route. Simulate only
-        # the fake renderer applying its ordinary AudioPlayer response.
+        # A fresh selection first proves/restores the unchanged old owned
+        # source, then reconciles the inactive slot without another clear.
         result = self.command('play', kind='song', query='First song')
-        self.assertIn('play', result)
-        self.renderer.native = None
-        self.renderer.uri = self.renderer.source = result['play']['url']
-        self.renderer.state = 'PLAYING'
+        self.assertNotIn('control_unconfirmed', result)
+        self.assertNotIn('play', result)
         self.bridge.tick()
         route = self.bridge.load_routes()[0]
         self.assertEqual(route['mode'], 'active')

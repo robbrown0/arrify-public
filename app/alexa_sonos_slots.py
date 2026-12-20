@@ -12,7 +12,7 @@ import threading
 import time
 from urllib.parse import parse_qs, urlsplit
 from xml.etree import ElementTree as ET
-from .alexa_sonos_queue_client import QueueWriteUncertain
+from .alexa_sonos_queue_client import QueueWriteUncertain, QueueActionRejected
 
 MAX_ITEMS = 10
 XML_LIMIT = 131072
@@ -54,6 +54,15 @@ class OwnedQueueSlots:
                 family,device,coordinator,native) WHERE native>0;
               CREATE UNIQUE INDEX IF NOT EXISTS alexa_sonos_slot_reservation ON alexa_sonos_slots(
                 family,device,coordinator,reservation) WHERE reservation<>'';
+              CREATE TABLE IF NOT EXISTS alexa_sonos_slot_steps(
+                family TEXT NOT NULL REFERENCES native_families(id) ON DELETE CASCADE,
+                device TEXT NOT NULL, coordinator TEXT NOT NULL, logical TEXT NOT NULL,
+                kind TEXT NOT NULL, state TEXT NOT NULL, revision INTEGER NOT NULL,
+                PRIMARY KEY(family,device,coordinator));
+              CREATE TABLE IF NOT EXISTS alexa_sonos_slot_budgets(
+                family TEXT NOT NULL REFERENCES native_families(id) ON DELETE CASCADE,
+                device TEXT NOT NULL, coordinator TEXT NOT NULL, attempts INTEGER NOT NULL,
+                retired TEXT NOT NULL, PRIMARY KEY(family,device,coordinator));
             ''')
 
     def _key(self, route):
@@ -87,7 +96,7 @@ class OwnedQueueSlots:
                 WHERE family=? AND device=? AND coordinator=? ORDER BY slot''', self._key(route))]
 
     def _save(self, route, row, **changes):
-        allowed = {'native', 'phase', 'hashes', 'update_id', 'reservation', 'pending'}
+        allowed = {'native', 'phase', 'hashes', 'update_id', 'reservation', 'pending', 'owner', 'context'}
         if not changes or set(changes) - allowed:
             raise ValueError('Invalid Sonos slot state.')
         with self.a.transaction():
@@ -165,7 +174,8 @@ class OwnedQueueSlots:
     def _reconcile(self, route, row, hashes, update, *, acknowledged=False):
         pending = json.loads(row['pending']) if row['pending'] else None
         if pending:
-            if hashes == pending['after'] and (acknowledged or update == (pending['update'] + 1) % 4294967296):
+            if hashes == pending['after'] and (acknowledged or update == (pending['update'] + 1) % 4294967296
+                    or type(pending.get('acknowledged_update')) is int and update == pending['acknowledged_update']):
                 chosen = pending['after']
             elif hashes == pending['before'] and update == pending['update']:
                 chosen = pending['before']
@@ -174,26 +184,6 @@ class OwnedQueueSlots:
             return self._save(route, row, hashes=json.dumps(chosen), update_id=update, pending=None)
         if hashes != json.loads(row['hashes']) or update != row['update_id']:
             raise PermissionError('The Sonos slot was edited.')
-        return row
-
-    def _allocate(self, route, proof, row, direct):
-        if row['phase'] == 'new':
-            if not direct:
-                raise PermissionError('Sonos slots require a fresh direct Alexa source.')
-            row = self._save(route, row, phase='creating')
-            try:
-                reply = self._call(route, proof, 'CreateQueue', {'QueueOwnerID': row['owner'],
-                    'QueueOwnerContext': row['context'], 'QueuePolicy': ''}, row)
-                row = self._save(route, row, native=_number(reply.get('QueueID'), positive=True))
-            except QueueWriteUncertain:
-                # Attach can identify an applied write in this same guarded
-                # phase. An absent owner remains creating; never Create again.
-                pass
-        if row['phase'] == 'creating':
-            row, hashes, update = self._inspect(route, proof, row)
-            if hashes:
-                raise PermissionError('A newly allocated Sonos slot is not empty.')
-            row = self._save(route, row, phase='ready', hashes='[]', update_id=update)
         return row
 
     def _direct(self, route, proof):
@@ -208,66 +198,6 @@ class OwnedQueueSlots:
                 or not isinstance(claims, dict) or claims.get('u') != route['uid']
                 or claims.get('f') != route['family'] or claims.get('d') != route['device']):
             raise PermissionError('A fresh signed direct Alexa source is required.')
-
-    def prepare(self, route, proof, *, direct):
-        if type(direct) is not bool or not isinstance(proof, dict):
-            raise PermissionError('Invalid Sonos slot source proof.')
-        with self._lock(route):
-            self._family(route)
-            if route.get('native', 0) or any(key in route for key in ('slot', 'owner', 'context')):
-                # A returned slot marker is a reservation, not permission to
-                # reclaim that slot after another logical generation reused it.
-                self._reserved(route)
-            if direct:
-                self._direct(route, proof)
-            rows = self._rows(route)
-            if not rows:
-                if not direct:
-                    raise PermissionError('The Sonos slot pair has not been allocated.')
-                self.guard(route, proof)
-                with self.a.transaction():
-                    self._family(route)
-                    for slot in (0, 1):
-                        self.a.db.execute('''INSERT OR IGNORE INTO alexa_sonos_slots(
-                            family,device,coordinator,slot,owner,context) VALUES(?,?,?,?,?,?)''',
-                            (*self._key(route), slot, 'arrify-alexa-slot-' + secrets.token_hex(16), secrets.token_urlsafe(24)))
-                rows = self._rows(route)
-            if len(rows) != 2:
-                raise PermissionError('The Sonos slot pair is incomplete.')
-            rows = [self._allocate(route, proof, row, direct) for row in rows]
-            if any(row['phase'] != 'ready' or not row['native'] for row in rows):
-                raise PermissionError('The Sonos slot allocation is unconfirmed.')
-            if direct:
-                selected = rows[0]
-            else:
-                source = proof.get('source')
-                active = [row for row in rows if source == 'x-rincon-queue:' + route['coordinator'] + '#' + str(row['native'])]
-                if len(active) != 1:
-                    raise PermissionError('The selected Sonos queue is outside this slot pair.')
-                selected = rows[1 - active[0]['slot']]
-            selected, hashes, update = self._inspect(route, proof, selected)
-            selected = self._reconcile(route, selected, hashes, update)
-            if any(row['reservation'] == route['queue'] and row['slot'] != selected['slot'] for row in self._rows(route)):
-                raise PermissionError('The logical queue already owns another Sonos slot.')
-            selected = self._save(route, selected, reservation=route['queue'])
-            if hashes:
-                pending = {'logical': route['queue'], 'action': 'RemoveAllTracks',
-                           'before': hashes, 'after': [], 'update': update}
-                selected = self._save(route, selected, pending=json.dumps(pending))
-                acknowledged, acknowledged_update = False, None
-                try:
-                    reply = self._call(route, proof, 'RemoveAllTracks',
-                        {'QueueID': selected['native'], 'UpdateID': update}, selected)
-                    acknowledged_update = _number(reply.get('NewUpdateID'))
-                    acknowledged = True
-                except QueueWriteUncertain:
-                    pass
-                selected, actual, actual_update = self._inspect(route, proof, selected)
-                selected = self._reconcile(route, selected, actual, actual_update,
-                    acknowledged=acknowledged and actual_update == acknowledged_update)
-                if actual:
-                    raise QueueWriteUncertain('RemoveAllTracks')
-            return self._public(selected)
 
     def _reserved(self, route):
         self._family(route)
@@ -285,6 +215,31 @@ class OwnedQueueSlots:
         """Pure SQL lease fence; acquire no pool/controller lock or network."""
         with self.a.lock:
             self._reserved(route)
+
+    def release_empty(self, route, proof):
+        """Release only a cancelled, unselected, confirmed-empty reservation.
+
+        The controller must durably detach the logical generation first. This
+        never clears the receiver or releases an ambiguous/nonempty journal.
+        """
+        if route.get('mode') != 'detached' or not isinstance(proof, dict):
+            raise PermissionError('Cancel the logical Sonos generation before releasing its slot.')
+        with self._lock(route):
+            row = self._reserved(route)
+            if row['pending'] or json.loads(row['hashes']):
+                raise PermissionError('Only a confirmed empty Sonos reservation may be released.')
+            source = proof.get('source')
+            if source == 'x-rincon-queue:' + route['coordinator'] + '#' + str(row['native']):
+                raise PermissionError('The selected Sonos reservation cannot be released.')
+            if source == proof.get('uri'):
+                self._direct(route, proof)
+            elif not any(source == 'x-rincon-queue:' + route['coordinator'] + '#' + str(other['native'])
+                         and other['native'] > 0 and other['slot'] != row['slot'] for other in self._rows(route)):
+                raise PermissionError('The cancelled Sonos source is outside this slot pair.')
+            self.guard(route, proof)
+            self.guard(route, proof)
+            self._same(route, row)
+            self._save(route, row, reservation='')
 
     def begin(self, route, action, before_uris, after_uris, update):
         if action not in ('AddURI', 'RemoveTrackRange'):
@@ -312,3 +267,297 @@ class OwnedQueueSlots:
             if pending and pending['logical'] != route['queue']:
                 raise PermissionError('The Sonos slot reservation changed.')
             return self._public(self._reconcile(route, row, hashes, update, acknowledged=acknowledged))
+
+    def _step_pair(self, route, proof, direct):
+        self._family(route)
+        if direct:
+            self._direct(route, proof)
+        self.guard(route, proof)
+        rows = self._rows(route)
+        if not rows:
+            if not direct:
+                raise PermissionError('The Sonos slot pair has not been allocated.')
+            with self.a.transaction():
+                self._family(route)
+                for slot in (0, 1):
+                    self.a.db.execute('''INSERT OR IGNORE INTO alexa_sonos_slots(
+                        family,device,coordinator,slot,owner,context) VALUES(?,?,?,?,?,?)''',
+                        (*self._key(route), slot, 'arrify-alexa-slot-' + secrets.token_hex(16), secrets.token_urlsafe(24)))
+            rows = self._rows(route)
+        if len(rows) != 2:
+            raise PermissionError('The Sonos slot pair is incomplete.')
+        with self.a.transaction():
+            # Existing installations predate this audit row. Every non-new
+            # slot has already consumed its one initial allocation attempt.
+            self.a.db.execute('''INSERT OR IGNORE INTO alexa_sonos_slot_budgets
+                VALUES(?,?,?,?,?)''', (*self._key(route), sum(row['phase'] != 'new' for row in rows), '[]'))
+        return rows
+
+    def _allocation_attempt(self, route):
+        self._family(route)
+        rows = self._rows(route)
+        self.a.db.execute('''INSERT OR IGNORE INTO alexa_sonos_slot_budgets VALUES(?,?,?,?,?)''',
+            (*self._key(route), sum(row['phase'] != 'new' for row in rows), '[]'))
+        budget = self.a.db.execute('SELECT * FROM alexa_sonos_slot_budgets WHERE family=? AND device=? AND coordinator=?',
+                                   self._key(route)).fetchone()
+        if budget['attempts'] >= 2 + len(json.loads(budget['retired'])):
+            raise PermissionError('No additional Sonos allocation is authorized.')
+        self.a.db.execute('UPDATE alexa_sonos_slot_budgets SET attempts=attempts+1 WHERE family=? AND device=? AND coordinator=?',
+                          self._key(route))
+
+    def _step_put(self, route, state):
+        with self.a.transaction():
+            self._family(route)
+            old = self.a.db.execute('SELECT * FROM alexa_sonos_slot_steps WHERE family=? AND device=? AND coordinator=?',
+                                    self._key(route)).fetchone()
+            if (old['revision'] if old else None) != state['_revision']:
+                raise PermissionError('The Sonos preparation generation changed.')
+            state['versions'] = [row['version'] for row in self._rows(route)]
+            revision = 0 if old is None else old['revision'] + 1
+            stored = {key: value for key, value in state.items() if key != '_revision'}
+            self.a.db.execute('INSERT OR REPLACE INTO alexa_sonos_slot_steps VALUES(?,?,?,?,?,?,?)',
+                (*self._key(route), route['queue'], state['kind'], json.dumps(stored), revision))
+            state['_revision'] = revision
+
+    def _step_get(self, route, proof, direct, kind, target):
+        rows = self._step_pair(route, proof, direct)
+        if route.get('native', 0) or any(key in route for key in ('slot', 'owner', 'context')):
+            self._reserved(route)
+        fingerprint = [hashlib.sha256(str(proof.get(key, '')).encode()).hexdigest() for key in ('source', 'uri', 'state')]
+        with self.a.lock:
+            old = self.a.db.execute('SELECT * FROM alexa_sonos_slot_steps WHERE family=? AND device=? AND coordinator=?',
+                                    self._key(route)).fetchone()
+        if old and old['logical'] == route['queue'] and old['kind'] == kind:
+            state = json.loads(old['state']); state['_revision'] = old['revision']
+            if state['fingerprint'] != fingerprint or state['target'] != target or state['direct'] != direct:
+                raise PermissionError('The Sonos preparation source changed.')
+            if state['versions'] != [row['version'] for row in rows]:
+                raise PermissionError('The Sonos preparation slot reservation changed.')
+            return state
+        state = {'kind': kind, 'target': target, 'slot': target, 'stage': 'attach', 'purpose': kind,
+                 'direct': direct, 'fingerprint': fingerprint, '_revision': old['revision'] if old else None}
+        self._step_put(route, state)
+        return state
+
+    def _step_row(self, route, state):
+        rows = self._rows(route)
+        if [row['version'] for row in rows] != state['versions']:
+            raise PermissionError('The Sonos preparation slot reservation changed.')
+        return rows[state['slot']]
+
+    def _step_absent(self, route, row):
+        if (row['phase'] != 'ready' or not row['native'] or json.loads(row['hashes'])
+                or row['reservation'] or row['pending']):
+            raise PermissionError('Only a known empty unreserved Sonos handle may be retired.')
+        budget = self.a.db.execute('SELECT * FROM alexa_sonos_slot_budgets WHERE family=? AND device=? AND coordinator=?',
+                                   self._key(route)).fetchone()
+        retired = json.loads(budget['retired'])
+        if not any(item['native'] == row['native'] for item in retired):
+            retired.append({'native': row['native'], 'owner': row['owner'], 'context': row['context'],
+                            'attach': 718, 'browse': 701})
+            self.a.db.execute('UPDATE alexa_sonos_slot_budgets SET retired=? WHERE family=? AND device=? AND coordinator=?',
+                              (json.dumps(retired), *self._key(route)))
+        return self._save(route, row, phase='absent')
+
+    def _step_create(self, route, proof, state, row, fresh_intent):
+        if not state['direct'] or not fresh_intent:
+            raise PermissionError('A fresh direct Alexa intent is required for a Sonos allocation.')
+        self._direct(route, proof)
+        with self.a.transaction():
+            self._family(route)
+            budget = self.a.db.execute('SELECT * FROM alexa_sonos_slot_budgets WHERE family=? AND device=? AND coordinator=?',
+                                       self._key(route)).fetchone()
+            retired = json.loads(budget['retired'])
+            if row['phase'] not in ('new', 'absent') or budget['attempts'] >= 2 + len(retired):
+                raise PermissionError('No additional Sonos allocation is authorized.')
+            changes = {'phase': 'creating'}
+            if row['phase'] == 'absent':
+                if not any(item['native'] == row['native'] for item in retired):
+                    raise PermissionError('The missing Sonos handle has no verified absence proof.')
+                changes.update(native=0, owner='arrify-alexa-slot-' + secrets.token_hex(16),
+                               context=secrets.token_urlsafe(24), update_id=0, hashes='[]', pending=None)
+            row = self._save(route, row, **changes)
+            self._allocation_attempt(route)
+            state.update(stage='attach', purpose='created-' + state['kind'])
+            self._step_put(route, state)
+        try:
+            reply = self._call(route, proof, 'CreateQueue', {'QueueOwnerID': row['owner'],
+                'QueueOwnerContext': row['context'], 'QueuePolicy': ''}, row)
+        except QueueWriteUncertain:
+            return None
+        with self.a.transaction():
+            row = self._save(route, row, native=_number(reply.get('QueueID'), positive=True))
+            self._step_put(route, state)
+        return None
+
+    def _step_attach(self, route, proof, state, row):
+        try:
+            reply = self._call(route, proof, 'AttachQueue', {'QueueOwnerID': row['owner']}, row)
+        except QueueActionRejected as error:
+            if error.action == 'AttachQueue' and error.code == 718 and row['phase'] == 'ready':
+                state.update(stage='absence-browse')
+                self._step_put(route, state)
+                return None
+            raise
+        native = _number(reply.get('QueueID'), positive=True)
+        if reply.get('QueueOwnerContext') != row['context'] or row['native'] not in (0, native):
+            raise PermissionError('The Sonos slot owner changed.')
+        with self.a.transaction():
+            if not row['native']:
+                row = self._save(route, row, native=native)
+            state['stage'] = 'browse'
+            self._step_put(route, state)
+        return None
+
+    def _step_absence_browse(self, route, proof, state, row):
+        try:
+            self._call(route, proof, 'Browse', {'QueueID': row['native'], 'StartingIndex': 0, 'RequestedCount': 1}, row)
+        except QueueActionRejected as error:
+            if error.action != 'Browse' or error.code != 701:
+                raise
+            with self.a.transaction():
+                row = self._step_absent(route, row)
+                if state['kind'] == 'candidate' and state.get('fallback') is not None:
+                    state.update(slot=state.pop('fallback'), stage='attach', purpose='candidate')
+                elif state['kind'] == 'spare':
+                    state['stage'] = 'create'
+                else:
+                    raise PermissionError('The requested Sonos candidate is absent.')
+                self._step_put(route, state)
+            return None
+        raise PermissionError('The Sonos handle absence was not jointly verified.')
+
+    def _step_browse(self, route, proof, state, row):
+        hashes, update = self._browse(route, proof, row)
+        with self.a.transaction():
+            if row['phase'] == 'creating':
+                if hashes:
+                    raise PermissionError('A newly allocated Sonos slot is not empty.')
+                row = self._save(route, row, phase='ready', hashes='[]', update_id=update)
+            else:
+                row = self._reconcile(route, row, hashes, update)
+            if state['purpose'] == 'clear-result' and hashes:
+                # Readback proved the old contents/update: the previous clear
+                # did not apply. A later freshly guarded step may try once more.
+                state.update(stage='clear', purpose='candidate')
+                self._step_put(route, state)
+                return None
+            if state['purpose'] == 'primary-check':
+                if not hashes or row['reservation'] != route['queue']:
+                    raise PermissionError('Populate and confirm the primary Sonos slot before allocating a spare.')
+                state.update(slot=1 - row['slot'], stage='attach', purpose='spare')
+            elif state['purpose'] == 'primary-final':
+                if not hashes or row['reservation'] != route['queue']:
+                    raise PermissionError('The populated primary Sonos slot did not survive spare preparation.')
+                state['stage'] = 'done'
+            elif state['kind'] == 'spare':
+                state.update(slot=route['slot'], stage='attach', purpose='primary-final')
+            else:
+                same = row['reservation'] == route['queue']
+                if any(item['reservation'] == route['queue'] and item['slot'] != row['slot'] for item in self._rows(route)):
+                    raise PermissionError('The logical queue already owns another Sonos slot.')
+                row = self._save(route, row, reservation=route['queue'])
+                if hashes and not same:
+                    pending = {'logical': route['queue'], 'action': 'RemoveAllTracks', 'before': hashes,
+                               'after': [], 'update': update}
+                    row = self._save(route, row, pending=json.dumps(pending))
+                    state['stage'] = 'clear'
+                else:
+                    state['stage'] = 'done'
+            self._step_put(route, state)
+        return self._public(row) if state['kind'] == 'candidate' and state['stage'] == 'done' else None
+
+    def _step_clear(self, route, proof, state, row):
+        # Recheck the inactive owner in the same bounded step as the mutation;
+        # its saved content/update remains protected by Queue's UpdateID CAS.
+        with self.a.transaction():
+            pending = json.loads(row['pending']) if row['pending'] else None
+            if pending is None:
+                pending = {'logical': route['queue'], 'action': 'RemoveAllTracks',
+                           'before': json.loads(row['hashes']), 'after': [], 'update': row['update_id']}
+                row = self._save(route, row, pending=json.dumps(pending))
+                self._step_put(route, state)
+            if (pending['logical'] != route['queue'] or pending['action'] != 'RemoveAllTracks'
+                    or pending['before'] != json.loads(row['hashes']) or pending['after']
+                    or pending['update'] != row['update_id']):
+                raise PermissionError('The inactive Sonos clear journal changed.')
+        reply = self._call(route, proof, 'AttachQueue', {'QueueOwnerID': row['owner']}, row)
+        if _number(reply.get('QueueID'), positive=True) != row['native'] or reply.get('QueueOwnerContext') != row['context']:
+            raise PermissionError('The inactive Sonos slot owner changed.')
+        state.update(stage='attach', purpose='clear-result')
+        self._step_put(route, state)
+        try:
+            reply = self._call(route, proof, 'RemoveAllTracks', {'QueueID': row['native'], 'UpdateID': row['update_id']}, row)
+        except QueueWriteUncertain:
+            return None
+        with self.a.transaction():
+            pending = json.loads(row['pending']); pending['acknowledged_update'] = _number(reply.get('NewUpdateID'))
+            row = self._save(route, row, pending=json.dumps(pending))
+            self._step_put(route, state)
+        return None
+
+    def prepare_step(self, route, proof, *, direct, target_slot=None, fresh_intent=False):
+        """Advance one durable candidate phase; return its slot or None.
+
+        Ordinary phases use one Queue RPC, including guarded reads. Clearing a
+        reused inactive slot uses exact Attach plus RemoveAll in one bounded
+        phase. No ambiguous/missing existing handle is ever blindly recreated.
+        """
+        if type(direct) is not bool or type(fresh_intent) is not bool or not isinstance(proof, dict):
+            raise PermissionError('Invalid incremental Sonos preparation.')
+        with self._lock(route):
+            rows = self._step_pair(route, proof, direct)
+            active = [] if direct else [row for row in rows if row['native'] > 0 and
+                proof.get('source') == 'x-rincon-queue:' + route['coordinator'] + '#' + str(row['native'])]
+            if not direct and len(active) != 1:
+                raise PermissionError('The selected Sonos queue is outside this slot pair.')
+            if target_slot is None:
+                if direct:
+                    target = 0
+                else:
+                    target = 1 - active[0]['slot']
+            elif type(target_slot) is int and target_slot in (0, 1):
+                target = target_slot
+            else:
+                raise PermissionError('Choose one bounded Sonos candidate slot.')
+            if not direct and target == active[0]['slot']:
+                raise PermissionError('The selected Sonos slot cannot be prepared as an inactive candidate.')
+            state = self._step_get(route, proof, direct, 'candidate', target)
+            if target_slot is None and direct and 'fallback' not in state and state['slot'] == target:
+                state['fallback'] = 1 - target; self._step_put(route, state)
+            return self._advance_step(route, proof, state, fresh_intent)
+
+    def ensure_spare_step(self, route, proof, *, direct, fresh_intent=False):
+        """Verify/populate no data: ensure a spare only after primary is nonempty."""
+        if type(direct) is not bool or type(fresh_intent) is not bool or not isinstance(proof, dict):
+            raise PermissionError('Invalid incremental Sonos spare preparation.')
+        with self._lock(route):
+            self._reserved(route)
+            state = self._step_get(route, proof, direct, 'spare', route['slot'])
+            if state['purpose'] == 'spare' and state['stage'] == 'attach' and state['slot'] == route['slot']:
+                state['purpose'] = 'primary-check'; self._step_put(route, state)
+            result = self._advance_step(route, proof, state, fresh_intent)
+            return True if state['stage'] == 'done' else result
+
+    def _advance_step(self, route, proof, state, fresh_intent):
+        row = self._step_row(route, state)
+        if state['stage'] == 'done':
+            return self._public(row) if state['kind'] == 'candidate' else True
+        if row['phase'] in ('new', 'absent') and state['stage'] == 'attach':
+            state['stage'] = 'create'; self._step_put(route, state)
+        if state['stage'] == 'create':
+            if state['kind'] == 'spare':
+                primary = self._reserved(route)
+                primary, hashes, update = self._inspect(route, proof, primary)
+                if not hashes or hashes != json.loads(primary['hashes']) or update != primary['update_id'] or primary['pending']:
+                    raise PermissionError('The populated primary Sonos slot changed before spare allocation.')
+            return self._step_create(route, proof, state, row, fresh_intent)
+        if state['stage'] == 'attach':
+            return self._step_attach(route, proof, state, row)
+        if state['stage'] == 'absence-browse':
+            return self._step_absence_browse(route, proof, state, row)
+        if state['stage'] == 'browse':
+            return self._step_browse(route, proof, state, row)
+        if state['stage'] == 'clear':
+            return self._step_clear(route, proof, state, row)
+        raise PermissionError('Unknown Sonos preparation phase.')

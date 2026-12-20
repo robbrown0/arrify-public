@@ -25,9 +25,12 @@ An intervening Pause or Stop intent vetoes playing-source adoption until actual
 paused state or a later authenticated start is observed.
 The receiver-advertised QueuePolicy field is a string; allocation uses its empty
 default. A queue-only receiver probe rejected the string `"0"` with UPnP 402.
-The controller allocates a pair of QueueIDs greater than zero while the fresh
-authorized legacy source is still direct HTTPS. Later selections reuse the
-verified inactive slot; CreateQueue is never called with an owned queue selected.
+The controller prepares two QueueIDs greater than zero while the fresh
+authorized legacy source is still direct HTTPS. It populates and confirms the
+first slot before allocating the empty spare, then proves the populated slot
+again before selecting it. A receiver test found the first empty handle absent
+after a second empty allocation. Later selections reuse the verified inactive
+slot; CreateQueue is never called with an owned queue selected.
 The prepared slot contains the current occurrence and one upcoming item with title, artist, album, artwork
 and parser-confirmed duration, selects the queue and preserves the observed
 offset. Account and exact source checks repeat after metadata work and directly
@@ -60,8 +63,14 @@ Slots live for the linked family's lifetime. Relinking into a new family can
 allocate another pair. The advertised service has no physical queue-destroy
 operation, so backend family revocation cancels grants and ledger access while
 the device may retain its old allocations. Missing physical owners or changed
-slot contents suspend reuse and require operator review; a third slot is not
-allocated to bypass that uncertainty.
+slot contents suspend reuse. A known-empty, unreserved handle may be replaced
+only after both exact owner lookup (718) and exact queue lookup (701) return
+validated missing-object SOAP faults, and a fresh authenticated direct-source
+selection authorizes that replacement. A timeout or unusable response never
+authorizes another allocation. The durable audit counts all historical attempts
+and retired IDs honestly; replacement keeps at most two live handles, rather
+than claiming that the lifetime allocation count remains two. A populated or
+selected missing queue is never replaced by that recovery rule.
 
 The separate `alexa-sonos` media scope uses opaque, digest-only stored grants.
 The URI remains stable through authenticated renewal. New fetches require an
@@ -82,6 +91,32 @@ in a new native queue is the actual selected occurrence, so a crash
 cannot leave a Previous item selected. Duplicate request IDs cannot skip twice
 after a missing Seek or Play reply. Late AudioPlayer lifecycle events are
 discarded before legacy state or its request cache can change an owned route.
+Initial legacy request IDs are fenced before the first staging write, including
+when the source switch's acknowledgement is lost.
+
+Preparation yields between durable phases within three-second coordinator turns.
+The same logical generation resumes after a bounded timeout or restart; it does
+not allocate a new family or retry CreateQueue. Pause, Stop and a new selection
+cancel the pending preparation. An app-side physical pause is never undone by
+the pending automatic Play. After a process restart, an interrupted source
+selection can be reconciled and renewed without automatically seeking or playing.
+Explicit selections report pending until actual receiver confirmation; retries
+of the same request ID cannot create another generation.
+
+During a replacement, one bounded previous-generation snapshot retains the
+currently playing source's existing media binding and physical lease. Only
+fresh source/owner/content/update proof renews that lease. The previous scope is
+revoked when source selection begins; ambiguous selection cannot restore it.
+Cancellation before selection can restore the old generation only after exact
+physical proof, allowing Pause and Resume to continue controlling its old track.
+Different sources and revoked accounts cannot trigger that rollback.
+The restored occurrence, state and offset come from current receiver readback;
+rollback never seeks or plays. An observable physical Pause, retained-track
+transition or position discontinuity cancels the replacement. Position tracking
+tolerates four seconds of clock/receiver rounding, so smaller seeks cannot be
+reliably distinguished from normal advancement. A detached generation remains
+fenced even if its old physical queue later returns; only a fresh selection can
+establish a new epoch.
 
 The physical queue retains up to eight Previous items, current and one upcoming
 item. Channels retain bounded logical history. Actual PLAYING observations count

@@ -19,6 +19,14 @@ def reply(action, values=None, *, queue=False):
     return ElementTree.tostring(envelope)
 
 
+def fault(code):
+    return ('<s:Envelope xmlns:s="' + client.SOAP + '"><s:Body><s:Fault>'
+        '<faultcode>s:Client</faultcode><faultstring>UPnPError</faultstring><detail>'
+        '<UPnPError xmlns="urn:schemas-upnp-org:control-1-0"><errorCode>' + str(code)
+        + '</errorCode><errorDescription>private-grant</errorDescription></UPnPError>'
+        '</detail></s:Fault></s:Body></s:Envelope>').encode()
+
+
 class SonosQueueClientTests(unittest.TestCase):
     def setUp(self):
         self.factory_patch = patch.object(client.http.client, 'HTTPConnection')
@@ -215,6 +223,29 @@ class SonosQueueClientTests(unittest.TestCase):
                 with self.assertRaises(client.QueueWriteUncertain) as raised:
                     self.call('Play', {'Speed': '1'})
                 self.assertEqual(raised.exception.action, 'Play')
+
+    def test_exact_missing_queue_lookup_faults_are_typed_without_private_player_text(self):
+        for action, code, values in (('AttachQueue', 718, {'QueueOwnerID': 'opaque'}),
+                ('Browse', 701, {'QueueID': 7, 'StartingIndex': 0, 'RequestedCount': 1})):
+            self.response.status = 500
+            self.response.read.return_value = fault(code)
+            with self.subTest(action=action), self.assertRaises(client.QueueActionRejected) as raised:
+                self.call(action, values, queue=True)
+            self.assertEqual((raised.exception.action, raised.exception.code), (action, code))
+            self.assertNotIn('private-grant', ''.join(traceback.format_exception(raised.exception)))
+
+    def test_missing_lookup_requires_complete_namespaced_fault_and_never_reclassifies_writes(self):
+        for raw in (b'<errorCode>718</errorCode>', fault(718).replace(b's:Fault', b's:Other'),
+                    fault(718).replace(b'urn:schemas-upnp-org:control-1-0', b'wrong'),
+                    fault(718).replace(b'</errorCode>', b'</errorCode><errorCode>701</errorCode>'),
+                    b'<!DOCTYPE x>' + fault(718), fault(718) + b'\x00'):
+            self.response.status = 500; self.response.read.return_value = raw
+            with self.subTest(raw=raw[:30]), self.assertRaises(client.QueueWriteUncertain):
+                self.call('AttachQueue', {'QueueOwnerID': 'opaque'}, queue=True)
+        self.response.read.return_value = fault(718)
+        with self.assertRaises(client.QueueWriteUncertain):
+            self.call('CreateQueue', {'QueueOwnerID': 'opaque', 'QueueOwnerContext': 'opaque',
+                                     'QueuePolicy': ''}, queue=True)
 
     def test_queue_write_reply_loss_and_attach_lookup_are_conservatively_uncertain(self):
         self.connection.getresponse.side_effect = http.client.RemoteDisconnected('private-grant')
