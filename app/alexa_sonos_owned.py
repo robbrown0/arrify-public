@@ -33,7 +33,7 @@ UNCONFIRMED = {'message': 'I could not confirm the speaker control. Please try a
                'control_unconfirmed': True}
 PENDING = {'message': 'The speaker request is pending.', 'control_pending': True}
 MODES = ('preparing', 'active', 'paused', 'stopped', 'ended', 'uncertain')
-PRESELECT_PHASES = ('slots', 'items', 'spare', 'preflight-spare', 'select')
+PRESELECT_PHASES = ('stop', 'slots', 'clear', 'items', 'select')
 
 
 class SourceStateChanged(PermissionError):
@@ -136,7 +136,7 @@ class OwnedSonosQueues:
                 switching = isinstance(holder.get('pending'), dict) and holder['pending'].get('action') == 'SetAVTransportURI'
                 if (holder.get('mode') in MODES and holder.get('intent', {}).get('phase') == 'staging'
                         and prep.get('phase') in PRESELECT_PHASES
-                        and not prep.get('selected_runtime') and not switching):
+                        and not prep.get('selected_runtime') and not prep.get('irreversible') and not switching):
                     route = prep.get('previous', {})
         if (route.get('uid') != user['id'] or route.get('mode') not in MODES
                 or (fresh and not 0 < route.get('lease', 0) - self.clock() <= LEASE_SECONDS)
@@ -268,7 +268,7 @@ class OwnedSonosQueues:
             raise PermissionError('The Sonos source changed.')
         self.owner(route)
         uris, update = self.browse(route)
-        self.reconcile(route, uris, update)
+        self.reconcile(route, uris, update, actual=actual)
         if uris != self.expected(route) or update != route['update']:
             self.detach(route, 'queue')
             raise PermissionError('The Sonos queue was edited.')
@@ -284,7 +284,7 @@ class OwnedSonosQueues:
             'context': route['context'], 'update': update, 'digests': [digest(uri) for uri in uris]}
         return actual, entry
 
-    def reconcile(self, route, uris, update):
+    def reconcile(self, route, uris, update, *, actual=None):
         """Reconcile a persisted queue mutation before classifying user edits."""
         pending = route.get('pending')
         if not isinstance(pending, dict) or pending.get('action') not in ('AddURI', 'RemoveTrackRange'):
@@ -300,6 +300,11 @@ class OwnedSonosQueues:
             chosen = after
         else:
             raise PermissionError('The interrupted Sonos write cannot be reconciled.')
+        if chosen is after and pending.get('preserve_uri'):
+            if (not actual or actual['uri'] != pending['preserve_uri']
+                    or not 1 <= actual['track'] <= len(after)
+                    or after[actual['track'] - 1]['occurrence'] != pending.get('preserve_occurrence')):
+                raise PermissionError('The speaker moved during interrupted history pruning.')
         with self.a.transaction():
             if chosen is after and pending.get('logical_cutoff') is not None:
                 self.a.db.execute('DELETE FROM speaker_queue_items WHERE queue=? AND ordinal>?',
@@ -308,10 +313,14 @@ class OwnedSonosQueues:
             self.save(route)
 
     def before_write(self, route, action, values, *, queue=False, proof=None, after_entries=None,
-                     logical_cutoff=None):
+                     logical_cutoff=None, preserve_current=None, preserve_occurrence=None):
         # Account revocation and user source changes are rechecked immediately
         # before every mutation. Intent survives a crash or missing SOAP reply.
-        self.source_same(route, proof) if proof is not None else self.verify(route)
+        actual = self.source_same(route, proof) if proof is not None else self.verify(route)[0]
+        if preserve_current is not None and (actual['uri'] != preserve_current
+                or not after_entries or preserve_current not in [self.playback.retained_url(self.user(route),
+                    route['queue'], row['occurrence'], 'audio') for row in after_entries]):
+            raise SourceStateChanged('The speaker moved during history pruning.')
         if proof is not None and action == 'SetAVTransportURI':
             # Staging writes do not select a source. Re-prove the complete
             # destination owner/list/update after the final AddURI response and
@@ -326,11 +335,13 @@ class OwnedSonosQueues:
         route['pending'] = {'action': action}
         if after_entries is not None:
             route['pending'].update(before=list(route['entries']), after=list(after_entries), update=route['update'])
+            if preserve_current is not None:
+                route['pending'].update(preserve_uri=preserve_current, preserve_occurrence=preserve_occurrence)
             if logical_cutoff is not None:
                 route['pending']['logical_cutoff'] = logical_cutoff
             self.slots.begin(route, action, self.expected(route),
                 [self.playback.retained_url(self.user(route), route['queue'], entry['occurrence'], 'audio')
-                 for entry in after_entries], route['update'])
+                 for entry in after_entries], route['update'], values=values)
         self.save(route)
         reply = self.rpc(route, action, values, queue=queue)
         # Queue mutation acknowledgement is applied atomically by its caller.
@@ -473,7 +484,9 @@ class OwnedSonosQueues:
             'original_ids': list(selection.get('original', selection['ids'])),
             'loop_ids': list(selection.get('loop_order', selection['ids'])),
             'loop_start': len(selection['ids']), 'initial_ids': list(selection['ids']),
-            'played_before': list(selection.get('played_before', []))}
+            'played_before': list(selection.get('played_before', [])),
+            'cycle_orders': {}, 'finite_horizon': None if selection.get('loop') or selection.get('channel')
+                else len(selection['ids']) - 1}
         route['intent'] = {'occurrence': center['occurrence'],
                            'offset': proof['position'] if offset is None else offset,
                            'play': play, 'phase': 'staging'}
@@ -489,6 +502,8 @@ class OwnedSonosQueues:
             # A single last-complete snapshot, never a recursive transition
             # chain. Existing lease and immutable media binding remain intact.
             route['preparation']['previous'] = old
+            route.update({key: old[key] for key in ('slot', 'native', 'owner', 'context', 'update')})
+            route['preparation'].update(phase='stop', before_uris=self.expected(old))
         self.save(route)
         return self.prepare(route)
 
@@ -499,7 +514,7 @@ class OwnedSonosQueues:
         switching = isinstance(route.get('pending'), dict) and route['pending'].get('action') == 'SetAVTransportURI'
         if (route.get('mode') not in MODES or not previous or route.get('intent', {}).get('phase') != 'staging'
                 or prep.get('phase') not in PRESELECT_PHASES
-                or prep.get('selected_runtime') or switching):
+                or prep.get('selected_runtime') or prep.get('irreversible') or switching):
             return None
         with self.a.lock:
             holder = self.a.db.execute('SELECT queue,state FROM alexa_sonos_owned_routes WHERE family=? AND device=?',
@@ -559,13 +574,143 @@ class OwnedSonosQueues:
             raise PermissionError('The prepared Sonos queue changed.')
         self.slots.confirm(route, uris, update)
 
+    def previous_actual(self, route):
+        """Read the still-owned previous generation without replacing its holder."""
+        prep = route['preparation']; previous = prep['previous']
+        if prep.get('irreversible') or route['mode'] == 'detached':
+            raise PermissionError('The previous generation is permanently fenced.')
+        self.playback.valid_user(self.user(previous))
+        self.slots.check(previous)
+        actual = self.read(previous)
+        self.owner(previous)
+        uris, update = self.browse(previous)
+        if (actual['source'] != self.queue_uri(previous) or update != previous['update']
+                or uris != prep['before_uris'] or not 1 <= actual['track'] <= len(uris)
+                or actual['uri'] != uris[actual['track'] - 1]):
+            raise PermissionError('The previous speaker source changed.')
+        actual['queue_fence'] = dict(native=previous['native'], owner=previous['owner'],
+            context=previous['context'], update=update, digests=[digest(uri) for uri in uris])
+        previous.update(current=previous['entries'][actual['track'] - 1]['occurrence'],
+            lease=self.clock() + LEASE_SECONDS, seen=self.clock(), offset=actual['position'],
+            duration=actual['duration'], transport=actual['state'])
+        self.save(route)
+        return actual
+
+    def rebuild_source(self, route):
+        """A destructive rebuild may observe its own empty stopped queue only."""
+        prep = route['preparation']
+        self.playback.valid_user(self.user(route)); self.slots.check(route)
+        actual = self.read(route)
+        self.owner(route)
+        uris, update = self.browse(route)
+        self.reconcile(route, uris, update, actual=actual)
+        if (actual['source'] != self.queue_uri(route) or actual['state'] != 'STOPPED'
+                or update != route['update'] or uris != self.expected(route)
+                or uris and (actual['track'] != 1 or actual['uri'] != uris[0])
+                or not uris and actual['uri'] or actual['position'] > 4):
+            raise PermissionError('The stopped speaker rebuild changed.')
+        actual['queue_fence'] = dict(native=route['native'], owner=route['owner'],
+            context=route['context'], update=update, digests=[digest(uri) for uri in uris])
+        prep.update(proof=actual, position_at=self.clock())
+        self.slots.confirm(route, uris, update)
+        route.update(lease=self.clock() + LEASE_SECONDS, seen=self.clock())
+        self.save(route)
+        return actual
+
+    def clear_step(self, route):
+        """Fence the old epoch before a destructive, journaled one-handle edit."""
+        prep = route['preparation']; previous = prep.get('previous')
+        if not prep.get('irreversible'):
+            if previous:
+                self.source_same(route, prep['proof'])
+                proof = self.previous_actual(route)
+                if proof['state'] != 'STOPPED':
+                    raise SourceStateChanged('The previous speaker is no longer stopped.')
+                prep['proof'] = proof
+            else:
+                self.source_same(route, prep['proof'])
+            # This boundary and reservation transfer commit before any removal.
+            # Even a lost reply with the same #queue URI cannot resurrect old media.
+            try:
+                with self.a.transaction():
+                    prep['irreversible'] = True
+                    route['lease'] = 0
+                    self.save(route)
+                    if previous:
+                        self.slots.rebind(route, previous)
+            except Exception:
+                # The enclosing transaction rolls both the marker and SQL
+                # reservation back. Do not later save an in-memory-only fence.
+                prep.pop('irreversible', None)
+                raise
+        self.playback.valid_user(self.user(route)); self.slots.check(route)
+        self.owner(route)
+        uris, update = self.browse(route)
+        before = prep['before_uris']; pending = route.get('pending')
+        if isinstance(pending, dict) and pending.get('rebuild_clear'):
+            if not uris and (update == (pending['update'] + 1) % 4294967296
+                    or update == pending.get('acknowledged_update')):
+                if previous:
+                    actual = self.read(route)
+                    if actual['source'] != self.queue_uri(route) or actual['state'] != 'STOPPED' or actual['uri']:
+                        raise PermissionError('The stopped speaker clear changed.')
+                else:
+                    self.source_same(route, prep['proof'])
+                self.slots.confirm(route, [], update,
+                    acknowledged=update == pending.get('acknowledged_update'))
+                route.update(entries=[], update=update, pending=None)
+                prep['phase'] = 'items'; self.save(route)
+                return
+            if uris != before or update != pending['update']:
+                raise PermissionError('The interrupted speaker clear is unconfirmed.')
+            self.slots.confirm(route, uris, update)
+            route['pending'] = None; self.save(route)
+            # A known-before result can be retried only under this new explicit
+            # intent, never by polling/restarting an uncertain write.
+        elif uris != before or update != route['update']:
+            raise PermissionError('The speaker rebuild ledger changed.')
+        self.source_same(route, prep['proof'])
+        if not uris:
+            route.update(entries=[], update=update, pending=None)
+            prep['phase'] = 'items'; self.save(route)
+            return
+        values = {'QueueID': route['native'], 'UpdateID': update,
+                  'StartingIndex': 1, 'NumberOfTracks': len(uris)}
+        with self.a.transaction():
+            self.slots.begin(route, 'RemoveTrackRange', uris, [], update, values=values)
+            route['pending'] = {'action': 'RemoveTrackRange', 'rebuild_clear': True,
+                'before_uris': before, 'update': update}
+            self.save(route)
+        try:
+            reply = self.rpc(route, 'RemoveTrackRange', values, queue=True)
+            acknowledged = number(reply.get('NewUpdateID', ''))
+            # Remember a valid ACK before later receiver/source reads can fail.
+            route['pending']['acknowledged_update'] = acknowledged; self.save(route)
+        except QueueWriteUncertain:
+            prep.update(waiting_for_intent=True, authorized_until=self.clock() - 1)
+            self.save(route)
+            raise
+        self.owner(route)
+        after, actual_update = self.browse(route)
+        if after or actual_update != acknowledged:
+            raise PermissionError('The speaker clear result changed.')
+        if previous:
+            actual = self.read(route)
+            if actual['source'] != self.queue_uri(route) or actual['state'] != 'STOPPED' or actual['uri']:
+                raise PermissionError('The stopped speaker clear changed.')
+        else:
+            self.source_same(route, prep['proof'])
+        self.slots.confirm(route, [], actual_update, acknowledged=True)
+        route.update(entries=[], update=actual_update, pending=None)
+        prep['phase'] = 'items'; self.save(route)
+
     def preparation_diagnostic(self, prep, error, outcome):
         phase = prep.get('phase')
         if phase not in PRESELECT_PHASES + ('initial-spare', 'position', 'play', 'complete'):
             phase = 'unknown'
         action = getattr(error, 'action', None)
         if action not in ('CreateQueue', 'AttachQueue', 'Browse', 'AddURI', 'SetAVTransportURI',
-                          'Seek', 'Play', 'Stop', 'RemoveAllTracks'):
+                          'Seek', 'Play', 'Stop', 'RemoveTrackRange'):
             action = 'none'
         code = getattr(error, 'code', None)
         code = code if type(code) is int and 100 <= code <= 999 else 'none'
@@ -574,178 +719,128 @@ class OwnedSonosQueues:
             self.monotonic() >= getattr(self.local, 'deadline', float('inf')))
 
     def prepare(self, route):
-        """Advance durable preparation within one bounded coordinator turn.
-
-        A yielded preparation is still the same logical generation. Each later
-        turn starts by proving its source and reconciles any ambiguous write;
-        no timeout can justify another allocation or an unverified replay.
-        """
+        """Advance the same single-handle generation within a bounded turn."""
         prep = route['preparation']
-        proof = prep['proof']
         try:
             while True:
-                # Leave enough time for a complete guarded mutation. The hard
-                # absolute RPC deadline still bounds a slow/unavailable peer.
                 if self.monotonic() + 1.4 >= getattr(self.local, 'deadline', float('inf')):
-                    self.save(route)
-                    return route
+                    self.save(route); return route
                 phase = prep['phase']
                 if phase == 'select' and prep.get('selected_runtime'):
                     actual = self.read(route)
                     if actual['source'] == self.queue_uri(route):
-                        # The exact selected queue/ledger proves a lost SetURI
-                        # acknowledgement. Do not issue that selection twice.
-                        route['intent']['phase'] = 'selected'
                         self.verify(route)
-                        route['pending'] = None
-                        prep['phase'] = 'initial-spare'; self.save(route)
-                        continue
-                if phase in PRESELECT_PHASES and prep.get('runtime') != self.runtime:
-                    # A restart may preserve an accepted intent, but cannot
-                    # create a queue without a fresh authenticated continuation.
-                    return route
-                if phase in PRESELECT_PHASES and self.clock() > prep['authorized_until']:
-                    previous = self.rollback_preparation(route)
-                    if previous:
-                        return previous
-                    raise PermissionError('The speaker selection intent expired.')
+                        route.update(pending=None, mode={'PLAYING': 'active', 'TRANSITIONING': 'active',
+                            'PAUSED_PLAYBACK': 'paused', 'STOPPED': 'stopped'}[actual['state']])
+                        route['intent']['phase'] = 'selected'
+                        prep['phase'] = 'position'; self.save(route); continue
                 if phase in PRESELECT_PHASES:
-                    self.source_same(route, proof)
+                    # Restart/uncertain writes and expired intents may be read
+                    # back by explicit Resume; polling cannot continue mutations.
+                    if (prep.get('runtime') != self.runtime or prep.get('waiting_for_intent')
+                            or self.clock() > prep['authorized_until']):
+                        if not prep.get('irreversible'):
+                            previous = self.rollback_preparation(route)
+                            if previous:
+                                return previous
+                        prep['waiting_for_intent'] = True; self.save(route); return route
+                    if phase not in ('stop', 'clear'):
+                        if prep.get('irreversible') and prep.get('previous'):
+                            self.rebuild_source(route)
+                        else:
+                            self.source_same(route, prep['proof'])
                     route.update(mode='preparing', lease=self.clock() + LEASE_SECONDS)
                     self.save(route)
-                if phase == 'slots':
+                if phase == 'stop':
+                    proof = prep['proof']
+                    self.source_same(route, proof)
+                    if proof['state'] != 'STOPPED':
+                        try:
+                            self.before_write(route, 'Stop', {}, proof=proof)
+                        except QueueWriteUncertain:
+                            pass
+                    actual = self.previous_actual(route)
+                    if actual['state'] != 'STOPPED' or actual['uri'] != proof['uri']:
+                        raise ValueError('The requested speaker stop is unconfirmed.')
+                    route['pending'] = None
+                    prep.update(phase='clear', proof=actual, position_at=self.clock())
+                    self.save(route)
+                elif phase == 'slots':
+                    direct = bool(route.get('legacy_claims') and prep['proof']['source'] == prep['proof']['uri'])
                     route['pending'] = 'PrepareQueueSlot'; self.save(route)
-                    direct = (route.get('legacy_claims') is not None and proof['source'] == proof['uri']
-                              and proof['source'].startswith(self.p.auth.origin + '/api/v1/alexa/audio/'))
-                    slot = self.slots.prepare_step(route, proof, direct=direct, fresh_intent=True)
+                    slot = self.slots.prepare_step(route, prep['proof'], direct=direct, fresh_intent=True)
                     if slot is None:
                         continue
                     route.update(slot, pending=None)
-                    prep['phase'] = 'items'; self.save(route)
+                    self.owner(route); uris, update = self.browse(route)
+                    ledger = self.slots.ledger(route)
+                    if update != ledger['update'] or [digest(uri) for uri in uris] != ledger['hashes'] or ledger['pending']:
+                        raise PermissionError('The reusable speaker handle changed.')
+                    route['update'] = update
+                    prep.update(phase='clear' if uris else 'items', before_uris=uris)
+                    self.save(route)
+                elif phase == 'clear':
+                    self.clear_step(route)
                 elif phase == 'items':
                     self.staging_content(route)
                     missing = next((entry for entry in prep['items'] if
                         not any(item['occurrence'] == entry['occurrence'] for item in route['entries'])), None)
                     if missing:
-                        self.add(route, missing, proof=proof)
+                        self.add(route, missing, proof=prep['proof'])
                     else:
-                        prep['phase'] = 'preflight-spare'; self.save(route)
-                elif phase == 'spare':
-                    # A pre-selection checkpoint from the earlier runtime.
-                    # Its inactive primary must be selected before a spare is
-                    # created; no two unselected queues are ever allocated.
-                    prep['phase'] = 'preflight-spare'; self.save(route)
-                elif phase == 'preflight-spare':
-                    direct = (route.get('legacy_claims') is not None and proof['source'] == proof['uri']
-                              and proof['source'].startswith(self.p.auth.origin + '/api/v1/alexa/audio/'))
-                    if self.slots.check_spare_step(route, proof, direct=direct, fresh_intent=True) is not None:
                         prep['phase'] = 'select'; self.save(route)
                 elif phase == 'select':
-                    direct = (route.get('legacy_claims') is not None and proof['source'] == proof['uri']
-                              and proof['source'].startswith(self.p.auth.origin + '/api/v1/alexa/audio/'))
-                    if self.slots.check_spare_step(route, proof, direct=direct, fresh_intent=True) is None:
-                        prep['phase'] = 'preflight-spare'; self.save(route)
-                        continue
-                    # Save the last actual offset, rather than rewinding by the
-                    # time spent preparing an inactive physical slot.
+                    proof = prep['proof']
                     actual = self.source_same(route, proof)
                     route['intent']['offset'] = actual['position'] if prep['offset'] is None else prep['offset']
                     self.save(route)
                     self.before_write(route, 'SetAVTransportURI', {'CurrentURI': self.queue_uri(route),
                         'CurrentURIMetaData': ''}, proof=proof)
-                    route['intent']['phase'] = 'selected'; prep['phase'] = 'initial-spare'
-                    self.save(route)
-                elif phase == 'initial-spare':
-                    actual, entry = self.verify(route)
-                    if entry['occurrence'] != route['intent']['occurrence']:
-                        raise PermissionError('The selected Sonos occurrence changed.')
-                    if (prep.get('runtime') != self.runtime or prep.get('selected_runtime') != self.runtime
-                            or prep.get('waiting_for_intent') or self.clock() > prep['authorized_until']
-                            or actual['state'] != 'STOPPED'):
-                        route['mode'] = {'PLAYING': 'active', 'TRANSITIONING': 'active',
-                            'PAUSED_PLAYBACK': 'paused', 'STOPPED': 'stopped'}[actual['state']]
-                        prep['waiting_for_intent'] = True
-                        prep['authorized_until'] = min(prep['authorized_until'], self.clock() - 1)
-                        self.save(route)
-                        return route
-                    initial = bool(route.get('legacy_claims') and not prep.get('previous'))
-                    route['mode'] = 'preparing'; self.save(route)
-                    if initial:
-                        self.slots.authorize_initial_spare(route, actual, request=prep['request'],
-                            until=prep['authorized_until'], runtime=self.runtime)
-                    if self.slots.ensure_spare_step(route, actual, direct=False, initial=initial,
-                            runtime=self.runtime, fresh_intent=True) is not None:
-                        # The allocator re-proves the populated selected queue
-                        # after the one authorized creation before progressing.
-                        actual, entry = self.verify(route)
-                        if actual['state'] != 'STOPPED' or entry['occurrence'] != route['intent']['occurrence']:
-                            raise PermissionError('The selected Sonos source changed during spare preparation.')
-                        prep.update(phase='position', spare_ready=True, waiting_for_intent=False)
-                        self.save(route)
+                    route['intent']['phase'] = 'selected'; prep['phase'] = 'position'; self.save(route)
                 elif phase == 'position':
                     actual, entry = self.verify(route)
                     if entry['occurrence'] != route['intent']['occurrence']:
-                        raise PermissionError('The selected Sonos occurrence changed.')
-                    position_seconds = route['intent']['offset']
-                    if (prep.get('selected_runtime') != self.runtime
-                            or prep.get('waiting_for_intent') or self.clock() > prep['authorized_until']
-                            or actual['state'] != 'STOPPED'):
+                        raise PermissionError('The selected speaker occurrence changed.')
+                    if (prep.get('selected_runtime') != self.runtime or prep.get('waiting_for_intent')
+                            or self.clock() > prep['authorized_until'] or actual['state'] != 'STOPPED'):
                         route['mode'] = {'PLAYING': 'active', 'TRANSITIONING': 'active',
                             'PAUSED_PLAYBACK': 'paused', 'STOPPED': 'stopped'}[actual['state']]
-                        prep['waiting_for_intent'] = True
-                        prep['authorized_until'] = min(prep['authorized_until'], self.clock() - 1)
-                        self.save(route)
-                        return route
-                    if position_seconds and actual['position'] == 0:
-                        try:
-                            self.before_write(route, 'Seek', {'Unit': 'REL_TIME', 'Target': clock_text(position_seconds)}, proof=actual)
-                        except SourceStateChanged:
-                            after, current = self.verify(route)
-                            if current['occurrence'] != route['intent']['occurrence']:
-                                raise PermissionError('The selected Sonos occurrence changed.')
-                            route['mode'] = {'PLAYING': 'active', 'TRANSITIONING': 'active',
-                                'PAUSED_PLAYBACK': 'paused', 'STOPPED': 'stopped'}[after['state']]
-                            prep['waiting_for_intent'] = True
-                            prep['authorized_until'] = min(prep['authorized_until'], self.clock() - 1)
-                            self.save(route)
-                            return route
-                    route['intent']['phase'] = 'selected' if prep.get('needs_resume') else 'positioned'
-                    prep['phase'] = 'play'
-                    self.save(route)
+                        prep['waiting_for_intent'] = True; self.save(route); return route
+                    offset = route['intent']['offset']
+                    if offset and actual['position'] == 0:
+                        self.before_write(route, 'Seek', {'Unit': 'REL_TIME', 'Target': clock_text(offset)}, proof=actual)
+                    route['intent']['phase'] = 'positioned'
+                    prep['phase'] = 'play'; self.save(route)
                 elif phase == 'play':
                     actual, entry = self.verify(route)
                     if entry['occurrence'] != route['intent']['occurrence']:
-                        raise PermissionError('The selected Sonos occurrence changed.')
-                    # A process restart may renew/reconcile an owned source,
-                    # but it cannot turn a stopped/paused receiver on itself.
-                    allowed = (prep.get('selected_runtime') == self.runtime
-                               and not prep.get('waiting_for_intent') and self.clock() <= prep['authorized_until'])
-                    if prep['play'] and allowed and actual['state'] == 'STOPPED':
+                        raise PermissionError('The selected speaker occurrence changed.')
+                    allowed = (prep.get('selected_runtime') == self.runtime and not prep.get('waiting_for_intent')
+                               and self.clock() <= prep['authorized_until'])
+                    if prep['play'] and not allowed:
+                        prep['waiting_for_intent'] = True; self.save(route); return route
+                    if prep['play'] and actual['state'] == 'STOPPED':
                         try:
                             self.before_write(route, 'Play', {'Speed': '1'}, proof=actual)
-                        except SourceStateChanged:
-                            after, current = self.verify(route)
-                            if current['occurrence'] != route['intent']['occurrence']:
-                                raise PermissionError('The selected Sonos occurrence changed.')
-                            actual = after  # respect the newer user transport state
                         except QueueWriteUncertain:
-                            actual, _ = self.verify(route)
-                            if actual['state'] not in ('PLAYING', 'TRANSITIONING'):
+                            after, _ = self.verify(route)
+                            if after['state'] not in ('PLAYING', 'TRANSITIONING'):
                                 raise
+                        except SourceStateChanged:
+                            after, _ = self.verify(route)
+                            route['mode'] = {'PLAYING': 'active', 'TRANSITIONING': 'active',
+                                'PAUSED_PLAYBACK': 'paused', 'STOPPED': 'stopped'}[after['state']]
+                            prep['waiting_for_intent'] = True; self.save(route); return route
                     prep['phase'] = 'complete'; self.save(route)
                 else:
-                    if not prep.get('spare_ready'):
-                        raise PermissionError('The selected Sonos setup has no confirmed spare proof.')
                     actual, _ = self.verify(route)
                     route['mode'] = {'PLAYING': 'active', 'TRANSITIONING': 'active',
                         'PAUSED_PLAYBACK': 'paused', 'STOPPED': 'stopped'}[actual['state']]
-                    if not prep.get('needs_resume'):
-                        route['intent']['phase'] = 'complete'
+                    route['intent']['phase'] = 'complete'
                     route['requests'][digest(prep['request'])] = ({'message': 'Playing ' + route['label'] + '.'}
                         if actual['state'] in ('PLAYING', 'TRANSITIONING') else {'message': 'Okay.'})
                     route['requests'] = dict(list(route['requests'].items())[-12:])
-                    route['pending'] = None
-                    route['setup_complete'] = True
+                    route.update(pending=None, setup_complete=True)
                     old_queue = prep.get('old_queue')
                     route.pop('preparation'); self.save(route)
                     if old_queue:
@@ -754,8 +849,7 @@ class OwnedSonosQueues:
                             if row:
                                 state = json.loads(row[0]); state['closed'] = True
                                 self.a.db.execute('UPDATE speaker_queues SET state=? WHERE id=?', (json.dumps(state), old_queue))
-                    break
-            return route
+                    return route
         except PermissionError as error:
             self.preparation_diagnostic(prep, error, 'cancelled')
             restored = False
@@ -767,9 +861,8 @@ class OwnedSonosQueues:
                 self.detach(route, 'preparation')
             raise
         except FAILURES as error:
-            # Persist a fence even if the write reached Sonos. Never restore a
-            # captured URI or send a competing AudioPlayer start after failure.
             route.update(mode='uncertain', lease=0)
+            prep.update(waiting_for_intent=True, authorized_until=self.clock() - 1)
             self.save(route)
             self.preparation_diagnostic(prep, error, 'deferred')
             raise
@@ -871,22 +964,21 @@ class OwnedSonosQueues:
         self.fill(route, entry)
 
     def fill(self, route, entry):
-        self.trim_loop(route, entry)
         window = self.playback.window(self.user(route), route['queue'], entry['occurrence'], upcoming=1)
         with self.a.transaction():
             self.a.db.execute('''DELETE FROM alexa_sonos_owned_history WHERE queue=? AND occurrence NOT IN
                 (SELECT occurrence FROM speaker_queue_items WHERE queue=?)''', (route['queue'], route['queue']))
         next_item = next((item for item in window['items'] if item['ordinal'] > entry['ordinal']), None)
+        horizon = route.get('finite_horizon', len(route['initial_ids']) - 1 if not route['loop'] else None)
+        if horizon is not None and next_item and next_item['ordinal'] > horizon:
+            next_item = None
         if not next_item and not window['channel']:
-            order = route['loop_ids']
-            # Finish an already started repeat cycle after Loop off, then stop.
-            within_cycle = entry['ordinal'] >= route['loop_start'] and not self.cycle_end(route, entry['ordinal'])
-            if route['loop'] or within_cycle:
+            if route['loop'] or horizon is not None and entry['ordinal'] < horizon:
                 with self.a.transaction():
                     ordinal = entry['ordinal'] + 1
                     next_item = {'queue': route['queue'], 'ordinal': ordinal,
                         'occurrence': secrets.token_hex(16),
-                        'track': order[(ordinal - route['loop_start']) % len(order)]}
+                        'track': self.planned_track(route, ordinal)}
                     self.a.db.execute('INSERT INTO speaker_queue_items VALUES(?,?,?,?)',
                         (route['queue'], ordinal, next_item['occurrence'], next_item['track']))
                     self.a.db.execute('DELETE FROM speaker_queue_items WHERE queue=? AND ordinal<?',
@@ -897,33 +989,82 @@ class OwnedSonosQueues:
             current_index = next(i for i, item in enumerate(route['entries']) if item['occurrence'] == entry['occurrence'])
             count = max(0, current_index - 8)
             if count:
+                preserved = self.item_uri(route, entry)
                 result = self.before_write(route, 'RemoveTrackRange', {'QueueID': route['native'],
-                    'UpdateID': route['update'], 'StartingIndex': 0, 'NumberOfTracks': count},
-                    queue=True, after_entries=route['entries'][count:])
+                    'UpdateID': route['update'], 'StartingIndex': 1, 'NumberOfTracks': count},
+                    queue=True, after_entries=route['entries'][count:], preserve_current=preserved,
+                    preserve_occurrence=entry['occurrence'])
                 self.confirm_write(route, route['entries'][count:], number(result.get('NewUpdateID', '')))
                 route.update(entries=route['entries'][count:], update=number(result.get('NewUpdateID', '')), pending=None)
                 self.save(route)
+                actual, _ = self.verify(route)
+                if actual['uri'] != preserved:
+                    self.detach(route, 'prune-current-changed')
+                    raise PermissionError('The speaker moved during history pruning.')
             self.add(route, next_item)
 
-    def trim_loop(self, route, entry):
-        """Remove an unstarted repeat, including after interrupted Loop off."""
-        if route['loop'] or not self.cycle_end(route, entry['ordinal']):
-            return
-        current_index = next(i for i, row in enumerate(route['entries']) if row['occurrence'] == entry['occurrence'])
-        tail = route['entries'][current_index + 1:]
-        if not tail or tail[0]['ordinal'] < route['loop_start']:
-            return
-        kept = route['entries'][:current_index + 1]
-        result = self.before_write(route, 'RemoveTrackRange', {'QueueID': route['native'],
-            'UpdateID': route['update'], 'StartingIndex': current_index + 1,
-            'NumberOfTracks': len(tail)}, queue=True, after_entries=kept,
-            logical_cutoff=entry['ordinal'])
-        self.confirm_write(route, kept, number(result.get('NewUpdateID', '')))
+    @staticmethod
+    def planned_track(route, ordinal):
+        if ordinal < route['loop_start']:
+            return route['initial_ids'][ordinal]
+        cycle = (ordinal - route['loop_start']) // len(route['loop_ids'])
+        order = route.get('cycle_orders', {}).get(str(cycle), route['loop_ids'])
+        return order[(ordinal - route['loop_start']) % len(order)]
+
+    def change_future(self, route, entry, action):
+        """Keep current/history and enqueued lookahead committed and immutable."""
+        # Mode acceptance uses the freshest observed occurrence, rather than
+        # the earlier command/cache preflight. No UpdateID/current CAS is implied.
+        _, entry = self.verify(route)
+        anchor = max(row['ordinal'] for row in route['entries'])
+        if action == 'loop_off':
+            if route['loop']:
+                ordinal = entry['ordinal']
+                end = (route['loop_start'] - 1 if ordinal < route['loop_start'] else
+                    route['loop_start'] + ((ordinal - route['loop_start']) // len(route['loop_ids']) + 1)
+                    * len(route['loop_ids']) - 1)
+                route['finite_horizon'] = max(end, anchor)
+                route.update(finite_horizon_ordinal=ordinal, finite_horizon_occurrence=entry['occurrence'])
+                route['loop'] = False
+            # A second request, polling and restart cannot move this horizon.
+        elif action == 'loop_on':
+            route.update(loop=True, finite_horizon=None)
+        else:
+            enabled = action == 'shuffle_on'
+            start = 0 if anchor < route['loop_start'] else (route['loop_start']
+                + (anchor - route['loop_start']) // len(route['loop_ids']) * len(route['loop_ids']))
+            end = route['loop_start'] if start == 0 else start + len(route['loop_ids'])
+            prefix = [self.planned_track(route, ordinal) for ordinal in range(start, anchor + 1)]
+            tail = [self.planned_track(route, ordinal) for ordinal in range(anchor + 1, end)]
+            order = list(route['original_ids'])
+            if enabled:
+                random.SystemRandom().shuffle(tail)
+                random.SystemRandom().shuffle(order)
+            else:
+                from collections import Counter
+                heard = Counter((route['played_before'] if start == 0 else []) + prefix); tail = []
+                for tid in route['original_ids']:
+                    if heard[tid]:
+                        heard[tid] -= 1
+                    else:
+                        tail.append(tid)
+            if start == 0:
+                route['initial_ids'] = prefix + tail
+            else:
+                cycle = (start - route['loop_start']) // len(route['loop_ids'])
+                route.setdefault('cycle_orders', {})[str(cycle)] = prefix + tail
+            route['cycle_orders'] = dict(list(route.get('cycle_orders', {}).items())[-130:])
+            route.update(shuffle=enabled, loop_ids=order)
         with self.a.transaction():
-            route.update(entries=kept, update=number(result.get('NewUpdateID', '')), pending=None)
+            # Only uncommitted occurrences can lose grants or be reordered.
             self.a.db.execute('DELETE FROM speaker_queue_items WHERE queue=? AND ordinal>?',
-                              (route['queue'], entry['ordinal']))
+                              (route['queue'], anchor))
+            route['mode_change_after'] = anchor
             self.save(route)
+        self.fill(route, entry)
+        return {'message': ('Loop off will apply after the songs already queued.' if action == 'loop_off'
+            else action.replace('_', ' ').capitalize() + ' will apply after the song already queued.'),
+            'mode_pending': True}
 
     @staticmethod
     def cycle_end(route, ordinal):
@@ -938,7 +1079,9 @@ class OwnedSonosQueues:
             return (route['played_before'] + route['initial_ids'][:ordinal + 1],
                     route['initial_ids'][ordinal + 1:])
         index = (ordinal - route['loop_start']) % len(route['loop_ids'])
-        return route['loop_ids'][:index + 1], route['loop_ids'][index + 1:]
+        cycle = (ordinal - route['loop_start']) // len(route['loop_ids'])
+        order = route.get('cycle_orders', {}).get(str(cycle), route['loop_ids'])
+        return order[:index + 1], order[index + 1:]
 
     def run(self):
         while not self.closed.wait(2):
@@ -1028,59 +1171,96 @@ class OwnedSonosQueues:
             lock.release()
 
     def resume_preparation(self, route, data):
-        """A new authenticated Resume can continue one stopped installation."""
+        """Explicit Resume renews an intent, never an allocation opportunity."""
         prep = route['preparation']
-        rebind_source_state = False
-        if prep.get('selected_runtime'):
+        if prep.get('irreversible') and prep['phase'] in ('clear', 'items', 'select'):
+            # Clear may still have its exact old-list journal. Its readback is
+            # reconciled by clear_step before any fresh mutation.
+            actual = self.read(route)
+            source = self.queue_uri(route) if prep.get('previous') else prep['proof']['source']
+            if actual['source'] != source:
+                raise PermissionError('The stopped speaker rebuild changed.')
+            if prep.get('previous') and actual['state'] == 'PAUSED_PLAYBACK':
+                actual = self.rebuild_transport(route, 'stop')
+            if prep.get('previous') and actual['state'] != 'STOPPED':
+                raise PermissionError('The stopped speaker rebuild changed.')
+            if prep.get('previous') and prep['phase'] != 'clear':
+                self.rebuild_source(route)
+            elif not prep.get('previous'):
+                proof = dict(prep['proof'], state=actual['state'], position=actual['position'])
+                self.source_same(route, proof); prep['proof'] = proof
+        elif prep.get('selected_runtime'):
             actual, entry = self.verify(route)
             if entry['occurrence'] != route['intent']['occurrence']:
-                raise PermissionError('The selected Sonos occurrence changed.')
+                raise PermissionError('The selected speaker occurrence changed.')
             if actual['state'] == 'PAUSED_PLAYBACK':
-                # Explicit Resume permits completing the interrupted setup;
-                # preserve its actual paused offset before the required
-                # stopped-state allocation proof. Polling never sends Stop.
-                if actual['position']:
-                    route['intent']['offset'] = actual['position']
-                route['requests'][digest(data['request_id'])] = dict(PENDING)
-                self.save(route)
+                route['intent']['offset'] = actual['position']
                 try:
-                    self.before_write(route, 'Stop', {})
+                    self.before_write(route, 'Stop', {}, proof=actual)
                 except QueueWriteUncertain:
                     pass
-                actual, entry = self.verify(route)
-                if prep.get('spare_ready'):
-                    prep['phase'] = 'position'
+                actual, _ = self.verify(route)
             if actual['state'] != 'STOPPED':
                 return dict(UNCONFIRMED)
-            if isinstance(route.get('pending'), dict) and route['pending'].get('action') == 'Stop':
-                route['pending'] = None
+            route['pending'] = None
             prep['selected_runtime'] = self.runtime
-            if prep['phase'] == 'select':
-                route['intent']['phase'] = 'selected'; prep['phase'] = 'initial-spare'
+            prep['phase'] = 'position'
         else:
-            actual = self.read(route)
+            actual = self.previous_actual(route) if prep.get('previous') else self.read(route)
             original = prep['proof']
             if actual['source'] != original['source'] or actual['uri'] != original['uri']:
                 self.detach(route, 'resume-source')
                 raise PermissionError('The speaker source changed.')
             proof = dict(original, state=actual['state'], position=actual['position'])
             self.source_same(route, proof)
-            rebind_source_state = original['state'] != actual['state']
             prep.update(proof=proof, position_at=self.clock())
         prep.update(runtime=self.runtime, authorized_until=self.clock() + 30,
-            request=data['request_id'], play=True, waiting_for_intent=False)
-        prep.pop('needs_resume', None)
+                    request=data['request_id'], play=True, waiting_for_intent=False)
         route['intent']['play'] = True
         route['requests'][digest(data['request_id'])] = dict(PENDING)
         route['mode'] = 'preparing'; self.save(route)
-        if rebind_source_state and prep['phase'] in ('slots', 'preflight-spare', 'select'):
+        if prep['phase'] == 'slots':
             self.slots.refresh_preparation_source(route, prep['proof'], request=prep['request'], runtime=self.runtime)
-        if prep['phase'] == 'initial-spare' and route.get('legacy_claims') and not prep.get('previous'):
-            self.slots.authorize_initial_spare(route, actual, request=prep['request'],
-                until=prep['authorized_until'], runtime=self.runtime)
         self.prepare(route)
         current = next(row for row in self.load_routes() if row['queue'] == route['queue'])
         return current['requests'].get(digest(data['request_id']), dict(PENDING))
+
+    def rebuild_transport(self, route, action):
+        """Explicit Pause/Stop/Resume can cancel a known interrupted setup."""
+        prep = route['preparation']
+        self.playback.valid_user(self.user(route)); self.slots.check(route)
+        actual = self.read(route); self.owner(route)
+        uris, update = self.browse(route); ledger = self.slots.ledger(route)
+        hashes = [digest(uri) for uri in uris]; pending = ledger['pending']
+        known = hashes == ledger['hashes'] and update == ledger['update']
+        if pending:
+            ack = route.get('pending') or {}
+            known = (hashes == pending['before'] and update == pending['update'] or
+                hashes == pending['after'] and (update == (pending['update'] + 1) % 4294967296
+                    or update == ack.get('acknowledged_update')))
+        if (actual['source'] != self.queue_uri(route) or not known
+                or uris and (not 1 <= actual['track'] <= len(uris) or actual['uri'] != uris[actual['track'] - 1])
+                or not uris and actual['uri']):
+            raise PermissionError('The interrupted speaker queue changed.')
+        actual['queue_fence'] = dict(native=route['native'], owner=route['owner'],
+            context=route['context'], update=update, digests=hashes)
+        desired = 'PAUSED_PLAYBACK' if action == 'pause' else 'STOPPED'
+        if actual['state'] == desired or action == 'pause' and actual['state'] == 'STOPPED':
+            return actual
+        prep.update(position_at=self.clock(), cancel_transport=action)
+        self.save(route); self.source_same(route, actual)
+        try:
+            self.rpc(route, 'Pause' if action == 'pause' else 'Stop', {})
+        except QueueWriteUncertain:
+            pass
+        after = self.read(route); self.owner(route)
+        after_uris, after_update = self.browse(route)
+        if (after['source'] != actual['source'] or after['state'] != desired
+                or after_uris != uris or after_update != update or after['uri'] != actual['uri']):
+            raise ValueError('The speaker cancellation is unconfirmed.')
+        prep.pop('cancel_transport', None); self.save(route)
+        after['queue_fence'] = actual['queue_fence']
+        return after
 
     def execute_locked(self, token, data, user, device):
         request = data.get('request_id')
@@ -1133,63 +1313,31 @@ class OwnedSonosQueues:
                 cached = route['requests'].get(digest(request))
                 if cached:
                     return cached
-                if (data['action'] == 'resume' and (route['preparation'].get('selected_runtime')
-                        or not route['preparation'].get('previous'))):
+                prep = route['preparation']
+                if data['action'] == 'resume':
                     return self.resume_preparation(route, data)
-                if data['action'] in ('pause', 'stop', 'play', 'resume'):
-                    # Each staged turn releases both locks, so a fresh user
-                    # action can cancel an old installation before Select/Play.
-                    # Delegated legacy directives still use the real command
-                    # path; no fabricated lifecycle event records the intent.
-                    prep = route['preparation']
-                    selected = self.read(route)['source'] == self.queue_uri(route) if route['native'] else False
-                    if selected:
-                        actual, _ = self.verify(route)
-                        route['mode'] = {'PLAYING': 'active', 'TRANSITIONING': 'active',
-                            'PAUSED_PLAYBACK': 'paused', 'STOPPED': 'stopped'}[actual['state']]
-                        route['requests'][digest(prep['request'])] = {'message': 'The earlier speaker request was cancelled.'}
-                        if not prep.get('spare_ready'):
-                            if data['action'] == 'play':
-                                self.detach(route, 'new-initial-selection')
-                                return self.new_legacy_selection(route, token, data)
-                            # Pause/Stop revokes the initial allocation intent
-                            # while keeping its one-use journal recoverable by
-                            # a later, separately authenticated Resume.
-                            prep.update(waiting_for_intent=True, authorized_until=self.clock() - 1)
-                            self.save(route)
-                            if data['action'] == 'pause' and actual['state'] == 'STOPPED':
-                                route['requests'][digest(request)] = {'message': 'Okay.'}
-                                self.save(route)
-                                return {'message': 'Okay.'}
-                        else:
-                            route.pop('preparation'); route['intent']['phase'] = 'complete'
-                            route['setup_complete'] = True
-                        self.save(route)
-                    else:
-                        previous = self.rollback_preparation(route)
-                        cancelled = route
-                        if previous:
-                            # The aborted new generation has already been
-                            # closed atomically with restoration. Release only
-                            # its proven empty inactive reservation, if any.
-                            cancelled['mode'] = 'detached'
-                            if cancelled['native']:
-                                try:
-                                    self.slots.release_empty(cancelled, prep['proof'])
-                                except FAILURES:
-                                    pass
-                            route = previous
-                        else:
-                            self.detach(route, 'cancelled-preparation')
-                            if route['native']:
-                                try:
-                                    self.slots.release_empty(route, prep['proof'])
-                                except FAILURES:
-                                    pass  # Never release a nonempty, selected or unproven slot.
-                            return (self.new_legacy_selection(route, token, data) if data['action'] == 'play'
-                                    else self.p.command(token, data))
-                else:
+                if data['action'] not in ('pause', 'stop', 'play'):
                     return dict(UNCONFIRMED)
+                if prep.get('irreversible') or prep.get('selected_runtime'):
+                    prep.update(waiting_for_intent=True, authorized_until=self.clock() - 1)
+                    route['requests'][digest(prep['request'])] = {'message': 'The earlier speaker request was cancelled.'}
+                    self.save(route)
+                    if data['action'] == 'play':
+                        self.detach(route, 'new-selection')
+                        return self.new_legacy_selection(route, token, data)
+                    actual = self.rebuild_transport(route, data['action'])
+                    route['mode'] = {'PLAYING': 'active', 'TRANSITIONING': 'active',
+                        'PAUSED_PLAYBACK': 'paused', 'STOPPED': 'stopped'}[actual['state']]
+                    route['requests'][digest(request)] = {'message': 'Okay.'}
+                    self.save(route)
+                    return {'message': 'Okay.'}
+                previous = self.rollback_preparation(route)
+                if previous:
+                    route = previous
+                else:
+                    self.detach(route, 'cancelled-preparation')
+                    return (self.new_legacy_selection(route, token, data) if data['action'] == 'play'
+                            else self.p.command(token, data))
             actual, entry = self.verify(route)
             cached = route['requests'].get(digest(request))
             if cached:
@@ -1220,20 +1368,12 @@ class OwnedSonosQueues:
 
     def new_legacy_selection(self, route, token, data):
         """Only an explicit new selection releases a detached-device fence."""
-        prep = route.get('preparation', {})
-        if (route.get('mode') == 'detached' and route.get('native') and route.get('entries')
-                and prep and not prep.get('selected_runtime')
-                and route.get('intent', {}).get('phase') == 'staging'):
-            # Preserve the exact never-selected generation before replacing
-            # its legacy current item or deleting the durable outer route.
-            # This audit alone cannot retire/create: later fresh direct proof
-            # and both strict missing-object faults are still required.
-            try:
-                self.slots.record_aborted(route, self.read(route))
-            except FAILURES as error:
-                # A foreign/unavailable source cannot license retirement, but
-                # it cannot veto a legitimate new ordinary AudioPlayer play.
-                logging.warning('Alexa Sonos aborted preparation audit unavailable: error=%s', type(error).__name__)
+        try:
+            self.slots.preserve_migration(route)
+        except FAILURES as error:
+            # No matching historical transition grants no migration capability;
+            # it must not block a legitimate ordinary Basic Play request.
+            logging.warning('Alexa Sonos one-handle migration audit unavailable: error=%s', type(error).__name__)
         reply = self.p.command(token, data)
         with self.a.transaction():
             self.a.db.execute('DELETE FROM alexa_sonos_owned_routes WHERE family=? AND device=? AND queue=?',
@@ -1311,6 +1451,7 @@ class OwnedSonosQueues:
             return {'message': 'Okay.'}
         if action in ('start_over', 'repeat', 'next', 'previous'):
             self.fill(route, entry)
+            actual, entry = self.verify(route)
             target = entry
             if action == 'next' or (action == 'previous' and actual['position'] <= 3):
                 target = self.playback.adjacent(user, route['queue'], entry['occurrence'], 1 if action == 'next' else -1)
@@ -1341,38 +1482,12 @@ class OwnedSonosQueues:
                 if after['state'] != 'PLAYING':
                     self.before_write(route, 'Play', {'Speed': '1'})
             return {'message': 'Okay.'}
-        # Changing a finite logical order requires a new owned generation. Never
-        # apply native shuffle/repeat to a bounded window as if it were a library.
         if action in ('shuffle_on', 'shuffle_off', 'loop_on', 'loop_off'):
             with self.a.lock:
                 _, state = self.playback.load(user, route['queue'])
             if state.get('channel'):
                 return {'message': 'Channels already mix songs and keep playing continuously.'}
-            if action.startswith('loop'):
-                route['loop'] = action == 'loop_on'
-                self.save(route)
-                self.fill(route, entry)
-                return {'message': action.replace('_', ' ').capitalize() + '.'}
-            prefix, tail = self.cycle(route, entry['ordinal'])
-            loop_order = list(route['original_ids'])
-            if action == 'shuffle_on':
-                random.SystemRandom().shuffle(tail)
-                random.SystemRandom().shuffle(loop_order)
-            else:
-                from collections import Counter
-                played = Counter(prefix)
-                tail = []
-                for tid in route['original_ids']:
-                    if played[tid]:
-                        played[tid] -= 1
-                    else:
-                        tail.append(tid)
-            installed = self.install(user, route['device'], route['coordinator'], {'ids': [entry['track']] + tail, 'label': route['label'],
-                'shuffle': action == 'shuffle_on', 'original': route['original_ids'], 'loop': route['loop'],
-                'loop_order': loop_order, 'played_before': prefix[:-1]},
-                actual, request=data['request_id'], aliases=route['aliases'],
-                play=actual['state'] == 'PLAYING', offset=actual['position'])
-            return dict(PENDING) if installed.get('preparation') else {'message': action.replace('_', ' ').capitalize() + '.'}
+            return self.change_future(route, entry, action)
         raise ValueError('Unsupported speaker control.')
 
     def snapshot(self):

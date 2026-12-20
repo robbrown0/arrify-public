@@ -1,4 +1,4 @@
-"""Persistent two-slot pool with fake allocation and no physical/network calls."""
+"""Persistent one-handle ledger with fake allocation and no physical/network calls."""
 import hashlib
 import json
 import secrets
@@ -78,6 +78,16 @@ class Receiver:
                       'TotalMatches': str(len(row['items'])), 'UpdateID': str(row['update'])}
             if self.browse_extra:
                 result.update(self.browse_extra)
+        elif action == 'RemoveTrackRange':
+            row = self.queues[values['QueueID']]
+            if row['update'] != values['UpdateID']:
+                raise PermissionError('The fake update changed.')
+            start, count = values['StartingIndex'], values['NumberOfTracks']
+            if not start or not count or start - 1 + count > len(row['items']):
+                raise PermissionError('The fake one-based range changed.')
+            del row['items'][start - 1:start - 1 + count]
+            row['update'] = (row['update'] + 1) % 4294967296
+            result = {'NewUpdateID': str(row['update'])}
         elif action == 'RemoveAllTracks':
             row = self.queues[values['QueueID']]
             if row['update'] != values['UpdateID']:
@@ -106,15 +116,15 @@ class OwnedQueueSlotTests(Fixture):
         item = self.play('play', kind='song', query='First song')['play']
         token = parse_qs(urlsplit(item['url']).query)['grant'][0]
         claims = self.playback.stream_claims(token, 1, 'audio')
-        self.route = {'uid': self.uid, 'family': user['family'], 'device': claims['d'],
-                      'coordinator': COORDINATOR, 'queue': secrets.token_hex(16), 'legacy_claims': claims,
-                      'epoch': secrets.token_hex(16), 'mode': 'preparing', 'intent': {'phase': 'staging'}}
         self.runtime = 'b' * 32
         self.receiver = Receiver()
         self.receiver.source = self.receiver.uri = item['url']
-        self.proof = {'source': item['url'], 'uri': item['url']}
-        self.route['preparation'] = {'phase': 'items', 'proof': self.proof, 'runtime': self.runtime,
-                                     'request': 'initial-slot-test', 'authorized_until': self.clock + 30}
+        self.proof = {'source': item['url'], 'uri': item['url'], 'state': 'PLAYING'}
+        self.route = {'uid': self.uid, 'family': user['family'], 'device': claims['d'],
+            'coordinator': COORDINATOR, 'queue': secrets.token_hex(16), 'legacy_claims': claims,
+            'epoch': secrets.token_hex(16), 'mode': 'preparing', 'intent': {'phase': 'staging'},
+            'pending': None, 'entries': [], 'preparation': {'phase': 'slots', 'proof': self.proof,
+            'runtime': self.runtime, 'request': 'initial-slot-test', 'authorized_until': self.clock + 30}}
         self.a.db.execute('''CREATE TABLE IF NOT EXISTS alexa_sonos_owned_routes(
             family TEXT,device TEXT,queue TEXT,coordinator TEXT,state TEXT,PRIMARY KEY(family,device))''')
         self.persist(self.route)
@@ -127,876 +137,314 @@ class OwnedQueueSlotTests(Fixture):
     def restart(self):
         return OwnedQueueSlots(self.a, rpc=self.receiver.call, guard=self.receiver.guard, now=lambda: self.clock)
 
-    def prepare(self, *, route=None, proof=None, direct=True):
-        route = self.route if route is None else route
-        proof = self.proof if proof is None else proof
-        selected = self.step_candidate(route=route, proof=proof, direct=direct)
-        if direct and any(row['phase'] == 'new' for row in self.pool._rows(route)):
-            # Test setup follows the production contract: preserve one known
-            # item in the first handle while allocating the second. Clear the
-            # fixture only through the same durable journal used by controls.
-            self.append(route, 'https://music.example.com/setup-fixture')
-            self.step_spare(route=route, proof=proof, direct=True)
-            physical = self.receiver.queues[route['native']]
-            self.pool.begin(route, 'RemoveTrackRange', list(physical['items']), [], physical['update'])
-            physical.update(items=[], update=physical['update'] + 1)
-            route.update(self.pool.confirm(route, [], physical['update']))
-        return selected
+    def prepare(self, route=None, proof=None, *, restart=False):
+        route, proof = route or self.route, proof or self.proof
+        for _ in range(12):
+            if restart:
+                self.pool = self.restart()
+            calls = len(self.receiver.calls)
+            result = self.pool.prepare_step(route, proof, direct=True, fresh_intent=True)
+            self.assertLessEqual(len(self.receiver.calls) - calls, 1)
+            if result is not None:
+                route.update(result); self.persist(route)
+                return result
+        self.fail('The bounded fake handle preparation did not finish.')
 
-    def selected(self, native):
-        self.receiver.source = 'x-rincon-queue:' + COORDINATOR + '#' + str(native)
-        self.receiver.uri = 'https://music.example.com/retained-current'
-        return {'source': self.receiver.source, 'uri': self.receiver.uri}
-
-    def new_route(self, old=None):
-        old = self.route if old is None else old
-        result = {**{key: value for key, value in json.loads(json.dumps(old)).items()
-                   if key not in ('slot', 'owner', 'context', 'native', 'update')},
-                'queue': secrets.token_hex(16), 'epoch': secrets.token_hex(16), 'legacy_claims': None,
-                'mode': 'preparing', 'intent': {'phase': 'staging'}}
-        result['preparation'].pop('selected_runtime', None)
+    def newer(self):
+        result = json.loads(json.dumps(self.route))
+        for key in ('native', 'slot', 'owner', 'context', 'update'):
+            result.pop(key, None)
+        result.update(queue=secrets.token_hex(16), epoch=secrets.token_hex(16), mode='preparing', pending=None)
+        result['preparation'] = {'phase': 'slots', 'proof': self.proof, 'runtime': self.runtime,
+            'request': 'new-request', 'authorized_until': self.clock + 30}
+        self.persist(result)
         return result
 
-    def append(self, route, uri='https://music.example.com/owned?grant=private'):
-        row = self.receiver.queues[route['native']]
-        before, update = list(row['items']), row['update']
+    def append(self, uri='https://music.example.com/owned?grant=private', route=None):
+        route = route or self.route
+        physical = self.receiver.queues[route['native']]
+        before, update = list(physical['items']), physical['update']
         after = before + [uri]
         self.pool.begin(route, 'AddURI', before, after, update)
-        row.update(items=after, update=(update + 1) % 4294967296)
-        selected = self.pool.confirm(route, after, row['update'])
-        route.update(selected)
-        entries = route.get('entries', [])[:len(after)]
-        entries.extend({'occurrence': secrets.token_hex(16)} for _ in range(len(after) - len(entries)))
-        route.update(entries=entries, current=entries[0]['occurrence'])
-        route['intent']['occurrence'] = route['current']
-
-    def test_pair_is_reused_for_over_one_hundred_generations_without_more_creates(self):
-        self.prepare()
-        for index in range(105):
-            self.append(self.route, 'https://music.example.com/owned?grant=private-' + str(index))
-            proof = self.selected(self.route['native'])
-            self.route = self.new_route()
-            self.prepare(proof=proof, direct=False)
-        self.assertEqual(sum(action == 'CreateQueue' for action, _ in self.receiver.calls), 2)
-        self.assertEqual(len(self.receiver.queues), 2)
-        self.assertEqual(self.a.db.execute('SELECT count(*) FROM alexa_sonos_slots').fetchone()[0], 2)
-        stored = json.dumps([dict(row) for row in self.a.db.execute('SELECT * FROM alexa_sonos_slots')])
-        self.assertNotIn('https://', stored); self.assertNotIn('private-', stored)
-        self.assertGreaterEqual(self.receiver.guards, 2 * len(self.receiver.calls))
-
-    def test_lost_create_is_recovered_immediately_by_attach_without_create_retry(self):
-        self.receiver.lose = 'CreateQueue'
-        self.prepare()
-        self.assertEqual(sum(action == 'CreateQueue' for action, _ in self.receiver.calls), 2)
-        self.assertEqual(len(self.receiver.queues), 2)
-        self.assertEqual(self.route['update'], 3)
-
-    def test_lost_create_and_failed_readback_recover_after_restart_without_create_retry(self):
-        self.receiver.lose = 'CreateQueue'
-        self.receiver.fail_browse = True
-        with self.assertRaises(OSError):
-            self.prepare()
-        self.assertEqual(len(self.receiver.queues), 1)
-        self.pool = self.restart()
-        self.prepare()
-        self.assertEqual(sum(action == 'CreateQueue' for action, _ in self.receiver.calls), 2)
-        self.assertEqual(len(self.receiver.queues), 2)
-
-    def test_unapplied_create_is_never_retried_and_no_third_slot_is_allocated(self):
-        self.receiver.unapplied = 'CreateQueue'
-        with self.assertRaises(ValueError):
-            self.prepare()
-        for _ in range(3):
-            self.pool = self.restart()
-            with self.assertRaises(ValueError):
-                self.prepare()
-        self.assertEqual(sum(action == 'CreateQueue' for action, _ in self.receiver.calls), 1)
-        self.assertEqual(len(self.receiver.queues), 0)
-
-    def test_create_is_forbidden_while_owned_source_selected_even_with_direct_flag(self):
-        proof = self.selected(123)
-        for direct in (True, False):
-            with self.assertRaises(PermissionError):
-                self.prepare(proof=proof, direct=direct)
-        self.assertEqual(self.receiver.calls, [])
-
-    def test_unknown_initial_content_is_never_cleared(self):
-        self.receiver.initial = ['https://other.example.com/unknown']
-        with self.assertRaises(PermissionError):
-            self.prepare()
-        self.pool = self.restart()
-        with self.assertRaises(PermissionError):
-            self.prepare()
-        self.assertFalse(any(action == 'RemoveAllTracks' for action, _ in self.receiver.calls))
-        self.assertEqual(len(self.receiver.queues), 1)
-
-    def test_source_change_after_rpc_stops_pair_allocation(self):
-        self.receiver.change = 'CreateQueue'
-        with self.assertRaises(PermissionError):
-            self.prepare()
-        self.assertEqual(len(self.receiver.queues), 1)
-        self.assertEqual(sum(action == 'CreateQueue' for action, _ in self.receiver.calls), 1)
-        self.assertEqual(self.a.db.execute("SELECT phase FROM alexa_sonos_slots WHERE slot=0").fetchone()[0], 'creating')
-
-    def test_successful_spare_ack_is_durable_before_postguard_failure_but_stays_unverified(self):
-        self.step_candidate(); self.append(self.route)
-        proof = self.authorize(self.route)
-        self.receiver.change = 'CreateQueue'
-        with self.assertRaises(PermissionError):
-            self.step_spare(direct=False, initial=True, proof=proof)
-        row = dict(self.a.db.execute('SELECT * FROM alexa_sonos_slots WHERE slot=1').fetchone())
-        self.assertEqual((row['native'], row['phase']), (101, 'creating'))
-        self.assertEqual(row['reservation'], '')
-        self.assertEqual(json.loads(row['hashes']), [])
-        self.assertEqual(self.a.db.execute('SELECT spent FROM alexa_sonos_slot_tickets').fetchone()[0], 1)
-        self.assertEqual(self.a.db.execute('SELECT attempts FROM alexa_sonos_slot_budgets').fetchone()[0], 2)
-        with self.assertRaises(PermissionError):
-            self.pool.check(dict(self.route, slot=1, native=101, owner=row['owner'], context=row['context']))
-        before = len(self.receiver.calls)
-        self.receiver.source, self.receiver.uri = proof['source'], proof['uri']
-        self.pool = self.restart()
-        self.step_spare(direct=False, initial=True, proof=proof, runtime='c' * 32, fresh_intent=False)
-        self.assertTrue(all(action in ('AttachQueue', 'Browse') for action, _ in self.receiver.calls[before:]))
-        self.assertEqual(sum(action == 'CreateQueue' for action, _ in self.receiver.calls), 2)
-        self.assertEqual(self.a.db.execute('SELECT phase FROM alexa_sonos_slots WHERE slot=1').fetchone()[0], 'ready')
-
-    def test_uncertain_no_ack_with_postguard_failure_keeps_unknown_id_and_never_recreates(self):
-        self.step_candidate(); self.append(self.route)
-        proof = self.authorize(self.route)
-        self.receiver.change = self.receiver.lose = 'CreateQueue'
-        with self.assertRaises(PermissionError):
-            self.step_spare(direct=False, initial=True, proof=proof)
-        row = dict(self.a.db.execute('SELECT * FROM alexa_sonos_slots WHERE slot=1').fetchone())
-        self.assertEqual((row['native'], row['phase']), (0, 'creating'))
-        self.assertEqual(self.a.db.execute('SELECT spent FROM alexa_sonos_slot_tickets').fetchone()[0], 1)
-        before = len(self.receiver.calls)
-        self.receiver.source, self.receiver.uri = proof['source'], proof['uri']
-        self.pool = self.restart()
-        self.step_spare(direct=False, initial=True, proof=proof, runtime='c' * 32, fresh_intent=False)
-        self.assertTrue(all(action in ('AttachQueue', 'Browse') for action, _ in self.receiver.calls[before:]))
-        self.assertEqual(sum(action == 'CreateQueue' for action, _ in self.receiver.calls), 2)
-
-    def test_reuse_checks_context_content_and_update_before_any_clear(self):
-        self.prepare(); self.append(self.route)
-        old = dict(self.route)
-        other = self.a.db.execute('SELECT native FROM alexa_sonos_slots WHERE slot=1').fetchone()[0]
-        proof = self.selected(other)
-        for changed in ('context', 'items', 'update'):
-            row = self.receiver.queues[old['native']]
-            saved = dict(row, items=list(row['items']))
-            if changed == 'context': row['context'] = 'foreign-context'
-            elif changed == 'items': row['items'] = ['https://other.example.com/foreign']
-            else: row['update'] += 1
-            route = self.new_route(old)
-            count = sum(action == 'RemoveAllTracks' for action, _ in self.receiver.calls)
-            with self.subTest(changed=changed), self.assertRaises(PermissionError):
-                self.prepare(route=route, proof=proof, direct=False)
-            self.assertEqual(sum(action == 'RemoveAllTracks' for action, _ in self.receiver.calls), count)
-            self.receiver.queues[old['native']] = saved
-
-    def test_stale_logical_reservation_cannot_begin_confirm_or_select_newer_slot(self):
-        self.prepare(); self.append(self.route)
-        old = dict(self.route)
-        other = self.a.db.execute('SELECT native FROM alexa_sonos_slots WHERE slot=1').fetchone()[0]
-        proof = self.selected(other)
-        newer = self.new_route(old)
-        self.prepare(route=newer, proof=proof, direct=False)
-        with self.assertRaises(PermissionError): self.pool.begin(old, 'AddURI', [], ['https://x.example/a'], old['update'])
-        with self.assertRaises(PermissionError): self.pool.confirm(old, [], newer['update'])
-        wrong = dict(newer, native=other)
-        with self.assertRaises(PermissionError): self.pool.confirm(wrong, [], newer['update'])
-        with self.assertRaises(PermissionError): self.prepare(route=old, proof=proof, direct=False)
-
-    def test_pending_retired_generation_is_reconciled_from_hashes_then_cleared(self):
-        queues = SpeakerQueues(self.s, self.auth, 'alexa-sonos', now=lambda: self.clock)
-        self.route['queue'] = queues.create({'id': self.uid, 'family': self.route['family']}, [1],
-            label='Retired selection', request='retired', content_id='retired')
-        self.prepare()
-        old = dict(self.route)
-        uri = 'https://music.example.com/old?grant=not-persisted'
-        self.pool.begin(old, 'AddURI', [], [uri], old['update'])
-        physical = self.receiver.queues[old['native']]
-        physical.update(items=[uri], update=old['update'] + 1)
-        # No base-queue FK exists: retired logical rows may already be gone.
-        self.a.db.execute('DELETE FROM speaker_queues WHERE id=?', (old['queue'],))
-        other = self.a.db.execute('SELECT native FROM alexa_sonos_slots WHERE slot=1').fetchone()[0]
-        proof = self.selected(other)
-        newer = self.new_route(old)
-        self.pool = self.restart()
-        self.prepare(route=newer, proof=proof, direct=False)
-        self.assertEqual(physical['items'], [])
-        self.assertEqual(sum(action == 'CreateQueue' for action, _ in self.receiver.calls), 2)
-
-    def test_lost_clear_is_read_back_without_repeating_the_mutation(self):
-        self.prepare(); self.append(self.route)
-        other = self.a.db.execute('SELECT native FROM alexa_sonos_slots WHERE slot=1').fetchone()[0]
-        proof = self.selected(other)
-        newer = self.new_route()
-        self.receiver.lose = 'RemoveAllTracks'
-        self.prepare(route=newer, proof=proof, direct=False)
-        self.assertEqual(self.receiver.queues[newer['native']]['items'], [])
-        self.assertEqual(sum(action == 'RemoveAllTracks' for action, _ in self.receiver.calls), 1)
-
-    def test_lost_clear_and_failed_readback_reconcile_after_restart_without_repeating_clear(self):
-        self.prepare(); self.append(self.route)
-        other = self.a.db.execute('SELECT native FROM alexa_sonos_slots WHERE slot=1').fetchone()[0]
-        proof, newer = self.selected(other), self.new_route()
-        self.receiver.lose = 'RemoveAllTracks'; self.receiver.fail_after_clear = True
-        with self.assertRaises(OSError): self.prepare(route=newer, proof=proof, direct=False)
-        self.pool = self.restart()
-        self.prepare(route=newer, proof=proof, direct=False)
-        self.assertEqual(self.receiver.queues[newer['native']]['items'], [])
-        self.assertEqual(sum(action == 'RemoveAllTracks' for action, _ in self.receiver.calls), 1)
-
-    def test_confirm_requires_exact_journal_or_explicit_validated_acknowledgement(self):
-        self.prepare()
-        uri = 'https://music.example.com/next'
-        self.pool.begin(self.route, 'AddURI', [], [uri], self.route['update'])
-        with self.assertRaises(PermissionError): self.pool.confirm(self.route, [uri], 17)
-        with self.assertRaises(PermissionError): self.pool.confirm(self.route, ['https://other.example.com/edited'], 2)
-        self.pool.confirm(self.route, [uri], 17, acknowledged=True)
-        with self.assertRaises(PermissionError): self.pool.begin(self.route, 'AddURI', [], [uri], 17)
-
-    def test_account_freeze_wrong_family_and_revocation_block_slot_use(self):
-        self.prepare()
-        self.a.db.execute('UPDATE users SET frozen=1 WHERE id=?', (self.uid,))
-        with self.assertRaises(PermissionError): self.pool.confirm(self.route, [], self.route['update'])
-        self.a.db.execute('UPDATE users SET frozen=0 WHERE id=?', (self.uid,))
-        with self.assertRaises(PermissionError): self.pool.confirm(dict(self.route, uid=self.other), [], self.route['update'])
-        NativeSessions(self.a).revoke(self.uid, self.route['family'])
-        with self.assertRaises(PermissionError): self.pool.confirm(self.route, [], self.route['update'])
-        self.assertEqual(self.a.db.execute('SELECT count(*) FROM alexa_sonos_slots').fetchone()[0], 0)
-        self.assertEqual(len(self.receiver.queues), 2)
-
-    def test_check_is_pure_sql_and_requires_all_returned_identity_fields(self):
-        self.prepare()
-        calls, changes = len(self.receiver.calls), self.a.db.total_changes
-        self.pool.check(self.route)
-        self.assertEqual(len(self.receiver.calls), calls)
-        self.assertEqual(self.a.db.total_changes, changes)
-        for key, value in (('slot', 1), ('native', 0), ('owner', 'foreign-owner'), ('context', 'foreign-context')):
-            with self.subTest(key=key), self.assertRaises(PermissionError):
-                self.pool.check(dict(self.route, **{key: value}))
-
-    def test_invalid_or_oversized_browse_never_authorizes_slot_clear(self):
-        self.prepare()
-        for raw in ('<!DOCTYPE x><DIDL-Lite/>', '<!ENTITY x "private"><DIDL-Lite/>',
-                    '<DIDL-Lite/>\x00', '<broken', 'x' * 131073,
-                    '<DIDL-Lite><item><res>https://other.example.com/unknown</res></item></DIDL-Lite>'):
-            self.receiver.browse_extra = {'Result': raw}
-            with self.subTest(raw=raw[:40]), self.assertRaises(PermissionError): self.prepare()
-        self.receiver.browse_extra = {'Result': '<DIDL-Lite/>', 'TotalMatches': '11', 'NumberReturned': '11'}
-        with self.assertRaises(PermissionError): self.prepare()
-        self.assertFalse(any(action == 'RemoveAllTracks' for action, _ in self.receiver.calls))
-
-    def test_journal_rejects_nonappend_add_and_noncontiguous_removal(self):
-        self.prepare()
-        with self.assertRaises(ValueError):
-            self.pool.begin(self.route, 'AddURI', [], ['https://x.example/one', 'https://x.example/two'], self.route['update'])
-        with self.assertRaises(ValueError):
-            self.pool.begin(self.route, 'RemoveTrackRange', ['https://x.example/one'],
-                            ['https://x.example/two'], self.route['update'])
-
-    def step_candidate(self, route=None, *, direct=True, proof=None, restart=False, target_slot=None):
-        route = self.route if route is None else route
-        proof = self.proof if proof is None else proof
-        for _ in range(30):
-            if restart:
-                self.pool = self.restart()
-            before, started = len(self.receiver.calls), self.receiver.elapsed
-            self.receiver.deadline = started + 3
-            result = self.pool.prepare_step(route, proof, direct=direct, fresh_intent=True, target_slot=target_slot)
-            self.assertLessEqual(self.receiver.elapsed - started, 3)
-            self.assertLessEqual(len(self.receiver.calls) - before, 2)
-            if result is not None:
-                route.update(result)
-                return result
-        self.fail('Candidate preparation did not complete within bounded fake steps.')
-
-    def selected_proof(self, route):
-        physical = self.receiver.queues[route['native']]
-        self.receiver.source = 'x-rincon-queue:' + COORDINATOR + '#' + str(route['native'])
-        self.receiver.uri = physical['items'][0]
-        return {'source': self.receiver.source, 'uri': self.receiver.uri, 'state': 'STOPPED', 'track': 1,
-                'queue_fence': {'native': route['native'], 'owner': route['owner'], 'context': route['context'],
-                    'update': physical['update'], 'digests': [hashlib.sha256(uri.encode()).hexdigest() for uri in physical['items']]}}
-
-    def authorize(self, route, proof=None, *, runtime=None, request='fresh-slot-test'):
-        proof = self.selected_proof(route) if proof is None else proof
-        route.update(mode='preparing', intent={'phase': 'selected', 'occurrence': route['current']})
-        route['preparation'].update(phase='initial-spare', selected_runtime=runtime or self.runtime,
-            runtime=runtime or self.runtime, request=request, authorized_until=self.clock + 30)
+        physical.update(items=after, update=(update + 1) % 4294967296)
+        route.update(self.pool.confirm(route, after, physical['update']))
         self.persist(route)
-        self.last_authorized = self.pool.authorize_initial_spare(route, proof, request=request, until=self.clock + 30,
-                                                               runtime=runtime or self.runtime)
-        return proof
+        return after
 
-    def step_spare(self, route=None, *, direct=True, proof=None, restart=False, initial=None, runtime=None,
-                   fresh_intent=True):
-        route = self.route if route is None else route
-        proof = self.proof if proof is None else proof
-        converted = direct if initial is None else False
-        if converted:
-            saved = (self.receiver.source, self.receiver.uri, json.loads(json.dumps(route['intent'])),
-                     json.loads(json.dumps(route['preparation'])))
-            proof = self.authorize(route)
-            direct, initial = False, True
-        initial = False if initial is None else initial
-        for _ in range(30):
-            if restart:
-                self.pool = self.restart()
-            before, started = len(self.receiver.calls), self.receiver.elapsed
-            self.receiver.deadline = started + 3
-            result = self.pool.ensure_spare_step(route, proof, direct=direct, fresh_intent=fresh_intent,
-                                                 initial=initial, runtime=runtime or self.runtime)
-            self.assertLessEqual(self.receiver.elapsed - started, 3)
-            self.assertLessEqual(len(self.receiver.calls) - before, 3)
-            if result is True:
-                if converted:
-                    self.receiver.source, self.receiver.uri, route['intent'], route['preparation'] = saved
-                    self.persist(route)
-                return
-        self.fail('Spare preparation did not complete within bounded fake steps.')
+    def values(self, route, *, start=1, count=1):
+        return {'QueueID': route['native'], 'UpdateID': route['update'],
+                'StartingIndex': start, 'NumberOfTracks': count}
 
-    def test_slow_incremental_preparation_survives_restart_and_never_creates_two_empty_queues(self):
-        self.receiver.latency, self.receiver.read_latency, self.receiver.gc_empty = 0.05, 0.15, True
-        self.step_candidate(restart=True)
+    def budget(self):
+        return dict(self.a.db.execute('SELECT * FROM alexa_sonos_slot_budgets').fetchone())
+
+    def test_one_allocation_reused_across_over_one_hundred_generations_without_clear(self):
+        self.prepare()
+        self.append()
+        native = self.route['native']
+        for _ in range(105):
+            old = dict(self.route)
+            self.route = self.newer()
+            self.prepare()
+            self.assertEqual(self.route['native'], native)
+            self.assertEqual(len(self.pool.ledger(self.route)['hashes']), 1)
+            with self.assertRaises(PermissionError): self.pool.check(old)
+        self.assertEqual(sum(action == 'CreateQueue' for action, _ in self.receiver.calls), 1)
         self.assertEqual(len(self.receiver.queues), 1)
-        self.append(self.route)
-        self.step_spare(restart=True)
-        self.assertEqual(len(self.receiver.queues), 2)
-        self.assertEqual(sum(action == 'CreateQueue' for action, _ in self.receiver.calls), 2)
-        self.assertTrue(self.receiver.queues[self.route['native']]['items'])
+        self.assertEqual(self.a.db.execute('SELECT count(*) FROM alexa_sonos_slots').fetchone()[0], 1)
+        self.assertFalse(any(action in ('RemoveAllTracks', 'RemoveTrackRange') for action, _ in self.receiver.calls))
+        stored = json.dumps([dict(row) for row in self.a.db.execute('SELECT * FROM alexa_sonos_slots')])
+        self.assertNotIn('https://', stored); self.assertNotIn('private', stored)
 
-    def test_incremental_lost_create_uses_attach_without_another_create(self):
+    def test_slow_steps_release_budget_and_survive_restart(self):
+        self.receiver.latency, self.receiver.read_latency = .05, .04
+        self.prepare(restart=True)
+        self.assertLess(self.receiver.elapsed, 3)
+        self.assertEqual(self.budget()['attempts'], 1)
+
+    def test_lost_create_recovers_by_attach_without_another_create(self):
         self.receiver.lose = 'CreateQueue'
-        self.assertIsNone(self.pool.prepare_step(self.route, self.proof, direct=True, fresh_intent=True))
-        self.pool = self.restart()
-        self.step_candidate(restart=True)
+        self.prepare(restart=True)
         self.assertEqual(sum(action == 'CreateQueue' for action, _ in self.receiver.calls), 1)
 
-    def test_incremental_unapplied_create_never_retries(self):
+    def test_lost_create_and_failed_readback_recover_after_restart(self):
+        self.receiver.lose, self.receiver.fail_browse = 'CreateQueue', True
+        with self.assertRaises(OSError): self.prepare()
+        self.pool = self.restart(); self.prepare()
+        self.assertEqual(sum(action == 'CreateQueue' for action, _ in self.receiver.calls), 1)
+
+    def test_unapplied_create_never_retries(self):
         self.receiver.unapplied = 'CreateQueue'
-        self.pool.prepare_step(self.route, self.proof, direct=True, fresh_intent=True)
+        with self.assertRaises(QueueActionRejected): self.prepare()
         for _ in range(3):
             self.pool = self.restart()
-            with self.assertRaises(QueueActionRejected):
-                self.pool.prepare_step(self.route, self.proof, direct=True, fresh_intent=True)
+            with self.assertRaises(QueueActionRejected): self.prepare()
+        self.assertEqual(sum(action == 'CreateQueue' for action, _ in self.receiver.calls), 1)
+        self.assertEqual(self.budget()['attempts'], 1)
+
+    def test_create_ack_is_saved_before_destructive_postguard(self):
+        self.receiver.change = 'CreateQueue'
+        with self.assertRaises(PermissionError): self.prepare()
+        row = self.pool._rows(self.route)[0]
+        self.assertEqual(row['phase'], 'creating'); self.assertEqual(row['native'], 100)
+        self.receiver.source = self.receiver.uri = self.proof['uri']
+        self.pool = self.restart(); self.prepare()
         self.assertEqual(sum(action == 'CreateQueue' for action, _ in self.receiver.calls), 1)
 
-    def test_incremental_source_change_and_missing_fresh_intent_cannot_allocate(self):
-        with self.assertRaises(PermissionError):
-            self.pool.prepare_step(self.route, self.proof, direct=True, fresh_intent=False)
-        self.assertEqual(self.receiver.calls, [])
-        self.pool.prepare_step(self.route, self.proof, direct=True, fresh_intent=True)
-        self.receiver.source = 'https://other.example.com/changed'
-        before = len(self.receiver.calls)
-        with self.assertRaises(PermissionError):
-            self.pool.prepare_step(self.route, self.proof, direct=True, fresh_intent=True)
-        self.assertEqual(len(self.receiver.calls), before)
-
-    def test_existing_ready_missing_handle_is_not_recreated_after_ambiguous_failure(self):
-        self.prepare()
-        with self.a.transaction():
-            self.a.db.execute('UPDATE alexa_sonos_slots SET reservation=?', ('',))
-        route = {key: value for key, value in self.route.items() if key not in ('native', 'slot', 'owner', 'context', 'update')}
-        self.receiver.unapplied = 'AttachQueue'
-        with self.assertRaises(QueueWriteUncertain):
-            self.pool.prepare_step(route, self.proof, direct=True, fresh_intent=True)
-        self.assertEqual(sum(action == 'CreateQueue' for action, _ in self.receiver.calls), 2)
-        self.assertEqual(self.a.db.execute("SELECT count(*) FROM alexa_sonos_slots WHERE phase='absent'").fetchone()[0], 0)
-
-    def test_dual_verified_absence_reuses_survivor_then_replaces_only_empty_spare(self):
-        self.prepare()
-        missing = self.route['native']
-        with self.a.transaction():
-            self.a.db.execute('UPDATE alexa_sonos_slots SET reservation=?', ('',))
-        del self.receiver.queues[missing]
-        claims = self.route['legacy_claims']
-        self.route = self.new_route()
-        self.route['legacy_claims'] = claims
-        self.step_candidate(restart=True)
-        self.assertNotEqual(self.route['native'], missing)
-        self.assertEqual(sum(action == 'CreateQueue' for action, _ in self.receiver.calls), 2)
-        self.append(self.route)
-        self.step_spare(restart=True)
-        budget = self.a.db.execute('SELECT * FROM alexa_sonos_slot_budgets').fetchone()
-        self.assertEqual(budget['attempts'], 3)
-        self.assertEqual(json.loads(budget['retired'])[0]['native'], missing)
-        self.assertEqual(len(self.receiver.queues), 2)
-        self.assertFalse(any(values.get('QueueID') == missing and action != 'Browse' for action, values in self.receiver.calls))
-
-    def test_spare_create_is_forbidden_from_selected_owned_source(self):
-        self.step_candidate(); self.append(self.route)
-        proof = self.selected(self.route['native'])
-        with self.assertRaises(PermissionError):
-            for _ in range(10):
-                self.pool.ensure_spare_step(self.route, proof, direct=False, fresh_intent=True)
-        self.assertEqual(sum(action == 'CreateQueue' for action, _ in self.receiver.calls), 1)
-
-    def test_missing_nonempty_or_reserved_handle_never_gets_absence_replacement(self):
-        self.prepare(); self.append(self.route)
-        missing = self.route['native']; del self.receiver.queues[missing]
-        route = {key: value for key, value in self.route.items() if key not in ('native', 'slot', 'owner', 'context', 'update')}
-        self.pool.prepare_step(route, self.proof, direct=True, fresh_intent=True)
-        with self.assertRaises(PermissionError):
-            self.pool.prepare_step(route, self.proof, direct=True, fresh_intent=True)
-        self.assertEqual(sum(action == 'CreateQueue' for action, _ in self.receiver.calls), 2)
-
-    def test_incremental_unapplied_clear_rearms_journal_before_guarded_retry_after_restart(self):
-        self.prepare(); self.append(self.route)
-        old = dict(self.route)
-        other = self.a.db.execute('SELECT native FROM alexa_sonos_slots WHERE slot=1').fetchone()[0]
-        proof, newer = self.selected(other), self.new_route()
-        self.receiver.unapplied = 'RemoveAllTracks'
-        self.step_candidate(route=newer, proof=proof, direct=False, restart=True)
-        self.assertEqual(self.receiver.queues[old['native']]['items'], [])
-        self.assertEqual(sum(action == 'RemoveAllTracks' for action, _ in self.receiver.calls), 2)
-        self.assertEqual(sum(action == 'CreateQueue' for action, _ in self.receiver.calls), 2)
-        self.assertIsNone(self.a.db.execute('SELECT pending FROM alexa_sonos_slots WHERE native=?', (old['native'],)).fetchone()[0])
-
-    def test_incremental_lost_applied_clear_is_reconciled_without_retry_after_restart(self):
-        self.prepare(); self.append(self.route)
-        other = self.a.db.execute('SELECT native FROM alexa_sonos_slots WHERE slot=1').fetchone()[0]
-        proof, newer = self.selected(other), self.new_route()
-        self.receiver.lose = 'RemoveAllTracks'
-        self.step_candidate(route=newer, proof=proof, direct=False, restart=True)
-        self.assertEqual(self.receiver.queues[newer['native']]['items'], [])
-        self.assertEqual(sum(action == 'RemoveAllTracks' for action, _ in self.receiver.calls), 1)
-
-    def test_cancelled_empty_reservation_can_be_released_and_absent_handle_replaced(self):
-        self.step_candidate()
-        old = dict(self.route, mode='detached')
-        calls = len(self.receiver.calls)
-        self.pool.release_empty(old, self.proof)
-        self.assertEqual(len(self.receiver.calls), calls)
-        with self.assertRaises(PermissionError): self.pool.check(old)
-        # A receiver/external actor can collect the cancelled empty queue. Its
-        # two-rejection proof permits replacement on a fresh intent, without
-        # production allocating a second unselected candidate to cause GC.
-        del self.receiver.queues[old['native']]
-        newer = self.new_route(old)
-        newer.update(legacy_claims=old['legacy_claims']); newer.pop('mode', None)
-        self.step_candidate(route=newer, restart=True)
-        self.append(newer)
-        self.step_spare(route=newer, restart=True)
-        budget = self.a.db.execute('SELECT * FROM alexa_sonos_slot_budgets').fetchone()
-        self.assertEqual(budget['attempts'], 3)
-        self.assertEqual(json.loads(budget['retired'])[0]['native'], old['native'])
-        self.assertEqual(len(self.receiver.queues), 2)
-
-    def test_release_empty_requires_detachment_source_and_exact_reservation(self):
-        self.step_candidate()
-        old = dict(self.route, mode='detached')
-        with self.assertRaises(PermissionError): self.pool.release_empty(self.route, self.proof)
-        proof = self.selected(old['native'])
-        with self.assertRaises(PermissionError): self.pool.release_empty(old, proof)
-        self.receiver.source = self.receiver.uri = self.proof['source']
-        with self.assertRaises(PermissionError): self.pool.release_empty(dict(old, queue=secrets.token_hex(16)), self.proof)
-        self.receiver.source = 'https://other.example.com/changed'
-        with self.assertRaises(PermissionError): self.pool.release_empty(old, self.proof)
-        self.pool.check(old)
-
-    def test_release_empty_never_releases_pending_or_nonempty_content(self):
-        self.step_candidate()
-        old = dict(self.route, mode='detached')
-        self.pool.begin(self.route, 'AddURI', [], ['https://music.example.com/pending'], old['update'])
-        with self.assertRaises(PermissionError): self.pool.release_empty(old, self.proof)
-        self.pool.confirm(self.route, [], old['update'])
-        self.append(self.route)
-        with self.assertRaises(PermissionError): self.pool.release_empty(old, self.proof)
-        self.pool.check(old)
-
-    def test_explicit_incremental_target_cannot_clear_selected_or_foreign_source(self):
-        self.prepare(); self.append(self.route)
-        proof, newer = self.selected(self.route['native']), self.new_route()
-        count = len(self.receiver.calls)
-        with self.assertRaises(PermissionError):
-            self.pool.prepare_step(newer, proof, direct=False, target_slot=self.route['slot'], fresh_intent=True)
-        self.receiver.source = 'x-rincon-queue:' + COORDINATOR + '#999'
-        foreign = dict(proof, source=self.receiver.source)
-        with self.assertRaises(PermissionError):
-            self.pool.prepare_step(newer, foreign, direct=False, target_slot=1 - self.route['slot'], fresh_intent=True)
-        self.assertEqual(len(self.receiver.calls), count)
-
-    def test_selected_first_spare_preserves_populated_primary_under_unselected_gc(self):
-        self.receiver.gc_unselected = True
-        self.step_candidate(); self.append(self.route); self.append(self.route, 'https://music.example.com/lookahead')
-        primary = self.route['native']
-        with self.assertRaises(PermissionError):
-            self.step_spare(direct=True, initial=False)
-        self.assertEqual(sum(action == 'CreateQueue' for action, _ in self.receiver.calls), 1)
-        proof = self.authorize(self.route)
-        self.step_spare(direct=False, initial=True, proof=proof, restart=True)
-        self.assertEqual(len(self.receiver.queues), 2)
-        self.assertEqual(len(self.receiver.queues[primary]['items']), 2)
-        self.assertEqual(self.receiver.source, proof['source'])
-        self.assertEqual(self.a.db.execute('SELECT spent FROM alexa_sonos_slot_tickets').fetchone()[0], 1)
-
-    def test_initial_ticket_wrong_runtime_or_no_fresh_intent_cannot_allocate_but_resume_can_renew(self):
-        self.step_candidate(); self.append(self.route)
-        proof = self.authorize(self.route)
-        for runtime, fresh in (('c' * 32, True), (self.runtime, False)):
-            with self.assertRaises(PermissionError):
-                self.step_spare(direct=False, initial=True, proof=proof, runtime=runtime, fresh_intent=fresh)
-        self.assertEqual(sum(action == 'CreateQueue' for action, _ in self.receiver.calls), 1)
-        self.assertEqual(self.a.db.execute('SELECT spent FROM alexa_sonos_slot_tickets').fetchone()[0], 0)
-        self.authorize(self.route, proof, request='fresh-resume', runtime='c' * 32)
-        self.assertTrue(self.last_authorized)
-        self.step_spare(direct=False, initial=True, proof=proof, runtime='c' * 32)
-        self.authorize(self.route, proof, request='duplicate-resume', runtime='c' * 32)
-        self.assertFalse(self.last_authorized)
-        self.assertEqual(sum(action == 'CreateQueue' for action, _ in self.receiver.calls), 2)
-
-    def test_lost_initial_spare_create_is_spent_before_write_and_recovers_readonly_after_restart(self):
-        self.step_candidate(); self.append(self.route)
-        proof = self.authorize(self.route)
-        self.receiver.lose = 'CreateQueue'
-        for _ in range(10):
-            self.pool.ensure_spare_step(self.route, proof, direct=False, initial=True,
-                fresh_intent=True, runtime=self.runtime)
-            if self.a.db.execute('SELECT spent FROM alexa_sonos_slot_tickets').fetchone()[0]:
-                break
-        else:
-            self.fail('Initial spare allocation was not reached.')
-        self.pool = self.restart()
-        self.step_spare(direct=False, initial=True, proof=proof, runtime='c' * 32,
-                        fresh_intent=False, restart=True)
-        self.assertEqual(sum(action == 'CreateQueue' for action, _ in self.receiver.calls), 2)
-        self.assertEqual(len(self.receiver.queues), 2)
-
-    def test_unapplied_initial_spare_create_never_retries_or_resets_spent_ticket(self):
-        self.step_candidate(); self.append(self.route)
-        proof = self.authorize(self.route)
-        self.receiver.unapplied = 'CreateQueue'
-        with self.assertRaises(QueueActionRejected):
-            self.step_spare(direct=False, initial=True, proof=proof)
-        self.authorize(self.route, proof, request='fresh-resume', runtime='c' * 32)
-        self.assertFalse(self.last_authorized)
-        self.pool = self.restart()
-        with self.assertRaises(QueueActionRejected):
-            self.step_spare(direct=False, initial=True, proof=proof, runtime='c' * 32)
-        self.assertEqual(sum(action == 'CreateQueue' for action, _ in self.receiver.calls), 2)
-        self.assertEqual(len(self.receiver.queues), 1)
-
-    def test_selected_initial_capability_rejects_wrong_proof_expiry_source_and_revocation(self):
-        self.step_candidate(); self.append(self.route)
-        proof = self.authorize(self.route)
-        for changed in (dict(proof, state='PLAYING'), dict(proof, track=0),
-                        dict(proof, uri='https://other.example.com/foreign'),
-                        dict(proof, queue_fence={**proof['queue_fence'], 'update': 999})):
-            with self.assertRaises(PermissionError):
-                self.pool.authorize_initial_spare(self.route, changed, request='fresh-slot-test',
-                    until=self.clock + 30, runtime=self.runtime)
-        self.clock += 31
-        with self.assertRaises(PermissionError):
-            self.step_spare(direct=False, initial=True, proof=proof)
-        self.assertEqual(sum(action == 'CreateQueue' for action, _ in self.receiver.calls), 1)
-        self.receiver.source = 'https://other.example.com/new-source'
-        with self.assertRaises(PermissionError):
-            self.pool.ensure_spare_step(self.route, proof, direct=False, initial=True,
-                fresh_intent=True, runtime=self.runtime)
-        self.a.db.execute('UPDATE users SET frozen=1 WHERE id=?', (self.uid,))
-        with self.assertRaises(PermissionError):
-            self.pool.authorize_initial_spare(self.route, proof, request='frozen',
-                until=self.clock + 30, runtime=self.runtime)
-
-    def test_audited_populated_aborted_absence_funds_only_fourth_historical_allocation(self):
-        self.prepare(); self.append(self.route); self.append(self.route, 'https://music.example.com/lookahead')
-        aborted = dict(self.route, mode='detached')
-        aborted['preparation'] = {**aborted['preparation'], 'phase': 'spare'}
-        self.persist(aborted)
-        calls, guards = len(self.receiver.calls), self.receiver.guards
-        self.assertTrue(self.pool.record_aborted(aborted, self.proof))
-        self.assertEqual((len(self.receiver.calls), self.receiver.guards), (calls, guards))
-        missing = aborted['native']; del self.receiver.queues[missing]
-        # Migration fixture: the earlier empty-handle retirement funded the
-        # existing third historical allocation, just as the live 37/38/39 case.
-        retired = [{'native': 99, 'owner': 'old-empty-owner', 'context': 'old-empty-context',
-                    'hashes': [], 'logical': '', 'update': 1, 'attach': 718, 'browse': 701}]
-        self.a.db.execute('UPDATE alexa_sonos_slot_budgets SET attempts=3,retired=?', (json.dumps(retired),))
-        newer = self.new_route(aborted); newer['legacy_claims'] = aborted['legacy_claims']
-        self.step_candidate(route=newer, restart=True)
-        self.append(newer); self.append(newer, 'https://music.example.com/new-lookahead')
-        self.receiver.gc_unselected = True
-        proof = self.authorize(newer)
-        self.step_spare(route=newer, direct=False, initial=True, proof=proof, restart=True)
-        budget = self.a.db.execute('SELECT * FROM alexa_sonos_slot_budgets').fetchone()
-        evidence = json.loads(budget['retired'])[-1]
-        self.assertEqual(budget['attempts'], 4)
-        self.assertEqual(evidence['native'], missing)
-        self.assertEqual(evidence['kind'], 'unselected-aborted')
-        self.assertEqual(evidence['aborted']['epoch'], aborted['epoch'])
-        self.assertEqual(evidence['logical'], aborted['queue'])
-        self.assertEqual(len(evidence['hashes']), 2)
-        self.assertEqual(len(self.receiver.queues), 2)
-        with self.a.transaction(), self.assertRaises(PermissionError): self.pool._allocation_attempt(newer)
-        self.assertFalse(any(action != 'Browse' and values.get('QueueID') == missing
-                             for action, values in self.receiver.calls))
-
-    def test_aborted_audit_rejects_active_selected_changed_or_pending_generations(self):
-        self.step_candidate(); self.append(self.route)
-        old = json.loads(json.dumps(self.route)); old['mode'] = 'detached'
-        self.persist(old)
-        for key, value in (('mode', 'active'), ('epoch', secrets.token_hex(16))):
-            changed = dict(old, **{key: value})
-            self.persist(changed)
-            with self.assertRaises(PermissionError): self.pool.record_aborted(old, self.proof)
-        self.persist(old)
-        selected = json.loads(json.dumps(old)); selected['preparation']['selected_runtime'] = self.runtime
-        self.persist(selected)
-        with self.assertRaises(PermissionError): self.pool.record_aborted(selected, self.proof)
-        self.persist(old)
-        with self.assertRaises(PermissionError):
-            self.pool.record_aborted(old, dict(self.proof, uri='https://other.example.com/changed'))
-        physical = self.receiver.queues[old['native']]
-        self.pool.begin(old, 'AddURI', physical['items'], physical['items'] + ['https://music.example.com/pending'], old['update'])
-        with self.assertRaises(PermissionError): self.pool.record_aborted(old, self.proof)
-        self.assertEqual(self.a.db.execute('SELECT count(*) FROM alexa_sonos_slot_aborts').fetchone()[0], 0)
-
-    def test_initial_ticket_cannot_outlive_or_differ_from_durable_authenticated_intent(self):
-        self.step_candidate(); self.append(self.route)
-        proof = self.authorize(self.route)
-        original = json.loads(json.dumps(self.route))
-        for field, value in (('request', 'different-request'), ('runtime', 'c' * 32),
-                             ('selected_runtime', 'c' * 32), ('authorized_until', self.clock + 1)):
-            changed = json.loads(json.dumps(original)); changed['preparation'][field] = value
-            self.persist(changed)
-            with self.subTest(field=field), self.assertRaises(PermissionError):
-                self.pool.authorize_initial_spare(original, proof, request='fresh-slot-test',
-                    until=self.clock + 30, runtime=self.runtime)
-        for field, value in (('pending', {'action': 'SetAVTransportURI'}), ('current', secrets.token_hex(16))):
-            changed = json.loads(json.dumps(original)); changed[field] = value
-            self.persist(changed)
-            with self.subTest(field=field), self.assertRaises(PermissionError):
-                self.pool.authorize_initial_spare(original, proof, request='fresh-slot-test',
-                    until=self.clock + 30, runtime=self.runtime)
-        self.persist(original)
-        self.assertEqual(sum(action == 'CreateQueue' for action, _ in self.receiver.calls), 1)
-        self.assertEqual(self.a.db.execute('SELECT spent FROM alexa_sonos_slot_tickets').fetchone()[0], 0)
-
-    def test_authenticated_resume_rebinds_preselection_pause_without_retrying_lost_create(self):
-        self.proof['state'] = 'PLAYING'
-        self.route['preparation'].update(phase='slots', proof=dict(self.proof))
-        self.persist(self.route)
-        self.receiver.lose = 'CreateQueue'
-        self.pool.prepare_step(self.route, self.proof, direct=True, fresh_intent=True)
-        old = dict(self.a.db.execute('SELECT * FROM alexa_sonos_slots WHERE slot=0').fetchone())
-        self.assertEqual(old['phase'], 'creating')
-        self.pool = self.restart()
-        paused = dict(self.proof, state='PAUSED_PLAYBACK')
-        self.route['preparation'].update(proof=paused, runtime='c' * 32, request='authenticated-resume',
-                                          authorized_until=self.clock + 30)
-        self.persist(self.route)
-        calls = len(self.receiver.calls)
-        self.assertTrue(self.pool.refresh_preparation_source(self.route, paused,
-            request='authenticated-resume', runtime='c' * 32))
-        self.assertEqual(len(self.receiver.calls), calls)
-        refreshed = dict(self.a.db.execute('SELECT * FROM alexa_sonos_slots WHERE slot=0').fetchone())
-        self.assertEqual(refreshed, old)
-        self.step_candidate(proof=paused, restart=True)
-        self.assertEqual(sum(action == 'CreateQueue' for action, _ in self.receiver.calls), 1)
-
-    def test_resume_rebind_rejects_changed_source_generation_or_stale_intent(self):
-        self.proof['state'] = 'PLAYING'
-        self.route['preparation'].update(phase='slots', proof=dict(self.proof))
-        self.persist(self.route)
-        self.pool.prepare_step(self.route, self.proof, direct=True, fresh_intent=True)
-        original = json.loads(json.dumps(self.route))
-        paused = dict(self.proof, state='PAUSED_PLAYBACK')
-        for field, value in (('runtime', 'd' * 32), ('request', 'different'), ('authorized_until', self.clock)):
-            changed = json.loads(json.dumps(original)); changed['preparation'].update(proof=paused)
-            changed['preparation'][field] = value
-            self.persist(changed)
-            with self.subTest(field=field), self.assertRaises(PermissionError):
-                self.pool.refresh_preparation_source(original, paused, request='initial-slot-test', runtime=self.runtime)
-        changed = json.loads(json.dumps(original))
-        altered = dict(paused, source='https://other.example.com/source', uri='https://other.example.com/source')
-        changed['preparation'].update(proof=altered)
-        self.persist(changed)
-        with self.assertRaises(PermissionError):
-            self.pool.refresh_preparation_source(original, altered, request='initial-slot-test', runtime=self.runtime)
-        changed['preparation']['proof'] = paused
-        self.persist(changed)
-        self.a.db.execute('UPDATE alexa_sonos_slots SET version=version+1 WHERE slot=0')
-        with self.assertRaises(PermissionError):
-            self.pool.refresh_preparation_source(original, paused, request='initial-slot-test', runtime=self.runtime)
-        self.assertEqual(sum(action == 'CreateQueue' for action, _ in self.receiver.calls), 1)
-
-    def test_fresh_direct_candidate_cannot_allocate_over_a_surviving_unselected_handle(self):
-        self.step_candidate(); self.append(self.route)
-        newer = self.new_route(); newer['legacy_claims'] = self.route['legacy_claims']
-        with self.assertRaises(PermissionError):
-            self.pool.prepare_step(newer, self.proof, direct=True, target_slot=1, fresh_intent=True)
-        self.assertEqual(sum(action == 'CreateQueue' for action, _ in self.receiver.calls), 1)
-        self.assertEqual(len(self.receiver.queues), 1)
-
-    def test_initial_create_preguard_timeout_leaves_ticket_unspent_and_allocation_unattempted(self):
-        self.step_candidate(); self.append(self.route)
-        proof = self.authorize(self.route)
-        for _ in range(2):
-            self.pool.ensure_spare_step(self.route, proof, direct=False, initial=True,
-                fresh_intent=True, runtime=self.runtime)
-        fail_at = self.receiver.guards + 2
-        def timeout(route, observed):
-            self.receiver.guard(route, observed)
-            if self.receiver.guards == fail_at:
-                raise TimeoutError('The fake final preflight timed out.')
+    def test_preguard_timeout_never_spends_allocation(self):
+        original = self.receiver.guard
+        def timeout(route, proof): raise TimeoutError('Fake source unavailable.')
         self.pool.guard = timeout
+        with self.assertRaises(TimeoutError): self.prepare()
+        self.assertEqual(self.receiver.calls, [])
+        self.assertEqual(self.pool._rows(self.route), [])
+        self.pool.guard = original; self.prepare()
+        self.assertEqual(self.budget()['attempts'], 1)
+
+    def test_missing_known_handle_never_replaced_even_with_fresh_play(self):
+        self.prepare(); self.receiver.queues.clear()
+        self.route = self.newer()
+        with self.assertRaises(QueueActionRejected): self.prepare()
+        self.assertEqual(sum(action == 'CreateQueue' for action, _ in self.receiver.calls), 1)
+
+    def test_unknown_initial_content_never_cleared_or_accepted(self):
+        self.receiver.initial = ['https://other.example.com/unknown']
+        with self.assertRaises(PermissionError): self.prepare()
+        self.assertEqual(len(self.receiver.queues), 1)
+        self.assertFalse(any(action.startswith('Remove') for action, _ in self.receiver.calls))
+
+    def test_source_state_family_and_expired_intent_fence_preparation(self):
+        for direct, fresh in ((False, True), (True, False)):
+            with self.assertRaises(PermissionError): self.pool.prepare_step(self.route, self.proof, direct=direct, fresh_intent=fresh)
+        changed = dict(self.proof, source='x-rincon-queue:' + COORDINATOR + '#1')
+        with self.assertRaises(PermissionError): self.pool.prepare_step(self.route, changed, direct=True)
+        expired = json.loads(json.dumps(self.route)); expired['preparation']['authorized_until'] = self.clock
+        self.persist(expired)
+        with self.assertRaises(PermissionError): self.pool.prepare_step(expired, self.proof, direct=True)
+        self.assertEqual(self.receiver.calls, [])
+
+    def test_wrong_owner_context_content_update_and_foreign_edit_never_transfer(self):
+        self.prepare(); self.append()
+        original = json.loads(json.dumps(self.receiver.queues))
+        for key, value in (('context', 'wrong'), ('items', ['https://other.example.com/changed']), ('update', 99)):
+            self.receiver.queues = {int(q): dict(row) for q, row in original.items()}
+            self.receiver.queues[self.route['native']][key] = value
+            newer = self.newer()
+            with self.assertRaises(PermissionError): self.prepare(newer)
+        self.assertEqual(sum(action == 'CreateQueue' for action, _ in self.receiver.calls), 1)
+
+    def test_ledger_is_pure_sql_and_old_generation_loses_media_permission(self):
+        self.prepare(); self.append()
         calls = len(self.receiver.calls)
-        with self.assertRaises(TimeoutError):
-            self.pool.ensure_spare_step(self.route, proof, direct=False, initial=True,
-                fresh_intent=True, runtime=self.runtime)
+        ledger = self.pool.ledger(self.route)
         self.assertEqual(len(self.receiver.calls), calls)
-        self.assertEqual(self.a.db.execute('SELECT spent FROM alexa_sonos_slot_tickets').fetchone()[0], 0)
-        self.assertEqual(self.a.db.execute('SELECT phase FROM alexa_sonos_slots WHERE slot=1').fetchone()[0], 'new')
-        self.assertEqual(self.a.db.execute('SELECT attempts FROM alexa_sonos_slot_budgets').fetchone()[0], 1)
+        self.assertEqual(ledger['update'], self.route['update']); self.assertIsNone(ledger['pending'])
+        old = dict(self.route); self.route = self.newer(); self.prepare()
+        with self.assertRaises(PermissionError): self.pool.ledger(old)
+        with self.assertRaises(PermissionError): self.pool.check(dict(self.route, native=0))
+
+    def test_journal_exact_one_based_clear_head_and_tail_and_zero_denied(self):
+        self.prepare(); self.append('https://music.example.com/a'); self.append('https://music.example.com/b')
+        before = list(self.receiver.queues[self.route['native']]['items'])
+        with self.assertRaises(ValueError): self.pool.begin(self.route, 'RemoveTrackRange', before, before[1:], self.route['update'], values=self.values(self.route, start=0))
+        with self.assertRaises(ValueError): self.pool.begin(self.route, 'RemoveTrackRange', before, before[:1], self.route['update'], values=self.values(self.route, start=1))
+        values = self.values(self.route, start=2)
+        self.pool.begin(self.route, 'RemoveTrackRange', before, before[:1], self.route['update'], values=values)
+        result = self.receiver.call(self.route, 'RemoveTrackRange', values, queue=True)
+        self.route.update(self.pool.confirm(self.route, before[:1], int(result['NewUpdateID'])))
+        values = self.values(self.route)
+        self.pool.begin(self.route, 'RemoveTrackRange', before[:1], [], self.route['update'], values=values)
+        result = self.receiver.call(self.route, 'RemoveTrackRange', values, queue=True)
+        self.pool.confirm(self.route, [], int(result['NewUpdateID']))
+        self.assertEqual(self.receiver.queues[self.route['native']]['items'], [])
+
+    def test_journal_lost_clear_reconciles_without_repeating_mutation(self):
+        self.prepare(); before = self.append()
+        values = self.values(self.route)
+        self.pool.begin(self.route, 'RemoveTrackRange', before, [], self.route['update'], values=values)
+        self.receiver.lose = 'RemoveTrackRange'
+        with self.assertRaises(QueueWriteUncertain): self.receiver.call(self.route, 'RemoveTrackRange', values, queue=True)
         self.pool = self.restart()
-        self.pool.ensure_spare_step(self.route, proof, direct=False, initial=True,
-            fresh_intent=True, runtime=self.runtime)
-        self.assertEqual(len(self.receiver.calls) - calls, 1, 'Create phase repeated primary Queue reads.')
-        self.assertEqual(sum(action == 'CreateQueue' for action, _ in self.receiver.calls), 2)
+        physical = self.receiver.queues[self.route['native']]
+        self.pool.confirm(self.route, physical['items'], physical['update'])
+        self.assertEqual(sum(action == 'RemoveTrackRange' for action, _ in self.receiver.calls), 1)
 
-    def preflight(self, *, route=None, proof=None, direct=True, fresh_intent=True):
-        route = self.route if route is None else route
-        proof = self.proof if proof is None else proof
-        for _ in range(5):
-            before = len(self.receiver.calls)
-            result = self.pool.check_spare_step(route, proof, direct=direct, fresh_intent=fresh_intent)
-            self.assertLessEqual(len(self.receiver.calls) - before, 1)
-            if result is True:
-                return
-        self.fail('The bounded spare preflight did not complete.')
+    def test_journal_unapplied_clear_and_acknowledged_nonincrement_update(self):
+        self.prepare(); before = self.append()
+        self.pool.begin(self.route, 'RemoveTrackRange', before, [], self.route['update'], values=self.values(self.route))
+        self.pool = self.restart(); self.pool.confirm(self.route, before, self.route['update'])
+        self.assertIsNone(self.pool.ledger(self.route)['pending'])
+        self.pool.begin(self.route, 'RemoveTrackRange', before, [], self.route['update'], values=self.values(self.route))
+        with self.assertRaises(PermissionError): self.pool.confirm(self.route, [], 57)
+        self.pool.confirm(self.route, [], 57, acknowledged=True)
+        self.assertEqual(self.pool.ledger(self.route)['update'], 57)
 
-    def slot_state(self):
-        return [dict(row) for row in self.a.db.execute('SELECT * FROM alexa_sonos_slots ORDER BY slot')]
+    def replacement(self):
+        self.prepare(); before = self.append()
+        previous = json.loads(json.dumps(self.route))
+        newer = self.newer()
+        newer.update({key: previous[key] for key in ('slot', 'native', 'owner', 'context', 'update')})
+        newer['preparation'].update(phase='clear', irreversible=True, previous=previous, before_uris=before)
+        self.persist(newer)
+        return previous, newer
 
-    def test_preflight_rejects_inverse_missing_populated_unaudited_spare_without_mutations(self):
-        self.prepare(); self.append(self.route)
-        spare = self.pool._rows(self.route)[1]
-        self.pool._save(self.route, spare, hashes=json.dumps([hashlib.sha256(b'known-old-item').hexdigest()]),
-            update_id=7, reservation=secrets.token_hex(16), phase='absent')
-        del self.receiver.queues[spare['native']]
-        before = self.slot_state()
-        budget = dict(self.a.db.execute('SELECT * FROM alexa_sonos_slot_budgets').fetchone())
-        calls, source = len(self.receiver.calls), self.receiver.source
-        with self.assertRaises(PermissionError): self.preflight()
-        self.assertEqual(self.slot_state(), before)
-        self.assertEqual(dict(self.a.db.execute('SELECT * FROM alexa_sonos_slot_budgets').fetchone()), budget)
-        self.assertEqual(self.receiver.source, source)
-        self.assertEqual({action for action, _ in self.receiver.calls[calls:]}, {'AttachQueue', 'Browse'})
-        self.assertEqual(self.a.db.execute('SELECT count(*) FROM alexa_sonos_slot_aborts').fetchone()[0], 0)
-
-    def test_preflight_new_spare_requires_fresh_direct_intent_and_does_not_spend_or_allocate(self):
-        self.step_candidate(); self.append(self.route)
-        before = self.slot_state()
-        budget = dict(self.a.db.execute('SELECT * FROM alexa_sonos_slot_budgets').fetchone())
+    def test_rebind_is_sql_only_idempotent_and_requires_irreversible_previous_snapshot(self):
+        old, newer = self.replacement()
         calls = len(self.receiver.calls)
-        self.preflight()
+        self.pool.rebind(newer, old); self.pool.rebind(newer, old)
         self.assertEqual(len(self.receiver.calls), calls)
-        with self.assertRaises(PermissionError): self.preflight(fresh_intent=False)
-        self.assertEqual(self.slot_state(), before)
-        self.assertEqual(dict(self.a.db.execute('SELECT * FROM alexa_sonos_slot_budgets').fetchone()), budget)
-        self.assertEqual(self.a.db.execute('SELECT count(*) FROM alexa_sonos_slot_tickets').fetchone()[0], 0)
+        self.pool.check(newer)
+        with self.assertRaises(PermissionError): self.pool.check(old)
+        self.assertEqual(self.pool.ledger(newer)['hashes'], [hashlib.sha256(newer['preparation']['before_uris'][0].encode()).hexdigest()])
 
-    def test_preflight_licensed_missing_empty_spare_checks_hypothetical_room_without_retirement(self):
-        self.prepare(); self.append(self.route)
-        spare = self.pool._rows(self.route)[1]
-        del self.receiver.queues[spare['native']]
-        before = self.slot_state()
-        budget = dict(self.a.db.execute('SELECT * FROM alexa_sonos_slot_budgets').fetchone())
-        self.preflight()
-        self.assertEqual(self.slot_state(), before)
-        self.assertEqual(dict(self.a.db.execute('SELECT * FROM alexa_sonos_slot_budgets').fetchone()), budget)
-        self.a.db.execute('UPDATE alexa_sonos_slot_budgets SET attempts=4')
-        with self.assertRaises(PermissionError): self.preflight()
+    def test_rebind_rejects_stale_boundary_hash_epoch_owner_and_pending(self):
+        old, newer = self.replacement()
+        for change in ('irreversible', 'phase', 'before_uris', 'previous'):
+            bad = json.loads(json.dumps(newer))
+            bad['preparation'][change] = {'irreversible': False, 'phase': 'items', 'before_uris': [], 'previous': {}}[change]
+            self.persist(bad)
+            with self.assertRaises(PermissionError): self.pool.rebind(bad, old)
+        self.persist(newer)
+        with self.assertRaises(PermissionError): self.pool.rebind(dict(newer, epoch='f' * 32), old)
+        with self.assertRaises(PermissionError): self.pool.rebind(newer, dict(old, owner='wrong'))
+        self.pool.begin(old, 'AddURI', newer['preparation']['before_uris'], newer['preparation']['before_uris'] + ['https://music.example.com/b'], old['update'])
+        with self.assertRaises(PermissionError): self.pool.rebind(newer, old)
 
-    def test_preflight_existing_and_creating_spares_preserve_unconfirmed_journal_and_native(self):
-        self.prepare(); self.append(self.route)
-        spare = self.pool._rows(self.route)[1]
-        uri = 'https://music.example.com/pending-spare'
-        after = [hashlib.sha256(uri.encode()).hexdigest()]
-        pending = {'logical': 'old-generation', 'action': 'AddURI', 'before': [], 'after': after, 'update': spare['update_id']}
-        spare = self.pool._save(self.route, spare, pending=json.dumps(pending))
-        physical = self.receiver.queues[spare['native']]
-        physical.update(items=[uri], update=spare['update_id'] + 1)
-        before = self.slot_state()
-        self.preflight()
-        self.assertEqual(self.slot_state(), before)
-        physical.update(items=[], update=1)
-        self.pool._save(self.route, spare, phase='creating', native=0, update_id=0, pending=None)
-        self.a.db.execute('DELETE FROM alexa_sonos_slot_steps')
-        before = self.slot_state()
-        self.preflight(fresh_intent=False)
-        self.assertEqual(self.slot_state(), before)
-        self.assertEqual(self.pool._rows(self.route)[1]['native'], 0)
-        self.assertEqual(sum(action == 'CreateQueue' for action, _ in self.receiver.calls), 2)
+    def migration(self, *, native_known=True):
+        if not self.route.get('native'):
+            self.prepare()
+        if not self.pool.ledger(self.route)['hashes']:
+            self.append()
+        old = self.route
+        old.update(mode='detached')
+        old['preparation'].update(phase='initial-spare', selected_runtime=self.runtime)
+        primary = self.pool._rows(old)[0]
+        native, owner, context = 101, 'retained-owner', 'retained-context'
+        self.a.db.execute('INSERT INTO alexa_sonos_slots(family,device,coordinator,slot,owner,context,native,phase) VALUES(?,?,?,?,?,?,?,?)',
+            (*self.pool._key(old), 1, owner, context, native if native_known else 0, 'creating'))
+        self.receiver.queues = {native: {'owner': owner, 'context': context, 'items': [], 'update': 1}}
+        self.a.db.execute('UPDATE alexa_sonos_slot_budgets SET attempts=4,retired=?',
+                          (json.dumps([{'native': 98, 'kind': 'empty-unreserved'}, {'native': 99, 'kind': 'unselected-aborted'}]),))
+        self.a.db.execute('INSERT INTO alexa_sonos_slot_tickets VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1)',
+            (*self.pool._key(old), old['queue'], old['epoch'], primary['slot'], primary['native'], primary['owner'],
+             primary['context'], 'request-hash', self.clock + 30, self.runtime))
+        self.persist(old); self.pool.preserve_migration(old)
+        self.route = self.newer()
+        return old, primary
 
-    def test_preflight_owned_rotation_rejects_missing_replacement_and_expired_read_cache_rechecks(self):
-        self.prepare(); self.append(self.route)
-        self.preflight()
-        spare = self.pool._rows(self.route)[1]
-        self.clock += 4
-        self.receiver.queues[spare['native']]['update'] += 1
-        with self.assertRaises(PermissionError): self.preflight()
-        self.receiver.queues[spare['native']]['update'] -= 1
-        del self.receiver.queues[spare['native']]
-        self.a.db.execute('DELETE FROM alexa_sonos_slot_steps')
-        proof = self.selected_proof(self.route)
-        with self.assertRaises(PermissionError): self.preflight(proof=proof, direct=False)
-        self.assertEqual(sum(action == 'CreateQueue' for action, _ in self.receiver.calls), 2)
+    def test_exact_retained_migration_preserves_lost_selected_and_allocation_audit_zero_create(self):
+        old, primary = self.migration()
+        budget, calls = self.budget(), len(self.receiver.calls)
+        self.prepare(restart=True)
+        self.assertEqual(self.route['native'], 101)
+        self.assertEqual(self.receiver.calls[calls:][0][0], 'AttachQueue')
+        self.assertFalse(any(action == 'CreateQueue' for action, _ in self.receiver.calls[calls:]))
+        self.assertEqual(self.budget(), budget)
+        self.assertEqual(self.pool._rows(self.route)[0], primary)
+        evidence = json.loads(self.a.db.execute('SELECT evidence FROM alexa_sonos_slot_losses').fetchone()[0])
+        self.assertEqual(evidence['kind'], 'lost-selected')
+        self.assertEqual((evidence['attach'], evidence['browse']), (718, 701))
+        self.assertEqual(evidence['selected']['hashes'], primary['hashes'])
+        self.assertEqual(evidence['epoch'], old['epoch'])
+        self.route = self.newer(); self.prepare(restart=True)
+        self.assertEqual(self.route['native'], 101)
+        self.assertEqual(self.budget(), budget)
 
-    def test_authenticated_preflight_state_rebind_forces_reprobe_and_aborted_phase_is_auditable(self):
-        self.prepare(); self.append(self.route)
-        self.proof['state'] = 'PLAYING'
-        self.preflight()
-        paused = dict(self.proof, state='PAUSED_PLAYBACK')
-        self.route['preparation'].update(phase='preflight-spare', proof=paused, runtime='c' * 32,
-            request='fresh-preflight-resume', authorized_until=self.clock + 30)
-        self.persist(self.route)
-        calls = len(self.receiver.calls)
-        self.assertTrue(self.pool.refresh_preparation_source(self.route, paused,
-            request='fresh-preflight-resume', runtime='c' * 32))
-        self.preflight(proof=paused)
-        self.assertEqual(len(self.receiver.calls) - calls, 2)
+    def test_retained_migration_unknown_ack_native_uses_exact_owner_lookup(self):
+        self.migration(native_known=False)
+        calls = len(self.receiver.calls); self.prepare(restart=True)
+        self.assertEqual(self.route['native'], 101)
+        self.assertFalse(any(action == 'CreateQueue' for action, _ in self.receiver.calls[calls:]))
+
+    def test_migration_requires_dual_typed_faults_and_exact_empty_update(self):
+        self.migration()
+        original = self.receiver.call
+        def ambiguous(route, action, values, *, queue):
+            if action == 'AttachQueue': raise QueueWriteUncertain(action)
+            return original(route, action, values, queue=queue)
+        self.pool.rpc = ambiguous
+        with self.assertRaises(QueueWriteUncertain): self.prepare()
+        self.assertEqual(self.a.db.execute('SELECT count(*) FROM alexa_sonos_slot_losses').fetchone()[0], 0)
+        self.pool.rpc = original
+        self.receiver.queues[101]['update'] = 2
+        with self.assertRaises(PermissionError): self.prepare()
+        self.assertEqual(self.budget()['attempts'], 4)
+        self.assertEqual(sum(action == 'CreateQueue' for action, _ in self.receiver.calls), 1)
+
+    def test_migration_audit_cannot_be_inferred_from_selected_reservation_or_rewritten(self):
+        self.prepare(); self.append()
         self.route['mode'] = 'detached'; self.persist(self.route)
-        self.assertTrue(self.pool.record_aborted(self.route, paused))
+        with self.assertRaises(PermissionError): self.pool.preserve_migration(self.route)
+        old, _ = self.migration()
+        self.persist(old)
+        old['preparation']['selected_runtime'] = 'c' * 32
+        self.persist(old)
+        with self.assertRaises(PermissionError): self.pool.preserve_migration(old)
 
-    def test_fresh_resume_after_preflight_before_selection_rebinds_and_reprobes(self):
-        self.prepare(); self.append(self.route)
-        self.proof['state'] = 'PLAYING'; self.preflight()
-        paused = dict(self.proof, state='PAUSED_PLAYBACK')
-        self.route['preparation'].update(phase='select', proof=paused, runtime='c' * 32,
-            request='resume-before-select', authorized_until=self.clock + 30)
+    def test_resume_rebinds_only_state_and_preserves_lost_create_journal(self):
+        self.receiver.unapplied = 'CreateQueue'
+        self.pool.prepare_step(self.route, self.proof, direct=True)
+        row = self.pool._rows(self.route)[0]
+        updated = dict(self.proof, state='PAUSED_PLAYBACK')
+        self.route['preparation'].update(proof=updated, request='fresh-resume', runtime='c' * 32)
         self.persist(self.route)
-        self.assertTrue(self.pool.refresh_preparation_source(self.route, paused,
-            request='resume-before-select', runtime='c' * 32))
-        calls = len(self.receiver.calls)
-        self.preflight(proof=paused)
-        self.assertEqual(len(self.receiver.calls) - calls, 2)
-        self.assertEqual(sum(action == 'CreateQueue' for action, _ in self.receiver.calls), 2)
+        self.pool.refresh_preparation_source(self.route, updated, request='fresh-resume', runtime='c' * 32)
+        self.assertEqual(self.pool._rows(self.route)[0], row)
+        with self.assertRaises(QueueActionRejected): self.prepare(proof=updated)
+        self.assertEqual(sum(action == 'CreateQueue' for action, _ in self.receiver.calls), 1)
 
-    def test_resume_after_adds_before_first_preflight_discards_only_obsolete_candidate_read_progress(self):
-        for phase in ('preflight-spare', 'select'):
-            with self.subTest(phase=phase):
-                if phase == 'select':
-                    self.doCleanups(); self.setUp()
-                self.proof['state'] = 'PLAYING'
-                self.step_candidate(); self.append(self.route)
-                old_step = self.a.db.execute('SELECT state FROM alexa_sonos_slot_steps').fetchone()[0]
-                old = json.loads(old_step)
-                self.assertEqual(old['kind'], 'candidate'); self.assertEqual(old['stage'], 'done')
-                self.assertNotEqual(old['versions'], [row['version'] for row in self.pool._rows(self.route)])
-                paused = dict(self.proof, state='PAUSED_PLAYBACK')
-                self.route['preparation'].update(phase=phase, proof=paused, runtime='c' * 32,
-                    request='fresh-before-first-preflight', authorized_until=self.clock + 30)
-                self.persist(self.route)
-                before, calls = self.slot_state(), len(self.receiver.calls)
-                self.assertTrue(self.pool.refresh_preparation_source(self.route, paused,
-                    request='fresh-before-first-preflight', runtime='c' * 32))
-                self.assertEqual(self.slot_state(), before)
-                self.assertEqual(len(self.receiver.calls), calls)
-                new = json.loads(self.a.db.execute('SELECT state FROM alexa_sonos_slot_steps').fetchone()[0])
-                self.assertEqual(new['kind'], 'preflight-spare'); self.assertEqual(new['stage'], 'attach')
-                self.preflight(proof=paused)
-                self.assertEqual(sum(action == 'CreateQueue' for action, _ in self.receiver.calls), 1)
+    def test_account_freeze_wrong_family_revocation_and_generation_fence_all_sql_use(self):
+        self.prepare()
+        with self.assertRaises(PermissionError): self.pool.check(dict(self.route, uid=self.other))
+        self.a.db.execute('UPDATE users SET frozen=1 WHERE id=?', (self.uid,))
+        with self.assertRaises(PermissionError): self.pool.ledger(self.route)
+        self.a.db.execute('UPDATE users SET frozen=0 WHERE id=?', (self.uid,))
+        self.a.db.execute('DELETE FROM native_families WHERE id=?', (self.route['family'],))
+        with self.assertRaises(PermissionError): self.pool.check(self.route)
+
+    def test_malformed_oversized_or_unknown_browse_never_authorizes_handle(self):
+        self.pool.prepare_step(self.route, self.proof, direct=True)
+        self.pool.prepare_step(self.route, self.proof, direct=True)
+        self.receiver.browse_extra = {'Result': '<!DOCTYPE foo [<!ENTITY x "bad">]><DIDL-Lite />'}
+        with self.assertRaises(PermissionError): self.prepare()
+        self.assertEqual(self.pool._rows(self.route)[0]['phase'], 'creating')

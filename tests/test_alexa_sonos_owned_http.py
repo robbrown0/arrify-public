@@ -107,7 +107,7 @@ class OwnedSonosHTTPTests(test_alexa.AlexaHTTPTests):
         status, raw = self.request('POST', '/api/v1/alexa/playback', data, headers)
         self.assertEqual(status, 200); self.assertNotIn('control_pending', json.loads(raw))
         self.assertEqual(self.bridge.load_routes()[0]['queue'], generation)
-        self.assertEqual(sum(a == 'CreateQueue' for a, _ in self.renderer.calls), 2)
+        self.assertEqual(sum(a == 'CreateQueue' for a, _ in self.renderer.calls), 1)
 
     def test_retry_of_initial_public_legacy_play_never_reissues_legacy_uri_after_owned_adoption(self):
         self.initial_public_replay(lost_ack=False)
@@ -153,7 +153,16 @@ class OwnedSonosHTTPTests(test_alexa.AlexaHTTPTests):
         headers = {'Authorization': 'Bearer ' + self.tokens['access_token']}
         data = {'action': 'play', 'kind': 'song', 'query': 'Other song',
                 'device_id': 'echo-one', 'request_id': 'pending-old-audio-retained'}
-        status, raw = self.request('POST', '/api/v1/alexa/playback', data, headers)
+        save = self.bridge.save
+        def checkpoint(route):
+            save(route)
+            if route.get('preparation', {}).get('phase') == 'stop':
+                self.bridge.local.deadline = elapsed[0]
+        self.bridge.save = checkpoint
+        try:
+            status, raw = self.request('POST', '/api/v1/alexa/playback', data, headers)
+        finally:
+            self.bridge.save = save
         self.assertEqual(status, 200); self.assertTrue(json.loads(raw)['control_pending'])
         self.assertEqual(self.renderer.source, self.bridge.queue_uri(old))
         return old, uri, headers
@@ -164,7 +173,7 @@ class OwnedSonosHTTPTests(test_alexa.AlexaHTTPTests):
         art = self.bridge.playback.retained_url(user, old['queue'], old['current'], 'artwork')
         for _ in range(80):
             route = self.bridge.load_routes()[0]
-            if self.renderer.source != self.bridge.queue_uri(old):
+            if route.get('preparation', {}).get('irreversible') or not route.get('preparation'):
                 break
             self.assertEqual(self.request('HEAD', self.path(uri))[0], 200)
             with self.a.transaction():
@@ -177,7 +186,7 @@ class OwnedSonosHTTPTests(test_alexa.AlexaHTTPTests):
         else:
             self.fail('The bounded staged selection did not reach its physical switch.')
         self.assertEqual(self.request('HEAD', self.path(uri))[0], 403)
-        self.assertEqual(sum(a == 'CreateQueue' for a, _ in self.renderer.calls), 2)
+        self.assertEqual(sum(a == 'CreateQueue' for a, _ in self.renderer.calls), 1)
 
     def test_cancel_before_select_restores_old_epoch_and_pause_resume_controls_old_track(self):
         old, uri, headers = self.pending_replacement()

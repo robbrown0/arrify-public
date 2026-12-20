@@ -86,23 +86,22 @@ class StagedQueueTests(Fixture):
         finally:
             self.bridge.save = original
 
-    def test_selected_primary_survives_receiver_discarding_all_unselected_queues_on_create(self):
+    def test_second_create_would_destroy_even_selected_queue_but_product_never_creates_again(self):
         route = self.complete()
-        actions = [a for a, _ in self.renderer.calls]
-        creates = [i for i, action in enumerate(actions) if action == 'CreateQueue']
-        self.assertEqual(len(creates), 2)
-        self.assertLess(actions.index('SetAVTransportURI'), creates[1])
-        self.assertLess(creates[1], actions.index('Seek'))
-        self.assertLess(creates[1], actions.index('Play'))
+        self.assertEqual(sum(a == 'CreateQueue' for a, _ in self.renderer.calls), 1)
+        self.assertEqual(len(self.renderer.queues), 2)
         self.assertEqual(len(self.renderer.queues[route['native']]['items']), 2)
-        self.assertEqual(len(self.renderer.queues), 3)  # default plus the two live handles
+        self.assertNotIn('control_unconfirmed', self.command('play', kind='song', query='Other song'))
+        route = self.complete()
+        self.assertEqual(sum(a == 'CreateQueue' for a, _ in self.renderer.calls), 1)
+        self.assertEqual(len(self.renderer.queues), 2)
 
     def test_selected_initial_pause_and_stop_keep_checkpoint_until_fresh_resume(self):
         for action in ('pause', 'stop'):
             with self.subTest(action=action):
                 if action == 'stop':
                     self.doCleanups(); self.setUp()
-                route = self.checkpoint('initial-spare')
+                route = self.checkpoint('position')
                 generation = route['queue']; before = list(self.renderer.calls)
                 self.assertNotIn('control_unconfirmed', self.command(action))
                 for _ in range(3):
@@ -115,7 +114,7 @@ class StagedQueueTests(Fixture):
                 route = self.complete()
                 self.assertEqual(route['queue'], generation)
                 self.assertEqual(route['mode'], 'active')
-                self.assertEqual(sum(a == 'CreateQueue' for a, _ in self.renderer.calls), 2)
+                self.assertEqual(sum(a == 'CreateQueue' for a, _ in self.renderer.calls), 1)
 
     def test_expired_position_intent_renews_only_after_explicit_resume(self):
         route = self.checkpoint('position')
@@ -129,7 +128,7 @@ class StagedQueueTests(Fixture):
         self.complete()
         self.assertEqual(self.renderer.position, 12)
         self.assertEqual(self.renderer.state, 'PLAYING')
-        self.assertEqual(sum(a == 'CreateQueue' for a, _ in self.renderer.calls), 2)
+        self.assertEqual(sum(a == 'CreateQueue' for a, _ in self.renderer.calls), 1)
 
     def test_foreign_source_aborted_audit_cannot_block_a_fresh_ordinary_play(self):
         self.checkpoint('select')
@@ -142,48 +141,6 @@ class StagedQueueTests(Fixture):
         self.assertEqual(self.renderer.calls, before)
         self.assertEqual(self.bridge.load_routes(), [])
 
-    def test_unretirable_inverse_spare_fails_before_switching_away_from_valid_basic_audio(self):
-        route = self.checkpoint('select')
-        old, new = [dict(row) for row in self.a.db.execute('SELECT * FROM alexa_sonos_slots ORDER BY slot')]
-        # Offline old-release layout: an empty survivor in slot0, an absent
-        # populated slot1, and no legitimate original-source abort audit.
-        self.a.db.execute("UPDATE alexa_sonos_slots SET native=0,owner='fixture-temporary',context='fixture',"
-                          "reservation='',hashes='[]',phase='new',version=version+1 WHERE slot=0")
-        keys = ('owner', 'context', 'native', 'phase', 'hashes', 'update_id', 'reservation', 'pending')
-        self.a.db.execute('UPDATE alexa_sonos_slots SET ' + ','.join(key + '=?' for key in keys)
-            + ',version=version+1 WHERE slot=1', tuple(old[key] for key in keys))
-        survivor = dict(new, native=2, phase='ready', hashes='[]', update_id=1, reservation='', pending=None)
-        self.a.db.execute('UPDATE alexa_sonos_slots SET ' + ','.join(key + '=?' for key in keys)
-            + ',version=version+1 WHERE slot=0', tuple(survivor[key] for key in keys))
-        self.a.db.execute('UPDATE alexa_sonos_slot_budgets SET attempts=2')
-        route['slot'] = 1; self.bridge.detach(route, 'offline-fixture-source-change')
-        self.renderer.queues = {0: self.renderer.queues[0], 2: {'owner': new['owner'],
-            'context': new['context'], 'items': [], 'update': 1}}
-        self.renderer.last_native = 2; self.renderer.native = None
-        self.renderer.source = self.renderer.uri = 'https://other.example.com/new-user-choice'
-        response = self.command('play', kind='artist', query='Artist One')
-        self.assertIn('play', response)
-        basic = response['play']['url']
-        self.renderer.source = self.renderer.uri = basic; self.renderer.state = 'PLAYING'
-        before = len(self.renderer.calls)
-        for _ in range(80):
-            current = self.turn()
-            if current['mode'] == 'detached':
-                break
-        self.assertEqual(current['mode'], 'detached')
-        self.assertEqual(self.renderer.source, basic); self.assertEqual(self.renderer.state, 'PLAYING')
-        self.assertFalse(any(a in ('CreateQueue', 'SetAVTransportURI', 'Seek', 'Play')
-                             for a, _ in self.renderer.calls[before:]))
-        self.assertEqual(self.a.db.execute('SELECT count(*) FROM alexa_sonos_slot_aborts').fetchone()[0], 0)
-        grant = parse_qs(urlsplit(basic).query)['grant'][0]
-        self.assertTrue(self.playback.item_valid(self.playback.stream_claims(grant, 1, 'audio')))
-        before_event = list(self.renderer.calls)
-        continued = self.bridge.execute(self.tokens['access_token'], {'action': 'nearly_finished',
-            'device_id': 'echo-one', 'request_id': 'failed-basic-near-finish', 'token': response['play']['token']})
-        self.assertEqual(continued['behavior'], 'ENQUEUE')
-        self.assertEqual(continued['play']['expectedPreviousToken'], response['play']['token'])
-        self.assertEqual(self.bridge.load_routes()[0]['mode'], 'detached')
-        self.assertEqual(self.renderer.calls, before_event)
 
     def test_selected_detached_epoch_still_fences_legacy_callbacks(self):
         route = self.complete()
@@ -206,7 +163,7 @@ class StagedQueueTests(Fixture):
         route = self.complete()
         self.assertEqual(route['queue'], generation)
         self.assertEqual(self.renderer.state, 'PLAYING')
-        self.assertEqual(sum(a == 'CreateQueue' for a, _ in self.renderer.calls), 2)
+        self.assertEqual(sum(a == 'CreateQueue' for a, _ in self.renderer.calls), 1)
 
     def test_automatic_play_rejects_pause_observed_during_its_immediate_preflight(self):
         self.checkpoint('play')
@@ -223,35 +180,8 @@ class StagedQueueTests(Fixture):
         self.assertFalse(any(a == 'Play' for a, _ in self.renderer.calls[len(before):]))
         self.assertEqual(self.renderer.state, 'PAUSED_PLAYBACK')
 
-    def test_restart_after_spare_create_ack_loss_never_allocates_again(self):
-        self.checkpoint('initial-spare')
-        def unavailable_after_create(action, values):
-            if action == 'CreateQueue':
-                self.renderer.lose = 'CreateQueue'
-            if (action == 'AttachQueue'
-                    and sum(a == 'CreateQueue' for a, _ in self.renderer.calls) == 2):
-                raise OSError('Readback unavailable after the only spare attempt.')
-        self.renderer.before = unavailable_after_create
-        for _ in range(80):
-            route = self.turn()
-            if sum(a == 'CreateQueue' for a, _ in self.renderer.calls) == 2:
-                break
-        self.renderer.before = None
-        generation = route['queue']; self.restart()
-        before = list(self.renderer.calls)
-        route = self.turn()
-        self.assertEqual(self.renderer.calls, before)
-        self.assertTrue(route['preparation']['waiting_for_intent'])
-        data = {'action': 'resume', 'device_id': 'echo-one', 'request_id': 'same-spent-spare-resume'}
-        reply = self.bridge.execute(self.tokens['access_token'], data)
-        self.assertNotIn('control_unconfirmed', reply)
-        self.bridge.execute(self.tokens['access_token'], data)
-        route = self.complete()
-        self.assertEqual(route['queue'], generation)
-        self.assertEqual(sum(a == 'CreateQueue' for a, _ in self.renderer.calls), 2)
-        self.assertEqual(self.renderer.state, 'PLAYING')
 
-    def test_normal_30_40_50ms_lan_yields_and_completes_same_generation_with_two_allocations(self):
+    def test_normal_30_40_50ms_lan_yields_and_completes_same_generation_with_one_allocation(self):
         # Separate test stores keep each physical allocation count meaningful.
         for delay in (0.03, 0.04, 0.05):
             with self.subTest(delay=delay):
@@ -265,7 +195,7 @@ class StagedQueueTests(Fixture):
                 self.assertEqual(route['queue'], generation)
                 self.assertEqual(route['mode'], 'active')
                 self.assertEqual(self.renderer.state, 'PLAYING')
-                self.assertEqual(sum(a == 'CreateQueue' for a, _ in self.renderer.calls), 2)
+                self.assertEqual(sum(a == 'CreateQueue' for a, _ in self.renderer.calls), 1)
                 self.assertEqual(sum(a == 'SetAVTransportURI' for a, _ in self.renderer.calls), 1)
                 self.assertEqual(self.renderer.queues[0]['update'], 7)
 
@@ -280,7 +210,7 @@ class StagedQueueTests(Fixture):
         self.assertNotIn('control_unconfirmed', self.command('resume'))
         route = self.complete()
         self.assertEqual(route['queue'], queue)
-        self.assertEqual(sum(a == 'CreateQueue' for a, _ in self.renderer.calls), 2)
+        self.assertEqual(sum(a == 'CreateQueue' for a, _ in self.renderer.calls), 1)
 
     def test_pause_and_stop_between_steps_cancel_before_selection_or_play(self):
         for action in ('pause', 'stop'):
@@ -302,7 +232,7 @@ class StagedQueueTests(Fixture):
         self.renderer.source = self.renderer.uri = response['play']['url']
         route = self.complete()
         self.assertNotEqual(route['queue'], first['queue'])
-        self.assertEqual(sum(a == 'CreateQueue' for a, _ in self.renderer.calls), 2)
+        self.assertEqual(sum(a == 'CreateQueue' for a, _ in self.renderer.calls), 1)
 
     def test_source_change_during_preparation_never_selects_or_plays(self):
         self.turn()
@@ -332,14 +262,14 @@ class StagedQueueTests(Fixture):
         self.restart()
         route = self.turn()
         self.assertEqual(route['mode'], 'stopped')
-        self.assertEqual(route['preparation']['phase'], 'initial-spare')
+        self.assertEqual(route['preparation']['phase'], 'position')
         self.assertEqual(sum(a == 'SetAVTransportURI' for a, _ in self.renderer.calls), 1)
         self.assertFalse(any(a == 'Play' for a, _ in self.renderer.calls))
         self.assertEqual(self.renderer.calls, before_restart)
         self.assertEqual(self.renderer.position, 0)
         self.assertNotIn('control_unconfirmed', self.command('resume'))
         route = self.complete()
-        self.assertEqual(sum(a == 'CreateQueue' for a, _ in self.renderer.calls), 2)
+        self.assertEqual(sum(a == 'CreateQueue' for a, _ in self.renderer.calls), 1)
         self.assertEqual(self.renderer.position, 12)
         self.assertEqual(self.renderer.state, 'PLAYING')
 
@@ -368,7 +298,7 @@ class StagedQueueTests(Fixture):
         route = self.complete()
         self.assertEqual(route['queue'], generation)
         self.assertEqual(route['mode'], 'active')
-        self.assertEqual(sum(a == 'CreateQueue' for a, _ in self.renderer.calls), 2)
+        self.assertEqual(sum(a == 'CreateQueue' for a, _ in self.renderer.calls), 1)
         self.assertEqual(sum(a == 'AddURI' for a, _ in self.renderer.calls), 2)
 
     def test_receiver_pause_between_positioning_and_pending_play_never_resumes_itself(self):
