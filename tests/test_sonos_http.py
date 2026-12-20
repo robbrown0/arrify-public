@@ -97,9 +97,9 @@ class SonosHTTPTests(test_alexa.AlexaHTTPTests):
         self.assertEqual(self.soap('getMetadata', {'id': 'root'}, headers=headers)[0], 200)
         self.assertEqual(self.soap('getMetadata', {'id': 'root'}, login, headers=headers)[0], 200)
         self.assertEqual(self.soap('getMetadata', {'id': 'root'}, login,
-            headers={**headers, 'X-Sonos-Device-Id': 'another-household'})[0], 500)
+            headers={**headers, 'X-Sonos-Device-Id': 'another-household'})[0], 401)
         self.assertEqual(self.soap('getMetadata', {'id': 'root'}, login,
-            headers={'Authorization': 'Bearer invalid'})[0], 500)
+            headers={'Authorization': 'Bearer invalid'})[0], 401)
         other_home = 'another-household'
         auth = self.http.sonos.auth
         link = auth.begin(other_home)
@@ -108,7 +108,7 @@ class SonosHTTPTests(test_alexa.AlexaHTTPTests):
         other = auth.poll(link['linkCode'], link['linkDeviceId'], other_home)
         status, root = self.soap('getMetadata', {'id': 'root'}, login,
             headers={'Authorization': 'Bearer ' + other['authToken']})
-        self.assertEqual(status, 500)
+        self.assertEqual(status, 401)
         self.assertEqual(root.findtext('.//faultcode'), 'Client.LoginUnauthorized')
 
     def test_expired_bearer_only_smapi_returns_http_refresh_challenge(self):
@@ -125,6 +125,28 @@ class SonosHTTPTests(test_alexa.AlexaHTTPTests):
         self.assertEqual(self.soap('getMetadata', {'id': 'root'},
             headers={'Authorization': 'Bearer ' + refreshed,
                      'X-Sonos-Device-Id': self.home})[0], 200)
+
+    def test_stale_controller_recovers_after_another_player_refreshes(self):
+        login = self.linked_sonos()
+        self.clock += 400 * 86400
+        # The player refresh prunes the controller's old access row.
+        self.assertEqual(self.soap('refreshAuthToken', login=login)[0], 200)
+        stale_headers = {'Authorization': 'Bearer ' + login['token']}
+        self.assertEqual(self.soap('getMetadata', {'id': 'root'}, headers=stale_headers)[0], 401)
+        status, response = self.soap('refreshAuthToken', login=login)
+        self.assertEqual(status, 200)
+        fresh = response.findtext('.//{' + NS + '}authToken')
+        headers = {'Authorization': 'Bearer ' + fresh}
+        self.assertEqual(self.soap('getMetadata', {'id': 'root'}, headers=headers)[0], 200)
+        track = self.http.sonos.object_id('track', 2)
+        self.assertEqual(self.soap('getMediaMetadata', {'id': track}, headers=headers)[0], 200)
+        self.assertEqual(self.soap('getMediaURI', {'id': track}, headers=headers)[0], 200)
+        family = self.http.sonos.auth.bearer_identity(fresh)['family']
+        NativeSessions(self.a).revoke(self.uid, family)
+        # A 401 never restores a revoked account: the private-key refresh fails.
+        status, response = self.soap('refreshAuthToken', login=login)
+        self.assertEqual(status, 500)
+        self.assertEqual(response.findtext('.//faultcode'), 'Client.AuthTokenExpired')
 
     def test_expired_smapi_header_token_keeps_the_documented_refresh_response(self):
         login = self.linked_sonos()
