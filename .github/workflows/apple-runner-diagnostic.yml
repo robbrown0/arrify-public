@@ -31,6 +31,12 @@ jobs:
                   print('TIMEOUT', args[0], 'seconds', round(time.monotonic()-started, 3), flush=True)
                   failures.append(args)
           check(['sysctl', '-n', 'hw.memsize', 'hw.logicalcpu'], 10)
+          check(['sysctl', 'vm.swapusage'], 10)
+          check(['vm_stat'], 10)
+          processes = subprocess.check_output(['ps', '-axo', 'comm,pcpu,rss'], text=True, timeout=10).splitlines()
+          print('LARGEST_PROCESSES_EXECUTABLE_CPU_RSS', flush=True)
+          for row in sorted(processes[1:], key=lambda row: int(row.rsplit(None, 1)[-1]), reverse=True)[:20]:
+              print(row, flush=True)
           check(['xcodebuild', '-version'])
           check(['swift', '--version'])
           with tempfile.TemporaryDirectory() as work:
