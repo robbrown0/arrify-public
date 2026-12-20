@@ -96,6 +96,17 @@ class SonosAuthenticationTests(SonosFixture):
         self.assertEqual(newer['userInfo'], issued['userInfo'])
         self.assertEqual(self.a.db.execute('SELECT count(*) FROM sonos_families').fetchone()[0], 1)
 
+    def test_expired_bearer_is_refreshable_but_invalid_bearer_is_unauthorized(self):
+        issued = self.connect()
+        self.assertEqual(self.sonos.bearer_identity(issued['authToken'])['id'], self.uid)
+        self.clock += ACCESS_SECONDS + 1
+        with self.assertRaises(SonosAuthError) as caught:
+            self.sonos.bearer_identity(issued['authToken'])
+        self.assertEqual(caught.exception.code, 'AuthTokenExpired')
+        with self.assertRaises(SonosAuthError) as caught:
+            self.sonos.bearer_identity('x' * 43)
+        self.assertEqual(caught.exception.code, 'LoginUnauthorized')
+
     def test_revocation_cannot_be_undone_by_link_polling_or_refresh(self):
         issued = self.connect()
         user = self.sonos.identity(issued['authToken'], self.household)
