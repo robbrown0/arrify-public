@@ -263,6 +263,65 @@ class OwnedQueueSlotTests(Fixture):
         with self.assertRaises(PermissionError): self.pool.prepare_step(expired, self.proof, direct=True)
         self.assertEqual(self.receiver.calls, [])
 
+    def cloud_proof(self):
+        self.proof = dict(self.proof, source='x-rincon-queue:' + COORDINATOR + '#43', track=1,
+            cloud_source={'coordinator': COORDINATOR, 'native': 43, 'context_sha256': 'c' * 64})
+        self.receiver.source = self.proof['source']
+        self.route['preparation']['proof'] = self.proof
+        self.persist(self.route)
+        return self.proof
+
+    def test_cloud_wrapper_uses_one_handle_without_claiming_its_external_queue(self):
+        self.cloud_proof()
+        self.prepare()
+        self.assertEqual(self.route['native'], 100)
+        self.assertEqual(self.budget()['attempts'], 1)
+        self.assertTrue(all(values.get('QueueID') != 43 for _, values in self.receiver.calls))
+
+    def test_cloud_context_or_ordinal_must_match_the_durable_intent_before_allocation(self):
+        proof = self.cloud_proof()
+        context = dict(proof, cloud_source=dict(proof['cloud_source'], context_sha256='d' * 64))
+        for changed in (context, dict(proof, track=2)):
+            with self.subTest(changed=changed), self.assertRaises(PermissionError):
+                self.pool.prepare_step(self.route, changed, direct=True)
+        self.assertEqual(self.receiver.calls, [])
+        self.assertEqual(self.a.db.execute('SELECT count(*) FROM alexa_sonos_slot_budgets').fetchone()[0], 0)
+
+    def test_expired_cloud_intent_cannot_allocate_a_handle(self):
+        proof = self.cloud_proof()
+        self.route['preparation']['authorized_until'] = self.clock
+        self.persist(self.route)
+        with self.assertRaises(PermissionError):
+            self.pool.prepare_step(self.route, proof, direct=True)
+        self.assertEqual(self.receiver.calls, [])
+        self.assertEqual(self.a.db.execute('SELECT count(*) FROM alexa_sonos_slot_budgets').fetchone()[0], 0)
+
+    def test_explicit_resume_cannot_rebind_a_different_cloud_context_or_ordinal(self):
+        proof = self.cloud_proof()
+        self.pool.prepare_step(self.route, proof, direct=True)
+        calls = list(self.receiver.calls)
+        for changed in (dict(proof, track=2),
+                        dict(proof, cloud_source=dict(proof['cloud_source'], context_sha256='d' * 64))):
+            # A fresh authenticated Resume may rebind transport state only.
+            # Changing its durable wrapper cannot turn it into a new source.
+            self.route['preparation']['proof'] = changed
+            self.persist(self.route)
+            with self.subTest(changed=changed), self.assertRaises(PermissionError):
+                self.pool.refresh_preparation_source(self.route, changed,
+                    request=self.route['preparation']['request'], runtime=self.runtime)
+        self.assertEqual(self.receiver.calls, calls)
+        self.assertEqual(self.budget()['attempts'], 1)
+
+    def test_explicit_resume_can_rebind_only_the_same_cloud_occurrence_transport_state(self):
+        proof = self.cloud_proof()
+        self.pool.prepare_step(self.route, proof, direct=True)
+        changed = dict(proof, state='PAUSED_PLAYBACK')
+        self.route['preparation']['proof'] = changed
+        self.persist(self.route)
+        self.assertTrue(self.pool.refresh_preparation_source(self.route, changed,
+            request=self.route['preparation']['request'], runtime=self.runtime))
+        self.assertEqual(self.budget()['attempts'], 1)
+
     def test_wrong_owner_context_content_update_and_foreign_edit_never_transfer(self):
         self.prepare(); self.append()
         original = json.loads(json.dumps(self.receiver.queues))

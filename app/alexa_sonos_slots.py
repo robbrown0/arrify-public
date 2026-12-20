@@ -10,9 +10,9 @@ import re
 import secrets
 import threading
 import time
-from urllib.parse import parse_qs, urlsplit
 from xml.etree import ElementTree as ET
 from .alexa_sonos_queue_client import QueueWriteUncertain, QueueActionRejected
+from .alexa_sonos_legacy_source import legacy_source, source_fingerprint
 
 MAX_ITEMS = 10
 MAX_ALLOCATIONS = 1
@@ -197,17 +197,8 @@ class OwnedQueueSlots:
         return row
 
     def _direct(self, route, proof):
-        uri = urlsplit(proof.get('source', ''))
-        claims = route.get('legacy_claims')
-        if (proof.get('source') != proof.get('uri') or uri.scheme != 'https' or uri.username is not None
-                or uri.password is not None or uri.fragment or not uri.hostname
-                or not re.fullmatch(r'/api/v1/alexa/audio/[1-9][0-9]*\.mp3', uri.path)
-                or set(parse_qs(uri.query, keep_blank_values=True)) != {'grant'}
-                or len(parse_qs(uri.query, keep_blank_values=True)['grant']) != 1
-                or not parse_qs(uri.query, keep_blank_values=True)['grant'][0]
-                or not isinstance(claims, dict) or claims.get('u') != route['uid']
-                or claims.get('f') != route['family'] or claims.get('d') != route['device']):
-            raise PermissionError('A fresh signed direct Alexa source is required.')
+        if not legacy_source(route, proof):
+            raise PermissionError('A fresh signed Alexa source is required.')
 
     def _reserved(self, route):
         self._family(route)
@@ -369,7 +360,7 @@ class OwnedQueueSlots:
 
     def _fresh_direct(self, route, proof, fresh_intent):
         if not fresh_intent:
-            raise PermissionError('A fresh signed direct Alexa intent is required.')
+            raise PermissionError('A fresh signed Alexa intent is required.')
         self._direct(route, proof)
         current = self._durable(route)
         prep = current.get('preparation', {})
@@ -377,7 +368,10 @@ class OwnedQueueSlots:
                 or not isinstance(prep.get('request'), str) or not 1 <= len(prep['request']) <= 512
                 or not isinstance(prep.get('runtime'), str) or not HEX.fullmatch(prep['runtime'])
                 or not self.now() < prep.get('authorized_until', 0) <= self.now() + 30):
-            raise PermissionError('The durable direct Alexa intent is unavailable.')
+            raise PermissionError('The durable Alexa intent is unavailable.')
+        if (proof.get('cloud_source') is not None and any(prep.get('proof', {}).get(key) != proof.get(key)
+                for key in ('source', 'uri', 'state', 'track', 'cloud_source'))):
+            raise PermissionError('The durable cloud Alexa source changed.')
         self.guard(route, proof)
 
     def _pool(self, route):
@@ -396,7 +390,7 @@ class OwnedQueueSlots:
 
     @staticmethod
     def _fingerprint(proof):
-        return [hashlib.sha256(str(proof.get(key, '')).encode()).hexdigest() for key in ('source', 'uri', 'state')]
+        return source_fingerprint(proof)
 
     def _step_put(self, route, state):
         with self.a.transaction():
@@ -484,7 +478,7 @@ class OwnedQueueSlots:
         remain intact: clearing belongs to the controller's explicit journal.
         """
         if direct is not True or type(fresh_intent) is not bool or not isinstance(proof, dict):
-            raise PermissionError('Only a fresh legacy direct source may prepare a Sonos handle.')
+            raise PermissionError('Only a fresh legacy Alexa source may prepare a Sonos handle.')
         with self._lock(route):
             self._fresh_direct(route, proof, fresh_intent)
             state = self._step_get(route, proof)
@@ -599,7 +593,8 @@ class OwnedQueueSlots:
             if (prep.get('phase') != 'slots' or prep.get('request') != request or prep.get('runtime') != runtime
                     or not isinstance(runtime, str) or not HEX.fullmatch(runtime)
                     or not self.now() < prep.get('authorized_until', 0) <= self.now() + 30
-                    or any(prep.get('proof', {}).get(key) != proof.get(key) for key in ('source', 'uri', 'state'))):
+                    or any(prep.get('proof', {}).get(key) != proof.get(key)
+                           for key in ('source', 'uri', 'state', 'track', 'cloud_source'))):
                 raise PermissionError('The durable speaker Resume intent changed.')
             self._direct(current, proof)
             found = self.a.db.execute('SELECT * FROM alexa_sonos_slot_steps WHERE family=? AND device=? AND coordinator=?',
@@ -609,6 +604,7 @@ class OwnedQueueSlots:
             state = json.loads(found['state']); state['_revision'] = found['revision']
             fingerprint = self._fingerprint(proof)
             if (state['fingerprint'][:2] != fingerprint[:2]
+                    or state['fingerprint'][3:] != fingerprint[3:]
                     or state['versions'] != [row['version'] for row in self._rows(current)]):
                 raise PermissionError('The interrupted speaker source or handle changed.')
             state['fingerprint'][2] = fingerprint[2]

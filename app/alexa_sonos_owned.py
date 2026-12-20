@@ -26,6 +26,7 @@ from .alexa_sonos_control import metadata
 from .alexa_sonos_queue_client import call, QueueWriteUncertain
 from .alexa_sonos_owned_media import OwnedSonosMedia
 from .alexa_sonos_slots import OwnedQueueSlots
+from .alexa_sonos_legacy_source import cloud_source, legacy_source
 
 LEASE_SECONDS = 90
 TRANSPORT_SECONDS = 30
@@ -400,12 +401,19 @@ class OwnedSonosQueues:
     def read(self, route):
         position = self.rpc(route, 'GetPositionInfo')
         media = self.rpc(route, 'GetMediaInfo')
-        state = self.rpc(route, 'GetTransportInfo').get('CurrentTransportState')
+        transport = self.rpc(route, 'GetTransportInfo')
+        state = transport.get('CurrentTransportState')
         if state not in ('PLAYING', 'PAUSED_PLAYBACK', 'STOPPED', 'TRANSITIONING'):
             raise ValueError('The Sonos transport is unavailable.')
-        return {'uri': position.get('TrackURI', ''), 'source': media.get('CurrentURI', ''),
+        result = {'uri': position.get('TrackURI', ''), 'source': media.get('CurrentURI', ''),
                 'position': seconds(position.get('RelTime')), 'duration': seconds(position.get('TrackDuration')),
                 'track': number(position.get('Track', '0')), 'state': state}
+        cloud = cloud_source(result['source'], media.get('CurrentURIMetaData', ''), route['coordinator'])
+        if cloud is not None:
+            if transport.get('CurrentTransportStatus') != 'OK':
+                raise ValueError('The cloud speaker transport is unavailable.')
+            result['cloud_source'] = cloud
+        return result
 
     def owner(self, route):
         reply = self.rpc(route, 'AttachQueue', {'QueueOwnerID': route.get('owner', OWNER_PREFIX + route['epoch'])}, queue=True)
@@ -454,6 +462,9 @@ class OwnedSonosQueues:
             raise PermissionError('The Sonos source changed.')
         if actual['state'] != proof['state']:
             raise SourceStateChanged('The Sonos transport intent changed.')
+        if (proof.get('cloud_source') is not None
+                and (actual.get('cloud_source') != proof['cloud_source'] or actual['track'] != proof['track'])):
+            raise PermissionError('The external Sonos cloud queue occurrence changed.')
         prep = route.get('preparation', {})
         if prep.get('previous') and prep.get('position_at') is not None:
             expected = proof['position'] + (max(0, self.clock() - prep['position_at'])
@@ -656,6 +667,10 @@ class OwnedSonosQueues:
                 'EnqueuedURIMetaData': metadata(item),
                 'DesiredFirstTrackNumberEnqueued': len(route['entries']), 'EnqueueAsNext': 0}
             self.slots.begin(route, 'AddURI', old_expected, self.expected(route), route['update'])
+            if proof.get('cloud_source') is not None:
+                # The external cloud queue can replace its context or current
+                # occurrence while destination ownership is being read back.
+                self.source_same(route, proof)
             reply = self.rpc(route, 'AddURI', values, queue=True)
             update = number(reply.get('NewUpdateID', ''))
             if (number(reply.get('NumTracksAdded', '')) != 1
@@ -1067,7 +1082,7 @@ class OwnedSonosQueues:
                     prep.update(phase='clear', proof=actual, position_at=self.clock())
                     self.save(route)
                 elif phase == 'slots':
-                    direct = bool(route.get('legacy_claims') and prep['proof']['source'] == prep['proof']['uri'])
+                    direct = legacy_source(route, prep['proof'])
                     route['pending'] = 'PrepareQueueSlot'; self.save(route)
                     slot = self.slots.prepare_step(route, prep['proof'], direct=direct, fresh_intent=True)
                     if slot is None:
