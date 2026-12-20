@@ -525,11 +525,15 @@ class SonosService:
             startup_log(action, 200, client, link_state=diagnostics.get('link_state'), service_id=service_id)
             return 200, reply(action, result)
         except SonosAuthError as error:
+            # With request-header authentication Sonos cannot receive a SOAP
+            # refresh key on ordinary calls. An expired bearer must be an HTTP
+            # 401 so Sonos invokes refreshAuthToken and retries the request.
+            status = 401 if bearer is not None and error.code == 'AuthTokenExpired' else 500
             if error.code != 'NOT_LINKED_RETRY':
                 LOG.warning('Sonos SMAPI rejected: operation=%s code=%s reason=%s',
                             action if action in OPERATIONS else 'unknown', error.code, error.reason)
-                startup_log(action, 500, client, service_id=service_id)
-            return 500, fault(error.code)
+                startup_log(action, status, client, service_id=service_id)
+            return status, fault(error.code)
         except LookupError:
             startup_log(action, 500, client, service_id=service_id)
             LOG.warning('Sonos SMAPI rejected: operation=%s code=ItemNotFound',
