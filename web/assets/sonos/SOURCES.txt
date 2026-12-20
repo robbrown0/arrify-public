@@ -1,0 +1,9 @@
+Sonos monochrome assets use outlines from the repository's Outfit typeface at
+weight 600, under the SIL Open Font License. See ../fonts/outfit-OFL.txt.
+Service icons have a solid background; full-logo.svg and badge.svg are white
+outlines on transparent backgrounds. These SVG Basic 1.1 files contain no text,
+masks, embedded bitmaps or external resources.
+
+Sonos logo specifications: https://docs.sonos.com/docs/add-logos
+Search presentation: https://docs.sonos.com/docs/search
+Localization format: https://docs.sonos.com/docs/localization

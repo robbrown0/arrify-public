@@ -1,0 +1,11 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer"><title>Connect Arrify to Sonos</title><link rel="stylesheet" href="/sonos-link.css"></head>
+<body><main><img src="/sonos-assets/logo.png" alt="Arrify" width="80" height="80"><h1>Arrify on Sonos</h1>
+<p>Listen to your music on Sonos.</p><p id="server"></p><p id="status" role="status"></p>
+<form id="login" hidden><label>Username<input name="username" autocomplete="username" required></label>
+<label>Password<input name="password" type="password" autocomplete="current-password" required></label><button>Sign in</button></form>
+<section id="consent" hidden><p>Connect <strong id="account"></strong> to Sonos?</p>
+<p>Sonos will be able to browse your library and play your music. You can disconnect it from Arrify’s device sessions at any time.</p>
+<button id="connect">Connect to Sonos</button></section><p id="done" hidden>Connected. Close this window and return to Sonos.</p></main>
+<script src="/sonos-link.js" defer></script></body></html>

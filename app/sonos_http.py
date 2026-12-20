@@ -1,0 +1,161 @@
+"""Bounded HTTPS SMAPI, local browser consent and receiver media routes."""
+from contextlib import nullcontext
+from pathlib import Path
+import re
+from . import alexa_http
+from .http_client import rate_limit_client, secure_transport
+from .errors import HTTPError as Error
+from .sonos_auth import SonosAuthError
+from .sonos_service import MAX_REQUEST
+
+PREFIX = '/api/v1/sonos/'
+WEB = Path(__file__).resolve().parent.parent / 'web'
+ASSETS = {'service-logo-40.svg': 'image/svg+xml', 'service-logo-400.svg': 'image/svg+xml',
+          'full-logo.svg': 'image/svg+xml', 'badge.svg': 'image/svg+xml',
+          'localization.json': 'application/json', 'presentation.xml': 'text/xml'}
+
+
+def service(handler):
+    current = getattr(handler.server, 'sonos', None)
+    if current is None:
+        raise Error(503, 'Sonos is not enabled on this Arrify server.')
+    if not secure_transport(handler):
+        raise Error(400, 'Use HTTPS to connect Sonos.')
+    return current
+
+
+def radio_route(path):
+    return re.fullmatch(re.escape(PREFIX) + r'radio/v2\.1/([^/]{1,128})/(context|version|itemWindow|timePlayed)', path)
+
+
+def radio(handler, current, match, query, *, writing=False):
+    authorization = handler.headers.get('Authorization', '')
+    access = authorization[7:] if authorization.startswith('Bearer ') else authorization
+    try:
+        user = current.auth.bearer_identity(access)
+    except SonosAuthError:
+        handler.json({'error': 'authorization_required'}, 401)
+        return
+    current.a.rate_limit(('sonos-radio', user['id']), 180, 60)
+    container, action = match.groups()
+    if writing != (action == 'timePlayed'):
+        raise Error(405, 'Unsupported Sonos request method.')
+    if any(len(values) != 1 for values in query.values()):
+        raise Error(400, 'Invalid Sonos queue parameters.')
+    params = {key: values[0] for key, values in query.items()}
+    try:
+        queue = current.radio.session(user, container, handler.headers.get('X-Sonos-Playback-Id'),
+                                      create=not writing)
+        if action == 'context':
+            result = current.radio.context(user, queue)
+        elif action == 'version':
+            result = current.radio.versions(user, queue)
+        elif action == 'itemWindow':
+            result = current.radio.window(user, queue, params)
+        else:
+            result = current.radio.report(user, queue, handler.body(maximum=128000))
+        handler.json(result)
+    except LookupError:
+        raise Error(404, 'Sonos queue item not found.') from None
+    except (ValueError, TypeError, KeyError):
+        raise Error(400, 'Sonos queue request unavailable. Try again.') from None
+
+
+def reporting(handler, current):
+    authorization = handler.headers.get('Authorization', '')
+    access = authorization[7:] if authorization.startswith('Bearer ') else authorization
+    try:
+        user = current.auth.bearer_identity(access)
+    except SonosAuthError:
+        handler.json({'error': 'authorization_required'}, 401)
+        return
+    current.a.rate_limit(('sonos-report', user['id']), 180, 60)
+    try:
+        result = current.reporting.receive(user, handler.headers.get('X-Sonos-Playback-Id'),
+                                           handler.body(maximum=128000))
+        handler.json(result)
+    except (ValueError, TypeError, KeyError, LookupError):
+        raise Error(400, 'Invalid Sonos usage report.') from None
+
+
+def get(handler, path, query):
+    asset = path.removeprefix('/sonos-assets/') if path.startswith('/sonos-assets/') else None
+    if asset in ASSETS:
+        handler.send(200, (WEB / 'assets/sonos' / asset).read_bytes(), ASSETS[asset],
+                     {'Cache-Control': 'public, max-age=3600'})
+        return True
+    if path == '/sonos-assets/logo.png':
+        handler.send(200, (WEB / 'assets/icon-512.png').read_bytes(), 'image/png', {'Cache-Control': 'public, max-age=3600'})
+        return True
+    if path not in ('/sonos/link', '/sonos-link.js', '/sonos-link.css') and not path.startswith(PREFIX):
+        return False
+    current = service(handler)
+    match = radio_route(path)
+    if match:
+        radio(handler, current, match, query)
+    elif path == PREFIX + 'config':
+        handler.json({'service': 'arrify', 'sonos_version': 1, 'enabled': True, 'origin': current.auth.origin})
+    elif path == '/sonos/link':
+        if set(query) != {'code'} or len(query['code']) != 1:
+            raise Error(400, 'Open the connection link from Sonos.')
+        try:
+            with current.a.lock:
+                current.auth.pending(query['code'][0])
+        except SonosAuthError:
+            raise Error(400, 'This connection link expired. Start again in Sonos.') from None
+        handler.send(200, (WEB / 'sonos-link.html').read_bytes(), 'text/html; charset=utf-8',
+                     {'Referrer-Policy': 'no-referrer', 'Cache-Control': 'private, no-store'})
+    elif path in ('/sonos-link.js', '/sonos-link.css'):
+        handler.send(200, (WEB / path.lstrip('/')).read_bytes(),
+                     'text/javascript' if path.endswith('.js') else 'text/css')
+    else:
+        match = re.fullmatch(re.escape(PREFIX) + r'(audio|artwork)/([0-9]+)(\.mp3)?', path)
+        if not match:
+            raise Error(404, 'Sonos endpoint not found.')
+        role, tid = match[1], int(match[2])
+        if (role == 'audio') != bool(match[3]) or set(query) != {'grant'} or len(query['grant']) != 1:
+            raise Error(403, 'Invalid Sonos media link.')
+        token = query['grant'][0]
+        user = current.playback.stream_identity(token, tid, role)
+        current.a.rate_limit(('sonos-media', user['id']), 180, 60)
+        work = getattr(handler.server, 'playback_work', None)
+        with work.admit('media', user['id']) if work else nullcontext():
+            if role == 'artwork':
+                handler.artwork(tid, {'grant': ['sonos']})
+            else:
+                alexa_http.stream(handler, current, user['id'], token, tid)
+    return True
+
+
+def post(handler, path):
+    if not path.startswith(PREFIX):
+        return False
+    current = service(handler)
+    match = radio_route(path)
+    if path == PREFIX + 'reporting/v2.1/timePlayed':
+        reporting(handler, current)
+    elif match:
+        radio(handler, current, match, {}, writing=True)
+    elif path == PREFIX + 'smapi':
+        size = int(handler.headers.get('Content-Length', '0'))
+        if not 1 <= size <= MAX_REQUEST or handler.headers.get_content_type() != 'text/xml':
+            raise Error(400, 'Invalid Sonos request.')
+        current.a.rate_limit(('sonos-smapi', rate_limit_client(handler)), 180, 60)
+        raw = handler.rfile.read(size)
+        status, payload = current.dispatch(raw, handler.headers.get('SOAPAction', ''),
+                                           playback_id=handler.headers.get('X-Sonos-Playback-Id', 'smapi'))
+        handler.send(status, payload, 'text/xml; charset=utf-8', {'Cache-Control': 'private, no-store'})
+    elif path == PREFIX + 'authorize':
+        user = handler.identity(write=True)
+        token, kind = handler.token()
+        if kind != 'web':
+            raise Error(403, 'Connect Sonos from the signed-in browser.')
+        data = handler.body(maximum=4096)
+        current.a.rate_limit(('sonos-consent', user['id']), 12, 900)
+        try:
+            handler.json(current.auth.approve(data.get('code'), token))
+        except SonosAuthError:
+            raise Error(400, 'This connection link expired. Start again in Sonos.') from None
+    else:
+        raise Error(404, 'Sonos endpoint not found.')
+    return True

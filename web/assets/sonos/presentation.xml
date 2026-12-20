@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Presentation>
+  <PresentationMap type="Search">
+    <Match>
+      <SearchCategories>
+        <Category id="artists" mappedId="artists"/>
+        <Category id="albums" mappedId="albums"/>
+        <Category id="tracks" mappedId="tracks"/>
+        <Category id="playlists" mappedId="playlists"/>
+      </SearchCategories>
+    </Match>
+  </PresentationMap>
+</Presentation>

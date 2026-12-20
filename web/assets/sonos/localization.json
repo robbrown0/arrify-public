@@ -1,0 +1,12 @@
+{
+  "en-US": {
+    "common": {
+      "service-description": "Play the music, albums, playlists and channels from your Arrify server on Sonos.",
+      "service-promo": "Connect your Arrify account to listen to your own music on Sonos. An accessible Arrify server and an approved account are required."
+    },
+    "integration": {
+      "ARRIFY_LINK": "Connect to Arrify",
+      "ARRIFY_LIBRARY": "Your Arrify library"
+    }
+  }
+}

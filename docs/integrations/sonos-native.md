@@ -1,0 +1,122 @@
+# Native Sonos content service
+
+This opt-in development service uses Sonos SMAPI for browsing, linking and
+on-demand media, and Sonos Cloud Queue for generated channels. It does not
+require Lambda. The existing Alexa custom skill is independent. A content
+service registration alone does not connect an Alexa custom-skill request to a
+native Sonos session; that voice path remains a separate acceptance gate.
+
+## Enable an instance
+
+Set `ARRIFY_SONOS_CONFIG=/data/secrets/sonos-config.json` with this private file:
+
+```json
+{"enabled": true}
+```
+
+Use the same private-file permissions as the Alexa configuration. The server's
+existing public origin must be an accessible HTTPS origin. Disabling this
+optional service preserves existing Alexa and app playback. The database changes
+are additive and use separate Sonos sessions, media grants and queue tables.
+
+## Register a Sandbox
+
+Create a Content Integration **Sandbox** in the Sonos Developer portal. Use an
+integration ID owned by the operator, for example `com.example.arrify`, and a
+configuration label such as `Arrify Sandbox 1.0`. This identifier is not the
+numeric Sonos service ID and must not be substituted for one in playback APIs.
+
+For an enabled server at `https://music.example.com`, use:
+
+| Field | Value |
+| --- | --- |
+| Service name | Arrify |
+| Home page | `https://music.example.com` |
+| SMAPI endpoint | `https://music.example.com/api/v1/sonos/smapi` |
+| Secure SMAPI endpoint, if separate | The same HTTPS SMAPI URL |
+| Authentication | OAuth / browser account linking |
+| Polling interval | 120 seconds |
+| Radio endpoint | `https://music.example.com/api/v1/sonos/radio/v2.1` |
+| Reporting endpoint | `https://music.example.com/api/v1/sonos/reporting/v2.1` |
+| Presentation map | `https://music.example.com/sonos-assets/presentation.xml` |
+| Localization | `https://music.example.com/sonos-assets/localization.json` |
+| Android and iOS URL schemes | Blank; linking uses the browser |
+
+The radio endpoint receives `/<containerId>/context`, `/version`, `/itemWindow`
+and `/timePlayed`. The reporting endpoint receives `/timePlayed`. Do not enter
+a specific container ID, signed media URL or browser link code in the portal.
+
+Enable the manifest support, Extended Metadata, Extended Metadata for playlists
+and programs, `userInfo`, and Search capabilities. Use the standard search
+categories `artists`, `albums`, `tracks` and `playlists`, each mapped to the same
+identifier in this service. Keep **Requires authorization header** disabled for
+SMAPI: its SOAP login-token header is implemented; Cloud Queue and reporting
+already accept their separate HTTP bearer tokens. Do not advertise playlist
+editing, ratings, DRM, content filtering or other unimplemented capabilities.
+Universal Search requires Sonos Preview qualification; a Sandbox cannot establish
+that it works in the mobile app.
+
+The supplied Sonos SVG assets are available under `/sonos-assets/`:
+
+- `service-logo-40.svg` and `service-logo-400.svg`: solid-background service logos.
+- `full-logo.svg`: white outlined wordmark, 20 px high.
+- `badge.svg`: white outlined badge, 40 by 40 px.
+
+They use the repository's licensed Outfit typeface and contain no embedded fonts,
+scripts, external resources, text elements or masks. Add legacy PNG variants
+before qualifying legacy desktop/S1 controllers. The normal Arrify app icon is
+unchanged. See the asset `SOURCES.txt` and Outfit license.
+
+Save each section. Add the **Sonos ID** from the test controller to Service
+Deployment Settings, save, then use Service Configuration **Refresh** and **Send**.
+Allow up to ten minutes for activation. The service is visible only to the
+selected test controllers. Keep the integration in Sandbox until acceptance is
+complete; do not convert an unqualified draft to Production.
+
+## Account and queue ownership
+
+The browser signs into this Arrify instance and obtains explicit consent. The
+hidden device proof stays with the requesting Sonos player. Tokens are bound to
+that household and Arrify account, expire, refresh across household players, and
+are independently revocable from Arrify device sessions. Password changes,
+account freeze and session revocation invalidate linked media.
+
+Main and demo instances have separate accounts, content IDs, tokens and queues.
+Use separate configurations and relink when testing another origin. This service
+does not merge libraries, forward a household token to another server, or create
+a publisher-funded relay for independent installations.
+
+Sonos owns finite playlist and album queues. Generated channels keep durable
+bounded windows with unique occurrence IDs, retain previous items, and expand
+when Sonos requests more. Prefetch retries do not advance the cursor. Media URLs
+stay stable across seek and coordinator changes, renew on authenticated requests,
+support HEAD/ranges, and check live revocation while streaming. Browsing and
+media downloads do not count as listening.
+
+Usage receipts are asynchronous and can arrive after a source change. They are
+stored separately from current-playback monitoring, controls and listening
+history. A receipt or HTTP request must not make EdgeWatch report an active
+speaker; current status requires an authorized receiver/session signal.
+
+## Qualification gates
+
+Protocol tests cover linking, refresh, revocation, household/account fences,
+private playlist visibility, album order, metadata, bounded paging, native media
+ranges, stable seek URIs, delayed reporting and more than two channel items.
+Responses must also validate against the official Sonos WSDL.
+
+Before release, verify real registered-service browsing, linking, native metadata,
+title/artist/album/art/timeline in the Sonos app and Apple remote controls,
+multi-track playback, playlist endings, channels, Next/Previous/Seek/Pause/Resume,
+source takeover, coordinator/group changes, server restart and token renewal.
+Then qualify the spoken Alexa and routine paths against the same native sessions.
+An isolated SOAP queue probe or successful audio GET does not satisfy these gates.
+
+Sources: [Sandbox testing](https://docs.sonos.com/docs/test-your-service),
+[browser linking](https://docs.sonos.com/docs/add-browser-authentication),
+[token refresh](https://docs.sonos.com/docs/use-authentication-tokens),
+[stable media URIs](https://docs.sonos.com/docs/getmediauri),
+[programmed radio](https://docs.sonos.com/docs/add-programmed-radio),
+[reporting](https://docs.sonos.com/docs/add-reporting),
+[capabilities](https://docs.sonos.com/docs/add-capabilities),
+[logos](https://docs.sonos.com/docs/add-logos).

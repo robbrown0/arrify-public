@@ -1,0 +1,135 @@
+"""SMAPI protocol tests using real linked accounts and private playlists."""
+from xml.etree import ElementTree as E
+from app.playlists import Playlists
+from app.sonos_service import SonosService, SOAP, NS
+from test_sonos_auth import SonosFixture
+
+
+def request(action, args=None, credentials=None):
+    root = E.Element('{' + SOAP + '}Envelope')
+    if credentials:
+        head = E.SubElement(root, '{' + SOAP + '}Header')
+        login = E.SubElement(E.SubElement(head, '{' + NS + '}credentials'), '{' + NS + '}loginToken')
+        for key, value in credentials.items():
+            E.SubElement(login, '{' + NS + '}' + key).text = value
+    node = E.SubElement(E.SubElement(root, '{' + SOAP + '}Body'), '{' + NS + '}' + action)
+    for key, value in (args or {}).items():
+        E.SubElement(node, '{' + NS + '}' + key).text = str(value)
+    return E.tostring(root)
+
+
+class SonosServiceTests(SonosFixture):
+    def setUp(self):
+        super().setUp()
+        self.service = SonosService(self.s, 'https://music.example.com', now=lambda: self.clock)
+        self.credentials = self.connect()
+        self.login = {'token': self.credentials['authToken'], 'key': self.credentials['privateKey'], 'householdId': self.household}
+
+    def call(self, action, args=None, *, credentials=None, playback='playback-one'):
+        status, raw = self.service.dispatch(request(action, args, credentials or self.login),
+                                            NS + '#' + action, playback_id=playback)
+        return status, E.fromstring(raw)
+
+    @staticmethod
+    def find(root, key):
+        return root.findtext('.//{' + NS + '}' + key)
+
+    def test_root_browse_and_track_pagination_have_stable_unique_native_ids(self):
+        status, root = self.call('getMetadata', {'id': 'root', 'count': 10})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.find(root, 'total'), '5')
+        status, first = self.call('getMetadata', {'id': 'tracks', 'index': 0, 'count': 2})
+        status, last = self.call('getMetadata', {'id': 'tracks', 'index': 2, 'count': 2})
+        ids = [n.text for r in (first, last) for n in r.findall('.//{' + NS + '}mediaMetadata/{' + NS + '}id')]
+        self.assertEqual(len(ids), 3)
+        self.assertEqual(len(set(ids)), 3)
+        self.assertTrue(all(len(ident) <= 128 for ident in ids))
+        self.assertEqual(self.a.db.execute('SELECT count(*) FROM history').fetchone()[0], 0)
+
+    def test_private_playlist_contents_keep_order_and_reject_another_account(self):
+        playlist = Playlists(self.a, self.library).edit(self.uid,
+            {'name': 'Private night mix', 'track_ids': [2, 1, 3], 'visibility': 'private'})['id']
+        ident = self.service.object_id('playlist', playlist)
+        status, content = self.call('getMetadata', {'id': ident, 'recursive': 'true'})
+        self.assertEqual(status, 200)
+        titles = [n.text for n in content.findall('.//{' + NS + '}mediaMetadata/{' + NS + '}title')]
+        self.assertEqual(titles, ['Second song', 'First song', 'Other song'])
+        link = self.sonos.begin(self.household)
+        web = self.a.login('bobby', 'correct horse battery staple')
+        self.sonos.approve(link['linkCode'], web)
+        other = self.sonos.poll(link['linkCode'], link['linkDeviceId'], self.household)
+        login = {'token': other['authToken'], 'key': other['privateKey'], 'householdId': self.household}
+        self.assertEqual(self.call('getMetadata', {'id': ident}, credentials=login)[0], 500)
+        _, root = self.call('getMetadata', {'id': 'playlists'}, credentials=login)
+        self.assertNotIn('Private night mix', E.tostring(root, encoding='unicode'))
+
+    def test_playback_metadata_includes_actual_duration_artist_album_and_scoped_art(self):
+        self.library.technical = lambda tid: {'duration': 31.2}
+        self.library.tracks[1]['title'] = 'One & <two>'
+        ident = self.service.object_id('track', 1)
+        status, root = self.call('getMediaMetadata', {'id': ident})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.find(root, 'title'), 'One & <two>')
+        self.assertEqual(self.find(root, 'artist'), 'Artist One')
+        self.assertEqual(self.find(root, 'album'), 'First album')
+        self.assertEqual(self.find(root, 'duration'), '31')
+        self.assertTrue(self.find(root, 'albumArtURI').startswith('https://music.example.com/api/v1/sonos/artwork/1?'))
+
+    def test_media_uri_is_retried_for_seek_without_restarting_a_queue_or_counting_listening(self):
+        ident = self.service.object_id('track', 1)
+        _, first = self.call('getMediaURI', {'id': ident, 'action': 'EXPLICIT:PLAY'})
+        _, second = self.call('getMediaURI', {'id': ident, 'action': 'EXPLICIT:SEEK'})
+        self.assertEqual(self.find(first, 'getMediaURIResult'), self.find(second, 'getMediaURIResult'))
+        self.assertEqual(self.a.db.execute('SELECT count(*) FROM history').fetchone()[0], 0)
+
+    def test_expired_credentials_return_the_documented_retry_with_refreshed_tokens(self):
+        self.clock += 3601
+        status, root = self.call('getMetadata', {'id': 'root'})
+        self.assertEqual(status, 500)
+        self.assertEqual(root.findtext('.//faultcode'), 'Client.TokenRefreshRequired')
+        self.login['token'] = self.find(root, 'authToken')
+        self.assertEqual(self.call('getMetadata', {'id': 'root'})[0], 200)
+
+    def test_user_playlist_versions_change_on_edit_and_do_not_reuse_a_prior_value(self):
+        playlists = Playlists(self.a, self.library)
+        pid = playlists.edit(self.uid, {'name': 'One', 'track_ids': [1], 'visibility': 'private'})['id']
+        _, root = self.call('getLastUpdate')
+        before = self.find(root, 'favorites')
+        playlists.edit(self.uid, {'id': pid, 'name': 'Two'})
+        _, root = self.call('getLastUpdate')
+        self.assertNotEqual(before, self.find(root, 'favorites'))
+        playlists.edit(self.uid, {'id': pid, 'name': 'One'})
+        _, root = self.call('getLastUpdate')
+        self.assertNotEqual(before, self.find(root, 'favorites'))
+
+    def test_unsafe_xml_mismatched_actions_missing_authorization_and_unbounded_pages_fail(self):
+        status, raw = self.service.dispatch(b'<!DOCTYPE x [<!ENTITY a "x">]><x/>', NS + '#getMetadata')
+        self.assertEqual(status, 500)
+        self.assertNotIn(b'<!DOCTYPE', raw)
+        self.assertEqual(self.service.dispatch(request('getMetadata'), NS + '#getMediaURI')[0], 500)
+        self.assertEqual(self.service.dispatch(request('getMetadata', {'id': 'root'}), NS + '#getMetadata')[0], 500)
+        self.assertEqual(self.call('getMetadata', {'id': 'tracks', 'count': 10001})[0], 500)
+        self.assertEqual(self.call('getMetadata', {'id': 'tracks', 'index': -1})[0], 500)
+
+    def test_account_matching_and_more_info_use_native_metadata_without_exposing_credentials(self):
+        status, root = self.call('getUserInfo')
+        self.assertEqual(status, 200)
+        self.assertEqual(self.find(root, 'userIdHashCode'), self.credentials['userInfo']['userIdHashCode'])
+        ident = self.service.object_id('track', 1)
+        status, root = self.call('getExtendedMetadata', {'id': ident})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.find(root, 'title'), 'First song')
+        self.assertIsNone(self.find(root, 'authToken'))
+        status, root = self.call('getExtendedMetadata', {'id': self.service.object_id('album', 'album-one')})
+        self.assertEqual(status, 200)
+        collection = root.find('.//{' + NS + '}mediaCollection')
+        self.assertEqual(collection.get('readOnly'), 'true')
+
+    def test_album_tracks_follow_disc_and_track_order(self):
+        self.library.tracks[1].update(disc_number='1/2', track_number='9/12')
+        self.library.tracks[2].update(disc_number='1/2', track_number='2/12')
+        ident = self.service.object_id('album', 'album-one')
+        status, root = self.call('getMetadata', {'id': ident})
+        self.assertEqual(status, 200)
+        titles = [node.text for node in root.findall('.//{' + NS + '}mediaMetadata/{' + NS + '}title')]
+        self.assertEqual(titles, ['Second song', 'First song'])

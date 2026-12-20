@@ -139,15 +139,22 @@ must use a real queue, preserving skips and track metadata; do not label an
 on-demand track list as a live stream to avoid implementing queue semantics.
 [Stream URL API](https://docs.sonos.com/reference/playbacksession-loadstreamurl-sessionid)
 
-Hardware feasibility was checked on Office with a separate, nondefault native
-Sonos queue and four generated 12-second MP3 tones. All four naturally advanced;
-the receiver returned title, artist, album, artwork and duration for each. Next,
-Previous, pause/resume and a six-second seek were confirmed by read-back. The
-household default queue was not cleared. The generated queue was cleared and
-playback stopped afterward. This was a device SOAP feasibility probe, not the
-production Cloud Queue API, an audible human acceptance test, a spoken Alexa
-test or proof of iOS Control Center presentation. It is not deployed as a public
-native Sonos integration.
+Hardware feasibility was checked on Office with separate, nondefault native
+Sonos queues and generated MP3 tones. Two extended runs each naturally advanced
+through twelve items, at twelve and thirty seconds per item. The receiver
+returned title, artist, album, artwork and duration. Earlier Next, Previous,
+pause/resume and a six-second seek were confirmed by read-back. The user then
+confirmed the full title/artist/album/artwork/timeline UI in the iPad remote
+player, with a screenshot. This does not establish iPhone presentation or a
+spoken Alexa path. The household default queue was not cleared; each test stopped
+and cleared only its own nondefault queue afterward.
+
+The opt-in [native Sonos service](sonos-native.md) now implements household linking,
+SMAPI browse/search/metadata/media, native on-demand queue content, and programmed
+radio windows/reporting. It is development infrastructure pending registered
+service and voice qualification. SOAP feasibility probes, protocol tests and
+screenshots do not establish a production Cloud Queue integration or a public
+native service release.
 
 ## Apple system controls
 

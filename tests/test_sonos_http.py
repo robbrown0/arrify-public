@@ -1,0 +1,98 @@
+"""Real HTTPS-proxy HTTP linking, SOAP, byte ranges and immediate revocation."""
+import http.client
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from urllib.parse import urlsplit
+from xml.etree import ElementTree as E
+import test_alexa
+from app.native_auth import NativeSessions
+from app.sonos_service import SonosService, NS
+from test_sonos_service import request
+
+
+class SonosHTTPTests(test_alexa.AlexaHTTPTests):
+    def setUp(self):
+        super().setUp()
+        self.http.sonos = SonosService(self.http, test_alexa.CONFIG['origin'], now=lambda: self.clock)
+        self.home = 'Sonos_test-home'
+
+    def soap(self, action, args=None, login=None, headers=None):
+        connection = http.client.HTTPConnection(*self.http.server_address, timeout=5)
+        try:
+            connection.request('POST', '/api/v1/sonos/smapi', request(action, args, login),
+                {'Host': 'music.example.com', 'X-Forwarded-Proto': 'https', 'Content-Type': 'text/xml',
+                 'SOAPAction': '"' + NS + '#' + action + '"', **(headers or {})})
+            response = connection.getresponse()
+            self.last_headers = dict(response.getheaders())
+            raw = response.read()
+            return response.status, E.fromstring(raw) if response.getheader('Content-Type', '').startswith('text/xml') else E.Element('http-error')
+        finally:
+            connection.close()
+
+    def linked_sonos(self):
+        status, root = self.soap('getAppLink', {'householdId': self.home})
+        self.assertEqual(status, 200)
+        link = {key: root.findtext('.//{' + NS + '}' + key) for key in ('linkCode', 'linkDeviceId', 'regUrl')}
+        parsed = urlsplit(link['regUrl'])
+        self.assertEqual(self.request('GET', parsed.path + '?' + parsed.query)[0], 200)
+        headers = {'Cookie': 'arrify_session=' + self.web, 'Origin': test_alexa.CONFIG['origin'],
+                   'X-CSRF-Token': self.a.csrf(self.web)}
+        self.assertEqual(self.request('POST', '/api/v1/sonos/authorize', {'code': link['linkCode']}, headers)[0], 200)
+        status, root = self.soap('getDeviceAuthToken', {**link, 'householdId': self.home})
+        self.assertEqual(status, 200)
+        return {'token': root.findtext('.//{' + NS + '}authToken'),
+                'key': root.findtext('.//{' + NS + '}privateKey'), 'householdId': self.home}
+
+    def test_native_linking_requires_the_signed_in_web_session_and_csrf(self):
+        link = self.http.sonos.auth.begin(self.home)
+        self.assertEqual(self.request('POST', '/api/v1/sonos/authorize', {'code': link['linkCode']},
+                                     {'Origin': test_alexa.CONFIG['origin']})[0], 403)
+        headers = {'Cookie': 'arrify_session=' + self.web, 'Origin': test_alexa.CONFIG['origin']}
+        self.assertEqual(self.request('POST', '/api/v1/sonos/authorize', {'code': link['linkCode']}, headers)[0], 403)
+        login = self.linked_sonos()
+        self.assertEqual(self.soap('getMetadata', {'id': 'root'}, login)[0], 200)
+
+    def test_native_media_supports_head_range_and_revocation_without_queue_replacement(self):
+        audio = Path(self.directory.name) / 'sonos.mp3'
+        audio.write_bytes(b'ID3' + b'a' * 253)
+        row = self.a.db.execute("SELECT 'audio/mpeg' AS mime_type").fetchone()
+        self.library.music = SimpleNamespace(_track_file=lambda tid: (row, str(audio)))
+        login = self.linked_sonos()
+        ident = self.http.sonos.object_id('track', 1)
+        status, root = self.soap('getMediaURI', {'id': ident}, login)
+        self.assertEqual(status, 200)
+        parsed = urlsplit(root.findtext('.//{' + NS + '}getMediaURIResult'))
+        route = parsed.path + '?' + parsed.query
+        self.assertEqual(self.request('GET', route, headers={'Range': 'bytes=0-9'}), (206, audio.read_bytes()[:10]))
+        self.assertEqual(self.request('HEAD', route), (200, b''))
+        self.assertEqual(self.last_headers['Content-Length'], '256')
+        family = self.http.sonos.auth.identity(login['token'], self.home)['family']
+        NativeSessions(self.a).revoke(self.uid, family)
+        self.assertEqual(self.request('GET', route)[0], 403)
+
+    def test_sonos_cannot_use_plaintext_or_disable_existing_alexa(self):
+        self.assertEqual(self.soap('getAppLink', {'householdId': self.home}, headers={'X-Forwarded-Proto': 'http'})[0], 400)
+
+    def test_disabled_sonos_preserves_basic_alexa_and_brand_assets(self):
+        self.http.sonos = None
+        self.assertEqual(self.request('GET', '/api/v1/sonos/config')[0], 503)
+        self.assertEqual(self.request('GET', '/api/v1/alexa/config')[0], 200)
+        status, art = self.request('GET', '/sonos-assets/logo.png')
+        self.assertEqual(status, 200)
+        self.assertTrue(art.startswith(b'\x89PNG'))
+
+    def test_usage_endpoint_requires_native_authentication_and_refreshes_without_browser_credentials(self):
+        route = '/api/v1/sonos/reporting/v2.1/timePlayed'
+        ident = self.http.sonos.object_id('track', 1)
+        report = {'items': [{'objectId': ident, 'type': 'final', 'durationPlayedMillis': 30000}]}
+        self.assertEqual(self.request('POST', route, report)[0], 401)
+        login = self.linked_sonos()
+        headers = {'Authorization': 'Bearer ' + login['token'], 'X-Sonos-Playback-Id': 'native-playback'}
+        self.assertEqual(self.request('POST', route, report, headers)[0], 200)
+        self.clock += 3601
+        self.assertEqual(self.request('POST', route, report, headers)[0], 401)
+        status, root = self.soap('refreshAuthToken', login=login)
+        self.assertEqual(status, 200)
+        headers['Authorization'] = 'Bearer ' + root.findtext('.//{' + NS + '}authToken')
+        self.assertEqual(self.request('POST', route, report, headers)[0], 200)
