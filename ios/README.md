@@ -384,11 +384,12 @@ complete app/core summaries and both UI shard audits on iPhone and iPad. Neither
 legacy combined-test success banner nor a diagnostic run qualifies this source.
 The CI sequence preserves all test selections and execution allowances.
 
-The device-place audiobook recovery tests record the real AVPlayer position when
-playback starts and compare it with the acknowledged selected place. They retain
+The device-place audiobook recovery tests record the real AVPlayer position at
+the existing audio-activation boundary, after its seek completes and before
+playback starts, and compare it with the acknowledged selected place. They retain
 continued native clock advancement and reconnect assertions. Checking that start
 position avoids confusing audio played during an awaited save with adoption of a
-different saved place. The recorder forwards normal native playback.
+different saved place. The player keeps its normal native implementation.
 
 ### Separate design: offline queue continuity (not implemented)
 
