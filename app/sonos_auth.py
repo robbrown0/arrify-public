@@ -173,7 +173,11 @@ class SonosAuth:
             row = self.a.db.execute('''SELECT f.user_id,f.id family,x.expires,h.household FROM sonos_access x
                 JOIN native_families f ON f.id=x.family JOIN sonos_families h ON h.family=f.id
                 WHERE x.digest=?''', (self.a.digest(access),)).fetchone()
-            if (not row or not hmac.compare_digest(row['household'], target)
+            if not row:
+                # A different player may have refreshed and pruned this old
+                # access row. A SOAP refresh key can still prove the link.
+                raise SonosAuthError(reason='access-token-unknown')
+            if (not hmac.compare_digest(row['household'], target)
                     or not self.family_valid(row['user_id'], row['family'])):
                 raise SonosAuthError()
             if row['expires'] <= int(self.now()):

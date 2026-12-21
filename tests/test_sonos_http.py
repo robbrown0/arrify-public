@@ -159,6 +159,21 @@ class SonosHTTPTests(test_alexa.AlexaHTTPTests):
         fresh = root.findtext('.//{' + NS + '}authToken')
         self.assertEqual(self.soap('getMetadata', {'id': 'root'}, headers={'Authorization': 'Bearer ' + fresh})[0], 200)
 
+    def test_pruned_soap_credentials_refresh_and_failed_private_key_requires_reauthorization(self):
+        login = self.linked_sonos()
+        self.clock += 3 * 3600
+        self.assertEqual(self.soap('refreshAuthToken', login=login)[0], 200)
+        status, root = self.soap('getMetadata', {'id': 'root'}, login)
+        self.assertEqual(status, 500)
+        self.assertEqual(root.findtext('.//faultcode'), 'Client.TokenRefreshRequired')
+        renewed = {**login, 'token': root.findtext('.//{' + NS + '}authToken')}
+        self.assertEqual(self.soap('getMetadata', {'id': 'root'}, renewed)[0], 200)
+        self.clock += 3601
+        status, root = self.soap('getMetadata', {'id': 'root'}, {**renewed, 'key': 'x' * 43},
+            headers={'Authorization': 'Bearer ' + renewed['token']})
+        self.assertEqual(status, 500)
+        self.assertEqual(root.findtext('.//faultcode'), 'Client.AuthTokenExpired')
+
     def test_category_images_are_public_native512px_tiles(self):
         for name in ('tracks', 'artists', 'albums', 'playlists', 'channels'):
             status, raw = self.request('GET', '/sonos-assets/category-' + name + '.png?v=browse-v1')
@@ -338,6 +353,59 @@ class SonosHTTPTests(test_alexa.AlexaHTTPTests):
         self.assertTrue(all(item['track']['durationMillis'] > 0 for item in json.loads(body)['items']))
         self.assertEqual(self.a.db.execute('SELECT count(*) FROM sonos_radio_sessions').fetchone()[0], 1)
         self.assertEqual(self.a.db.execute('SELECT count(*) FROM speaker_queues').fetchone()[0], 1)
+        self.assertEqual(self.a.db.execute('SELECT count(*) FROM history').fetchone()[0], 0)
+
+    def test_radio_refresh_retries_keep_occurrences_and_reports_idempotent(self):
+        self.library.music = SimpleNamespace(
+            playlist_definitions=[{'slug': 'the-spectrum', 'name': 'The Spectrum', 'section': 'channels'}],
+            collection_section=lambda slug: 'channels', playback_channel_tracks=lambda slug: [1, 2, 3],
+            radio_pick=lambda slug, history, candidates: history[-1] % 3 + 1 if history else 1)
+        login = self.linked_sonos()
+        radio = self.http.sonos.radio
+        user = self.http.sonos.auth.identity(login['token'], self.home)
+        container = radio.program(user, radio.channels(user)[0])['id']
+        base = '/api/v1/sonos/radio/v2.1/' + quote(container, safe='')
+        headers = {'Authorization': 'Bearer ' + login['token'], 'X-Sonos-Playback-Id': 'refresh-radio'}
+        def read(path):
+            status, raw = self.request('GET', path, headers=headers)
+            self.assertEqual(status, 200)
+            return json.loads(raw)
+        context = read(base + '/context?contextVersion=&queueVersion=')
+        load = base + '/itemWindow?' + urlencode({'reason': 'load', 'isExplicit': 'true',
+            'itemId': '', 'contextVersion': context['contextVersion'], 'queueVersion': '',
+            'upcomingWindowSize': 2})
+        window = read(load)
+        first, second = [item['id'] for item in window['items'][:2]]
+        next_window = base + '/itemWindow?' + urlencode({'itemId': second, 'isExplicit': 'true',
+            'reason': 'refresh', 'previousWindowSize': 1, 'upcomingWindowSize': 1})
+        expected = read(next_window)
+        report = {'reportId': 'skipped-first', 'items': [
+            {'id': first, 'type': 'final', 'durationPlayedMillis': 30000, 'wasSkipped': True}]}
+        self.assertEqual(self.request('POST', base + '/timePlayed', report, headers), (204, b''))
+        # Ordinary browser logout must not revoke the separate Sonos family.
+        from app.listening import Listening
+        Listening(SimpleNamespace(a=self.a, load=lambda uid: {'current': None, 'position': 0})).logout(
+            self.uid, {}, self.a.digest(self.web))
+        for elapsed in (3601, 3601, 3601):
+            self.clock += elapsed
+            for path in ('/api/v1/sonos/browse', base + '/context', base + '/version', next_window):
+                self.assertEqual(self.request('GET', path, headers=headers)[0], 401)
+            self.assertEqual(self.request('POST', base + '/timePlayed', report, headers)[0], 401)
+            # Model a lost refresh reply followed by another controller retry.
+            self.assertEqual(self.soap('refreshAuthToken', login=login)[0], 200)
+            status, response = self.soap('refreshAuthToken', login=login)
+            self.assertEqual(status, 200)
+            self.assertEqual(response.findtext('.//{' + NS + '}privateKey'), login['key'])
+            headers['Authorization'] = 'Bearer ' + response.findtext('.//{' + NS + '}authToken')
+            self.assertEqual(read(next_window), expected)
+            self.assertEqual(read(load), window)
+            for path in ('/api/v1/sonos/browse', base + '/context', base + '/version'):
+                read(path)
+            self.assertEqual(self.request('POST', base + '/timePlayed', report, headers), (204, b''))
+        self.assertTrue(all(item['track']['durationMillis'] > 0 for item in expected['items']))
+        self.assertEqual(self.a.db.execute('SELECT count(*) FROM sonos_families').fetchone()[0], 1)
+        self.assertEqual(self.a.db.execute('SELECT count(*) FROM sonos_radio_sessions').fetchone()[0], 1)
+        self.assertEqual(self.a.db.execute('SELECT count(*) FROM sonos_usage_reports').fetchone()[0], 1)
         self.assertEqual(self.a.db.execute('SELECT count(*) FROM history').fetchone()[0], 0)
 
     def test_channel_images_are_public_pngs_versioned_from_existing_instance_artwork(self):

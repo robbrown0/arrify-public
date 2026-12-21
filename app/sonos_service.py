@@ -475,9 +475,15 @@ class SonosService:
                 try:
                     user = self.request_identity(login, bearer, household_id)
                 except SonosAuthError as error:
-                    if error.code == 'AuthTokenExpired' and login.get('key'):
+                    if (error.code == 'AuthTokenExpired' or error.reason == 'access-token-unknown') and login.get('key'):
                         startup_log(action, 500, client)
-                        return 500, fault('TokenRefreshRequired', self.auth.refresh(login['key'], login['householdId']))
+                        try:
+                            renewed = self.auth.refresh(login['key'], login['householdId'])
+                        except SonosAuthError:
+                            # A supplied refresh key that fails validation is
+                            # a terminal link failure, even with a bearer header.
+                            return 500, fault('AuthTokenExpired')
+                        return 500, fault('TokenRefreshRequired', renewed)
                     raise
                 if action in ('getMetadata', 'search'):
                     term = args.get('term') if action == 'search' else None

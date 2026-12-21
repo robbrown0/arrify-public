@@ -176,6 +176,17 @@ pruned after a different player refreshed. Sonos calls `refreshAuthToken` with
 its private key, then retries the resource request once. SOAP credentials retain
 the `TokenRefreshRequired` flow with replacement credentials in the fault detail.
 A failed private-key refresh returns `Client.AuthTokenExpired` to request manual
+reauthorization. SOAP requests whose old access rows were pruned can still use
+their household-bound private key to obtain `TokenRefreshRequired`; an invalid
+private key remains a terminal SOAP fault even when a bearer header is present.
+
+Tests exercise concurrent controller/player refresh, lost replies across a token
+window boundary, database close/reopen, actual freeze/unfreeze and password reset,
+and renewal/retry across Browse and all four Cloud Queue endpoints. Retrying
+resource requests preserves occurrences and deduplicates usage reports. These
+checks do not establish physical Sonos app acceptance.
+
+An irrecoverable link requires manual
 authorization. Transient resource failures must not be misreported as revoked
 credentials.
 

@@ -1,5 +1,8 @@
 """Real account/session tests for household-bound Sonos browser authentication."""
 from unittest.mock import patch
+from concurrent.futures import ThreadPoolExecutor
+import tempfile
+from app.accounts import Accounts
 from urllib.parse import parse_qs, urlsplit
 from app.alexa_auth import OAuthError
 from app.native_auth import NativeSessions
@@ -20,6 +23,67 @@ class SonosFixture(Fixture):
 
 
 class SonosAuthenticationTests(SonosFixture):
+    def test_concurrent_refresh_lost_reply_and_window_boundary_preserve_identity(self):
+        issued = self.connect()
+        original = self.sonos.identity(issued['authToken'], self.household)
+        self.clock += ACCESS_SECONDS + 1
+        # Several controllers/players can retry a refresh whose reply was lost.
+        with ThreadPoolExecutor(max_workers=8) as workers:
+            replies = list(workers.map(lambda _: self.sonos.refresh(
+                issued['privateKey'], self.household), range(16)))
+        self.assertTrue(all(reply == replies[0] for reply in replies))
+        self.clock = (self.clock // 1800 + 1) * 1800
+        later = self.sonos.refresh(issued['privateKey'], self.household)
+        for reply in (replies[0], later):
+            self.assertEqual(self.sonos.identity(reply['authToken'], self.household), original)
+            self.assertEqual(reply['userInfo'], issued['userInfo'])
+            self.assertEqual(reply['privateKey'], issued['privateKey'])
+        self.assertEqual(self.a.db.execute('SELECT count(*) FROM sonos_families').fetchone()[0], 1)
+
+    def test_database_reopen_and_unrelated_login_cleanup_retain_link(self):
+        issued = self.connect()
+        original = self.sonos.identity(issued['authToken'], self.household)
+        self.a.db.execute('DELETE FROM sessions WHERE digest=?', (self.a.digest(self.web),))
+        self.a.db.close()
+        reopened = Accounts(self.directory.name)
+        self.addCleanup(reopened.db.close)
+        self.clock += 401 * 86400
+        with patch('app.accounts.time.time', return_value=self.clock):
+            reopened.login('bobby', 'correct horse battery staple')
+        restarted = SonosAuth(reopened, CONFIG['origin'], now=lambda: self.clock)
+        fresh = restarted.refresh(issued['privateKey'], self.household)
+        self.assertEqual(restarted.identity(fresh['authToken'], self.household), original)
+        self.assertEqual(fresh['userInfo'], issued['userInfo'])
+        with tempfile.TemporaryDirectory() as directory:
+            unrelated = Accounts(directory)
+            try:
+                other = SonosAuth(unrelated, CONFIG['origin'], now=lambda: self.clock)
+                with self.assertRaises(SonosAuthError):
+                    other.refresh(issued['privateKey'], self.household)
+                with self.assertRaises(SonosAuthError):
+                    other.bearer_identity(fresh['authToken'])
+            finally:
+                unrelated.db.close()
+
+    def test_account_freeze_unfreeze_and_password_reset_do_not_restore_links(self):
+        issued = self.connect()
+        self.a.manage_user(self.other, {'id': self.uid, 'action': 'freeze'})
+        self.a.manage_user(self.other, {'id': self.uid, 'action': 'unfreeze'})
+        restarted = SonosAuth(self.a, CONFIG['origin'], now=lambda: self.clock)
+        with self.assertRaises(SonosAuthError):
+            restarted.refresh(issued['privateKey'], self.household)
+        self.web = self.a.login('alice', 'correct horse battery staple')
+        self.link = self.sonos.begin(self.household)
+        replacement = self.connect()
+        self.a.enable_recovery('alice')
+        self.a.finish_recovery(self.a.claim_recovery(), 'another correct horse battery staple')
+        restarted = SonosAuth(self.a, CONFIG['origin'], now=lambda: self.clock)
+        for credentials in (issued, replacement):
+            with self.assertRaises(SonosAuthError):
+                restarted.refresh(credentials['privateKey'], self.household)
+            with self.assertRaises(SonosAuthError):
+                restarted.bearer_identity(credentials['authToken'])
+
     def test_browser_never_receives_device_proof_and_pending_poll_has_retry_fault(self):
         query = parse_qs(urlsplit(self.link['regUrl']).query)
         self.assertEqual(query, {'code': [self.link['linkCode']]})
