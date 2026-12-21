@@ -5,6 +5,7 @@ from concurrent.futures import Future
 from contextlib import closing
 import hmac
 import json
+import logging
 import math
 from pathlib import Path
 import secrets
@@ -13,6 +14,8 @@ import threading
 import time
 from urllib.parse import urlencode
 from .sonos_auth import SECRET, SonosAuthError
+
+LOG = logging.getLogger(__name__)
 
 MEDIA_SECONDS = 2 * 86400
 MAX_LINKS = 8192
@@ -33,6 +36,7 @@ class SonosMedia:
         self.duration_reads, self.duration_queue = {}, deque()
         self.duration_failures = OrderedDict()
         self.duration_thread, self.duration_closed = None, False
+        self.duration_active, self.duration_priority_thread = None, None
         with self.a.lock:
             self.a.db.execute('''CREATE TABLE IF NOT EXISTS sonos_media_links(
                 id TEXT PRIMARY KEY, family TEXT NOT NULL REFERENCES native_families(id) ON DELETE CASCADE,
@@ -118,19 +122,39 @@ class SonosMedia:
                 key, future, reader = self.duration_queue.popleft()
                 if not future.set_running_or_notify_cancel():
                     continue
-            # Library.technical owns its revision-aware cache. No scheduler,
-            # accounts, index or music lock is held across its file/tag reads.
+                self.duration_active = key
+            self._duration_read(key, future, reader)
+            with self.duration_lock:
+                self.duration_active = None
+
+    def _duration_read(self, key, future, reader):
+        # Duration-only content reading avoids unrelated quality work and its
+        # global catalog/index locks. The ordinary reader remains a fallback
+        # for library adapters without a revision-aware local audio catalog.
+        started, source = time.monotonic(), 'content'
+        try:
             try:
-                try:
-                    details = reader(key[0])
-                except Exception:
-                    details = {}
-                if not isinstance(details, dict) or not self.duration(details.get('duration')):
-                    from .sonos_duration import recover
-                    details = recover(self.s.library, key[0], key[1], self.duration)
-                future.set_result(details)
-            except BaseException as error:
-                future.set_exception(error)
+                from .sonos_duration import recover
+                details = recover(self.s.library, key[0], key[1], self.duration)
+            except Exception:
+                details = {}
+            if not isinstance(details, dict) or not self.duration(details.get('duration')):
+                source = 'library'
+                details = reader(key[0])
+            future.set_result(details)
+        except BaseException as error:
+            future.set_exception(error)
+        finally:
+            queued = started - getattr(future, '_sonos_queued_at', started)
+            elapsed = time.monotonic() - started
+            if queued > .5 or elapsed > .5:
+                LOG.warning('Sonos duration preparation: track=%d queued_ms=%d read_ms=%d source=%s',
+                            key[0], round(queued * 1000), round(elapsed * 1000), source)
+
+    def _priority_duration_read(self, entry):
+        key, future, reader = entry
+        if future.set_running_or_notify_cancel():
+            self._duration_read(key, future, reader)
 
     def warm_durations(self, tids, *, wait_seconds=DURATION_WAIT_SECONDS):
         """Warm a bounded selected window, prioritizing its first recording.
@@ -176,6 +200,7 @@ class SonosMedia:
                     if len(self.duration_reads) >= MAX_DURATION_READS:
                         continue
                     future = Future()
+                    future._sonos_queued_at = time.monotonic()
                     self.duration_reads[key] = future
                     future.add_done_callback(lambda done, key=key: self._duration_finished(key, done))
                     entry = (key, future, reader)
@@ -190,6 +215,21 @@ class SonosMedia:
                     self.duration_closed, self.duration_thread = True, None
                     while self.duration_queue:
                         self.duration_queue.popleft()[1].cancel()
+            # A current song must not sit behind an already-running lookahead
+            # read. One extra reader is reserved for a caller awaiting its first
+            # item; it shares the same global 16-job cap and deduplicated future.
+            if (first is not None and wait_seconds > 0 and self.duration_active is not None
+                    and (self.duration_priority_thread is None or not self.duration_priority_thread.is_alive())):
+                entry = next((row for row in self.duration_queue if row[1] is first), None)
+                if entry is not None:
+                    self.duration_queue.remove(entry)
+                    worker = threading.Thread(target=self._priority_duration_read, args=(entry,),
+                                              name='sonos-current-duration', daemon=True)
+                    try:
+                        worker.start()
+                        self.duration_priority_thread = worker
+                    except (RuntimeError, OSError):
+                        self.duration_queue.appendleft(entry)
             self.duration_lock.notify_all()
         if first is not None and time.monotonic() < deadline:
             try:
@@ -206,9 +246,12 @@ class SonosMedia:
             while self.duration_queue:
                 self.duration_queue.popleft()[1].cancel()
             worker = self.duration_thread
+            priority = self.duration_priority_thread
             self.duration_lock.notify_all()
         if worker is not None and worker is not threading.current_thread():
             worker.join()
+        if priority is not None and priority is not threading.current_thread():
+            priority.join()
 
     def metadata(self, tid, *, technical=False, durations=None):
         with self.s.library.index_lock:

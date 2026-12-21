@@ -248,14 +248,16 @@ speaker; current status requires an authorized receiver/session signal.
 
 ## Qualification gates
 
-The selected-window duration worker recovers invalid technical-cache entries
-by inspecting audio content when filename-based parsing fails. This includes
+The selected-window duration worker prepares technical-cache entries directly
+from audio content, without unrelated source-quality reads. This includes
 MP3 audio stored under a `.m4a` suffix. Recovery checks the file and catalog
 revision before updating the existing cache; valid durations are retained.
 It never fabricates a duration or skips the reserved radio occurrence. File
 reads remain outside request/account/catalog locks, with the existing bounded
-wait, deduplication and failure backoff. Duration deferrals and successful
-recoveries are logged without credentials or media URLs.
+wait, deduplication and failure backoff. One additional current-item reader can
+bypass an already-running background read, sharing the same 16-job cap. Both
+readers drain before shutdown. Duration deferrals, successful recoveries and
+slow preparation queue/read times are logged without credentials or media URLs.
 
 Protocol tests cover linking, refresh, revocation, household/account fences,
 private playlist visibility, album order, metadata, bounded paging, native media

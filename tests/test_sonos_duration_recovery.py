@@ -46,7 +46,7 @@ class SonosDurationRecoveryTests(SonosDurationFixture):
         self.addCleanup(reopened.close)
         self.assertEqual(reopened.cached_durations([1]), first)
         self.assertEqual(reopened.warm_durations([1]), first)
-        self.library.technical.assert_called_once_with(1)
+        self.library.technical.assert_not_called()
 
     def test_context_503_recovers_to_same_load_and_item_window_without_skipping(self):
         entered, release = threading.Event(), threading.Event()
@@ -94,6 +94,35 @@ class SonosDurationRecoveryTests(SonosDurationFixture):
     def test_reader_exception_can_recover_by_content(self):
         self.library.technical = Mock(side_effect=ValueError('Invalid old cache'))
         self.assertEqual(self.media.warm_durations([1], wait_seconds=.75), {1: 2})
+        self.library.technical.assert_not_called()
+
+    def test_selected_song_does_not_wait_for_an_active_background_read(self):
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        original = self.library.music._track_file
+        def track_file(tid):
+            if tid != 1:
+                raise ValueError('Fixture has no second local audio file')
+            return original(tid)
+        self.library.music._track_file = track_file
+        def slow(tid):
+            self.assertEqual(tid, 2)
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError('Background test reader was not released')
+            self.cache(2, 202)
+            return {'duration': 202}
+        self.library.technical = Mock(side_effect=slow)
+        self.media.warm_durations([2], wait_seconds=0)
+        self.assertTrue(entered.wait(1))
+        context = self.radio.context(self.user, self.queue, {'contextVersion': '', 'queueVersion': ''})
+        self.assertFalse(release.is_set())
+        self.assertEqual(self.media.cached_durations([1]), {1: 2})
+        self.library.technical.assert_called_once_with(2)
+        window = self.radio.window(self.user, self.queue, {'reason': 'load', 'isExplicit': 'true',
+            'itemId': '', 'contextVersion': context['contextVersion'], 'upcomingWindowSize': '0'})
+        self.assertEqual(self.item_tid(window['items'][0]), 1)
+        release.set()
 
     def test_valid_cache_is_not_reparsed_or_overwritten(self):
         self.cache(1, 220, modified=self.revision, custom='valid')
@@ -101,6 +130,39 @@ class SonosDurationRecoveryTests(SonosDurationFixture):
         self.library.technical.assert_not_called()
         self.library.music._track_file.assert_not_called()
         self.assertEqual(self.saved()['custom'], 'valid')
+
+    def test_priority_reader_is_deduplicated_and_close_drains_both_readers(self):
+        entered = {tid: threading.Event() for tid in (1, 2)}
+        release, closed = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        self.library.music._track_file = Mock(side_effect=ValueError('Library adapter fixture'))
+        def slow(tid):
+            entered[tid].set()
+            if not release.wait(5):
+                raise TimeoutError('Test reader was not released')
+            self.cache(tid, 200 + tid, modified=self.revision if tid == 1 else 1)
+            return {'duration': 200 + tid}
+        self.library.technical = Mock(side_effect=slow)
+        self.media.warm_durations([2, 3], wait_seconds=0)
+        self.assertTrue(entered[2].wait(1))
+        for _ in range(3):
+            self.assertEqual(self.media.warm_durations([1], wait_seconds=.01), {})
+        self.assertTrue(entered[1].wait(1))
+        self.assertEqual([call.args[0] for call in self.library.technical.call_args_list], [2, 1])
+        def close():
+            self.media.close()
+            closed.set()
+        closer = threading.Thread(target=close)
+        closer.start()
+        self.assertFalse(closed.wait(.03))
+        release.set()
+        closer.join(2)
+        self.assertTrue(closed.is_set())
+        self.assertFalse(self.media.duration_thread.is_alive())
+        self.assertFalse(self.media.duration_priority_thread.is_alive())
+        self.assertFalse(self.media.duration_reads)
+        self.assertFalse(self.media.duration_queue)
+        self.assertEqual(self.library.technical.call_count, 2)
 
     def test_catalog_revision_change_or_removal_prevents_commit(self):
         original = TinyTag.get
