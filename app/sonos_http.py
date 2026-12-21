@@ -74,7 +74,7 @@ def radio(handler, current, match, query, *, writing=False):
         queue = current.radio.session(user, container, handler.headers.get('X-Sonos-Playback-Id'),
                                       create=not writing)
         if action == 'context':
-            result = current.radio.context(user, queue, params)
+            result = current.radio.context(user, queue, params, wait_for_start=True)
         elif action == 'version':
             result = current.radio.versions(user, queue)
         elif action == 'itemWindow':

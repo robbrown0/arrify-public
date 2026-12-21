@@ -221,9 +221,12 @@ request prepares a durable load ticket and reserves its exact start; an explicit
 `reason=load` request with an empty item ID consumes that ticket once. Returning
 from a different active channel reserves a fresh start through the existing
 Arrify picker in the same durable queue, without pruning previous occurrences.
-Ordinary channel context requests return HTTP 503 with `Retry-After: 5` until
-that recording's duration is committed. Sonos retries context preparation before
-committing the load. Preparation does not change the active queue or listening
+An initial HTTP channel context request allows up to three seconds of bounded
+worker waiting for that recording's duration before returning HTTP 503 with
+`Retry-After: 5`. User-initiated starts can fail immediately rather than retry;
+the documented background retry behavior is not an initial-start guarantee.
+The same reserved occurrence is retained throughout preparation, which does
+not change the active queue or listening
 history. Scoped Alexa programmes retain their separate first-song readiness gate
 and original admission deadline. Retried context/window requests reuse their saved start, while
 refresh, resume and nonempty-item requests preserve their occurrence. A repeat
@@ -254,7 +257,10 @@ MP3 audio stored under a `.m4a` suffix. Recovery checks the file and catalog
 revision before updating the existing cache; valid durations are retained.
 It never fabricates a duration or skips the reserved radio occurrence. File
 reads remain outside request/account/catalog locks, with the existing bounded
-wait, deduplication and failure backoff. One additional current-item reader can
+background wait, deduplication and failure backoff. Initial HTTP context
+preparation reuses that worker for at most four waits within a three-second
+deadline, then revalidates the account and exact load before publication. It
+does not repeat any receiver command. One additional current-item reader can
 bypass an already-running background read, sharing the same 16-job cap. Both
 readers drain before shutdown. Duration deferrals, successful recoveries and
 slow preparation queue/read times are logged without credentials or media URLs.

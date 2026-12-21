@@ -26,6 +26,7 @@ MAX_DURATION_READS = 16
 MAX_DURATION_FAILURES = 128
 DURATION_WAIT_SECONDS = .15
 MAX_DURATION_WAIT_SECONDS = .75
+START_DURATION_WAIT_SECONDS = 3
 DURATION_FAILURE_SECONDS = 30
 
 
@@ -237,6 +238,25 @@ class SonosMedia:
             except Exception:
                 pass
             return self.cached_durations(tids)
+        return durations
+
+    def prepare_start_duration(self, tid):
+        """Keep one user-initiated start pending through a bounded cold read.
+
+        Sonos may fail a user operation immediately on 503 even when background
+        requests honor Retry-After. Reuse the same worker and revision-aware
+        cache; never retry a player control or choose another recording.
+        Ordinary warming retains its .75-second per-call ceiling.
+        """
+        deadline = time.monotonic() + START_DURATION_WAIT_SECONDS
+        durations = {}
+        for _ in range(4):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            durations = self.warm_durations([tid], wait_seconds=min(MAX_DURATION_WAIT_SECONDS, remaining))
+            if tid in durations:
+                break
         return durations
 
     def close(self):

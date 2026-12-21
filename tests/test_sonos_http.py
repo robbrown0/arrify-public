@@ -4,6 +4,9 @@ from email.message import Message
 from io import BytesIO
 import json
 import struct
+import sqlite3
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -53,6 +56,110 @@ class SonosHTTPTests(test_alexa.AlexaHTTPTests):
         self.assertEqual(status, 200)
         return {'token': root.findtext('.//{' + NS + '}authToken'),
                 'key': root.findtext('.//{' + NS + '}privateKey'), 'householdId': self.home}
+
+    def cold_start_fixture(self, read):
+        """Real HTTP and worker/cache wiring, with a controlled slow file reader."""
+        path = Path(self.directory.name) / 'cold-sonos-catalog.db'
+        catalog = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+        self.addCleanup(catalog.close)
+        catalog.executescript('''PRAGMA journal_mode=WAL;
+            CREATE TABLE tracks(id INTEGER PRIMARY KEY,modified_ns INTEGER,available INTEGER);
+            CREATE TABLE arrify_audio_details(track_id INTEGER PRIMARY KEY,modified_ns INTEGER,payload TEXT);''')
+        catalog.executemany('INSERT INTO tracks VALUES(?,1,1)', [(tid,) for tid in self.library.tracks])
+        for row in self.library.tracks.values():
+            row.pop('duration', None)
+        self.library.music = SimpleNamespace(database_path=str(path), lock=threading.RLock(),
+            playlist_definitions=[{'slug': 'the-spectrum', 'name': 'The Spectrum', 'section': 'channels'}],
+            collection_section=lambda slug: 'channels', playback_channel_tracks=lambda slug: [1, 2, 3],
+            radio_pick=lambda slug, history, candidates: history[-1] % 3 + 1 if history else 1)
+        def technical(tid):
+            self.assertFalse(self.a.lock._is_owned())
+            self.assertFalse(self.library.index_lock._is_owned())
+            self.assertFalse(self.library.music.lock._is_owned())
+            read(tid)
+            with self.library.music.lock:
+                catalog.execute('INSERT OR REPLACE INTO arrify_audio_details VALUES(?,1,?)',
+                                (tid, json.dumps({'duration': 200 + tid})))
+            return {'duration': 200 + tid}
+        self.library.technical = technical
+        self.addCleanup(self.http.sonos.playback.close)
+        login = self.linked_sonos()
+        user = self.http.sonos.auth.identity(login['token'], self.home)
+        radio = self.http.sonos.radio
+        container = radio.program(user, radio.channels(user)[0])['id']
+        base = '/api/v1/sonos/radio/v2.1/' + quote(container, safe='')
+        headers = {'Authorization': 'Bearer ' + login['token'], 'X-Sonos-Playback-Id': 'cold-initial-start'}
+        return base, headers, user
+
+    def test_initial_http_start_waits_for_two_second_read_without_retrying_or_skipping(self):
+        calls = []
+        def read(tid):
+            calls.append(tid)
+            threading.Event().wait(2)
+        base, headers, user = self.cold_start_fixture(read)
+        started = time.monotonic()
+        status, raw = self.request('GET', base + '/context?contextVersion=&queueVersion=', headers=headers)
+        elapsed = time.monotonic() - started
+        self.assertEqual(status, 200)
+        self.assertGreaterEqual(elapsed, 2)
+        self.assertLess(elapsed, 4.5)
+        context = json.loads(raw)
+        prepared = self.a.db.execute('SELECT occurrence FROM sonos_radio_prepared').fetchone()[0]
+        self.assertIsNone(self.a.db.execute('SELECT start FROM sonos_radio_loads').fetchone()[0])
+        self.assertEqual(self.a.db.execute('SELECT count(*) FROM sonos_radio_active').fetchone()[0], 0)
+        load = base + '/itemWindow?' + urlencode({'reason': 'load', 'isExplicit': 'true', 'itemId': '',
+            'contextVersion': context['contextVersion'], 'upcomingWindowSize': 0})
+        status, raw = self.request('GET', load, headers=headers)
+        self.assertEqual(status, 200)
+        window = json.loads(raw)
+        self.assertEqual(window['items'][0]['id'], prepared)
+        self.assertEqual(window['items'][0]['track']['durationMillis'], 201000)
+        status, raw = self.request('GET', load, headers=headers)
+        self.assertEqual((status, json.loads(raw)), (200, window))
+        self.assertEqual(calls, [1])
+        self.assertEqual(self.a.db.execute('SELECT count(*) FROM history').fetchone()[0], 0)
+
+    def test_initial_http_start_deadline_preserves_pending_occurrence_and_background_cap(self):
+        release = threading.Event()
+        calls = []
+        def read(tid):
+            calls.append(tid)
+            if not release.wait(8):
+                raise TimeoutError('Test reader not released')
+        base, headers, user = self.cold_start_fixture(read)
+        self.addCleanup(release.set)
+        started = time.monotonic()
+        status, raw = self.request('GET', base + '/context?contextVersion=&queueVersion=', headers=headers)
+        elapsed = time.monotonic() - started
+        self.assertEqual(status, 503)
+        self.assertEqual(self.last_headers['Retry-After'], '5')
+        self.assertGreaterEqual(elapsed, 2.7)
+        self.assertLess(elapsed, 4.5)
+        prepared = tuple(self.a.db.execute('SELECT * FROM sonos_radio_prepared').fetchone())
+        receipt = tuple(self.a.db.execute('SELECT * FROM sonos_radio_loads').fetchone())
+        started = time.monotonic()
+        self.assertEqual(self.http.sonos.playback.warm_durations([1], wait_seconds=10), {})
+        self.assertLess(time.monotonic() - started, 1.25)
+        release.set()
+        self.assertEqual(self.http.sonos.playback.warm_durations([1], wait_seconds=.75), {1: 201})
+        status, raw = self.request('GET', base + '/context?contextVersion=&queueVersion=', headers=headers)
+        self.assertEqual(status, 200)
+        self.assertEqual(tuple(self.a.db.execute('SELECT * FROM sonos_radio_prepared').fetchone()), prepared)
+        self.assertEqual(tuple(self.a.db.execute('SELECT * FROM sonos_radio_loads').fetchone()), receipt)
+        self.assertEqual(calls, [1])
+
+    def test_initial_http_start_rechecks_revocation_after_extended_wait(self):
+        holder = {}
+        def read(tid):
+            threading.Event().wait(1)
+            user = holder['user']
+            NativeSessions(self.a).revoke(user['id'], user['family'])
+        base, headers, user = self.cold_start_fixture(read)
+        holder['user'] = user
+        status, raw = self.request('GET', base + '/context?contextVersion=&queueVersion=', headers=headers)
+        self.assertEqual(status, 401)
+        self.assertEqual(self.a.db.execute('SELECT count(*) FROM sonos_radio_prepared').fetchone()[0], 0)
+        self.assertEqual(self.a.db.execute('SELECT count(*) FROM sonos_radio_active').fetchone()[0], 0)
 
     def test_native_linking_requires_the_signed_in_web_session_and_csrf(self):
         self.assertEqual(self.request('GET', '/sonos/link')[0], 200)
