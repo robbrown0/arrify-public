@@ -369,6 +369,23 @@ class ReuseGuards(unittest.TestCase):
         self.assertEqual(jobs[fresh[1]['job']]['methods'], 1)
         self.assertEqual(sum(row.get('skips', 0) for row in result['jobs']), 3)
 
+    def test_retained_phone_subset_uses_actual_artifact_and_job_runtime_audit(self):
+        self.corrected_case_manifest()
+        entry = self.manifest['native'][3]['fragments'][0]
+        original = self.logs[entry['job']]
+        audit = next(line for line in original.splitlines() if 'UI coverage verified' in line)
+        members = {'build.log': b'** TEST BUILD SUCCEEDED **\n',
+                   'test.log': original.replace('** TEST BUILD SUCCEEDED **\n', '').replace(audit + '\n', '').encode()}
+        output = io.BytesIO()
+        with zipfile.ZipFile(output, 'w') as z:
+            for name, data in members.items(): z.writestr(name, data)
+        data = output.getvalue();self.downloads[1001] = data
+        self.artifacts[1001] = {'expired': False, 'workflow_run': {'id': entry['run'], 'head_sha': DRIVER}, 'digest': 'sha256:' + reuse.digest(data)}
+        entry['artifact'] = {'id': 1001, 'sha256': reuse.digest(data), 'members': {n: reuse.digest(v) for n, v in members.items()}}
+        self.logs[entry['job']] = '2026-12-21T01:00:00Z ' + TESTED + '\nXcode_27.1.app\n' + audit + '\n'
+        self.rehash(entry)
+        self.verify()
+
     def test_one_device_corrected_case_failure_blocks_release(self):
         self.corrected_case_manifest()
         self.jobs[31]['conclusion'] = 'failure'

@@ -344,7 +344,7 @@ def inspect_job(repo, archive, entry, repository, get, logs, download, expected_
             skips = test_result(combined, len(selected), len(PHONE_SKIPS & set(selected)), cases=selected)
             require(skips == PHONE_SKIPS & set(selected), 'Unexpected UI skips')
             audit = f"UI coverage verified: {len(selected)}/{len(expected_cases)} methods in shard 2/2"
-            require(audit in combined, 'Missing original UI runtime audit')
+            require(audit in combined or audit in job_log, 'Missing original UI runtime audit')
             item.update(methods=len(chosen), skips=len(skips), skippedMethods=sorted(skips), selectedCases=sorted(chosen))
             return item, set(chosen)
         elif entry['workflow'] == '.github/workflows/apple-tagged-navigation-check.yml':
