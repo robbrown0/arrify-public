@@ -111,8 +111,13 @@ class SonosProgramHandoffs:
                     continue
                 state_row = self.a.db.execute('SELECT state FROM alexa_playback WHERE family=? AND device=?',
                                              (family, row['device'])).fetchone()
-                current = (json.loads(state_row['state']).get('current') or {}) if state_row else {}
-                if current.get('token') and self.a.digest(current['token']) == evidence['item']:
+                state = json.loads(state_row['state']) if state_row else {}
+                current = state.get('current') or {}
+                # Late AudioPlayer callbacks may update its bookkeeping after
+                # takeover. Only a fresh Play replaces this persisted binding.
+                marker = state.get('sonos_program')
+                if (marker == row['id'] or marker is None and current.get('token')
+                        and self.a.digest(current['token']) == evidence['item']):
                     result.append(dict(row))
         return result
 
@@ -323,6 +328,12 @@ class SonosProgramHandoffs:
             if after == 'uri_sent':
                 evidence = json.loads(record['evidence'])
                 evidence['uri_consumed'] = True
+                row = self.a.db.execute('SELECT state FROM alexa_playback WHERE family=? AND device=?',
+                                        (record['family'], record['device'])).fetchone()
+                state = json.loads(row['state'])
+                state['sonos_program'] = ident
+                self.a.db.execute('UPDATE alexa_playback SET state=? WHERE family=? AND device=?',
+                                  (json.dumps(state), record['family'], record['device']))
                 self.a.db.execute('UPDATE sonos_program_handoffs SET evidence=? WHERE id=?',
                                   (json.dumps(evidence, separators=(',', ':')), ident))
             self.a.db.execute('UPDATE sonos_program_handoffs SET phase=? WHERE id=? AND phase=?', (after, ident, before))

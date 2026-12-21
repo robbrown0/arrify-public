@@ -152,13 +152,15 @@ class FiniteReceiverTests(unittest.TestCase):
 
 
 class FiniteQueueTests(SonosRadioFixture):
-    def reserve(self, ids, kind='playlist', *, shuffled=False):
+    def reserve(self, ids, kind='playlist', *, shuffled=False, prefetch=False):
         self.linked()
         # The resolver may return repeated entries, e.g. a curated collection.
         with patch.object(self.playback, 'select', return_value=(ids, 'Finite selection')):
             with patch('app.alexa_playback.random.SystemRandom.shuffle', side_effect=lambda rows: rows.reverse()):
                 played = self.play('play', kind=kind, query='Finite selection', shuffle=shuffled)['play']
         self.play('started', token=played['token'])
+        if prefetch:
+            self.play('nearly_finished', token=played['token'])
         if not hasattr(self.s, 'alexa'):
             self.s.alexa = SimpleNamespace(playback=self.playback)
         legacy_user = self.auth.identity(self.tokens['access_token'])
@@ -213,6 +215,19 @@ class FiniteQueueTests(SonosRadioFixture):
         self.assertLessEqual(max(len(call.args[0]) for call in cache.call_args_list), 161)
         self.assertEqual(self.a.db.execute('SELECT count(*) FROM speaker_queue_items WHERE queue=?', (queue,)).fetchone()[0], 10000)
         self.assertNotEqual(window['items'][-1]['id'], first['items'][0]['id'])
+
+    def test_late_evicted_audioplayer_callback_cannot_lose_native_control_binding(self):
+        queue = self.reserve([1, 2, 3], prefetch=True)
+        row = self.a.db.execute("SELECT family,device,state FROM alexa_playback WHERE json_extract(state,'$.sonos_program') IS NOT NULL").fetchone()
+        state = json.loads(row['state'])
+        self.assertTrue(state['queued'])
+        self.play('started', token=state['queued']['token'])
+        store = self.service.program_handoffs
+        records = store.current_for(row['family'], row['device'])
+        self.assertEqual([r['id'] for r in records], [state['sonos_program']])
+        self.assertEqual(self.a.db.execute('SELECT count(*) FROM speaker_queue_items WHERE queue=?', (queue,)).fetchone()[0], 3)
+        self.play('play', kind='song', query='Other song')
+        self.assertEqual(store.current_for(row['family'], row['device']), [])
 
     def test_initial_shuffle_preserves_original_order_and_selected_occurrence(self):
         queue = self.reserve([1, 2, 3], shuffled=True)
