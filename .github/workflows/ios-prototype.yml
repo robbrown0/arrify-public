@@ -146,6 +146,13 @@ jobs:
       - name: Verify archive capability preservation
         if: matrix.suite != 'ui' && !inputs.download_presentation_only && !inputs.book_artwork_only && !inputs.music_startup_only && !inputs.book_controls_only && (matrix.device == 'iPhone' || inputs.ipad_only || inputs.volume_alignment_only)
         run: bash ios/tools/prepare_entitlements.sh build/device/Build/Products/Release-iphoneos/Arrify.app ios/App/Arrify.entitlements
+      - name: Compile simulator tests before booting the runtime
+        env:
+          DEVICE_FAMILY: ${{ matrix.device }}
+        run: |
+          DEVICE=$(xcrun simctl list devices available -j | python3 -c 'import json,os,sys; d=json.load(sys.stdin); print(next(x["udid"] for group in d["devices"].values() for x in group if x["name"].startswith(os.environ["DEVICE_FAMILY"])))')
+          xcrun simctl shutdown all
+          xcodebuild -jobs 1 -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator CODE_SIGNING_ALLOWED=NO -parallel-testing-enabled NO build-for-testing
       - name: Warm the selected simulator
         env:
           DEVICE_FAMILY: ${{ matrix.device }}
