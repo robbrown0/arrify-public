@@ -6,6 +6,7 @@ import io
 import json
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 import zipfile
 
 
@@ -128,6 +129,8 @@ class ReuseGuards(unittest.TestCase):
         self.repository.files[TARGET]['tools/testflight_evidence_reuse.py'] = b'changed guard'
         self.repository.files[TARGET]['ios/README.md'] = b'changed documentation'
         self.repository.files[TARGET]['ios/tools/wait_for_host.py'] = b'changed CI admission'
+        self.repository.files[TARGET]['ios/tools/release_diagnostics.py'] = b'changed proof serialization'
+        self.repository.files[TARGET]['ios/tools/test_release_diagnostics.py'] = b'changed metadata guards'
         self.verify()
 
     def test_changed_native_build_tool_is_a_changed_product_input(self):
@@ -253,6 +256,76 @@ class ReuseGuards(unittest.TestCase):
         with self.assertRaisesRegex(reuse.EvidenceError, 'repository'):
             self.verify()
 
+    def fragmented_manifest(self):
+        part0, old = self.manifest['native'][-2:]
+        workflow = '.github/workflows/apple-missing-ipad-ui.yml'
+        self.runs[100].update(path=workflow, conclusion='failure')
+        for entry in (part0, old):
+            entry.update(workflow=workflow, jobName=f"missing-ipad-ui ({entry['part']})")
+            self.jobs[entry['job']]['name'] = entry['jobName']
+        cases = self.cases[1::2]
+        positive, excluded = cases[:1], cases[1:]
+        self.jobs[old['job']].update(conclusion='failure', steps=[
+            {'name': 'Build', 'conclusion': 'success'},
+            {'name': 'Run only missing iPad UI coverage', 'conclusion': 'failure'}])
+        old.update(jobConclusion='failure', selectedCases=positive, excludedFailures=excluded)
+        log = '2026-12-21T01:00:00Z ' + TESTED + '\nXcode_27.1.app\n** TEST BUILD SUCCEEDED **\n'
+        for index, case in enumerate(cases):
+            suite, method = case.split('/')
+            log += f"Test Case '-[ArrifyUITests.{suite} {method}]' started.\n"
+            if index == 1:
+                log += f"Test Case '-[ArrifyUITests.{suite} {method}]' exceeded execution time allowance of 300 seconds\n"
+            else:
+                result = 'passed' if index == 0 else 'failed'
+                log += f"Test Case '-[ArrifyUITests.{suite} {method}]' {result} (1.0 seconds).\n"
+        self.logs[old['job']] = log + '** TEST EXECUTE FAILED **\n'
+        self.rehash(old)
+        focused = {**old, 'job': 20, 'run': 200, 'workflow': '.github/workflows/apple-focused-ipad-ui.yml',
+                   'jobName': 'focused-ipad-ui', 'selectedCases': excluded}
+        focused.pop('jobConclusion'); focused.pop('excludedFailures')
+        self.runs[200] = {**self.runs[100], 'id': 200, 'path': focused['workflow'], 'conclusion': 'success'}
+        self.jobs[20] = {'id': 20, 'run_id': 200, 'name': 'focused-ipad-ui', 'status': 'completed',
+                         'conclusion': 'success', 'steps': [{'conclusion': 'success'}]}
+        self.logs[20] = '2026-12-21T01:00:00Z ' + TESTED + '\nXcode_27.1.app\n** TEST BUILD SUCCEEDED **\n'
+        for case in excluded:
+            suite, method = case.split('/')
+            self.logs[20] += f"Test Case '-[ArrifyUITests.{suite} {method}]' started.\nTest Case '-[ArrifyUITests.{suite} {method}]' passed (1.0 seconds).\n"
+        self.logs[20] += '** TEST EXECUTE SUCCEEDED **\n' + self.summary(2)
+        self.logs[20] += 'Focused original iPad UI coverage verified: 2/2 methods, zero skips/failures\n'
+        self.rehash(focused)
+        self.manifest.update(schema=2, initialPadUiRun=100, missingNativeRun=200)
+        self.manifest['native'][-1] = {'device': 'iPad', 'kind': 'ui', 'part': 1, 'fragments': [old, focused]}
+        self.case_patch = patch.object(reuse, 'FOCUSED_CASES', frozenset(excluded))
+        self.case_patch.start(); self.addCleanup(self.case_patch.stop)
+        return old, focused
+
+    def test_complete_fragmented_coverage_preserves_actual_failed_job(self):
+        old, focused = self.fragmented_manifest()
+        result = self.verify()
+        rows = {row['job']: row for row in result['jobs']}
+        self.assertEqual(rows[old['job']]['conclusion'], 'failure')
+        self.assertEqual(rows[old['job']]['selectedCases'], old['selectedCases'])
+        self.assertEqual(rows[focused['job']]['conclusion'], 'success')
+        self.assertEqual(rows[old['job']]['excludedFailures'], rows[focused['job']]['selectedCases'])
+
+    def test_focused_failure_cannot_complete_retained_case_coverage(self):
+        self.fragmented_manifest()
+        self.jobs[20]['conclusion'] = 'failure'
+        with self.assertRaisesRegex(reuse.EvidenceError, 'did not pass'): self.verify()
+
+    def test_other_failed_job_stage_invalidates_partial_evidence(self):
+        old, _ = self.fragmented_manifest()
+        self.jobs[old['job']]['steps'].append({'name': 'Build', 'conclusion': 'failure'})
+        with self.assertRaisesRegex(reuse.EvidenceError, 'another failed stage'): self.verify()
+
+    def test_fragment_run_binding_and_complete_case_accounting_required(self):
+        old, focused = self.fragmented_manifest()
+        self.manifest['missingNativeRun'] = 201
+        with self.assertRaisesRegex(reuse.EvidenceError, 'Focused run differs'): self.verify()
+        self.manifest['missingNativeRun'] = 200
+        focused['selectedCases'] = old['selectedCases']
+        with self.assertRaises(reuse.EvidenceError): self.verify()
+
     def test_artifact_has_real_build_and_test_logs_bound_to_digest(self):
         entry = self.manifest['native'][3]
         test_log = self.logs[entry['job']].replace('** TEST BUILD SUCCEEDED **\n', '')
@@ -271,6 +344,46 @@ class ReuseGuards(unittest.TestCase):
         self.downloads[1000] += b'corrupt'
         with self.assertRaisesRegex(reuse.EvidenceError, 'Artifact bytes differ'):
             self.verify()
+
+
+class PartialCaseGuards(unittest.TestCase):
+    def setUp(self):
+        self.cases = ['LaunchTests/testPassed', 'LaunchTests/testTimeout', 'SongIdentificationUITests/testFailed']
+        self.log = '** TEST BUILD SUCCEEDED **\n'
+        for case in self.cases:
+            suite, method = case.split('/')
+            self.log += f"Test Case '-[ArrifyUITests.{suite} {method}]' started.\n"
+        self.log += "Test Case '-[ArrifyUITests.LaunchTests testPassed]' passed (1.0 seconds).\n"
+        self.log += "Test Case '-[ArrifyUITests.LaunchTests testTimeout]' exceeded execution time allowance of 300 seconds\n"
+        self.log += "Tests.swift:186: error: -[ArrifyUITests.SongIdentificationUITests testFailed] : XCTAssertTrue failed\n"
+        self.log += "Test Case '-[ArrifyUITests.SongIdentificationUITests testFailed]' failed (1.0 seconds).\n"
+        self.log += '** TEST EXECUTE FAILED **\n'
+
+    def check(self, log=None, selected=None, excluded=None):
+        return reuse.passed_ui_fragment(self.log if log is None else log, self.cases,
+            self.cases[:1] if selected is None else selected, self.cases[1:] if excluded is None else excluded)
+
+    def test_preserves_failed_phase_and_only_positive_case_results(self):
+        self.assertEqual(self.check(), [('BUILD', 'SUCCEEDED'), ('EXECUTE', 'FAILED')])
+
+    def test_cannot_claim_failed_or_unresolved_cases_as_passed(self):
+        for selected, excluded in ((self.cases[:2], self.cases[2:]), (self.cases[:1], self.cases[1:2]),
+                                   (self.cases, []), ([], self.cases[1:])):
+            with self.subTest(selected=selected), self.assertRaises(reuse.EvidenceError):
+                self.check(selected=selected, excluded=excluded)
+
+    def test_duplicate_missing_or_skipped_case_evidence_rejected(self):
+        lines = self.log.splitlines(True)
+        changes = [self.log + lines[1], self.log.replace(lines[1], ''),
+                   self.log.replace('passed (1.0', 'skipped (1.0'), self.log + lines[4]]
+        for log in changes:
+            with self.subTest(log=log), self.assertRaises(reuse.EvidenceError): self.check(log)
+
+    def test_unclassified_compiler_error_or_forged_success_rejected(self):
+        for log in (self.log + 'main.swift:9: error: compiler failed\n',
+                    self.log.replace('EXECUTE FAILED', 'EXECUTE SUCCEEDED'),
+                    self.log + '** TEST EXECUTE SUCCEEDED **\n'):
+            with self.subTest(log=log), self.assertRaises(reuse.EvidenceError): self.check(log)
 
 
 if __name__ == '__main__':

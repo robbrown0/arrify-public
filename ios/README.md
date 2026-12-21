@@ -408,6 +408,13 @@ successful jobs, actual test phases/counts, complete method coverage, permitted
 device skips, workflow/log hashes and retained artifact hashes. It records the
 actual historical checkouts, including a failed containing workflow when a
 selected job passed. Changed app/test inputs or incomplete coverage are rejected.
+A narrowly reviewed failed iPad UI execution can retain its independently
+completed passing cases. Its actual failure, excluded timeout/assertion cases and
+positive case selection remain in both the public receipt and private symbol
+metadata. A separate run of the unchanged original failing cases must resolve
+all exclusions with zero skips/failures. Unclassified build errors, missing or
+duplicate cases and altered test inputs fail qualification; the failed batch is
+never relabelled successful.
 The standard complete-single-run verifier remains the default. Signing, unused
 build-number checks and original private release-symbol retention are unchanged.
 

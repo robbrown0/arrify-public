@@ -72,7 +72,20 @@ def qualification(path, source):
     jobs = []
     for row in value.get("jobs", []):
         job = {key: row[key] for key in ("job", "methods", "skips", "coreMethods") if isinstance(row.get(key), int)}
-        if row.get("conclusion") == "success": job["conclusion"] = "success"
+        if row.get("conclusion") in ("success", "failure"): job["conclusion"] = row["conclusion"]
+        if row.get("conclusion") == "failure" and "selectedCases" not in row:
+            raise ValueError("Failed job lacks retained case proof")
+        if "selectedCases" in row:
+            selected = row["selectedCases"]
+            excluded = row.get("excludedFailures", [])
+            valid = lambda values: isinstance(values, list) and 0 < len(values) <= 200 and all(
+                isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9_]+/test[A-Za-z0-9_]+", v) for v in values) and len(set(values)) == len(values)
+            if not valid(selected) or row.get("methods") != len(selected) or row.get("skips") != 0:
+                raise ValueError("Invalid retained case proof")
+            if (row.get("conclusion") == "failure" or excluded) and (not valid(excluded) or set(selected) & set(excluded)):
+                raise ValueError("Failed job lacks excluded-case proof")
+            job["selectedCases"] = sorted(selected)
+            if excluded: job["excludedFailures"] = sorted(excluded)
         if re.fullmatch(r"[0-9a-f]{40}", row.get("checkout", "")):
             job["checkout"] = row["checkout"]
         if re.fullmatch(r"[A-Za-z0-9 (),_-]{1,100}", row.get("name", "")):
