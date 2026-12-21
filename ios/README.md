@@ -415,6 +415,13 @@ metadata. A separate run of the unchanged original failing cases must resolve
 all exclusions with zero skips/failures. Unclassified build errors, missing or
 duplicate cases and altered test inputs fail qualification; the failed batch is
 never relabelled successful.
+The large-text navigation test's reviewed correction reveals the whole row
+before tapping. It changes only that method. Retained results for other cases
+must still match every production, helper, fixture and other test byte; the old
+and corrected method bodies are explicitly pinned. The edited method requires a
+fresh pass on both devices, so its previous success cannot substitute for the
+corrected test. No app or unrelated passing suite needs repetition for this
+isolated test-target correction.
 The standard complete-single-run verifier remains the default. Signing, unused
 build-number checks and original private release-symbol retention are unchanged.
 

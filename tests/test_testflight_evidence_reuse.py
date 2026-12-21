@@ -326,6 +326,59 @@ class ReuseGuards(unittest.TestCase):
         focused['selectedCases'] = old['selectedCases']
         with self.assertRaises(reuse.EvidenceError): self.verify()
 
+    def corrected_case_manifest(self):
+        old_pad, original_focused = self.fragmented_manifest()
+        corrected = original_focused['selectedCases'][-1]
+        self.corrected_patch = patch.object(reuse, 'CORRECTED_CASE', corrected)
+        self.corrected_patch.start(); self.addCleanup(self.corrected_patch.stop)
+        original_focused.update(jobConclusion='failure', excludedFailures=[corrected],
+                                selectedCases=[c for c in original_focused['selectedCases'] if c != corrected])
+        self.runs[200]['conclusion'] = 'failure'
+        self.jobs[20].update(conclusion='failure', steps=[{'name': 'Run only the two unmodified failing cases', 'conclusion': 'failure'}])
+        suite, method = corrected.split('/')
+        self.logs[20] = self.logs[20].replace(f"Test Case '-[ArrifyUITests.{suite} {method}]' passed", f"Test Case '-[ArrifyUITests.{suite} {method}]' failed")
+        self.logs[20] = self.logs[20].replace('EXECUTE SUCCEEDED', 'EXECUTE FAILED').replace('0 failures', '1 failures')
+        self.rehash(original_focused)
+        phone = self.manifest['native'][3]
+        phone.update(workflow='.github/workflows/apple-ui1-progress.yml', jobName='ui1',
+                     selectedCases=[c for c in self.cases[1::2] if c != corrected])
+        self.runs[phone['run']]['path'] = phone['workflow']; self.jobs[phone['job']]['name'] = 'ui1'
+        fresh = []
+        for device, job in [('iPhone', 30), ('iPad', 31)]:
+            entry = {**phone, 'device': device, 'run': 300, 'job': job, 'workflow': '.github/workflows/apple-tagged-navigation-check.yml',
+                     'jobName': f'tagged-navigation ({device})', 'selectedCases': [corrected]}
+            self.jobs[job] = {'id': job, 'run_id': 300, 'name': entry['jobName'], 'status': 'completed', 'conclusion': 'success', 'steps': []}
+            self.logs[job] = '2026-12-21T01:00:00Z ' + TESTED + '\nXcode_27.1.app\n** TEST BUILD SUCCEEDED **\n'
+            self.logs[job] += f"Test Case '-[ArrifyUITests.{suite} {method}]' started.\nTest Case '-[ArrifyUITests.{suite} {method}]' passed (1.0 seconds).\n"
+            self.logs[job] += '** TEST EXECUTE SUCCEEDED **\n' + self.summary(1) + 'Corrected navigation UI coverage verified: 1/1 method, zero skips/failures\n'
+            self.rehash(entry);fresh.append(entry)
+        self.runs[300] = {**self.runs[200], 'id': 300, 'conclusion': 'success', 'path': fresh[0]['workflow']}
+        self.manifest['native'][3] = {'device': 'iPhone', 'kind': 'ui', 'part': 1, 'fragments': [phone, fresh[0]]}
+        self.manifest['native'][-1]['fragments'].append(fresh[1])
+        self.manifest.update(schema=3, originalFocusedRun=200, missingNativeRun=300)
+        return old_pad, original_focused, fresh
+
+    def test_corrected_method_requires_fresh_pass_on_each_device_and_retains_all_others(self):
+        old, focused, fresh = self.corrected_case_manifest()
+        result = self.verify()
+        self.assertEqual(len(result['jobs']), 11)
+        jobs = {row['job']: row for row in result['jobs']}
+        self.assertEqual(jobs[old['job']]['conclusion'], 'failure')
+        self.assertEqual(jobs[focused['job']]['conclusion'], 'failure')
+        self.assertEqual(jobs[fresh[0]['job']]['methods'], 1)
+        self.assertEqual(jobs[fresh[1]['job']]['methods'], 1)
+        self.assertEqual(sum(row.get('skips', 0) for row in result['jobs']), 3)
+
+    def test_one_device_corrected_case_failure_blocks_release(self):
+        self.corrected_case_manifest()
+        self.jobs[31]['conclusion'] = 'failure'
+        with self.assertRaisesRegex(reuse.EvidenceError, 'did not pass'): self.verify()
+
+    def test_old_pass_cannot_substitute_for_fresh_corrected_case(self):
+        _, _, fresh = self.corrected_case_manifest()
+        fresh[0]['run'] = 4
+        with self.assertRaisesRegex(reuse.EvidenceError, 'Corrected case run differs'): self.verify()
+
     def test_artifact_has_real_build_and_test_logs_bound_to_digest(self):
         entry = self.manifest['native'][3]
         test_log = self.logs[entry['job']].replace('** TEST BUILD SUCCEEDED **\n', '')
@@ -384,6 +437,35 @@ class PartialCaseGuards(unittest.TestCase):
                     self.log.replace('EXECUTE FAILED', 'EXECUTE SUCCEEDED'),
                     self.log + '** TEST EXECUTE SUCCEEDED **\n'):
             with self.subTest(log=log), self.assertRaises(reuse.EvidenceError): self.check(log)
+
+
+class MethodIdentityGuards(unittest.TestCase):
+    def setUp(self):
+        self.repo = Repository()
+        self.old = "    @MainActor func testIdentificationKeepsControlsReachableWithLargeText() {\n        originalTap()\n    }"
+        self.new = self.old.replace('originalTap()', 'fullyVisibleTap()')
+        self.repo.files[TESTED][reuse.CORRECTED_FILE] = ('prefix\n' + self.old + '\nhelper()').encode()
+        self.repo.files[TARGET][reuse.CORRECTED_FILE] = ('prefix\n' + self.new + '\nhelper()').encode()
+        self.patcher = patch.object(reuse, 'REVIEWED_CASE_BODIES', {reuse.digest(self.old.encode()), reuse.digest(self.new.encode())})
+        self.patcher.start(); self.addCleanup(self.patcher.stop)
+
+    def identity(self, source, selected):
+        return reuse.selected_input_fingerprint(self.repo, source, 'ui', selected)
+
+    def test_other_unchanged_cases_can_retain_proof_but_changed_method_cannot(self):
+        other = ['LaunchTests/testOne']
+        self.assertEqual(self.identity(TARGET, other), self.identity(TESTED, other))
+        self.assertNotEqual(self.identity(TARGET, [reuse.CORRECTED_CASE]), self.identity(TESTED, [reuse.CORRECTED_CASE]))
+
+    def test_changed_helper_or_other_test_remains_a_different_input(self):
+        other = ['LaunchTests/testOne']
+        self.repo.files[TARGET][reuse.CORRECTED_FILE] += b'\nchangedHelper()'
+        self.assertNotEqual(self.identity(TARGET, other), self.identity(TESTED, other))
+
+    def test_unreviewed_method_edit_is_rejected_even_for_other_cases(self):
+        self.repo.files[TARGET][reuse.CORRECTED_FILE] = self.repo.files[TARGET][reuse.CORRECTED_FILE].replace(b'fullyVisibleTap()', b'removedAssertions()')
+        with self.assertRaisesRegex(reuse.EvidenceError, 'Unreviewed changed UI method'):
+            self.identity(TARGET, ['LaunchTests/testOne'])
 
 
 if __name__ == '__main__':

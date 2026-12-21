@@ -78,13 +78,17 @@ def qualification(path, source):
         if "selectedCases" in row:
             selected = row["selectedCases"]
             excluded = row.get("excludedFailures", [])
+            skipped = row.get("skippedMethods", [])
             valid = lambda values: isinstance(values, list) and 0 < len(values) <= 200 and all(
                 isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9_]+/test[A-Za-z0-9_]+", v) for v in values) and len(set(values)) == len(values)
-            if not valid(selected) or row.get("methods") != len(selected) or row.get("skips") != 0:
+            valid_skips = isinstance(skipped, list) and (not skipped or valid(skipped))
+            if (not valid(selected) or row.get("methods") != len(selected) or not valid_skips
+                    or row.get("skips") != len(skipped) or not set(skipped) <= set(selected)):
                 raise ValueError("Invalid retained case proof")
             if (row.get("conclusion") == "failure" or excluded) and (not valid(excluded) or set(selected) & set(excluded)):
                 raise ValueError("Failed job lacks excluded-case proof")
             job["selectedCases"] = sorted(selected)
+            if skipped: job["skippedMethods"] = sorted(skipped)
             if excluded: job["excludedFailures"] = sorted(excluded)
         if re.fullmatch(r"[0-9a-f]{40}", row.get("checkout", "")):
             job["checkout"] = row["checkout"]

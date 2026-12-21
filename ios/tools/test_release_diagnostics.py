@@ -82,6 +82,16 @@ class RetentionTests(unittest.TestCase):
         self.assertEqual(result['excludedFailures'], row['excludedFailures'])
         self.assertNotIn('token', result)
 
+    def test_successful_selected_phone_cases_retain_exact_permitted_skips(self):
+        row = {'job': 8, 'conclusion': 'success', 'methods': 2, 'skips': 1,
+               'selectedCases': ['LaunchTests/testPassed', 'LaunchTests/testTabletOnly'],
+               'skippedMethods': ['LaunchTests/testTabletOnly']}
+        self.receipt.write_text(json.dumps({'source': SOURCE, 'tree': 'b' * 40, 'jobs': [row]}))
+        self.assertEqual(retention.qualification(self.receipt, SOURCE)['jobs'][0]['skippedMethods'], row['skippedMethods'])
+        row['skippedMethods'] = ['LaunchTests/testNotSelected']
+        self.receipt.write_text(json.dumps({'source': SOURCE, 'tree': 'b' * 40, 'jobs': [row]}))
+        with self.assertRaises(ValueError): retention.qualification(self.receipt, SOURCE)
+
     def test_failed_job_without_selected_case_proof_is_rejected(self):
         self.receipt.write_text(json.dumps({'source': SOURCE, 'tree': 'b' * 40,
             'jobs': [{'job': 7, 'conclusion': 'failure'}]}))

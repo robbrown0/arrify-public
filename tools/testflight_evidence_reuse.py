@@ -29,6 +29,12 @@ FOCUSED_CASES = frozenset({
     'LaunchTests/testLongTitlePlayerDismissalRestoresSearchResponsiveness',
     'SongIdentificationUITests/testIdentificationKeepsControlsReachableWithLargeText',
 })
+CORRECTED_CASE = 'SongIdentificationUITests/testIdentificationKeepsControlsReachableWithLargeText'
+CORRECTED_FILE = 'ios/UITests/SongIdentificationUITests.swift'
+REVIEWED_CASE_BODIES = frozenset({
+    '38eabcf2a6017bbf63880a43cb7d3ba90b5d595be5ed8e4934f0e9fd41eaf552',
+    'd5225366b315b14eceb917b2af9ecd715f8b9b185ea525da29bce389357fcc86',
+})
 BASELINE_TOOLING = frozenset({
     'tools/testflight_qualification.py', 'tools/testflight_evidence_reuse.py',
     'tests/test_testflight_qualification.py', 'tests/test_testflight_evidence_reuse.py',
@@ -125,6 +131,24 @@ def fingerprint(rows, kind):
     return digest(json.dumps(projection(rows, kind), sort_keys=True, separators=(',', ':')).encode())
 
 
+def selected_input_fingerprint(repository, source, kind, selected=None):
+    rows = dict(repository.snapshot(source))
+    if kind == 'ui' and selected is not None and CORRECTED_CASE not in selected and CORRECTED_FILE in rows:
+        # The only reviewed UI edit is inside this one method. A saved result
+        # cannot cover that changed method, but its other methods remain valid
+        # when every helper, fixture, other test and production byte still match.
+        text = repository.read(source, CORRECTED_FILE).decode()
+        pattern = r'^    @MainActor func testIdentificationKeepsControlsReachableWithLargeText\(\) \{\n.*?^    \}'
+        matches = list(re.finditer(pattern, text, re.M | re.S))
+        require(len(matches) == 1 and digest(matches[0][0].encode()) in REVIEWED_CASE_BODIES,
+                'Unreviewed changed UI method')
+        match = matches[0]
+        normalized = text[:match.start()] + '<separately-qualified-navigation-method>' + text[match.end():]
+        mode, kind_name, _ = rows[CORRECTED_FILE]
+        rows[CORRECTED_FILE] = (mode, kind_name, digest(normalized.encode()))
+    return fingerprint(rows, kind)
+
+
 def inventory(repository, source, root, *, qualified=False):
     result = []
     for path in sorted(repository.snapshot(source)):
@@ -194,9 +218,15 @@ def assert_role(entry):
         require(role[:2] == ('iPad', 'ui'), 'Diagnostic device or suite differs')
         expected = f"missing-ipad-ui ({entry['part']})"
     elif entry['workflow'] == '.github/workflows/apple-focused-ipad-ui.yml':
-        require(role == ('iPad', 'ui', 1) and set(entry.get('selectedCases', [])) == FOCUSED_CASES,
+        chosen = set(entry.get('selectedCases', []))
+        require(role == ('iPad', 'ui', 1) and (chosen == FOCUSED_CASES or
+                chosen == FOCUSED_CASES - {CORRECTED_CASE} and entry.get('jobConclusion') == 'failure'),
                 'Unexpected focused case selection')
         expected = 'focused-ipad-ui'
+    elif entry['workflow'] == '.github/workflows/apple-tagged-navigation-check.yml':
+        require(role in {('iPhone', 'ui', 1), ('iPad', 'ui', 1)} and
+                entry.get('selectedCases') == [CORRECTED_CASE], 'Unexpected corrected case selection')
+        expected = f"tagged-navigation ({entry['device']})"
     else:
         raise EvidenceError('Unreviewed evidence workflow')
     require(entry['jobName'] == expected, 'Job device or suite differs')
@@ -231,7 +261,9 @@ def inspect_job(repo, archive, entry, repository, get, logs, download, expected_
     source = entry['source']
     assert_source(repository, get, source)
     kind = entry['kind']
-    require(fingerprint(repository.snapshot(source), kind) == fingerprint(repository.snapshot(archive), kind),
+    chosen_inputs = entry.get('selectedCases', expected_cases[entry['part']::2]) if kind == 'ui' else None
+    source_fingerprint = selected_input_fingerprint(repository, source, kind, chosen_inputs)
+    require(source_fingerprint == selected_input_fingerprint(repository, archive, kind, chosen_inputs),
             'Product or selected test inputs changed')
     run = get(f"actions/runs/{entry['run']}")
     require(run['repository']['full_name'] == run['head_repository']['full_name'] == repo, 'Unexpected evidence repository')
@@ -245,12 +277,14 @@ def inspect_job(repo, archive, entry, repository, get, logs, download, expected_
     require(conclusion in ('success', 'failure'), 'Unexpected evidence conclusion')
     if partial:
         require(entry['kind'] == 'ui' and entry['device'] == 'iPad' and entry['part'] == 1
-                and entry['workflow'] == '.github/workflows/apple-missing-ipad-ui.yml'
+                and entry['workflow'] in ('.github/workflows/apple-missing-ipad-ui.yml', '.github/workflows/apple-focused-ipad-ui.yml')
                 and entry.get('selectedCases') and entry.get('excludedFailures'), 'Unreviewed failed-job reuse')
     require(job['run_id'] == entry['run'] and job['name'] == entry['jobName']
             and job['status'] == 'completed' and job['conclusion'] == conclusion, 'Selected evidence job did not pass')
     if partial:
-        require([s['name'] for s in job['steps'] if s['conclusion'] == 'failure'] == ['Run only missing iPad UI coverage'],
+        failed_step = ('Run only missing iPad UI coverage' if entry['workflow'].endswith('apple-missing-ipad-ui.yml')
+                       else 'Run only the two unmodified failing cases')
+        require([s['name'] for s in job['steps'] if s['conclusion'] == 'failure'] == [failed_step],
                 'Failed job has another failed stage')
         require(all(s['conclusion'] in ('success', 'skipped', 'failure') for s in job['steps']), 'Unfinished failed-job stage')
     else:
@@ -281,7 +315,7 @@ def inspect_job(repo, archive, entry, repository, get, logs, download, expected_
         combined = '\n'.join(parts)
     item = {'job': entry['job'], 'name': entry['jobName'], 'checkout': checkouts[0], 'conclusion': conclusion,
             'run': entry['run'], 'containerConclusion': run['conclusion'], 'logSha256': entry['jobLogSha256'],
-            'inputFingerprint': fingerprint(repository.snapshot(source), kind)}
+            'inputFingerprint': source_fingerprint}
     if kind == 'app':
         test_result(combined, app_count, 0)
         item.update(methods=app_count, skips=0)
@@ -295,13 +329,29 @@ def inspect_job(repo, archive, entry, repository, get, logs, download, expected_
     selected = expected_cases[entry['part']::2]
     if 'selectedCases' in entry:
         chosen = entry['selectedCases']
-        require(entry['device'] == 'iPad' and entry['part'] == 1 and chosen
+        require(entry['part'] == 1 and chosen
                 and len(chosen) == len(set(chosen)) and set(chosen) < set(selected), 'Invalid partial case selection')
         if partial:
-            require(set(entry['excludedFailures']) == FOCUSED_CASES,
+            original = entry['workflow'].endswith('apple-missing-ipad-ui.yml')
+            run_cases = selected if original else sorted(FOCUSED_CASES)
+            require(set(entry['excludedFailures']) == (FOCUSED_CASES if original else {CORRECTED_CASE}),
                     'Unexpected excluded failures')
-            item['phaseResults'] = passed_ui_fragment(combined, selected, chosen, entry['excludedFailures'])
+            item['phaseResults'] = passed_ui_fragment(combined, run_cases, chosen, entry['excludedFailures'])
             item['excludedFailures'] = sorted(entry['excludedFailures'])
+        elif entry['workflow'] == '.github/workflows/apple-ui1-progress.yml':
+            require(entry['device'] == 'iPhone' and set(chosen) == set(selected) - {CORRECTED_CASE},
+                    'Unexpected retained phone selection')
+            skips = test_result(combined, len(selected), len(PHONE_SKIPS & set(selected)), cases=selected)
+            require(skips == PHONE_SKIPS & set(selected), 'Unexpected UI skips')
+            audit = f"UI coverage verified: {len(selected)}/{len(expected_cases)} methods in shard 2/2"
+            require(audit in combined, 'Missing original UI runtime audit')
+            item.update(methods=len(chosen), skips=len(skips), skippedMethods=sorted(skips), selectedCases=sorted(chosen))
+            return item, set(chosen)
+        elif entry['workflow'] == '.github/workflows/apple-tagged-navigation-check.yml':
+            require(chosen == [CORRECTED_CASE], 'Unexpected corrected case')
+            test_result(combined, 1, 0, cases=chosen)
+            require('Corrected navigation UI coverage verified: 1/1 method, zero skips/failures' in combined,
+                    'Missing corrected case runtime audit')
         else:
             require(entry['workflow'] == '.github/workflows/apple-focused-ipad-ui.yml' and set(chosen) == FOCUSED_CASES,
                     'Unexpected focused workflow selection')
@@ -324,7 +374,7 @@ def inspect_job(repo, archive, entry, repository, get, logs, download, expected_
 def verify(repo, source, manifest, get, logs, download, repository=None):
     repository = repository or GitRepository()
     tree = assert_source(repository, get, source)
-    require(manifest.get('schema') in (1, 2) and manifest.get('version') == '0.4.1' and manifest.get('build') == 88,
+    require(manifest.get('schema') in (1, 2, 3) and manifest.get('version') == '0.4.1' and manifest.get('build') == 88,
             'Unexpected evidence manifest')
     cases = inventory(repository, source, 'ios/UITests', qualified=True)
     app_count = len(inventory(repository, source, 'ios/AppTests'))
@@ -336,10 +386,12 @@ def verify(repo, source, manifest, get, logs, download, repository=None):
     flattened = []
     for entry in entries:
         if 'fragments' in entry:
-            require(manifest['schema'] == 2 and (entry['device'], entry['kind'], entry['part']) == ('iPad', 'ui', 1)
-                    and len(entry['fragments']) == 2, 'Unexpected fragmented role')
+            role = (entry['device'], entry['kind'], entry['part'])
+            expected_fragments = ({('iPad', 'ui', 1): 2} if manifest['schema'] == 2 else
+                                  {('iPad', 'ui', 1): 3, ('iPhone', 'ui', 1): 2} if manifest['schema'] == 3 else {})
+            require(role in expected_fragments and len(entry['fragments']) == expected_fragments[role], 'Unexpected fragmented role')
             for fragment in entry['fragments']:
-                require((fragment['device'], fragment['kind'], fragment['part']) == ('iPad', 'ui', 1)
+                require((fragment['device'], fragment['kind'], fragment['part']) == role
                         and fragment.get('selectedCases'), 'Invalid fragment role')
             flattened.extend(entry['fragments'])
         else:
@@ -349,10 +401,20 @@ def verify(repo, source, manifest, get, logs, download, repository=None):
     if manifest['schema'] == 1:
         require(len(flattened) == 6 and all(e['run'] == manifest['missingNativeRun'] for e in flattened if e['device'] == 'iPad' and e['kind'] == 'ui'),
                 'Missing iPad run differs from manifest')
-    else:
+    elif manifest['schema'] == 2:
         require(len(flattened) == 7, 'Incomplete fragmented coverage')
         focused = [e for e in flattened if e['workflow'] == '.github/workflows/apple-focused-ipad-ui.yml']
         require(len(focused) == 1 and focused[0]['run'] == manifest['missingNativeRun'], 'Focused run differs from manifest')
+        require(all(e['run'] == manifest['initialPadUiRun'] for e in flattened if e['workflow'] == '.github/workflows/apple-missing-ipad-ui.yml'),
+                'Original iPad run differs from manifest')
+    else:
+        require(len(flattened) == 9, 'Incomplete corrected-case coverage')
+        fresh = [e for e in flattened if e['workflow'] == '.github/workflows/apple-tagged-navigation-check.yml']
+        require(len(fresh) == 2 and {e['device'] for e in fresh} == {'iPhone', 'iPad'} and
+                all(e['run'] == manifest['missingNativeRun'] for e in fresh), 'Corrected case run differs from manifest')
+        original_focused = [e for e in flattened if e['workflow'] == '.github/workflows/apple-focused-ipad-ui.yml']
+        require(len(original_focused) == 1 and original_focused[0]['run'] == manifest['originalFocusedRun'],
+                'Original focused run differs from manifest')
         require(all(e['run'] == manifest['initialPadUiRun'] for e in flattened if e['workflow'] == '.github/workflows/apple-missing-ipad-ui.yml'),
                 'Original iPad run differs from manifest')
     evidence = []
