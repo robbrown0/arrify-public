@@ -170,7 +170,7 @@ jobs:
           DEVICE_FAMILY: ${{ matrix.device }}
         run: |
           DEVICE=$(xcrun simctl list devices available -j | python3 -c 'import json,os,sys; d=json.load(sys.stdin); print(next(x["udid"] for group in d["devices"].values() for x in group if x["name"].startswith(os.environ["DEVICE_FAMILY"])))')
-          xcodebuild -jobs 1 -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator -resultBundlePath "build/${DEVICE_FAMILY}AppTests.xcresult" -only-testing:ArrifyAppTests CODE_SIGNING_ALLOWED=NO -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600 test
+          xcodebuild -jobs 1 -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator -resultBundlePath "build/${DEVICE_FAMILY}AppTests.xcresult" -only-testing:ArrifyAppTests CODE_SIGNING_ALLOWED=NO -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600 test-without-building
       - name: Qualify app and UI regressions
         if: matrix.suite != 'app'
         env:
@@ -305,7 +305,7 @@ jobs:
             ONLY_TESTS=(-only-testing:ArrifyAppTests/MusicCachePersistenceTests -only-testing:ArrifyAppTests/DurableMusicCacheFailureTests -only-testing:ArrifyAppTests/PlayHereAdmissionTests -only-testing:ArrifyAppTests/RemotePresentationCompatibilityTests -only-testing:ArrifyAppTests/PlaybackDiagnosticsTests -only-testing:ArrifyAppTests/PlaybackTransitionTests -only-testing:ArrifyAppTests/MusicStartupRecoveryTests -only-testing:ArrifyAppTests/NetworkResilienceCacheTests -only-testing:ArrifyAppTests/CachePartialRetentionTests -only-testing:ArrifyAppTests/CacheResumptionTests -only-testing:ArrifyAppTests/HomeScreenQuickActionTests -only-testing:ArrifyAppTests/AudiobookSessionTests -only-testing:ArrifyAppTests/AudiobookDownloadTests)
           fi
           set -o pipefail
-          xcodebuild -jobs 1 -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator -resultBundlePath "build/${DEVICE_FAMILY}Tests.xcresult" "${ONLY_TESTS[@]}" CODE_SIGNING_ALLOWED=NO -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 900 test | tee build/ui-test.log
+          xcodebuild -jobs 1 -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator -resultBundlePath "build/${DEVICE_FAMILY}Tests.xcresult" "${ONLY_TESTS[@]}" CODE_SIGNING_ALLOWED=NO -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 900 test-without-building | tee build/ui-test.log
           if [ "$UI_SHARD" != "all" ]; then
             python3 ios/tools/ui_test_shards.py --shard "$UI_SHARD" --audit-log build/ui-test.log
           fi

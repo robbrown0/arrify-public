@@ -82,7 +82,13 @@ def verify(repo, source, native_run, baseline_run, get, logs):
             item = {'job': job['id'], 'name': job['name'], 'checkout': commits[0]}
             if job['name'].startswith('qualify'):
                 counts = re.findall(r'Executed (\d+) tests?, with (?:(\d+) tests? skipped and )?(\d+) failures \((\d+) unexpected\)', log)
-                require(counts and '** TEST SUCCEEDED **' in log, 'Missing successful XCTest result')
+                # The workflow builds before simulator boot, then executes that
+                # build. Require both real phase results; a legacy combined-test
+                # banner or a later success cannot hide a failed phase.
+                phases = re.findall(r'(?m)^(?:\S+Z[ \t]+)?[ \t]*\*\* TEST (BUILD|EXECUTE) (SUCCEEDED|FAILED) \*\*[ \t]*\r?$', log)
+                require(counts and {phase for phase, status in phases if status == 'SUCCEEDED'} == {'BUILD', 'EXECUTE'}
+                        and all(status == 'SUCCEEDED' for _, status in phases),
+                        'Missing successful XCTest build and execution results')
                 total, skipped, failed, unexpected = map(int, (counts[-1][0], counts[-1][1] or 0, counts[-1][2], counts[-1][3]))
                 require(failed == unexpected == 0, 'XCTest failures remain')
                 item.update(methods=total, skips=skipped)

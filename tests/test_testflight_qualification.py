@@ -30,7 +30,7 @@ class TestFlightQualificationTests(unittest.TestCase):
                 log += "Test Suite 'ArrifyCoreTests.xctest' passed at 2026-11-29 00:00:00.000.\n"
                 log += '\t Executed 91 tests, with 0 failures (0 unexpected)\n'
                 log += "Test Suite 'ArrifyAppTests.xctest' passed at 2026-11-29 00:00:01.000.\n"
-                log += 'Executed 190 tests, with 0 failures (0 unexpected)\n** TEST SUCCEEDED **\n'
+                log += 'Executed 190 tests, with 0 failures (0 unexpected)\n** TEST BUILD SUCCEEDED **\n** TEST EXECUTE SUCCEEDED **\n'
             elif ', ui,' in name:
                 shard = 0 if ', 0)' in name else 1
                 count = 23 if shard == 0 else 22
@@ -42,7 +42,7 @@ class TestFlightQualificationTests(unittest.TestCase):
                     log += f"2026-12-08T02:14:25.9712330Z Test Case '-[ArrifyUITests.LaunchTests {method}]' skipped (0.001 seconds).\n"
                 skips = len(methods)
                 skipped = f'{skips} tests skipped and ' if skips else ''
-                log += f'Executed {count} tests, with {skipped}0 failures (0 unexpected)\n** TEST SUCCEEDED **\nUI coverage verified: {count}/45 methods in shard {shard+1}/2\n'
+                log += f'Executed {count} tests, with {skipped}0 failures (0 unexpected)\n** TEST BUILD SUCCEEDED **\n** TEST EXECUTE SUCCEEDED **\nUI coverage verified: {count}/45 methods in shard {shard+1}/2\n'
             elif name == 'server':
                 log += 'Ran 802 tests\nMP3/AAC/FLAC encode, probe, decode passed\n503/401/200/404/429 and rotation/revocation passed\n'
             elif name == 'web':
@@ -62,6 +62,29 @@ class TestFlightQualificationTests(unittest.TestCase):
         self.assertEqual(receipt['source'], self.source)
         self.assertEqual(receipt['tree'], self.tree)
         self.assertEqual(len(receipt['jobs']), 8)
+
+    def test_requires_both_prebuilt_test_phases(self):
+        original = self.logs[1]
+        for phase in ('BUILD', 'EXECUTE'):
+            with self.subTest(phase=phase):
+                self.logs[1] = original.replace(f'** TEST {phase} SUCCEEDED **', '')
+                with self.assertRaises(QualificationError): self.check()
+
+    def test_rejects_legacy_combined_test_banner_alone(self):
+        self.logs[1] = self.logs[1].replace('** TEST BUILD SUCCEEDED **', '** TEST SUCCEEDED **').replace('** TEST EXECUTE SUCCEEDED **', '')
+        with self.assertRaises(QualificationError): self.check()
+
+    def test_rejects_failed_prebuilt_phase_even_with_success_markers(self):
+        original = self.logs[1]
+        for phase in ('BUILD', 'EXECUTE'):
+            with self.subTest(phase=phase):
+                self.logs[1] = original + f'** TEST {phase} FAILED **\n'
+                with self.assertRaises(QualificationError): self.check()
+
+    def test_accepts_timestamped_crlf_phase_results(self):
+        for job in range(1, 7):
+            self.logs[job] = self.logs[job].replace('** TEST', '2026-12-21T05:00:00.000Z ** TEST').replace('\n', '\r\n')
+        self.assertEqual(self.check()['source'], self.source)
 
     def test_rejects_different_tested_source(self):
         self.trees[self.checkout] = 'd' * 40
