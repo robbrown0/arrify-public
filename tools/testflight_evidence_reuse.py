@@ -17,6 +17,7 @@ import zipfile
 
 
 MANIFEST_PATH = 'ios/qualification/build88-evidence.json'
+BASELINE_MANIFEST_PATH = 'ios/qualification/build88-baseline.json'
 PHONE_SKIPS = frozenset({
     'LaunchTests/testTabletNewSearchLeavesPreviousDetail',
     'LaunchTests/testTabletSearchKeepsHeaderAndPlayerVisible',
@@ -49,11 +50,26 @@ class GitRepository:
     def __init__(self, root=None):
         self.root = Path(root) if root is not None else Path(__file__).resolve().parents[1]
         self.snapshots = {}
+        self.available_sources = set()
+
+    def ensure(self, source):
+        require(re.fullmatch('[0-9a-f]{40}', source or ''), 'Expected full source SHA')
+        if source in self.available_sources:
+            return
+        result = subprocess.run(['git', 'cat-file', '-e', source + '^{commit}'], cwd=self.root,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if result.returncode:
+            # Squash merges or branch cleanup can leave an evidence commit
+            # outside the checkout's fetched refs. Fetch that exact object only.
+            subprocess.run(['git', 'fetch', '--no-tags', 'origin', source], cwd=self.root, check=True)
+        self.available_sources.add(source)
 
     def tree(self, source):
+        self.ensure(source)
         return subprocess.check_output(['git', 'rev-parse', source + '^{tree}'], cwd=self.root, text=True).strip()
 
     def snapshot(self, source):
+        self.ensure(source)
         if source not in self.snapshots:
             rows = subprocess.check_output(['git', 'ls-tree', '-rz', source], cwd=self.root)
             result = {}
@@ -68,6 +84,7 @@ class GitRepository:
         return self.snapshots[source]
 
     def read(self, source, path):
+        self.ensure(source)
         return subprocess.check_output(['git', 'show', source + ':' + path], cwd=self.root)
 
 
@@ -254,7 +271,17 @@ def verify(repo, source, manifest, get, logs, download, repository=None):
         covered[entry['device']].update(methods)
         evidence.append(item)
     require(all(methods == set(cases) for methods in covered.values()), 'Incomplete device UI coverage')
-    baseline = manifest['baseline']
+    evidence.extend(verify_baseline(repo, source, manifest['baseline'], get, logs, repository))
+    return {'source': source, 'tree': tree, 'native_run': manifest['missingNativeRun'], 'baseline_run': manifest['baseline']['run'],
+            'jobs': evidence, 'verification': 'unchanged-product-and-test-inputs', 'uiMethodsPerDevice': len(cases),
+            'appMethodsPerDevice': app_count, 'evidenceManifestSha256': digest(json.dumps(manifest, sort_keys=True).encode())}
+
+
+def verify_baseline(repo, source, baseline, get, logs, repository=None, only_kind=None):
+    repository = repository or GitRepository()
+    require(only_kind in (None, 'server', 'web'), 'Invalid baseline selection')
+    assert_source(repository, get, source)
+    evidence = []
     assert_source(repository, get, baseline['source'])
     require(fingerprint(repository.snapshot(source), 'baseline') == fingerprint(repository.snapshot(baseline['source']), 'baseline'),
             'Server, web or baseline inputs changed')
@@ -267,6 +294,8 @@ def verify(repo, source, manifest, get, logs, download, repository=None):
     require(len(jobs) == 2 and {j['name'] for j in jobs} == {'server', 'web'}, 'Incomplete baseline job set')
     for job in jobs:
         require(job['status'] == 'completed' and job['conclusion'] == 'success', 'Baseline job failed')
+        if only_kind is not None and job['name'] != only_kind:
+            continue
         log = canonical(logs(job['id']))
         require(digest(log.encode()) == baseline['jobLogs'][str(job['id'])], 'Baseline log digest differs')
         checkouts = re.findall(r'(?m)^\S+Z ([0-9a-f]{40})\s*$', log)
@@ -280,23 +309,21 @@ def verify(repo, source, manifest, get, logs, download, repository=None):
             count = re.search(r'# tests (\d+)', log)
             require(count and int(count[1]) >= 193 and '# fail 0' in log, 'Incomplete web baseline')
         evidence.append({'job': job['id'], 'name': job['name'], 'checkout': checkouts[0], 'conclusion': 'success'})
-    return {'source': source, 'tree': tree, 'native_run': manifest['missingNativeRun'], 'baseline_run': baseline['run'],
-            'jobs': evidence, 'verification': 'unchanged-product-and-test-inputs', 'uiMethodsPerDevice': len(cases),
-            'appMethodsPerDevice': app_count, 'evidenceManifestSha256': digest(json.dumps(manifest, sort_keys=True).encode())}
+    return evidence
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--repo', required=True)
     parser.add_argument('--source', required=True)
-    parser.add_argument('--manifest', required=True)
-    parser.add_argument('--native-run', type=int, required=True)
+    parser.add_argument('--manifest')
+    parser.add_argument('--native-run', type=int)
+    parser.add_argument('--baseline-manifest')
+    parser.add_argument('--baseline-kind', choices=('server', 'web'))
     parser.add_argument('--baseline-run', type=int, required=True)
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
-    require(args.manifest == MANIFEST_PATH, 'Unexpected committed evidence path')
     require(re.fullmatch('[0-9a-f]{40}', args.source or ''), 'Expected full source SHA')
-    subprocess.run(['git', 'merge-base', '--is-ancestor', args.source, 'origin/main'], check=True)
     def api(path):
         command = ['gh', 'api', f'repos/{args.repo}/{path}']
         try:
@@ -307,10 +334,25 @@ def main():
             raise
     def get(path):
         return json.loads(api(path))
-    manifest = json.loads(blob(get, args.source, args.manifest))
-    require(manifest['missingNativeRun'] == args.native_run and manifest['baseline']['run'] == args.baseline_run, 'Workflow inputs differ from manifest')
-    result = verify(args.repo, args.source, manifest, get, lambda job: api(f'actions/jobs/{job}/logs').decode(),
-                    lambda artifact: api(f'actions/artifacts/{artifact}/zip'))
+    read_log = lambda job: api(f'actions/jobs/{job}/logs').decode()
+    if args.baseline_manifest:
+        require(args.baseline_manifest == BASELINE_MANIFEST_PATH and args.baseline_kind, 'Unexpected baseline evidence selection')
+        repository = GitRepository()
+        require(subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=repository.root, text=True).strip() == args.source,
+                'Baseline check checkout differs from tested source')
+        manifest = json.loads(blob(get, args.source, args.baseline_manifest))
+        require(manifest.get('schema') == 1 and manifest.get('version') == '0.4.1' and manifest.get('build') == 88
+                and manifest['baseline']['run'] == args.baseline_run, 'Unexpected baseline manifest')
+        jobs = verify_baseline(args.repo, args.source, manifest['baseline'], get, read_log, repository, args.baseline_kind)
+        result = {'source': args.source, 'tree': repository.tree(args.source), 'baseline_run': args.baseline_run,
+                  'verification': 'unchanged-baseline-inputs', 'jobs': jobs}
+    else:
+        require(args.manifest == MANIFEST_PATH and args.native_run is not None, 'Unexpected committed evidence path')
+        subprocess.run(['git', 'merge-base', '--is-ancestor', args.source, 'origin/main'], cwd=GitRepository().root, check=True)
+        manifest = json.loads(blob(get, args.source, args.manifest))
+        require(manifest['missingNativeRun'] == args.native_run and manifest['baseline']['run'] == args.baseline_run, 'Workflow inputs differ from manifest')
+        result = verify(args.repo, args.source, manifest, get, read_log,
+                        lambda artifact: api(f'actions/artifacts/{artifact}/zip'))
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(result, indent=2) + '\n')
     print(json.dumps(result, indent=2))

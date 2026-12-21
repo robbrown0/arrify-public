@@ -152,6 +152,15 @@ class ReuseGuards(unittest.TestCase):
                     self.verify()
                 self.repository.files[TARGET][path] = self.repository.files[TESTED][path]
 
+    def test_protected_branch_check_can_verify_only_retained_server_coverage(self):
+        rows = reuse.verify_baseline(REPO, TARGET, self.manifest['baseline'], self.get, self.logs.__getitem__, self.repository, 'server')
+        self.assertEqual([row['name'] for row in rows], ['server'])
+
+    def test_selected_baseline_check_still_requires_complete_passing_baseline(self):
+        self.jobs[502]['conclusion'] = 'failure'
+        with self.assertRaisesRegex(reuse.EvidenceError, 'Baseline job failed'):
+            reuse.verify_baseline(REPO, TARGET, self.manifest['baseline'], self.get, self.logs.__getitem__, self.repository, 'server')
+
     def test_failed_selected_job_is_rejected_even_if_log_looks_good(self):
         self.jobs[11]['conclusion'] = 'failure'
         with self.assertRaisesRegex(reuse.EvidenceError, 'did not pass'):
