@@ -1,0 +1,17 @@
+name: CI progress notice delivery probe
+on:
+  push:
+    branches: ['diagnose/apple-runner-health-20261220']
+    paths: ['.github/workflows/ci-progress-notice-probe.yml']
+permissions:
+  contents: read
+jobs:
+  observe-notice:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Emit a clearly labelled infrastructure probe
+        run: |
+          printf '%s\n' '::notice title=Diagnostic progress delivery probe::marker=arrify-live-notice-20261221; infrastructure probe only; no app tests executed'
+      - name: Keep the job active while annotation visibility is checked
+        run: python3 -c 'import time; time.sleep(45)'
