@@ -1,0 +1,86 @@
+name: Device-place native-start diagnostic only
+on:
+  push:
+    branches: ['diagnose/apple-runner-health-20261220']
+    paths: ['.github/workflows/apple-device-place-check.yml']
+permissions:
+  contents: read
+jobs:
+  device-place:
+    runs-on: xcode-27
+    timeout-minutes: 35
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 4e99880cfb9c13bdc399c590b4bd0f5f11a8887f
+      - name: Add a diagnostic delay after real playback starts
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('ios/AppTests/AudiobookDownloadTests.swift');s=p.read_text()
+          a=s.index('    @MainActor private func verifyDevicePlaceRecovery(')
+          b=s.index('    @MainActor func testCleanDownloadedCopy',a)
+          block=s[a:b]
+          needle='        await books.synchronize(force:true,bookID:"book-one")'
+          assert block.count(needle)==1
+          block=block.replace(needle,'        try await Task.sleep(for:.seconds(12))\n'+needle+'\n        XCTAssertGreaterThan(books.position,chosen+10,"Diagnostic must exercise audio advancing beyond the old wall-clock bound")')
+          p.write_text(s[:a]+block+s[b:])
+          PY
+          mkdir -p build
+          DEVICE=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(x["udid"] for group in d["devices"].values() for x in group if x["name"].startswith("iPhone")))')
+          printf '%s\n' "$DEVICE" > build/diagnostic-device
+      - name: Build before simulator boot and run both real recovery cases
+        run: |
+          set -o pipefail
+          DEVICE=$(cat build/diagnostic-device)
+          xcrun simctl shutdown all
+          xcodebuild -jobs 1 -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/device-place CODE_SIGNING_ALLOWED=NO -parallel-testing-enabled NO build-for-testing 2>&1 | tee build/positive-build.log
+          xcrun simctl bootstatus "$DEVICE" -b
+          xcodebuild -jobs 1 -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/device-place -only-testing:ArrifyAppTests/AudiobookDownloadTests/testDevicePlaceRecoveryClearsOldOnlineConflictAndKeepsCachedAudioPlaying -only-testing:ArrifyAppTests/AudiobookDownloadTests/testDevicePlaceRecoveryWaitsForSaveAndDoesNotAdoptADifferentSyncedPlace CODE_SIGNING_ALLOWED=NO -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600 test-without-building 2>&1 | tee build/positive.log
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          s=Path('build/positive.log').read_text()
+          assert '** TEST EXECUTE SUCCEEDED **' in s
+          assert re.search(r'Executed 2 tests, with 0 failures \(0 unexpected\)',s)
+          assert not re.search(r'Test Case .* skipped \(',s)
+          print('Diagnostic positive control: both real AVPlayer cases passed after 12 seconds of additional playback; not release qualification')
+          PY
+      - name: Verify adopting the other saved position is still rejected
+        run: |
+          set -o pipefail
+          DEVICE=$(cat build/diagnostic-device)
+          xcrun simctl shutdown all
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('ios/App/AudiobookStore.swift');s=p.read_text()
+          needle='play(remote,useRemote:true,startingAt:old.checkpoint.position)'
+          assert s.count(needle)==1
+          p.write_text(s.replace(needle,'play(remote,useRemote:true,startingAt:remote.progress?.currentTime ?? 0)'))
+          PY
+          xcodebuild -jobs 1 -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/device-place CODE_SIGNING_ALLOWED=NO -parallel-testing-enabled NO build-for-testing 2>&1 | tee build/negative-build.log
+          xcrun simctl bootstatus "$DEVICE" -b
+          set +e
+          xcodebuild -jobs 1 -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/device-place -only-testing:ArrifyAppTests/AudiobookDownloadTests/testDevicePlaceRecoveryWaitsForSaveAndDoesNotAdoptADifferentSyncedPlace CODE_SIGNING_ALLOWED=NO -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600 test-without-building 2>&1 | tee build/negative.log
+          RESULT=${PIPESTATUS[0]}
+          set -e
+          test "$RESULT" = 65
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          s=Path('build/negative.log').read_text()
+          assert '** TEST EXECUTE FAILED **' in s
+          assert re.search(r'Executed 1 test, with 1 failure \(0 unexpected\)',s)
+          assert 'Resume at the selected device place rather than the other saved position' in s
+          assert re.search(r'XCTAssertEqual failed:.*80\.0.*20\.0',s)
+          print('Diagnostic negative control: real native start at the wrong 80-second position was rejected; not release qualification')
+          PY
+      - name: Preserve diagnostic evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: device-place-diagnostic-${{ github.run_id }}
+          path: build/*.log
+          retention-days: 7
