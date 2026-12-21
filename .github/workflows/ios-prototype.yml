@@ -112,9 +112,11 @@ jobs:
       matrix:
         device: ${{ fromJSON((inputs.ipad_only || inputs.volume_alignment_only) && '["iPad"]' || '["iPhone","iPad"]') }}
         suite: ${{ fromJSON((inputs.music_transport_only || inputs.identification_presentation_only || inputs.queue_interaction_only || inputs.diagnostic_share_only || inputs.album_grid_only || inputs.book_ui_only || inputs.book_shelf_recovery_only) && '["ui"]' || (inputs.music_continuity_only || inputs.download_presentation_only || inputs.playback_priority_only || inputs.search_keyboard_only || inputs.remote_reliability_only || inputs.carplay_only || inputs.book_artwork_only || inputs.cache_recovery_only || inputs.music_startup_only || inputs.book_controls_only || inputs.book_paging_only || inputs.volume_alignment_only || inputs.navigation_refresh_only || inputs.read_recovery_only || inputs.audiobooks_only) && '["targeted"]' || '["app","ui"]') }}
-        shard: ${{ fromJSON((inputs.music_continuity_only || inputs.music_transport_only || inputs.identification_presentation_only || inputs.download_presentation_only || inputs.queue_interaction_only || inputs.playback_priority_only || inputs.search_keyboard_only || inputs.diagnostic_share_only || inputs.remote_reliability_only || inputs.carplay_only || inputs.book_artwork_only || inputs.album_grid_only || inputs.book_ui_only || inputs.book_shelf_recovery_only || inputs.cache_recovery_only || inputs.music_startup_only || inputs.book_controls_only || inputs.book_paging_only || inputs.volume_alignment_only || inputs.navigation_refresh_only || inputs.read_recovery_only || inputs.audiobooks_only) && '["all"]' || '["0","1"]') }}
+        shard: ${{ fromJSON((inputs.music_continuity_only || inputs.music_transport_only || inputs.identification_presentation_only || inputs.download_presentation_only || inputs.queue_interaction_only || inputs.playback_priority_only || inputs.search_keyboard_only || inputs.diagnostic_share_only || inputs.remote_reliability_only || inputs.carplay_only || inputs.book_artwork_only || inputs.album_grid_only || inputs.book_ui_only || inputs.book_shelf_recovery_only || inputs.cache_recovery_only || inputs.music_startup_only || inputs.book_controls_only || inputs.book_paging_only || inputs.volume_alignment_only || inputs.navigation_refresh_only || inputs.read_recovery_only || inputs.audiobooks_only) && '["all"]' || '["0","1","2","3"]') }}
         exclude:
           - { suite: app, shard: '1' }
+          - { suite: app, shard: '2' }
+          - { suite: app, shard: '3' }
     runs-on: xcode-27
     timeout-minutes: 90
     env:
@@ -206,7 +208,7 @@ jobs:
             ONLY_TESTS=(-only-testing:ArrifyUITests/LaunchTests/testLargeQueueLoadsEveryOccurrenceAtVisiblePageBoundaries)
           fi
           if [ "$UI_SHARD" != "all" ]; then
-            python3 ios/tools/ui_test_shards.py --shard "$UI_SHARD" > build/ui-test-selection.txt
+            python3 ios/tools/ui_test_shards.py --count 4 --shard "$UI_SHARD" > build/ui-test-selection.txt
             ONLY_TESTS=()
             while IFS= read -r flag; do ONLY_TESTS+=("$flag"); done < build/ui-test-selection.txt
           fi
@@ -307,7 +309,7 @@ jobs:
           set -o pipefail
           xcodebuild -jobs 1 -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator -resultBundlePath "build/${DEVICE_FAMILY}Tests.xcresult" "${ONLY_TESTS[@]}" CODE_SIGNING_ALLOWED=NO -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 900 test-without-building | tee build/ui-test.log
           if [ "$UI_SHARD" != "all" ]; then
-            python3 ios/tools/ui_test_shards.py --shard "$UI_SHARD" --audit-log build/ui-test.log
+            python3 ios/tools/ui_test_shards.py --count 4 --shard "$UI_SHARD" --audit-log build/ui-test.log
           fi
       - name: Verify packaged Siri shortcuts and voice assets
         run: |

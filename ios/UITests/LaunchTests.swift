@@ -1660,7 +1660,7 @@ extension LaunchTests {
         }
     }
 
-    @MainActor func testTakeoverFooterClearsAllDestinations() {
+    @MainActor private func openTakeoverFooterFixture() -> XCUIApplication {
         let app = XCUIApplication()
         app.launchEnvironment["ARRIFY_UI_TESTING"] = "1"
         app.launchEnvironment["ARRIFY_UI_REMOTE_OWNER"] = "1"
@@ -1672,30 +1672,37 @@ extension LaunchTests {
         app.buttons["signIn"].tap()
         let takeover = app.buttons["Play here"]
         XCTAssertTrue(takeover.waitForExistence(timeout: 10))
-        func checkBottom(_ element: XCUIElement, _ name: String) {
-            for _ in 0..<12 {
-                if element.exists && element.isHittable && element.frame.maxY < takeover.frame.minY { break }
-                // Start inside content, not over the persistent footer or iPad sidebar.
-                let top = app.coordinate(withNormalizedOffset: CGVector(dx: 0.7, dy: 0))
-                let start = top.withOffset(CGVector(dx: 0, dy: takeover.frame.minY - 40))
-                let end = top.withOffset(CGVector(dx: 0, dy: max(180, takeover.frame.minY - 340)))
-                start.press(forDuration: 0.05, thenDragTo: end)
-            }
-            XCTAssertTrue(element.exists, name)
-            XCTAssertTrue(element.isHittable, name)
-            XCTAssertLessThan(element.frame.maxY, takeover.frame.minY, name)
-            XCTAssertTrue(takeover.isHittable)
-            let shot = XCTAttachment(screenshot: app.screenshot())
-            shot.name = "Takeover footer — " + name; shot.lifetime = .keepAlways; add(shot)
+        return app
+    }
+
+    @MainActor private func checkTakeoverBottom(_ element: XCUIElement, _ name: String, in app: XCUIApplication) {
+        let takeover = app.buttons["Play here"]
+        for _ in 0..<12 {
+            if element.exists && element.isHittable && element.frame.maxY < takeover.frame.minY { break }
+            // Start inside content, not over the persistent footer or iPad sidebar.
+            let top = app.coordinate(withNormalizedOffset: CGVector(dx: 0.7, dy: 0))
+            let start = top.withOffset(CGVector(dx: 0, dy: takeover.frame.minY - 40))
+            let end = top.withOffset(CGVector(dx: 0, dy: max(180, takeover.frame.minY - 340)))
+            start.press(forDuration: 0.05, thenDragTo: end)
         }
-        checkBottom(app.otherElements["collectionCard-playlists-1"], "Home personal playlist")
+        XCTAssertTrue(element.exists, name)
+        XCTAssertTrue(element.isHittable, name)
+        XCTAssertLessThan(element.frame.maxY, takeover.frame.minY, name)
+        XCTAssertTrue(takeover.isHittable)
+        let shot = XCTAttachment(screenshot: app.screenshot())
+        shot.name = "Takeover footer — " + name; shot.lifetime = .keepAlways; add(shot)
+    }
+
+    @MainActor func testTakeoverFooterClearsLibraryAlbumAndChannelDestinations() {
+        let app = openTakeoverFooterFixture()
+        checkTakeoverBottom(app.otherElements["collectionCard-playlists-1"], "Home personal playlist", in: app)
         app.buttons["Library"].firstMatch.tap()
         let playlist = app.buttons["libraryPersonal-1"]
-        checkBottom(playlist, "Library final playlist")
+        checkTakeoverBottom(playlist, "Library final playlist", in: app)
         playlist.tap()
         let lastSong = app.buttons["Play Try by P!nk"]
         XCTAssertTrue(app.buttons["playCollection"].waitForExistence(timeout: 10))
-        checkBottom(lastSong, "Playlist detail final song")
+        checkTakeoverBottom(lastSong, "Playlist detail final song", in: app)
         app.buttons["Home"].firstMatch.tap()
         if !app.textFields["tabletSearch"].exists {
             for _ in 0..<8 where !app.buttons["Albums"].firstMatch.isHittable { app.swipeDown() }
@@ -1704,9 +1711,17 @@ extension LaunchTests {
         XCTAssertTrue(app.staticTexts["M!ssundaztood"].firstMatch.waitForExistence(timeout: 10))
         app.staticTexts["M!ssundaztood"].firstMatch.tap()
         XCTAssertTrue(app.buttons["playCollection"].waitForExistence(timeout: 10))
-        checkBottom(lastSong, "Album detail final song")
+        checkTakeoverBottom(lastSong, "Album detail final song", in: app)
         app.buttons["Channels"].firstMatch.tap()
-        checkBottom(app.buttons["Play Station 12"], "Channels final station")
+        checkTakeoverBottom(app.buttons["Play Station 12"], "Channels final station", in: app)
+    }
+
+    @MainActor func testTakeoverFooterClearsSearchKeyboardAndSettingsDestinations() {
+        let app = openTakeoverFooterFixture()
+        let takeover = app.buttons["Play here"]
+        let lastSong = app.buttons["Play Try by P!nk"]
+        app.buttons["Channels"].firstMatch.tap()
+        checkTakeoverBottom(app.buttons["Play Station 12"], "Channels final station", in: app)
         let tabletSearch = app.textFields["tabletSearch"]
         if tabletSearch.exists {
             tabletSearch.tap(); tabletSearch.typeText("pink")
@@ -1731,7 +1746,7 @@ extension LaunchTests {
         XCTAssertTrue(takeover.waitForExistence(timeout: 5))
         app.segmentedControls.buttons["Songs"].tap()
         XCTAssertTrue(lastSong.waitForExistence(timeout: 10))
-        checkBottom(lastSong, "Search final result")
+        checkTakeoverBottom(lastSong, "Search final result", in: app)
         if !tabletSearch.exists {
             app.buttons["Close"].tap()
             // Closing input leaves iOS's search-role tab bar collapsed.
@@ -1740,7 +1755,7 @@ extension LaunchTests {
         }
         XCTAssertTrue(app.buttons["Settings"].firstMatch.waitForExistence(timeout: 5))
         app.buttons["Settings"].firstMatch.tap()
-        checkBottom(app.staticTexts["settingsBuildVersion"], "Settings final row")
+        checkTakeoverBottom(app.staticTexts["settingsBuildVersion"], "Settings final row", in: app)
     }
 
     @MainActor func testSettingsClearsPlaybackFooterWithLargeText() {

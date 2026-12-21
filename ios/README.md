@@ -380,9 +380,19 @@ Apple CI builds simulator test products with `build-for-testing` before booting
 its simulator, then runs `test-without-building` against the same destination and
 DerivedData. This avoids starting another build after simulator boot. Release
 qualification requires Xcode's successful test-build and test-execution results,
-complete app/core summaries and both UI shard audits on iPhone and iPad. Neither a
+complete app/core summaries and all four UI shard audits on iPhone and iPad. Neither a
 legacy combined-test success banner nor a diagnostic run qualifies this source.
-The CI sequence preserves all test selections and execution allowances.
+The CI sequence preserves complete regression coverage and existing per-test execution allowances.
+
+The full native matrix requires one complete app suite and four disjoint UI
+partitions per device: ten device jobs plus the aggregate. Runtime audits require
+every discovered UI method exactly once per device; all four partitions are
+mandatory, and an older two-partition run cannot qualify this source. The large
+takeover-footer navigation test is split into library/album/channel and
+channel/search/settings scenarios. They preserve the original navigation edges,
+footer/keyboard/geometry checks and screenshots, with the Channels checkpoint
+repeated at the boundary. Each keeps the original execution allowance. The original fixture sizes, geometry
+checks, navigation edges and per-test allowances remain in force.
 
 The device-place audiobook recovery tests record the real AVPlayer position at
 the existing audio-activation boundary, after its seek completes and before
