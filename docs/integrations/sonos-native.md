@@ -285,3 +285,24 @@ Sources: [Sandbox testing](https://docs.sonos.com/docs/test-your-service),
 [reporting](https://docs.sonos.com/docs/add-reporting),
 [capabilities](https://docs.sonos.com/docs/add-capabilities),
 [logos](https://docs.sonos.com/docs/add-logos).
+
+### Finite Alexa-originated Cloud Queues
+
+Scoped `alexa-program` containers may now resolve an immutable finite song,
+album, artist or playlist selection in addition to a channel. Finite selections
+are private to the original Alexa/native account families and household. They
+retain all occurrences (up to 10,000), return an explicit end and use bounded
+metadata windows. Context/version reads cannot advance a finite selection.
+Initial loads retain the existing bounded readiness and idempotent receipt
+protocol. Removed recordings remain occurrence tombstones.
+
+Finite context enables the documented shuffle, repeat and repeat-one policies;
+channels explicitly disable these finite modes. Both use the existing metadata,
+authorization, reporting and refresh protocol. Native queue editing is not
+implemented. Renderer mode support and visible UI behavior require physical
+acceptance in addition to protocol testing.
+
+The change uses existing tables and additive JSON fields. Older images retain
+account/database compatibility but cannot resolve new finite scoped selections;
+an image rollback can interrupt those sessions. Preserve the current database
+and credentials. Never restore an old database to remove newer handoff records.

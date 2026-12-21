@@ -57,6 +57,54 @@ class SonosHTTPTests(test_alexa.AlexaHTTPTests):
         return {'token': root.findtext('.//{' + NS + '}authToken'),
                 'key': root.findtext('.//{' + NS + '}privateKey'), 'householdId': self.home}
 
+    def test_finite_alexa_selection_http_metadata_expiry_refresh_and_end(self):
+        from test_sonos_finite_handoffs import FiniteQueueTests
+        self.service = self.http.sonos
+        self.addCleanup(self.service.close)
+        self.radio = self.service.radio
+        self.s, self.playback, self.auth = self.http, self.http.alexa.playback, self.http.alexa.auth
+        self.playback.now = self.auth.now = lambda: self.clock
+        login = self.linked_sonos()
+        self.user = self.service.auth.identity(login['token'], self.home)
+        for kind in ('song', 'album', 'artist', 'playlist'):
+            with self.subTest(kind=kind):
+                ids = [1] if kind == 'song' else [2, 1, 2, 3]
+                queue = FiniteQueueTests.reserve(self, ids, kind)
+                base = '/api/v1/sonos/radio/v2.1/' + quote(self.container, safe='')
+                headers = {'Authorization': 'Bearer ' + login['token'], 'X-Sonos-Playback-Id': 'finite-playback'}
+                status, raw = self.request('GET', base + '/context?contextVersion=&queueVersion=', headers=headers)
+                self.assertEqual(status, 200)
+                context = json.loads(raw)
+                self.assertEqual(context['container']['type'], 'playlist')
+                load = base + '/itemWindow?' + urlencode({'reason': 'load', 'isExplicit': 'true',
+                    'contextVersion': context['contextVersion']})
+                status, raw = self.request('GET', load, headers=headers)
+                self.assertEqual(status, 200)
+                window = json.loads(raw)
+                self.assertEqual([int(self.service.unpack(item['track']['id']['objectId'])[1])
+                                  for item in window['items']], ids)
+                self.assertTrue(window['includesEndOfQueue'])
+                self.assertEqual(len({item['id'] for item in window['items']}), len(ids))
+                for item in window['items']:
+                    track = item['track']
+                    self.assertGreater(track['durationMillis'], 0)
+                    self.assertTrue(track['name'] and track['artist']['name'] and track['album']['name'] and track['imageUrl'])
+                self.assertEqual(self.request('GET', load, headers=headers), (200, raw))
+                report = {'reportId': kind + '-final', 'items': [{'id': window['items'][-1]['id'],
+                    'type': 'final', 'durationPlayedMillis': 120000}]}
+                for _ in range(2):
+                    self.assertEqual(self.request('POST', base + '/timePlayed', report, headers)[0], 204)
+                self.assertEqual(self.a.db.execute('SELECT count(*) FROM sonos_usage_reports WHERE queue=?', (queue,)).fetchone()[0], 1)
+                self.clock += 3601
+                self.assertEqual(self.request('GET', base + '/version', headers=headers)[0], 401)
+                status, renewed = self.soap('refreshAuthToken', login=login)
+                self.assertEqual(status, 200)
+                login['token'] = renewed.findtext('.//{' + NS + '}authToken')
+                headers['Authorization'] = 'Bearer ' + login['token']
+                self.assertEqual(self.request('GET', load, headers=headers)[0], 200)
+        self.a.manage_user(self.other, {'id': self.uid, 'action': 'freeze'})
+        self.assertEqual(self.request('GET', base + '/version', headers=headers)[0], 401)
+
     def cold_start_fixture(self, read):
         """Real HTTP and worker/cache wiring, with a controlled slow file reader."""
         path = Path(self.directory.name) / 'cold-sonos-catalog.db'

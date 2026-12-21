@@ -67,6 +67,20 @@ class SonosQueueClientTests(unittest.TestCase):
         self.timer.return_value.cancel.assert_called_once()
         self.connection.close.assert_called_once()
 
+    def test_play_mode_read_and_write_use_fixed_transport_and_validate_values(self):
+        self.response.read.return_value = reply('GetTransportSettings', {'PlayMode': 'NORMAL'})
+        self.assertEqual(self.call('GetTransportSettings'), {'PlayMode': 'NORMAL'})
+        self.response.read.return_value = reply('SetPlayMode')
+        self.assertEqual(self.call('SetPlayMode', {'NewPlayMode': 'SHUFFLE_NOREPEAT'}), {})
+        _, path, command, _ = self.sent()
+        self.assertEqual(path, '/MediaRenderer/AVTransport/Control')
+        self.assertEqual({node.tag: node.text for node in command},
+                         {'InstanceID': '0', 'NewPlayMode': 'SHUFFLE_NOREPEAT'})
+        before = self.connection.request.call_count
+        with self.assertRaises(ValueError):
+            self.call('SetPlayMode', {'NewPlayMode': 'unrecognized'})
+        self.assertEqual(self.connection.request.call_count, before)
+
     def test_create_queue_shape_and_xml_escaping(self):
         self.response.read.return_value = reply('CreateQueue', {'QueueID': 9}, queue=True)
         self.assertEqual(self.call('CreateQueue', {'QueueOwnerID': 'opaque-owner',
