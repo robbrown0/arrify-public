@@ -1,0 +1,96 @@
+name: iOS 27.2 simulator workaround diagnostic only
+on:
+  push:
+    branches: ['diagnose/apple-runner-health-20261220']
+    paths: ['.github/workflows/apple-runtime-workaround-check.yml']
+permissions:
+  contents: read
+jobs:
+  runtime-workaround:
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - {device: iPad, suite: app}
+          - {device: iPhone, suite: ui}
+    runs-on: xcode-27
+    timeout-minutes: 60
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
+      DEVICE_FAMILY: ${{ matrix.device }}
+      TEST_SUITE: ${{ matrix.suite }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 3fd7f35f8eb7afda010d39c53e1dac6624790b6c
+      - name: Select exactly iOS 27.2 and record the unmodified source
+        timeout-minutes: 3
+        run: |
+          mkdir -p build
+          git rev-parse HEAD | tee build/source.txt
+          test "$(git rev-parse HEAD)" = 3fd7f35f8eb7afda010d39c53e1dac6624790b6c
+          xcodebuild -version | tee build/xcode.txt
+          xcrun simctl list devices available -j > build/devices.json
+          python3 - <<'PY'
+          import json,os
+          from pathlib import Path
+          runtime='com.apple.CoreSimulator.SimRuntime.iOS-27-2'
+          devices=json.loads(Path('build/devices.json').read_text())['devices'].get(runtime,[])
+          choices=[d for d in devices if d.get('isAvailable') and d['name'].startswith(os.environ['DEVICE_FAMILY'])]
+          assert choices, 'Required iOS 27.2 simulator is unavailable; no fallback to another runtime'
+          chosen=sorted(choices,key=lambda d:(d['name'],d['udid']))[0]
+          Path('build/device').write_text(chosen['udid'])
+          print(json.dumps({'runtime':runtime,'device':chosen}))
+          PY
+      - name: Build unchanged test products before simulator boot
+        timeout-minutes: 15
+        run: |
+          set -o pipefail
+          xcrun simctl shutdown all
+          xcodebuild -jobs 1 -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$(cat build/device)" -derivedDataPath build/runtime-probe CODE_SIGNING_ALLOWED=NO -parallel-testing-enabled NO build-for-testing 2>&1 | tee build/build.log
+      - name: Boot selected iOS 27.2 simulator
+        timeout-minutes: 5
+        run: |
+          xcrun simctl erase "$(cat build/device)"
+          xcrun simctl bootstatus "$(cat build/device)" -b
+          sysctl -n vm.loadavg | tee build/boot-load.txt
+      - name: Execute unchanged app suite or complete UI partition
+        timeout-minutes: 32
+        run: |
+          set -o pipefail
+          MAX_ALLOWANCE=600
+          ONLY_TESTS=(-only-testing:ArrifyAppTests)
+          if [ "$TEST_SUITE" = ui ]; then
+            MAX_ALLOWANCE=900
+            python3 ios/tools/ui_test_shards.py --count 4 --shard 3 > build/selection.txt
+            ONLY_TESTS=()
+            while IFS= read -r flag; do ONLY_TESTS+=("$flag"); done < build/selection.txt
+          fi
+          (
+            while true; do
+              date -u
+              sysctl -n vm.loadavg
+              vm_stat
+              ps -axo pid,ppid,pcpu,pmem,state,comm | sort -nrk 3 | head -n 18 || true
+              sleep 45
+            done
+          ) > build/host-health.log 2>&1 &
+          HEALTH_PID=$!
+          trap 'kill "$HEALTH_PID" 2>/dev/null || true' EXIT
+          xcodebuild -jobs 1 -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$(cat build/device)" -derivedDataPath build/runtime-probe -resultBundlePath build/runtime-probe.xcresult "${ONLY_TESTS[@]}" CODE_SIGNING_ALLOWED=NO -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance "$MAX_ALLOWANCE" test-without-building 2>&1 | tee build/test.log
+          if [ "$TEST_SUITE" = ui ]; then
+            python3 ios/tools/ui_test_shards.py --count 4 --shard 3 --audit-log build/test.log
+          fi
+          echo 'Diagnostic only; full release qualification is still required.'
+      - name: Preserve bounded diagnostic evidence
+        if: always()
+        timeout-minutes: 3
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: runtime-workaround-${{ matrix.device }}-${{ matrix.suite }}-${{ github.run_id }}
+          path: |
+            build/*.log
+            build/*.txt
+            build/devices.json
+          retention-days: 7
