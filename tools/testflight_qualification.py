@@ -68,7 +68,7 @@ def verify(repo, source, native_run, baseline_run, get, logs):
         jobs = get(f'actions/runs/{int(run_id)}/jobs?per_page=100')['jobs']
         expected = {'server', 'web'} if workflow == 'release-baseline.yml' else {'apple-build'} | {
             f'qualify ({device}, {suite}, {shard})'
-            for device in ('iPhone', 'iPad') for suite, shard in [('app', '0'), ('ui', '0'), ('ui', '1')]
+            for device in ('iPhone', 'iPad') for suite, shard in [('app', '0')] + [('ui', str(i)) for i in range(4)]
         }
         require(len(jobs) == len(expected) and {j['name'] for j in jobs} == expected, 'Incomplete full qualification job set')
         for job in jobs:
@@ -82,7 +82,13 @@ def verify(repo, source, native_run, baseline_run, get, logs):
             item = {'job': job['id'], 'name': job['name'], 'checkout': commits[0]}
             if job['name'].startswith('qualify'):
                 counts = re.findall(r'Executed (\d+) tests?, with (?:(\d+) tests? skipped and )?(\d+) failures \((\d+) unexpected\)', log)
-                require(counts and '** TEST SUCCEEDED **' in log, 'Missing successful XCTest result')
+                # The workflow builds before simulator boot, then executes that
+                # build. Require both real phase results; a legacy combined-test
+                # banner or a later success cannot hide a failed phase.
+                phases = re.findall(r'(?m)^(?:\S+Z[ \t]+)?[ \t]*\*\* TEST (BUILD|EXECUTE) (SUCCEEDED|FAILED) \*\*[ \t]*\r?$', log)
+                require(counts and {phase for phase, status in phases if status == 'SUCCEEDED'} == {'BUILD', 'EXECUTE'}
+                        and all(status == 'SUCCEEDED' for _, status in phases),
+                        'Missing successful XCTest build and execution results')
                 total, skipped, failed, unexpected = map(int, (counts[-1][0], counts[-1][1] or 0, counts[-1][2], counts[-1][3]))
                 require(failed == unexpected == 0, 'XCTest failures remain')
                 item.update(methods=total, skips=skipped)
@@ -90,8 +96,8 @@ def verify(repo, source, native_run, baseline_run, get, logs):
                     require(total >= 190 and skipped == 0, 'Incomplete app regression coverage')
                     item['coreMethods'] = core_test_count(log)
                 else:
-                    device, shard = re.fullmatch(r'qualify \((iPhone|iPad), ui, ([01])\)', job['name']).groups()
-                    audit = re.search(r'UI coverage verified: (\d+)/(\d+) methods in shard (\d+)/2', log)
+                    device, shard = re.fullmatch(r'qualify \((iPhone|iPad), ui, ([0-3])\)', job['name']).groups()
+                    audit = re.search(r'UI coverage verified: (\d+)/(\d+) methods in shard (\d+)/4', log)
                     require(audit and int(audit[1]) == total and int(audit[3]) == int(shard) + 1, 'Missing UI runtime coverage audit')
                     # Adding a test changes round-robin shard membership. Verify
                     # the permitted methods, not a count tied to an old layout.
@@ -118,8 +124,10 @@ def verify(repo, source, native_run, baseline_run, get, logs):
                         and partition_count and int(partition_count[1]) >= 5, 'Incomplete web/partition baseline')
             evidence.append(item)
     for device in ('iPhone', 'iPad'):
-        first, second = ui[(device, '0')], ui[(device, '1')]
-        require(first[1] == second[1] and first[1] >= 45 and first[0] + second[0] == first[1], 'UI partitions omit or duplicate coverage')
+        parts = [ui[(device, str(index))] for index in range(4)]
+        total = parts[0][1]
+        require(total >= 45 and all(part[1] == total for part in parts)
+                and sum(part[0] for part in parts) == total, 'UI partitions omit or duplicate coverage')
     require(ui_skips['iPhone'] == EXPECTED_IPHONE_UI_SKIPS and not ui_skips['iPad'],
             'Unexpected aggregate UI skips')
     return {'source': source, 'tree': tree, 'native_run': int(native_run), 'baseline_run': int(baseline_run), 'jobs': evidence}

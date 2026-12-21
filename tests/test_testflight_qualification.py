@@ -18,11 +18,11 @@ class TestFlightQualificationTests(unittest.TestCase):
                 'repository': {'full_name': self.repo}, 'head_repository': {'full_name': self.repo},
             }
         names = [f'qualify ({device}, {suite}, {shard})' for device in ('iPhone', 'iPad')
-                 for suite, shard in [('app', '0'), ('ui', '0'), ('ui', '1')]] + ['apple-build']
+                 for suite, shard in [('app', '0')] + [('ui', str(i)) for i in range(4)]] + ['apple-build']
         self.jobs = [{'id': i, 'name': name, 'status': 'completed', 'conclusion': 'success'}
                      for i, name in enumerate(names + ['server', 'web'], 1)]
-        self.data['actions/runs/1/jobs?per_page=100'] = {'jobs': self.jobs[:7]}
-        self.data['actions/runs/2/jobs?per_page=100'] = {'jobs': self.jobs[7:]}
+        self.data['actions/runs/1/jobs?per_page=100'] = {'jobs': self.jobs[:11]}
+        self.data['actions/runs/2/jobs?per_page=100'] = {'jobs': self.jobs[11:]}
         for job in self.jobs:
             name = job['name']
             log = '2026-11-29T00:00:00Z ' + self.checkout + '\n'
@@ -30,19 +30,19 @@ class TestFlightQualificationTests(unittest.TestCase):
                 log += "Test Suite 'ArrifyCoreTests.xctest' passed at 2026-11-29 00:00:00.000.\n"
                 log += '\t Executed 91 tests, with 0 failures (0 unexpected)\n'
                 log += "Test Suite 'ArrifyAppTests.xctest' passed at 2026-11-29 00:00:01.000.\n"
-                log += 'Executed 190 tests, with 0 failures (0 unexpected)\n** TEST SUCCEEDED **\n'
+                log += 'Executed 190 tests, with 0 failures (0 unexpected)\n** TEST BUILD SUCCEEDED **\n** TEST EXECUTE SUCCEEDED **\n'
             elif ', ui,' in name:
-                shard = 0 if ', 0)' in name else 1
-                count = 23 if shard == 0 else 22
+                shard = int(name.rsplit(', ', 1)[1][:-1])
+                count = 12 if shard == 0 else 11
                 methods = (['testTabletNewSearchLeavesPreviousDetail',
                             'testTabletVolumeVisibleSliderStaysCenteredAfterLateLayoutAndRotation'] if shard == 0
-                           else ['testTabletSearchKeepsHeaderAndPlayerVisible']) if 'iPhone' in name else []
+                           else ['testTabletSearchKeepsHeaderAndPlayerVisible'] if shard == 1 else []) if 'iPhone' in name else []
                 for method in methods:
                     log += f"2026-12-08T02:14:25.9700000Z Test Case '-[ArrifyUITests.LaunchTests {method}]' started.\n"
                     log += f"2026-12-08T02:14:25.9712330Z Test Case '-[ArrifyUITests.LaunchTests {method}]' skipped (0.001 seconds).\n"
                 skips = len(methods)
                 skipped = f'{skips} tests skipped and ' if skips else ''
-                log += f'Executed {count} tests, with {skipped}0 failures (0 unexpected)\n** TEST SUCCEEDED **\nUI coverage verified: {count}/45 methods in shard {shard+1}/2\n'
+                log += f'Executed {count} tests, with {skipped}0 failures (0 unexpected)\n** TEST BUILD SUCCEEDED **\n** TEST EXECUTE SUCCEEDED **\nUI coverage verified: {count}/45 methods in shard {shard+1}/4\n'
             elif name == 'server':
                 log += 'Ran 802 tests\nMP3/AAC/FLAC encode, probe, decode passed\n503/401/200/404/429 and rotation/revocation passed\n'
             elif name == 'web':
@@ -61,7 +61,30 @@ class TestFlightQualificationTests(unittest.TestCase):
         receipt = self.check()
         self.assertEqual(receipt['source'], self.source)
         self.assertEqual(receipt['tree'], self.tree)
-        self.assertEqual(len(receipt['jobs']), 8)
+        self.assertEqual(len(receipt['jobs']), 12)
+
+    def test_requires_both_prebuilt_test_phases(self):
+        original = self.logs[1]
+        for phase in ('BUILD', 'EXECUTE'):
+            with self.subTest(phase=phase):
+                self.logs[1] = original.replace(f'** TEST {phase} SUCCEEDED **', '')
+                with self.assertRaises(QualificationError): self.check()
+
+    def test_rejects_legacy_combined_test_banner_alone(self):
+        self.logs[1] = self.logs[1].replace('** TEST BUILD SUCCEEDED **', '** TEST SUCCEEDED **').replace('** TEST EXECUTE SUCCEEDED **', '')
+        with self.assertRaises(QualificationError): self.check()
+
+    def test_rejects_failed_prebuilt_phase_even_with_success_markers(self):
+        original = self.logs[1]
+        for phase in ('BUILD', 'EXECUTE'):
+            with self.subTest(phase=phase):
+                self.logs[1] = original + f'** TEST {phase} FAILED **\n'
+                with self.assertRaises(QualificationError): self.check()
+
+    def test_accepts_timestamped_crlf_phase_results(self):
+        for job in range(1, 11):
+            self.logs[job] = self.logs[job].replace('** TEST', '2026-12-21T05:00:00.000Z ** TEST').replace('\n', '\r\n')
+        self.assertEqual(self.check()['source'], self.source)
 
     def test_rejects_different_tested_source(self):
         self.trees[self.checkout] = 'd' * 40
@@ -85,6 +108,32 @@ class TestFlightQualificationTests(unittest.TestCase):
             self.data['actions/runs/1/jobs?per_page=100']['jobs'] = jobs
             with self.assertRaises(QualificationError): self.check()
 
+    def test_rejects_legacy_two_way_matrix(self):
+        legacy = [job for job in self.jobs[:11]
+                  if not any(', ui, ' + str(i) + ')' in job['name'] for i in (2, 3))]
+        # Otherwise-complete legacy coverage must not satisfy the new matrix.
+        for job in legacy:
+            if ', ui,' in job['name']:
+                before, after = (12, 23) if ', 0)' in job['name'] else (11, 22)
+                self.logs[job['id']] = self.logs[job['id']].replace(
+                    f'Executed {before} tests', f'Executed {after} tests').replace(
+                    f'{before}/45', f'{after}/45').replace('/4\n', '/2\n')
+        self.data['actions/runs/1/jobs?per_page=100']['jobs'] = legacy
+        with self.assertRaises(QualificationError): self.check()
+
+    def test_rejects_wrong_shard_cardinality_in_audit(self):
+        self.logs[4] = self.logs[4].replace('shard 3/4', 'shard 3/2')
+        with self.assertRaises(QualificationError): self.check()
+
+    def test_rejects_a_missing_fourth_partition(self):
+        self.data['actions/runs/1/jobs?per_page=100']['jobs'] = [
+            job for job in self.jobs[:11] if job['name'] != 'qualify (iPhone, ui, 3)']
+        with self.assertRaises(QualificationError): self.check()
+
+    def test_fourth_partition_counts_toward_complete_coverage(self):
+        self.logs[5] = self.logs[5].replace('Executed 11 tests', 'Executed 10 tests').replace('11/45', '10/45')
+        with self.assertRaises(QualificationError): self.check()
+
     def test_rejects_wrong_workflow_and_fork(self):
         self.data['actions/runs/1']['path'] = '.github/workflows/other.yml'
         with self.assertRaises(QualificationError): self.check()
@@ -103,7 +152,7 @@ class TestFlightQualificationTests(unittest.TestCase):
             with self.assertRaises(QualificationError): self.check()
 
     def test_allows_growing_core_suite_with_actual_timestamped_summary_format(self):
-        for job in (1, 4):
+        for job in (1, 6):
             self.logs[job] = self.logs[job].replace(
                 "Test Suite 'ArrifyCoreTests.xctest' passed at 2026-11-29 00:00:00.000.\n\t Executed 91 tests, with 0 failures (0 unexpected)",
                 "2026-12-03T01:33:01.2647990Z Test Suite 'ArrifyCoreTests.xctest' passed at 2026-12-03 01:33:00.723.\n"
@@ -155,7 +204,7 @@ class TestFlightQualificationTests(unittest.TestCase):
         with self.assertRaises(QualificationError): self.check()
 
     def test_rejects_inconsistent_ui_partition_totals(self):
-        self.logs[3] = self.logs[3].replace('22/45', '22/46')
+        self.logs[3] = self.logs[3].replace('11/45', '11/46')
         with self.assertRaises(QualificationError): self.check()
 
     def test_rejects_unexpected_ui_skips(self):
@@ -168,7 +217,7 @@ class TestFlightQualificationTests(unittest.TestCase):
         self.logs[2] = self.logs[2].replace(moved, '').replace('2 tests skipped', '1 tests skipped')
         self.logs[3] = moved + self.logs[3].replace('1 tests skipped', '2 tests skipped')
         jobs = [job for job in self.check()['jobs'] if 'iPhone, ui,' in job['name']]
-        self.assertEqual([job['skips'] for job in jobs], [1, 2])
+        self.assertEqual([job['skips'] for job in jobs], [1, 2, 0, 0])
         self.assertEqual(sum(len(job['skippedMethods']) for job in jobs), 3)
 
     def test_rejects_unknown_skipped_method_even_when_total_is_unchanged(self):
@@ -201,16 +250,16 @@ class TestFlightQualificationTests(unittest.TestCase):
 
     def test_rejects_tablet_skip_even_for_a_permitted_phone_method(self):
         skipped = ''.join(line for line in self.logs[3].splitlines(keepends=True) if 'testTabletSearchKeepsHeaderAndPlayerVisible' in line)
-        self.logs[5] = skipped + self.logs[5].replace('0 failures', '1 tests skipped and 0 failures')
+        self.logs[7] = skipped + self.logs[7].replace('0 failures', '1 tests skipped and 0 failures')
         with self.assertRaises(QualificationError): self.check()
 
     def test_rejects_incomplete_runtime_baseline(self):
-        self.logs[8] = self.logs[8].replace('MP3/AAC/FLAC encode, probe, decode passed', '')
+        self.logs[12] = self.logs[12].replace('MP3/AAC/FLAC encode, probe, decode passed', '')
         with self.assertRaises(QualificationError): self.check()
 
     def test_allows_additional_baseline_tests(self):
-        self.logs[8] = self.logs[8].replace('802 tests', '814 tests')
-        self.logs[9] = self.logs[9].replace('193', '194').replace('5 tests', '6 tests')
+        self.logs[12] = self.logs[12].replace('802 tests', '814 tests')
+        self.logs[13] = self.logs[13].replace('193', '194').replace('5 tests', '6 tests')
         self.assertEqual(self.check()['source'], self.source)
 
     def test_captures_logs_with_older_cli_without_new_flags(self):

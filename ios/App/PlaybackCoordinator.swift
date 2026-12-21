@@ -626,6 +626,9 @@ struct PlaybackNetworkSnapshot: Sendable {
     }
 
     private var endedInFlight = false
+    // AVFoundation can report an early EOF while leaving status readyToPlay.
+    // Bind that terminal signal to the exact item, never its track or successor.
+    @ObservationIgnored private weak var prematureEndItem: AVPlayerItem?
     private var endedTask: Task<Void, Never>?
     private var endedGeneration = UUID()
     private var sessionGeneration = UUID()
@@ -741,6 +744,7 @@ struct PlaybackNetworkSnapshot: Sendable {
                 if MusicEndValidation.isPremature(position: position, duration: duration) {
                     PlaybackDiagnostics.event("item-ended-premature position=\(position) duration=\(duration) recovering=\(owner.recovering)")
                     _ = owner.playbackFailure(.prematureEnd, item: item)
+                    owner.prematureEndItem = item
                     if !owner.recovering { owner.recoverServerRoute() }
                     return
                 }
@@ -920,6 +924,7 @@ struct PlaybackNetworkSnapshot: Sendable {
     }
     private func resetPlayerEngine() {
         pauseMusicOutput()
+        prematureEndItem = nil
         if let observer = timeObserver { player.removeTimeObserver(observer); timeObserver = nil }
         statusObservation = nil; currentObservation = nil; itemObservation = nil
         player = AVQueuePlayer(); player.allowsExternalPlayback = false
@@ -2482,10 +2487,12 @@ struct PlaybackNetworkSnapshot: Sendable {
                     guard valid(), !Task.isCancelled else { return }
                     if !url.isFileURL { retryURL = url }
                     PlaybackDiagnostics.event("recovery-item-install attempt=\(attempt + 1) cached=\(url.isFileURL)")
-                    // An engine still opening its first item can retain that
-                    // stalled load after the item is replaced. Give recovery
-                    // a fresh engine as well as a fresh authorized item.
-                    if self.player.status == .failed || self.player.currentItem?.status == .unknown { self.resetPlayerEngine() }
+                    // A stalled initial load or premature EOF can leave the
+                    // engine unusable even when the item still reports ready.
+                    // Try a fresh engine before disqualifying healthy local bytes.
+                    let endedPrematurely = self.player.currentItem.map { self.prematureEndItem === $0 } ?? false
+                    if self.player.status == .failed || self.player.currentItem?.status == .unknown ||
+                        endedPrematurely { self.resetPlayerEngine() }
                     let replacement = self.makePlayerItem(url)
                     attemptedItem = replacement
                     openingLocalMedia = url.isFileURL
@@ -2514,6 +2521,9 @@ struct PlaybackNetworkSnapshot: Sendable {
                     while true {
                         try Task.checkCancellation()
                         guard self.player.currentItem === replacement else { _ = self.playbackFailure(.itemReplaced, item: replacement); throw CancellationError() }
+                        // A repeated early EOF is already terminal evidence for
+                        // this attempt; waiting eight seconds cannot repair it.
+                        guard self.prematureEndItem !== replacement else { throw PlaybackFailure(reason: .prematureEnd) }
                         guard replacement.status != .failed else { throw self.playbackFailure(.itemFailed, item: replacement) }
                         guard ProcessInfo.processInfo.systemUptime < progressDeadline else { throw self.playbackFailure(.progressTimeout, item: replacement) }
                         let progress = self.player.currentTime().seconds
@@ -2542,7 +2552,8 @@ struct PlaybackNetworkSnapshot: Sendable {
                     self.pauseMusicOutput()
                     if let failedItem = self.player.currentItem,
                        let failedURL = (failedItem.asset as? AVURLAsset)?.url, failedURL.isFileURL {
-                        if failedItem.status == .failed || failedItem.error != nil {
+                        if failedItem.status == .failed || failedItem.error != nil ||
+                            (error as? PlaybackFailure)?.reason == .prematureEnd {
                             self.cache.bypass(id, matching: failedURL)
                         } else if openingLocalMedia {
                             unresponsiveLocalFiles.insert(failedURL)

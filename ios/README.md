@@ -335,6 +335,14 @@ cancellation, expiry or their 30-second deadline; no silent audio keeps the app 
 Fifteen seconds of advancing audio is required before another automatic recovery
 cycle is permitted. Explicit Retry starts a new bounded cycle.
 
+A premature end notification can leave an item reporting `readyToPlay`. Recovery
+first recreates the player engine and retries available local bytes. If the
+replacement also ends prematurely, that attempt fails immediately instead of
+waiting for the no-progress watchdog. The exact failing cache instance is bypassed
+and excluded from relaunch restoration; other completed files remain available.
+Streaming recovery retains the same song and saved position. This does not classify
+an ordinary stall as damaged media or advance an unfinished song.
+
 Recovery retains the current track, owner epoch and play identity. Pause is local
 and immediate even during a server command. Control changes, interruptions,
 logout, ownership changes and track changes invalidate pending recovery. Late
@@ -367,6 +375,62 @@ observations. Real-device AirPlay/CarPlay, calls, Wi-Fi/cellular changes and ext
 listening remain required field verification: simulator tests cannot certify those
 routes. Record outcomes with build number and opt-in diagnostics; do not describe
 unperformed hardware checks as passed.
+
+Apple CI builds simulator test products with `build-for-testing` before booting
+its simulator, then runs `test-without-building` against the same destination and
+DerivedData. This avoids starting another build after simulator boot. Release
+qualification requires genuine successful test-build and test-execution results,
+complete app/core summaries and complete UI coverage on iPhone and iPad. A success
+banner alone or an incomplete diagnostic run cannot qualify a release.
+The CI sequence preserves complete regression coverage and existing per-test execution allowances.
+
+The simulator runtime is pinned to iOS 27.2 while the hosted image's iOS 27.0
+runtime issues are investigated. Selection fails when that runtime or the requested
+device family is unavailable. After boot, CI requires three consecutive load
+measurements at or below 12 before starting XCTest, with a 20-minute admission
+deadline. An unsettled host fails the job; it never counts as a test pass. Per-case
+assertions and execution allowances are unchanged. CI retains the selected runtime,
+readiness result and sampled host health alongside the actual test results.
+See the [hosted image report](https://github.com/actions/runner-images/issues/15553)
+and [maintainer runtime guidance](https://github.com/actions/runner-images/issues/15374#issuecomment-7806374344).
+
+The full native matrix requires one complete app suite and four disjoint UI
+partitions per device: ten device jobs plus the aggregate. Runtime audits require
+every discovered UI method exactly once per device. The original 72 UI methods,
+including the complete takeover-footer scenario, remain intact. Fixture sizes,
+geometry checks, navigation edges and per-test allowances remain in force.
+
+An explicitly selected evidence manifest can reuse successful jobs when the
+archived product and the selected test inputs are byte-identical to those tested.
+CI scheduling, documentation and release-tooling changes do not discard those
+passes. The separate verifier checks GitHub and local Git identities, individual
+successful jobs, actual test phases/counts, complete method coverage, permitted
+device skips, workflow/log hashes and retained artifact hashes. It records the
+actual historical checkouts, including a failed containing workflow when a
+selected job passed. Changed app/test inputs or incomplete coverage are rejected.
+A narrowly reviewed failed iPad UI execution can retain its independently
+completed passing cases. Its actual failure, excluded timeout/assertion cases and
+positive case selection remain in both the public receipt and private symbol
+metadata. A separate run of the unchanged original failing cases must resolve
+all exclusions with zero skips/failures. Unclassified build errors, missing or
+duplicate cases and altered test inputs fail qualification; the failed batch is
+never relabelled successful.
+The large-text navigation test's reviewed correction reveals the whole row
+before tapping. It changes only that method. Retained results for other cases
+must still match every production, helper, fixture and other test byte; the old
+and corrected method bodies are explicitly pinned. The edited method requires a
+fresh pass on both devices, so its previous success cannot substitute for the
+corrected test. No app or unrelated passing suite needs repetition for this
+isolated test-target correction.
+The standard complete-single-run verifier remains the default. Signing, unused
+build-number checks and original private release-symbol retention are unchanged.
+
+The device-place audiobook recovery tests record the real AVPlayer position at
+the existing audio-activation boundary, after its seek completes and before
+playback starts, and compare it with the acknowledged selected place. They retain
+continued native clock advancement and reconnect assertions. Checking that start
+position avoids confusing audio played during an awaited save with adoption of a
+different saved place. The player keeps its normal native implementation.
 
 ### Separate design: offline queue continuity (not implemented)
 

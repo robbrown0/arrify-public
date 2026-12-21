@@ -1,0 +1,246 @@
+{
+  "schema": 3,
+  "version": "0.4.1",
+  "build": 88,
+  "missingNativeRun": 50837604188,
+  "native": [
+    {
+      "kind": "app",
+      "device": "iPhone",
+      "source": "a3f378ee414ce4d0f390e1e80f7a9498de895669",
+      "run": 50752063622,
+      "job": 156611019608,
+      "jobName": "qualify (iPhone, app, 0)",
+      "workflowHead": "a3f378ee414ce4d0f390e1e80f7a9498de895669",
+      "workflow": ".github/workflows/ios-prototype.yml",
+      "workflowSha256": "284838ec7b2e5bf42fd7cc3185f3c7419d8014f8a5ea57d25e999e0dfe9ecf57",
+      "jobLogSha256": "ba25f1067ffdb6305528146089d367611ba12f8994d53454c126c985a53ae486"
+    },
+    {
+      "kind": "app",
+      "device": "iPad",
+      "source": "3fd7f35f8eb7afda010d39c53e1dac6624790b6c",
+      "run": 50801620349,
+      "job": 156776918180,
+      "jobName": "runtime-workaround (iPad, app)",
+      "workflowHead": "e7347c5cf285b3bdf09814badca4dfa2f5efac83",
+      "workflow": ".github/workflows/apple-host-readiness-check.yml",
+      "workflowSha256": "ffe5ecd2bdbe93ba3990eebab3f03c4e82138138918c7feb568907774d9fb397",
+      "jobLogSha256": "4975b0adb75ae2acbf50c1727573346c3963e2c10d869d00a047cdf2c93dc45a"
+    },
+    {
+      "kind": "ui",
+      "device": "iPhone",
+      "source": "d51fac03324c49d7b82af9694b758551963d3ac5",
+      "run": 50703112342,
+      "job": 156458060631,
+      "jobName": "qualify (iPhone, ui, 0)",
+      "workflowHead": "d51fac03324c49d7b82af9694b758551963d3ac5",
+      "workflow": ".github/workflows/ios-prototype.yml",
+      "workflowSha256": "d82d00c799c8a680f7252374c1212f6bc67e8e26c5cb343f134476d46381d9be",
+      "jobLogSha256": "052e0cf56b70d305450d4c3575ee3e30c0b7ff8119776c7a898a24f6b0e47bda",
+      "part": 0
+    },
+    {
+      "device": "iPhone",
+      "kind": "ui",
+      "part": 1,
+      "fragments": [
+        {
+          "kind": "ui",
+          "device": "iPhone",
+          "source": "d51fac03324c49d7b82af9694b758551963d3ac5",
+          "run": 50714543196,
+          "job": 156492542062,
+          "jobName": "ui1",
+          "workflowHead": "d34d146c264b57374615d6b64f21808bb880a1d7",
+          "workflow": ".github/workflows/apple-ui1-progress.yml",
+          "workflowSha256": "646296b1e81af00770a7fe8a90c3b7faa6ef3695427e7e4df9712fdfa55fef7d",
+          "jobLogSha256": "b9b8b3f7b240c3cbaa8fd213ad283976a9e0ee00c01869838ca7000a0bf0bbb5",
+          "part": 1,
+          "artifact": {
+            "id": 17404257051,
+            "sha256": "0bf59c15c6647eaf633365d97251d1030ddb0541aadc5b37c67ce92ff0047585",
+            "members": {
+              "forensic-build.log": "0f6cc46ff78f42960f9b953967b67880b706a919dc3959b6298dbaefcdb13ce8",
+              "forensic-ui.log": "b3cc56e90d7a0bafb339b43e971a3a95de1b9d24ee3f3ffaee4f9cc7e6d23b6b"
+            }
+          },
+          "selectedCases": [
+            "LaunchTests/testAlbumGridKeepsPositionWhenRecentPagesAppendAndRetry",
+            "LaunchTests/testAlbumsChannelsAndMoodNavigation",
+            "LaunchTests/testArtistsSelectDistinctItemsAndVisiblePageRetry",
+            "LaunchTests/testAudiobookAuthorSeriesNavigationAndBookNumbers",
+            "LaunchTests/testAudiobookDownloadPiePausesAndResumesWithoutPausingPlayback",
+            "LaunchTests/testAudiobookListLoadsPagesRetriesAndKeepsPositionAfterDetails",
+            "LaunchTests/testAudiobookSeriesCoversRecoverUnreadableImagesAndForegroundFailures",
+            "LaunchTests/testAudiobookShelfPlayerAndOptionalSettings",
+            "LaunchTests/testBrowseCategoriesChartsAndRequests",
+            "LaunchTests/testCollectionShuffleStartsPlaybackAndReflectsState",
+            "LaunchTests/testCreatePlaylist",
+            "LaunchTests/testEmptyPlayerAndSingleTapAlbumActions",
+            "LaunchTests/testHomePullRefreshRecoversSavedSongsWithoutVisitingLikedSongs",
+            "LaunchTests/testHomeRecoversBriefFailureAndPlayerCanRetrySavedSongs",
+            "LaunchTests/testLargePlaylistKeepsOccurrencesAndPositionAfterImportAndPlayerDismissal",
+            "LaunchTests/testLastChannelClearsMiniPlayerAndRepeatControls",
+            "LaunchTests/testLikedSongsCanBeSavedAndRemoved",
+            "LaunchTests/testLongTitlePlayerDismissalRestoresSearchResponsiveness",
+            "LaunchTests/testSearchFirstFocusDuringLocalPlayback",
+            "LaunchTests/testSearchPopularityAndSongOptions",
+            "LaunchTests/testSignInBrowseSearchAndSignOut",
+            "LaunchTests/testSongRowsKeepMetadataReadableWithPopularityAndLargerText",
+            "LaunchTests/testTabletNewSearchLeavesPreviousDetail",
+            "LaunchTests/testTabletVolumeVisibleSliderStaysCenteredAfterLateLayoutAndRotation",
+            "MusicDownloadUITests/testCompletedDownloadShowsOfflinePlayAndConfirmedRemoval",
+            "MusicDownloadUITests/testIndividualSongDownloadsWithoutDownloadingTheAlbum",
+            "MusicTransportUITests/testHeldNextInCompactAndExpandedControlsDoesNotSkipOnRelease",
+            "MusicTransportUITests/testSongMenuPresentsNativeShareSheetWithSongAndArtist",
+            "PlaybackOptionsUITests/testAudiobookPlayerUsesLabeledTimerAndSpeedSheets",
+            "RemoteCompatibilityTests/testLongTitleRemotePlayerControlsRemainReachableAfterRotation",
+            "RemoteCompatibilityTests/testRemoteOwnerWithoutCurrentTrackDoesNotOfferTakeover",
+            "RemoteCompatibilityTests/testStaleRemoteOwnerOffersExplicitTakeoverInBothPlayers",
+            "SongIdentificationUITests/testMicrophoneDenialOffersSettingsWithoutAnEmptySavedTag",
+            "VoiceSearchUITests/testPermissionDenialOffersSettingsAndKeepsTypedSearchAvailable",
+            "VoiceSearchUITests/testVoiceSearchControlsRemainReachableAtAccessibilityTextSizes"
+          ]
+        },
+        {
+          "kind": "ui",
+          "device": "iPhone",
+          "part": 1,
+          "source": "fc4cc1c938abc5c1be26eeb7a20c76682c4c5910",
+          "run": 50837604188,
+          "job": 156900946829,
+          "jobName": "tagged-navigation (iPhone)",
+          "workflowHead": "24adae3ee32f427af2238b324a8f4ccb70e01ebc",
+          "workflow": ".github/workflows/apple-tagged-navigation-check.yml",
+          "workflowSha256": "d14019c82646c6ed85701df192faff7b969302b1af09f82aa48b12f5cc708006",
+          "jobLogSha256": "4e3f2757df5585e9415cf9b0b28b180bd4fe46d480a5dfa01f28601315ce63f6",
+          "selectedCases": [
+            "SongIdentificationUITests/testIdentificationKeepsControlsReachableWithLargeText"
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "ui",
+      "device": "iPad",
+      "source": "a3f378ee414ce4d0f390e1e80f7a9498de895669",
+      "run": 50816666581,
+      "job": 156828346845,
+      "jobName": "missing-ipad-ui (0)",
+      "workflowHead": "237887484e230fa2df95d6d247e2ad7264d76a7f",
+      "workflow": ".github/workflows/apple-missing-ipad-ui.yml",
+      "workflowSha256": "2dc33cf67ce1f63d9e7b161e40eef8f297af920834c58ea608ba6b9a03f1ffab",
+      "jobLogSha256": "1d30ebbd4e3581d4fb8ee3f051ef826bc8ae4c89c4cc7e2a884a7154232261ff",
+      "part": 0
+    },
+    {
+      "device": "iPad",
+      "kind": "ui",
+      "part": 1,
+      "fragments": [
+        {
+          "kind": "ui",
+          "device": "iPad",
+          "source": "a3f378ee414ce4d0f390e1e80f7a9498de895669",
+          "run": 50816666581,
+          "job": 156828346371,
+          "jobName": "missing-ipad-ui (1)",
+          "workflowHead": "237887484e230fa2df95d6d247e2ad7264d76a7f",
+          "workflow": ".github/workflows/apple-missing-ipad-ui.yml",
+          "workflowSha256": "2dc33cf67ce1f63d9e7b161e40eef8f297af920834c58ea608ba6b9a03f1ffab",
+          "jobLogSha256": "94bc6206bf572c42e484a3ca813c16efa9511f80759f03992e3610f124b1c128",
+          "part": 1,
+          "jobConclusion": "failure",
+          "selectedCases": [
+            "LaunchTests/testAlbumGridKeepsPositionWhenRecentPagesAppendAndRetry",
+            "LaunchTests/testAlbumsChannelsAndMoodNavigation",
+            "LaunchTests/testArtistsSelectDistinctItemsAndVisiblePageRetry",
+            "LaunchTests/testAudiobookAuthorSeriesNavigationAndBookNumbers",
+            "LaunchTests/testAudiobookDownloadPiePausesAndResumesWithoutPausingPlayback",
+            "LaunchTests/testAudiobookListLoadsPagesRetriesAndKeepsPositionAfterDetails",
+            "LaunchTests/testAudiobookSeriesCoversRecoverUnreadableImagesAndForegroundFailures",
+            "LaunchTests/testAudiobookShelfPlayerAndOptionalSettings",
+            "LaunchTests/testBrowseCategoriesChartsAndRequests",
+            "LaunchTests/testCollectionShuffleStartsPlaybackAndReflectsState",
+            "LaunchTests/testCreatePlaylist",
+            "LaunchTests/testEmptyPlayerAndSingleTapAlbumActions",
+            "LaunchTests/testHomePullRefreshRecoversSavedSongsWithoutVisitingLikedSongs",
+            "LaunchTests/testHomeRecoversBriefFailureAndPlayerCanRetrySavedSongs",
+            "LaunchTests/testLargePlaylistKeepsOccurrencesAndPositionAfterImportAndPlayerDismissal",
+            "LaunchTests/testLastChannelClearsMiniPlayerAndRepeatControls",
+            "LaunchTests/testLikedSongsCanBeSavedAndRemoved",
+            "LaunchTests/testSearchFirstFocusDuringLocalPlayback",
+            "LaunchTests/testSearchPopularityAndSongOptions",
+            "LaunchTests/testSignInBrowseSearchAndSignOut",
+            "LaunchTests/testSongRowsKeepMetadataReadableWithPopularityAndLargerText",
+            "LaunchTests/testTabletNewSearchLeavesPreviousDetail",
+            "LaunchTests/testTabletVolumeVisibleSliderStaysCenteredAfterLateLayoutAndRotation",
+            "MusicDownloadUITests/testCompletedDownloadShowsOfflinePlayAndConfirmedRemoval",
+            "MusicDownloadUITests/testIndividualSongDownloadsWithoutDownloadingTheAlbum",
+            "MusicTransportUITests/testHeldNextInCompactAndExpandedControlsDoesNotSkipOnRelease",
+            "MusicTransportUITests/testSongMenuPresentsNativeShareSheetWithSongAndArtist",
+            "PlaybackOptionsUITests/testAudiobookPlayerUsesLabeledTimerAndSpeedSheets",
+            "RemoteCompatibilityTests/testLongTitleRemotePlayerControlsRemainReachableAfterRotation",
+            "RemoteCompatibilityTests/testRemoteOwnerWithoutCurrentTrackDoesNotOfferTakeover",
+            "RemoteCompatibilityTests/testStaleRemoteOwnerOffersExplicitTakeoverInBothPlayers",
+            "SongIdentificationUITests/testMicrophoneDenialOffersSettingsWithoutAnEmptySavedTag",
+            "VoiceSearchUITests/testPermissionDenialOffersSettingsAndKeepsTypedSearchAvailable",
+            "VoiceSearchUITests/testVoiceSearchControlsRemainReachableAtAccessibilityTextSizes"
+          ],
+          "excludedFailures": [
+            "LaunchTests/testLongTitlePlayerDismissalRestoresSearchResponsiveness",
+            "SongIdentificationUITests/testIdentificationKeepsControlsReachableWithLargeText"
+          ]
+        },
+        {
+          "kind": "ui",
+          "device": "iPad",
+          "source": "a3f378ee414ce4d0f390e1e80f7a9498de895669",
+          "run": 50830531537,
+          "job": 156876278697,
+          "jobName": "focused-ipad-ui",
+          "workflowHead": "e5cc83218a18f3fc0f1458f101727e99d915184d",
+          "workflow": ".github/workflows/apple-focused-ipad-ui.yml",
+          "workflowSha256": "9101343c1481c865f2d23f107ce0ab1f410d2be6470e56ff41db9d1a6c69969e",
+          "jobLogSha256": "99d70f48f0ec14ac9fa8be40addc0c8f7089cbfa22c271dd5f5b606eee3d6e48",
+          "part": 1,
+          "selectedCases": [
+            "LaunchTests/testLongTitlePlayerDismissalRestoresSearchResponsiveness"
+          ],
+          "jobConclusion": "failure",
+          "excludedFailures": [
+            "SongIdentificationUITests/testIdentificationKeepsControlsReachableWithLargeText"
+          ]
+        },
+        {
+          "kind": "ui",
+          "device": "iPad",
+          "part": 1,
+          "source": "fc4cc1c938abc5c1be26eeb7a20c76682c4c5910",
+          "run": 50837604188,
+          "job": 156900947422,
+          "jobName": "tagged-navigation (iPad)",
+          "workflowHead": "24adae3ee32f427af2238b324a8f4ccb70e01ebc",
+          "workflow": ".github/workflows/apple-tagged-navigation-check.yml",
+          "workflowSha256": "d14019c82646c6ed85701df192faff7b969302b1af09f82aa48b12f5cc708006",
+          "jobLogSha256": "60244292a64cf9e4f0dc5c8ce8b8653c96d0a9e9cdd441e79a6094e133cebc25",
+          "selectedCases": [
+            "SongIdentificationUITests/testIdentificationKeepsControlsReachableWithLargeText"
+          ]
+        }
+      ]
+    }
+  ],
+  "baseline": {
+    "source": "d13a1b6a61b2da68f610796cf561f15de776b166",
+    "run": 50809207909,
+    "jobLogs": {
+      "156802672647": "93dc5b0a5d4c86278e895027a4ea7404e316b6879a793277e9f12db689876b62",
+      "156802673298": "fe6c5abcd9cc860ec9aa775accda6c27b24373ca67c0ad44944fe57ac91883a9"
+    }
+  },
+  "initialPadUiRun": 50816666581,
+  "originalFocusedRun": 50830531537
+}

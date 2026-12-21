@@ -827,7 +827,11 @@ final class AudiobookDownloadTests: XCTestCase {
         for _ in 0..<300 where !downloads.complete("book-one") { try await Task.sleep(for:.milliseconds(20)) }
         XCTAssertTrue(downloads.complete("book-one"))
         let music=PlaybackCoordinator(api:api,audioSession:UITestAudioSession())
-        let books=AudiobookStore(api:api,music:music,audioSession:DownloadPlaybackAudio(),downloads:downloads)
+        let player=AVPlayer()
+        let audio=DownloadPlaybackAudio()
+        var starts: [Double]=[]
+        audio.onActivation={ starts.append(player.currentTime().seconds) }
+        let books=AudiobookStore(api:api,music:music,audioSession:audio,downloads:downloads,player:player)
         let automatic=books.automaticDownloads;books.automaticDownloads=false
         defer { books.automaticDownloads=automatic;books.clear();music.stop();Task { await transport.releaseProgress() } }
         await books.restore()
@@ -843,6 +847,7 @@ final class AudiobookDownloadTests: XCTestCase {
         XCTAssertEqual(chosen,20,accuracy:0.5)
         if moveSyncedPlace { await transport.serverPosition(80,stamp:200) }
         if holdAcknowledgement { await transport.blockProgress() }
+        starts.removeAll()
         let choice=Task { await books.keepLocalPosition() }
         if holdAcknowledgement {
             for _ in 0..<500 { if await transport.progressReadWaiting { break };try await Task.sleep(for:.milliseconds(10)) }
@@ -859,7 +864,10 @@ final class AudiobookDownloadTests: XCTestCase {
         XCTAssertTrue(books.playing,"Acknowledged device-place recovery must keep playing instead of stopping at the next reconnect")
         XCTAssertFalse(books.conflict,books.message ?? "The old online checkpoint reopened the conflict")
         XCTAssertGreaterThan(books.position,chosen+1,"Confirm sustained native audio-clock progress beyond the saved place")
-        XCTAssertLessThan(books.position,chosen+10,"Keep the selected device place rather than adopting the other saved position")
+        XCTAssertFalse(starts.isEmpty,"Observe the real native player resuming after acknowledgement")
+        for start in starts {
+            XCTAssertEqual(start,chosen,accuracy:0.5,"Resume at the selected device place rather than the other saved position")
+        }
         let unresolved=await transport.hasOlderConflictedOnlineCheckpoint()
         XCTAssertFalse(unresolved)
         XCTAssertTrue(downloads.complete("book-one"),"Recovery must retain the completed local audio")
@@ -1355,7 +1363,8 @@ private final class BookAudioProtocol: URLProtocol, @unchecked Sendable {
 
 @MainActor private final class DownloadPlaybackAudio: PlaybackAudioSession {
     var activations = 0
-    func activate() async throws { activations += 1 }
+    var onActivation: (() -> Void)?
+    func activate() async throws { activations += 1; onActivation?() }
     func deactivate() async throws {}
     func invalidate() {}
 }

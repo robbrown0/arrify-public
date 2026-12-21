@@ -71,6 +71,44 @@ class RetentionTests(unittest.TestCase):
         with tarfile.open(bundle) as tar: tar.extractall(symbols, filter='data')
         return symbols, manifest
 
+    def test_failed_execution_retains_only_verified_positive_cases_and_exclusions(self):
+        row = {'job': 7, 'name': 'missing-ipad-ui (1)', 'conclusion': 'failure',
+               'methods': 1, 'skips': 0, 'selectedCases': ['LaunchTests/testPassed'],
+               'excludedFailures': ['LaunchTests/testTimeout'], 'token': 'do-not-export'}
+        self.receipt.write_text(json.dumps({'source': SOURCE, 'tree': 'b' * 40, 'jobs': [row]}))
+        result = retention.qualification(self.receipt, SOURCE)['jobs'][0]
+        self.assertEqual(result['conclusion'], 'failure')
+        self.assertEqual(result['selectedCases'], row['selectedCases'])
+        self.assertEqual(result['excludedFailures'], row['excludedFailures'])
+        self.assertNotIn('token', result)
+
+    def test_successful_selected_phone_cases_retain_exact_permitted_skips(self):
+        row = {'job': 8, 'conclusion': 'success', 'methods': 2, 'skips': 1,
+               'selectedCases': ['LaunchTests/testPassed', 'LaunchTests/testTabletOnly'],
+               'skippedMethods': ['LaunchTests/testTabletOnly']}
+        self.receipt.write_text(json.dumps({'source': SOURCE, 'tree': 'b' * 40, 'jobs': [row]}))
+        self.assertEqual(retention.qualification(self.receipt, SOURCE)['jobs'][0]['skippedMethods'], row['skippedMethods'])
+        row['skippedMethods'] = ['LaunchTests/testNotSelected']
+        self.receipt.write_text(json.dumps({'source': SOURCE, 'tree': 'b' * 40, 'jobs': [row]}))
+        with self.assertRaises(ValueError): retention.qualification(self.receipt, SOURCE)
+
+    def test_failed_job_without_selected_case_proof_is_rejected(self):
+        self.receipt.write_text(json.dumps({'source': SOURCE, 'tree': 'b' * 40,
+            'jobs': [{'job': 7, 'conclusion': 'failure'}]}))
+        with self.assertRaisesRegex(ValueError, 'retained case proof'):
+            retention.qualification(self.receipt, SOURCE)
+
+    def test_invalid_partial_case_provenance_is_rejected(self):
+        original = {'job': 7, 'conclusion': 'failure', 'methods': 1, 'skips': 0,
+                    'selectedCases': ['LaunchTests/testPassed'], 'excludedFailures': ['LaunchTests/testTimeout']}
+        for changes in ({'excludedFailures': []}, {'excludedFailures': [{}]}, {'excludedFailures': ['LaunchTests/testPassed']},
+                        {'selectedCases': [{}]}, {'methods': 2}, {'skips': 1},
+                        {'selectedCases': ['LaunchTests/testPassed', 'LaunchTests/testPassed']},
+                        {'selectedCases': ['unsafe/path/testValue']}):
+            with self.subTest(changes=changes):
+                self.receipt.write_text(json.dumps({'source': SOURCE, 'tree': 'b' * 40, 'jobs': [{**original, **changes}]}))
+                with self.assertRaises(ValueError): retention.qualification(self.receipt, SOURCE)
+
     def test_archive_checkpoint_contains_only_symbols_and_sanitized_metadata(self):
         bundle, manifest = self.package()
         self.assertEqual(manifest['stage'], 'archive')
