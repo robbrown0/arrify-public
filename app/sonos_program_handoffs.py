@@ -393,8 +393,8 @@ class SonosProgramHandoffs:
     def program(self, user, container, *, preparing=False):
         resolved = self.resolve(user, container, preparing=preparing)
         if resolved['selection'] is not None:
-            return {'id': container, 'itemType': 'program', 'mimeType': 'audio/mpeg',
-                    'title': scoped_program_label(resolved['definition']['name']),
+            return {'id': container, 'itemType': 'program',
+                    'title': scoped_program_label(resolved['definition']['name']), 'mimeType': 'audio/mpeg',
                     'streamMetadata': {'logo': self.service.auth.origin + '/sonos-assets/service-logo-400.png?v=mark-v2'}}
         program = self.service.radio.program(user, resolved['definition'])
         return dict(program, id=resolved['container'], title=scoped_program_label(program['title']))

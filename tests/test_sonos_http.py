@@ -70,6 +70,13 @@ class SonosHTTPTests(test_alexa.AlexaHTTPTests):
             with self.subTest(kind=kind):
                 ids = [1] if kind == 'song' else [2, 1, 2, 3]
                 queue = FiniteQueueTests.reserve(self, ids, kind)
+                status, metadata = self.soap('getMediaMetadata', {'id': self.container}, login)
+                self.assertEqual(status, 200)
+                result = metadata.find('.//{' + NS + '}getMediaMetadataResult')
+                # The SMAPI XSD requires title before MIME type, even though
+                # these fields are otherwise equivalent as a Python mapping.
+                self.assertEqual([node.tag.rsplit('}', 1)[-1] for node in result],
+                                 ['id', 'itemType', 'title', 'mimeType', 'streamMetadata'])
                 base = '/api/v1/sonos/radio/v2.1/' + quote(self.container, safe='')
                 headers = {'Authorization': 'Bearer ' + login['token'], 'X-Sonos-Playback-Id': 'finite-playback'}
                 status, raw = self.request('GET', base + '/context?contextVersion=&queueVersion=', headers=headers)
