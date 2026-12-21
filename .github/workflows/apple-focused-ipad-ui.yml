@@ -1,0 +1,165 @@
+name: Diagnose two remaining iPad UI cases
+'on':
+  push:
+    branches:
+    - diagnose/focused-pad-ui-20261221
+permissions:
+  contents: read
+concurrency:
+  group: focused-pad-ui-20261221
+  cancel-in-progress: false
+jobs:
+  focused-ipad-ui:
+    runs-on: xcode-27
+    timeout-minutes: 60
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
+      SIMULATOR_RUNTIME: com.apple.CoreSimulator.SimRuntime.iOS-27-2
+    steps:
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      with:
+        ref: a3f378ee414ce4d0f390e1e80f7a9498de895669
+        persist-credentials: false
+    - name: Record unchanged app and two original failing cases
+      run: |
+        mkdir -p build
+        test "$(git rev-parse HEAD)" = "a3f378ee414ce4d0f390e1e80f7a9498de895669"
+        git rev-parse HEAD | tee build/source.txt
+        xcodebuild -version
+        xcrun simctl list devices available -j > build/devices.json
+        cat > build/ci_simulator.py <<'PYSELECT'
+        #!/usr/bin/env python3
+        """Select an available CI device on exactly the requested simulator runtime."""
+        import argparse
+        import json
+        import sys
+
+
+        def select_device(payload: dict, family: str, runtime: str) -> dict:
+            if family not in ('iPhone', 'iPad'):
+                raise ValueError(f'Unsupported device family: {family}')
+            devices = payload.get('devices', {}).get(runtime, [])
+            choices = [d for d in devices if d.get('isAvailable') is True
+                       and isinstance(d.get('name'), str) and d['name'].startswith(family)
+                       and isinstance(d.get('udid'), str) and d['udid']]
+            if not choices:
+                raise ValueError(f'No available {family} on required runtime {runtime}; refusing fallback')
+            return min(choices, key=lambda d: (d['name'], d['udid']))
+
+
+        def main():
+            parser = argparse.ArgumentParser(description=__doc__)
+            parser.add_argument('--family', choices=('iPhone', 'iPad'), required=True)
+            parser.add_argument('--runtime', required=True)
+            args = parser.parse_args()
+            device = select_device(json.load(sys.stdin), args.family, args.runtime)
+            print(f'Selected CI simulator: runtime={args.runtime} family={args.family} '
+                  f'name={device["name"]} udid={device["udid"]}', file=sys.stderr)
+            print(device['udid'])
+
+
+        if __name__ == '__main__':
+            main()
+        PYSELECT
+        python3 build/ci_simulator.py --family iPad --runtime "$SIMULATOR_RUNTIME" < build/devices.json > build/device.txt
+        cat > build/ui-test-selection.txt <<'CASES'
+        -only-testing:ArrifyUITests/LaunchTests/testLongTitlePlayerDismissalRestoresSearchResponsiveness
+        -only-testing:ArrifyUITests/SongIdentificationUITests/testIdentificationKeepsControlsReachableWithLargeText
+        CASES
+    - name: Build original UI test products before simulator boot
+      timeout-minutes: 15
+      run: |
+        DEVICE=$(cat build/device.txt)
+        xcrun simctl shutdown all
+        set -o pipefail
+        xcodebuild -jobs 1 -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator CODE_SIGNING_ALLOWED=NO -parallel-testing-enabled NO build-for-testing 2>&1 | tee build/build.log
+    - name: Boot selected iPad
+      timeout-minutes: 5
+      run: |
+        DEVICE=$(cat build/device.txt)
+        xcrun simctl erase "$DEVICE"
+        xcrun simctl bootstatus "$DEVICE" -b
+    - name: Require bounded sustained host readiness
+      timeout-minutes: 22
+      run: |
+        set -o pipefail
+        python3 - <<'PYHOST' 2>&1 | tee build/host-readiness.log
+        """Bound admission to XCTest on a simulator host with sustained excessive load."""
+        import json,math,re,subprocess,time
+        from pathlib import Path
+
+        def wait_for_host(sample,*,clock=time.monotonic,sleep=time.sleep,limit=12.0,required=3,interval=30.0,timeout=1200.0,report=lambda v:None):
+            start=clock();stable=errors=0
+            while clock()-start < timeout:
+                try:
+                    load=float(sample())
+                    if not math.isfinite(load) or load<0:raise ValueError('Invalid load measurement')
+                except (ValueError,subprocess.SubprocessError,OSError) as error:
+                    stable=0;errors+=1;report({'elapsedSeconds':round(clock()-start,2),'measurementError':type(error).__name__,'consecutiveErrors':errors})
+                    if errors>=3:raise RuntimeError('Host load could not be measured reliably') from error
+                else:
+                    if clock()-start>=timeout:break
+                    errors=0;stable=stable+1 if load<=limit else 0
+                    report({'elapsedSeconds':round(clock()-start,2),'oneMinuteLoad':load,'consecutiveHealthy':stable,'maximumLoad':limit})
+                    if stable>=required:return {'elapsedSeconds':round(clock()-start,2),'oneMinuteLoad':load,'consecutiveHealthy':stable,'maximumLoad':limit}
+                remaining=timeout-(clock()-start)
+                if remaining>0:sleep(min(interval,remaining))
+            raise TimeoutError('Simulator host load did not settle before the bounded XCTest admission deadline')
+
+        def read_load():
+            raw=subprocess.check_output(['sysctl','-n','vm.loadavg'],text=True,stderr=subprocess.PIPE,timeout=10)
+            match=re.fullmatch(r'\s*\{\s*([0-9.]+)\s+[0-9.]+\s+[0-9.]+\s*\}\s*',raw)
+            if not match:raise ValueError('Unrecognized sysctl load response')
+            return float(match[1])
+
+        if __name__=='__main__':
+            started=time.monotonic()
+            try:
+                result=wait_for_host(read_load,report=lambda v:print(json.dumps(v),flush=True))
+            except (TimeoutError,RuntimeError) as error:
+                Path('build/host-readiness.json').write_text(json.dumps({'status':'unhealthy','elapsedSeconds':round(time.monotonic()-started,2),'error':type(error).__name__,'reason':str(error)},indent=2)+'\n')
+                raise
+            Path('build/host-readiness.json').write_text(json.dumps({'status':'ready',**result},indent=2)+'\n')
+            print('Simulator host load admission passed; unchanged XCTest suite must still pass.',flush=True)
+        PYHOST
+    - name: Run only the two unmodified failing cases
+      timeout-minutes: 20
+      run: |
+        DEVICE=$(cat build/device.txt)
+        ONLY_TESTS=()
+        while IFS= read -r flag; do ONLY_TESTS+=("$flag"); done < build/ui-test-selection.txt
+        set -o pipefail
+        (
+         while true; do date -u; sysctl -n vm.loadavg; vm_stat; sleep 45; done
+        ) > build/host-health.log 2>&1 &
+        HEALTH_PID=$!
+        trap 'kill "$HEALTH_PID" 2>/dev/null || true' EXIT
+        xcodebuild -jobs 1 -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator -resultBundlePath build/iPadTests.xcresult "${ONLY_TESTS[@]}" CODE_SIGNING_ALLOWED=NO -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 900 test-without-building 2>&1 | tee build/ui-test.log
+        python3 - <<'PYAUDIT'
+        from pathlib import Path
+        import re
+        log=Path('build/ui-test.log').read_text();expected={'LaunchTests/testLongTitlePlayerDismissalRestoresSearchResponsiveness','SongIdentificationUITests/testIdentificationKeepsControlsReachableWithLargeText'}
+        rows=re.findall(r"Test Case '-\[(?:ArrifyUITests\.)?(\w+) (test\w+)\]' (passed|failed|skipped) \(",log)
+        assert len(rows)==2 and {a+'/'+b for a,b,c in rows}==expected and all(c=='passed' for a,b,c in rows)
+        print('Focused original iPad UI coverage verified: 2/2 methods, zero skips/failures')
+        PYAUDIT
+    - name: Export screenshots and failure hierarchy
+      if: always()
+      timeout-minutes: 3
+      run: |
+        if [ -d build/iPadTests.xcresult ]; then
+          xcrun xcresulttool export attachments --path build/iPadTests.xcresult --output-path build/screenshots
+        fi
+    - name: Preserve both case results screenshots and source
+      if: always()
+      timeout-minutes: 5
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: focused-ipad-ui-${{ github.run_id }}
+        path: |-
+          build/*.txt
+          build/*.json
+          build/*.log
+          build/iPadTests.xcresult
+          build/screenshots
+        retention-days: 7
