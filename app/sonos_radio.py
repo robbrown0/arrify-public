@@ -300,7 +300,7 @@ class SonosRadio:
         return {'canSkip': True, 'limitedSkips': False, 'canSkipBack': True,
                 'canSkipToItem': True, 'canSeek': True, 'canCrossfade': True}
 
-    def context(self, user, queue, params=None):
+    def context(self, user, queue, params=None, *, wait_for_start=False):
         prepared = None
         with self.a.transaction():
             _, state = self.load(user, queue)
@@ -314,7 +314,10 @@ class SonosRadio:
             first = self.a.db.execute('SELECT track FROM speaker_queue_items WHERE queue=? ORDER BY ordinal LIMIT 1',
                                       (queue,)).fetchone()
         if prepared:
-            self.service.playback.warm_durations([prepared['track']], wait_seconds=.75)
+            if wait_for_start:
+                self.service.playback.prepare_start_duration(prepared['track'])
+            else:
+                self.service.playback.warm_durations([prepared['track']], wait_seconds=.75)
             with self.a.transaction():
                 _, state = self.load(user, queue)
                 if state.get('closed'):
