@@ -8,13 +8,13 @@ permissions:
 jobs:
   device-place:
     runs-on: xcode-27
-    timeout-minutes: 35
+    timeout-minutes: 45
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: 4e99880cfb9c13bdc399c590b4bd0f5f11a8887f
+          ref: a3f378ee414ce4d0f390e1e80f7a9498de895669
       - name: Add a diagnostic delay after real playback starts
         run: |
           python3 - <<'PY'
@@ -31,13 +31,21 @@ jobs:
           mkdir -p build
           DEVICE=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(x["udid"] for group in d["devices"].values() for x in group if x["name"].startswith("iPhone")))')
           printf '%s\n' "$DEVICE" > build/diagnostic-device
-      - name: Build before simulator boot and run both real recovery cases
+      - name: Compile positive-control test products before simulator boot
+        timeout-minutes: 15
         run: |
           set -o pipefail
           DEVICE=$(cat build/diagnostic-device)
           xcrun simctl shutdown all
           xcodebuild -jobs 1 -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/device-place CODE_SIGNING_ALLOWED=NO -parallel-testing-enabled NO build-for-testing 2>&1 | tee build/positive-build.log
-          xcrun simctl bootstatus "$DEVICE" -b
+      - name: Boot positive-control simulator
+        timeout-minutes: 5
+        run: xcrun simctl bootstatus "$(cat build/diagnostic-device)" -b
+      - name: Execute both positive controls with real additional playback
+        timeout-minutes: 15
+        run: |
+          set -o pipefail
+          DEVICE=$(cat build/diagnostic-device)
           xcodebuild -jobs 1 -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/device-place -only-testing:ArrifyAppTests/AudiobookDownloadTests/testDevicePlaceRecoveryClearsOldOnlineConflictAndKeepsCachedAudioPlaying -only-testing:ArrifyAppTests/AudiobookDownloadTests/testDevicePlaceRecoveryWaitsForSaveAndDoesNotAdoptADifferentSyncedPlace CODE_SIGNING_ALLOWED=NO -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600 test-without-building 2>&1 | tee build/positive.log
           python3 - <<'PY'
           from pathlib import Path
@@ -48,7 +56,8 @@ jobs:
           assert not re.search(r'Test Case .* skipped \(',s)
           print('Diagnostic positive control: both real AVPlayer cases passed after 12 seconds of additional playback; not release qualification')
           PY
-      - name: Verify adopting the other saved position is still rejected
+      - name: Compile deliberate wrong-position negative control
+        timeout-minutes: 10
         run: |
           set -o pipefail
           DEVICE=$(cat build/diagnostic-device)
@@ -61,7 +70,14 @@ jobs:
           p.write_text(s.replace(needle,'play(remote,useRemote:true,startingAt:remote.progress?.currentTime ?? 0)'))
           PY
           xcodebuild -jobs 1 -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/device-place CODE_SIGNING_ALLOWED=NO -parallel-testing-enabled NO build-for-testing 2>&1 | tee build/negative-build.log
-          xcrun simctl bootstatus "$DEVICE" -b
+      - name: Boot negative-control simulator
+        timeout-minutes: 5
+        run: xcrun simctl bootstatus "$(cat build/diagnostic-device)" -b
+      - name: Verify real wrong-position playback is rejected
+        timeout-minutes: 10
+        run: |
+          set -o pipefail
+          DEVICE=$(cat build/diagnostic-device)
           set +e
           xcodebuild -jobs 1 -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/device-place -only-testing:ArrifyAppTests/AudiobookDownloadTests/testDevicePlaceRecoveryWaitsForSaveAndDoesNotAdoptADifferentSyncedPlace CODE_SIGNING_ALLOWED=NO -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600 test-without-building 2>&1 | tee build/negative.log
           RESULT=${PIPESTATUS[0]}
