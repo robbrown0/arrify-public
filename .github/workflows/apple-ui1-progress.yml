@@ -40,7 +40,7 @@ jobs:
           while IFS= read -r flag; do ONLY_TESTS+=("$flag"); done < build/ui-test-selection.txt
           xcodebuild -jobs 1 -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/forensic-simulator "${ONLY_TESTS[@]}" CODE_SIGNING_ALLOWED=NO -parallel-testing-enabled NO build-for-testing 2>&1 | tee build/forensic-build.log
           xcrun simctl bootstatus "$DEVICE" -b
-          xcodebuild -jobs 1 -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/forensic-simulator -resultBundlePath build/ForensicUI1.xcresult "${ONLY_TESTS[@]}" CODE_SIGNING_ALLOWED=NO -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 900 test-without-building 2>&1 | tee build/forensic-ui.log
+          xcodebuild -jobs 1 -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/forensic-simulator -resultBundlePath build/ForensicUI1.xcresult "${ONLY_TESTS[@]}" CODE_SIGNING_ALLOWED=NO -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 900 test 2>&1 | tee build/forensic-ui.log
           python3 ios/tools/ui_test_shards.py --shard 1 --audit-log build/forensic-ui.log
           RUNNER
           nohup bash build/ui-diagnostic-runner.sh > build/ui-diagnostic-runner.log 2>&1 < /dev/null &
