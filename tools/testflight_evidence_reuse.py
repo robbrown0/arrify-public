@@ -27,6 +27,10 @@ BASELINE_TOOLING = frozenset({
     'tools/testflight_qualification.py', 'tools/testflight_evidence_reuse.py',
     'tests/test_testflight_qualification.py', 'tests/test_testflight_evidence_reuse.py',
 })
+CI_ONLY_TOOLS = frozenset('ios/tools/' + name for name in (
+    'ci_simulator.py', 'wait_for_host.py', 'ui_test_shards.py',
+    'test_ci_simulator.py', 'test_wait_for_host.py', 'test_ui_test_shards.py',
+))
 
 
 class EvidenceError(RuntimeError):
@@ -95,8 +99,8 @@ def projection(rows, kind):
                     or path == '.github/workflows/release-baseline.yml')
         if kind in ('app', 'ui'):
             product = path.startswith('ios/') and not path.startswith((
-                'ios/AppTests/', 'ios/UITests/', 'ios/Tests/', 'ios/tools/', 'ios/qualification/'))
-            product = product and path != 'ios/README.md'
+                'ios/AppTests/', 'ios/UITests/', 'ios/Tests/', 'ios/qualification/'))
+            product = product and path != 'ios/README.md' and path not in CI_ONLY_TOOLS
             tests = path.startswith(('ios/AppTests/', 'ios/Tests/')) if kind == 'app' else path.startswith('ios/UITests/')
             return product or tests
         raise EvidenceError('Unknown evidence type')

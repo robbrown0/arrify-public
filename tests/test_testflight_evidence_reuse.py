@@ -127,7 +127,13 @@ class ReuseGuards(unittest.TestCase):
         self.repository.files[TARGET]['.github/workflows/ios-prototype.yml'] = b'changed scheduling'
         self.repository.files[TARGET]['tools/testflight_evidence_reuse.py'] = b'changed guard'
         self.repository.files[TARGET]['ios/README.md'] = b'changed documentation'
+        self.repository.files[TARGET]['ios/tools/wait_for_host.py'] = b'changed CI admission'
         self.verify()
+
+    def test_changed_native_build_tool_is_a_changed_product_input(self):
+        self.repository.files[TARGET]['ios/tools/package.py'] = b'changed production packaging'
+        with self.assertRaisesRegex(reuse.EvidenceError, 'inputs changed'):
+            self.verify()
 
     def test_changed_app_code_cannot_reuse_old_passes(self):
         self.repository.files[TARGET]['ios/App/main.swift'] = b'changed production code'
