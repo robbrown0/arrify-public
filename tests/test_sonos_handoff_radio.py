@@ -45,15 +45,17 @@ class HandoffRadioTests(SonosRadioFixture):
         self.assertEqual(self.radio.context(self.user, queue)['container']['id']['objectId'], self.scoped)
         self.assertEqual(self.a.db.execute('SELECT count(*) FROM history').fetchone()[0], 0)
 
-    def test_alexa_origin_is_visible_in_track_titles_without_changing_catalog_or_direct_sonos(self):
+    def test_alexa_origin_stays_in_programme_without_duplicating_track_titles(self):
         scoped_queue = self.radio.session(self.user, self.scoped, 'alexa-origin')
         _, scoped = self.start(scoped_queue)
         direct_queue = self.radio.session(self.user, self.container, 'direct-origin')
         _, direct = self.start(direct_queue)
+        self.assertTrue(self.radio.context(self.user, scoped_queue)['container']['name'].endswith(' · via Alexa'))
+        self.assertFalse(self.radio.context(self.user, direct_queue)['container']['name'].endswith(' · via Alexa'))
         for item in scoped['items']:
             tid = int(self.service.unpack(item['track']['id']['objectId'])[1])
             canonical = self.service.track(self.user, tid)
-            self.assertEqual(item['track']['name'], canonical['title'] + ' · via Alexa')
+            self.assertEqual(item['track']['name'], canonical['title'])
             self.assertEqual(item['track']['artist']['name'], canonical['trackMetadata']['artist'])
             self.assertEqual(item['track']['album']['name'], canonical['trackMetadata']['album'])
             self.assertNotIn('via Alexa', canonical['title'])
@@ -69,7 +71,7 @@ class HandoffRadioTests(SonosRadioFixture):
         direct_queue = self.radio.session(self.user, self.container, 'direct-origin-version')
         self.start(direct_queue)
         direct_version = self.radio.versions(self.user, direct_queue)
-        with patch('app.sonos_radio.ALEXA_TRACK_SUFFIX', ''):
+        with patch('app.sonos_radio.ALEXA_PRESENTATION_REVISION', 3):
             changed = self.radio.window(self.user, scoped_queue, {'itemId': before['items'][0]['id'], 'upcomingWindowSize': '2'})
             self.assertEqual(self.radio.versions(self.user, direct_queue), direct_version)
         self.assertNotEqual(changed['queueVersion'], before['queueVersion'])

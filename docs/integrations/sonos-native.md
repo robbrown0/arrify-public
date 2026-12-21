@@ -307,12 +307,10 @@ account/database compatibility but cannot resolve new finite scoped selections;
 an image rollback can interrupt those sessions. Preserve the current database
 and credentials. Never restore an old database to remove newer handoff records.
 
-Alexa-origin Cloud Queue item windows append ` · via Alexa` to each displayed
-track title, including finite songs, artists, albums and playlists as well as
-channels. The suffix stays within the existing 76-character presentation bound.
-This is queue-scoped presentation: canonical track/artist/album metadata, object
-IDs, occurrence IDs and playback started directly in Sonos are unchanged. The
-queue version includes the presentation policy so existing players can refresh
-cached windows without replacing or reordering the queue. The programme's own
-source label also retains its Alexa attribution; Sonos may show different
+Alexa-origin programmes include ` · via Alexa` in the playlist/station name.
+Track titles retain the recording's title, without duplicating that attribution.
+This applies to finite songs, artists, albums and playlists as well as channels.
+Canonical metadata, object IDs, occurrence IDs and direct Sonos playback are
+unchanged. A queue-scoped presentation revision refreshes previously cached
+track titles without replacing or reordering playback. Sonos may show different
 source fields on different app surfaces.

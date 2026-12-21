@@ -15,7 +15,7 @@ from .speaker_queues import SpeakerQueues
 from .sonos_media import MAX_DURATION_TRACKS
 
 CONTEXT_METADATA_REVISION = 4
-ALEXA_TRACK_SUFFIX = ' · via Alexa'
+ALEXA_PRESENTATION_REVISION = 2
 
 
 class DurationPending(Exception):
@@ -317,7 +317,7 @@ class SonosRadio:
         if self.service.unpack(state['content_id'])[0] == 'alexa-program':
             # A presentation change must refresh already cached windows while
             # retaining their queue and occurrence identities.
-            queue_version += ':origin-title:' + ALEXA_TRACK_SUFFIX
+            queue_version += ':presentation:' + str(ALEXA_PRESENTATION_REVISION)
         # Hash the complete existing change state, retaining all invalidation
         # inputs while staying within the same firmware string-length limit.
         queue_version = base64.urlsafe_b64encode(hashlib.sha256(queue_version.encode()).digest()).decode().rstrip('=')
@@ -451,20 +451,14 @@ class SonosRadio:
                 unavailable.add(tid)
         visible, beginning, end = self.ready_window(snapshot, durations, center, upcoming,
                                                     initial_load=bool(start and ticket), unavailable=unavailable)
-        alexa_origin = self.service.unpack(state['content_id'])[0] == 'alexa-program'
         items = []
         for row in visible:
             metadata = metadata_by_track[row['track']]
             if metadata is None:
                 items.append({'id': row['occurrence'], 'deleted': True})
                 continue
-            # The programme label is not shown on every Sonos Now Playing
-            # surface. Mark this queue's display title without changing the
-            # canonical track, artist, album or another room's presentation.
-            title = (metadata['title'][:76 - len(ALEXA_TRACK_SUFFIX)] + ALEXA_TRACK_SUFFIX
-                     if alexa_origin else metadata['title'][:76])
             track = {'id': {'objectId': self.service.object_id('track', row['track'])},
-                     'name': title, 'artist': {'name': metadata['artist'][:76]},
+                     'name': metadata['title'][:76], 'artist': {'name': metadata['artist'][:76]},
                      'album': {'name': metadata['album'][:76]}, 'contentType': 'audio/mpeg',
                      'imageUrl': self.service.playback.media_url(user, row['track'], 'artwork')}
             if 'duration' in metadata:
