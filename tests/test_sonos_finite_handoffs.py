@@ -187,6 +187,26 @@ class FiniteQueueTests(SonosRadioFixture):
         params = {'reason': 'load', 'isExplicit': 'true', 'contextVersion': context['contextVersion']}
         return self.radio.window(self.user, queue, params), params
 
+    def test_each_finite_kind_displays_origin_with_bounded_titles_and_distinct_occurrences(self):
+        for kind in ('song', 'album', 'artist', 'playlist'):
+            with self.subTest(kind=kind):
+                case = FiniteQueueTests()
+                case.setUp()
+                try:
+                    title = 'Long recording title ' * 8
+                    case.library.tracks[1]['title'] = title
+                    queue = case.reserve([1] if kind == 'song' else [1, 2, 1], kind=kind)
+                    window, params = case.initial(queue)
+                    self.assertTrue(window['includesEndOfQueue'])
+                    self.assertEqual(len({x['id'] for x in window['items']}), len(window['items']))
+                    for item in window['items']:
+                        self.assertLessEqual(len(item['track']['name']), 76)
+                        self.assertTrue(item['track']['name'].endswith(' · via Alexa'))
+                    self.assertEqual(case.library.tracks[1]['title'], title)
+                    self.assertEqual(case.radio.window(case.user, queue, params), window)
+                finally:
+                    case.doCleanups()
+
     def test_order_duplicates_end_and_lost_initial_reply_preserve_occurrences(self):
         queue = self.reserve([2, 1, 2, 3])
         window, params = self.initial(queue)

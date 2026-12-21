@@ -45,6 +45,38 @@ class HandoffRadioTests(SonosRadioFixture):
         self.assertEqual(self.radio.context(self.user, queue)['container']['id']['objectId'], self.scoped)
         self.assertEqual(self.a.db.execute('SELECT count(*) FROM history').fetchone()[0], 0)
 
+    def test_alexa_origin_is_visible_in_track_titles_without_changing_catalog_or_direct_sonos(self):
+        scoped_queue = self.radio.session(self.user, self.scoped, 'alexa-origin')
+        _, scoped = self.start(scoped_queue)
+        direct_queue = self.radio.session(self.user, self.container, 'direct-origin')
+        _, direct = self.start(direct_queue)
+        for item in scoped['items']:
+            tid = int(self.service.unpack(item['track']['id']['objectId'])[1])
+            canonical = self.service.track(self.user, tid)
+            self.assertEqual(item['track']['name'], canonical['title'] + ' · via Alexa')
+            self.assertEqual(item['track']['artist']['name'], canonical['trackMetadata']['artist'])
+            self.assertEqual(item['track']['album']['name'], canonical['trackMetadata']['album'])
+            self.assertNotIn('via Alexa', canonical['title'])
+        for item in direct['items']:
+            tid = int(self.service.unpack(item['track']['id']['objectId'])[1])
+            self.assertEqual(item['track']['name'], self.service.track(self.user, tid)['title'])
+        again = self.radio.window(self.user, scoped_queue, {'itemId': scoped['items'][0]['id'], 'upcomingWindowSize': '2'})
+        self.assertEqual(again['items'], scoped['items'])
+
+    def test_origin_presentation_refreshes_only_scoped_windows_without_reordering(self):
+        scoped_queue = self.radio.session(self.user, self.scoped, 'alexa-origin-version')
+        _, before = self.start(scoped_queue)
+        direct_queue = self.radio.session(self.user, self.container, 'direct-origin-version')
+        self.start(direct_queue)
+        direct_version = self.radio.versions(self.user, direct_queue)
+        with patch('app.sonos_radio.ALEXA_TRACK_SUFFIX', ''):
+            changed = self.radio.window(self.user, scoped_queue, {'itemId': before['items'][0]['id'], 'upcomingWindowSize': '2'})
+            self.assertEqual(self.radio.versions(self.user, direct_queue), direct_version)
+        self.assertNotEqual(changed['queueVersion'], before['queueVersion'])
+        self.assertEqual(changed['contextVersion'], before['contextVersion'])
+        self.assertEqual([x['id'] for x in changed['items']], [x['id'] for x in before['items']])
+        self.assertEqual([x['track']['id'] for x in changed['items']], [x['track']['id'] for x in before['items']])
+
     def test_cached_session_survives_initial_admission_but_cannot_start_another(self):
         queue = self.radio.session(self.user, self.scoped, 'handoff')
         self.start(queue)
