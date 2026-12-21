@@ -117,6 +117,9 @@ class NativeProgramController:
         self.clock, self.monotonic, self.get_household = owner.clock, owner.monotonic, get_household
         self.get_registration = get_registration
         self.bindings, self.next_refresh, self.cursor = {}, 0, 0
+        # Only this process may resume its own pre-write admission. Persisted
+        # armed records never acquire selection permission after a restart.
+        self.pending_admissions = {}
 
     def store(self):
         service = getattr(self.p.s, 'sonos', None)
@@ -264,8 +267,11 @@ class NativeProgramController:
         with self.a.lock:
             existing = self.a.db.execute('SELECT id FROM sonos_program_handoffs WHERE family=? AND device=? AND request=?',
                 (claims['f'], claims['d'], request)).fetchone()
+        self.pending_admissions = {key: until for key, until in self.pending_admissions.items()
+                                   if self.clock() < until}
         if existing:
-            self.advance(store.read(existing['id']))
+            record = store.read(existing['id'])
+            self.advance_admission(record, allow_select=record['id'] in self.pending_admissions)
             return True
         if not self.duration_ready(claims['t']):
             self.warm_duration(claims['t'])
@@ -293,12 +299,37 @@ class NativeProgramController:
                             instance_id=store.container(record), canonical_base_id=channel,
                             account_reference=True, clock=self.clock)
             record = store.attach_target(record['id'], values)
-            self.advance(record, allow_select=True)
+            if len(self.pending_admissions) >= 32:
+                store.fail(record['id'])
+                return False
+            self.pending_admissions[record['id']] = record['admit_until']
+            self.advance_admission(record, allow_select=True)
         except FAILURES:
-            if store.read(record['id'])['phase'] == 'armed':
+            if record['id'] not in self.pending_admissions and store.read(record['id'])['phase'] == 'armed':
                 store.fail(record['id'])
             raise
         return True
+
+    def advance_admission(self, record, *, allow_select):
+        try:
+            self.advance(record, allow_select=allow_select)
+        except (OSError, http.client.HTTPException) as error:
+            # Network failures before SetURI are safe to re-observe while the
+            # original Play is still fresh. Never renew its deadline or retry
+            # a consumed write; advance() retains the durable phase fence.
+            if isinstance(error, PermissionError):
+                self.pending_admissions.pop(record['id'], None)
+                if self.store().read(record['id'])['phase'] == 'armed':
+                    self.store().fail(record['id'])
+            raise
+        except FAILURES:
+            self.pending_admissions.pop(record['id'], None)
+            if self.store().read(record['id'])['phase'] == 'armed':
+                self.store().fail(record['id'])
+            raise
+        finally:
+            if self.store().read(record['id'])['phase'] != 'armed':
+                self.pending_admissions.pop(record['id'], None)
 
     def selected(self, record, player):
         evidence = json.loads(record['evidence'])
@@ -335,8 +366,10 @@ class NativeProgramController:
                 store.fail(record['id'])
                 return
             limit = min(self.monotonic() + 1.5, self.owner.local.deadline)
-            if (self.monotonic() >= limit or not self.get_registration(player['address'],
-                    evidence['binding']['service_id'], store.service.auth.origin, limit)):
+            if self.monotonic() >= limit:
+                return
+            if not self.get_registration(player['address'],
+                    evidence['binding']['service_id'], store.service.auth.origin, limit):
                 store.fail(record['id'])
                 return
             if self.monotonic() >= self.owner.local.deadline:
