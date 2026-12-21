@@ -384,6 +384,16 @@ complete app/core summaries and all four UI shard audits on iPhone and iPad. Nei
 legacy combined-test success banner nor a diagnostic run qualifies this source.
 The CI sequence preserves complete regression coverage and existing per-test execution allowances.
 
+The simulator runtime is pinned to iOS 27.2 while the hosted image's iOS 27.0
+runtime issues are investigated. Selection fails when that runtime or the requested
+device family is unavailable. After boot, CI requires three consecutive load
+measurements at or below 12 before starting XCTest, with a 20-minute admission
+deadline. An unsettled host fails the job; it never counts as a test pass. Per-case
+assertions and execution allowances are unchanged. CI retains the selected runtime,
+readiness result and sampled host health alongside the actual test results.
+See the [hosted image report](https://github.com/actions/runner-images/issues/15553)
+and [maintainer runtime guidance](https://github.com/actions/runner-images/issues/15374#issuecomment-7806374344).
+
 The full native matrix requires one complete app suite and four disjoint UI
 partitions per device: ten device jobs plus the aggregate. Runtime audits require
 every discovered UI method exactly once per device; all four partitions are
