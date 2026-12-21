@@ -121,7 +121,14 @@ class SonosMedia:
             # Library.technical owns its revision-aware cache. No scheduler,
             # accounts, index or music lock is held across its file/tag reads.
             try:
-                future.set_result(reader(key[0]))
+                try:
+                    details = reader(key[0])
+                except Exception:
+                    details = {}
+                if not isinstance(details, dict) or not self.duration(details.get('duration')):
+                    from .sonos_duration import recover
+                    details = recover(self.s.library, key[0], key[1], self.duration)
+                future.set_result(details)
             except BaseException as error:
                 future.set_exception(error)
 

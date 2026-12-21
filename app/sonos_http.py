@@ -89,6 +89,7 @@ def radio(handler, current, match, query, *, writing=False):
             handler.json(result)
     except DurationPending as error:
         retry = max(2, min(10, error.retry_after))
+        LOG.warning('Sonos radio deferred: operation=%s reason=duration-pending retry_after=%d', action, retry)
         message = 'Playback is preparing. Try again shortly.'
         handler.json({'error': {'errors': [{'domain': 'global', 'reason': 'backendError', 'message': message}],
                                 'code': 503, 'message': message}}, 503, {'Retry-After': str(retry)})
