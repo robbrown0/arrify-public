@@ -48,6 +48,7 @@ jobs:
         python3 -m unittest discover -s tests -p test_testflight_evidence_reuse.py -v
         python3 -m unittest discover -s tests -p test_testflight_qualification.py -v
         python3 -m unittest discover -s ios/tools -p test_ui_test_shards.py -v
+        python3 -m unittest discover -s ios/tools -p test_release_diagnostics.py -v
     - name: Verify retained successful baseline and exact unchanged inputs
       env:
         GH_TOKEN: ${{ github.token }}
