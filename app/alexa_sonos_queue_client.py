@@ -16,6 +16,7 @@ NETWORKS = tuple(ipaddress.ip_network(value) for value in
                  ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16'))
 AV_ACTIONS = {
     'GetPositionInfo': (), 'GetTransportInfo': (), 'GetMediaInfo': (),
+    'GetTransportSettings': (), 'SetPlayMode': ('NewPlayMode',),
     'SetAVTransportURI': ('CurrentURI', 'CurrentURIMetaData'),
     'Play': ('Speed',), 'Pause': (), 'Stop': (), 'Seek': ('Unit', 'Target'),
     'Next': (), 'Previous': (),
@@ -29,7 +30,7 @@ QUEUE_ACTIONS = {
     'RemoveAllTracks': ('QueueID', 'UpdateID'),
     'RemoveTrackRange': ('QueueID', 'UpdateID', 'StartingIndex', 'NumberOfTracks'),
 }
-READ_ACTIONS = frozenset(('GetPositionInfo', 'GetTransportInfo', 'GetMediaInfo', 'Browse'))
+READ_ACTIONS = frozenset(('GetPositionInfo', 'GetTransportInfo', 'GetMediaInfo', 'GetTransportSettings', 'Browse'))
 UINT_FIELDS = frozenset(('QueueID', 'UpdateID', 'DesiredFirstTrackNumberEnqueued',
                          'StartingIndex', 'RequestedCount', 'NumberOfTracks'))
 NETWORK_ERRORS = (OSError, http.client.HTTPException)
@@ -98,6 +99,10 @@ def _text(key, value):
     if key in UINT_FIELDS:
         if type(value) is not int or not 0 <= value <= 4294967295 or (key == 'QueueID' and value == 0):
             raise ValueError('Invalid Sonos queue number.')
+    elif key == 'NewPlayMode':
+        if value not in ('NORMAL', 'REPEAT_ALL', 'REPEAT_ONE', 'SHUFFLE_NOREPEAT',
+                         'SHUFFLE', 'SHUFFLE_REPEAT_ONE'):
+            raise ValueError('Invalid Sonos playback mode.')
     elif key == 'EnqueueAsNext':
         if type(value) not in (int, bool) or value not in (0, 1):
             raise ValueError('Invalid Sonos queue option.')

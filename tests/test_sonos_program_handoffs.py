@@ -1,6 +1,7 @@
 """One-use native handoff, unknown outcomes, and account-scoped resolution."""
 from contextlib import contextmanager
 import hashlib
+import http.client
 import json
 from pathlib import Path
 import sqlite3
@@ -161,6 +162,58 @@ class ProgramHandoffTests(unittest.TestCase):
         resolved = self.store.resolve(self.user, self.store.container(self.record()))
         self.assertEqual(resolved['firstTrack'], 21)
         self.assertEqual(resolved['initialPositionMillis'], 2000)
+
+    def defer_registration(self):
+        def interrupted(*args):
+            raise http.client.IncompleteRead(b'', 1)
+        self.controller.get_registration = interrupted
+        with self.assertRaises(http.client.IncompleteRead):
+            self.controller.admit(self.player, self.observed)
+        self.assertEqual(self.record()['phase'], 'armed')
+        self.assertEqual(self.actions, [])
+        self.controller.get_registration = lambda *args: True
+
+    def test_interrupted_prewrite_read_recovers_only_on_fresh_admission(self):
+        self.defer_registration()
+        self.controller.settle()
+        self.assertEqual(self.actions, [])
+        self.assertTrue(self.controller.admit(self.player, self.observed))
+        self.assertEqual(self.record()['phase'], 'confirmed')
+        self.controller.admit(self.player, self.observed)
+        self.controller.settle()
+        self.assertEqual(self.actions, ['SetAVTransportURI', 'Play'])
+        self.assertEqual(self.controller.pending_admissions, {})
+
+    def test_interrupted_prewrite_read_does_not_resume_after_restart(self):
+        self.defer_registration()
+        restarted = NativeProgramController(self.owner, get_household=lambda *args: self.base,
+                                            get_registration=lambda *args: True)
+        restarted.observer = lambda: self.observer
+        restarted.settle()
+        restarted.admit(self.player, self.observed)
+        self.assertEqual(self.actions, [])
+        self.assertEqual(self.record()['phase'], 'armed')
+
+    def test_interrupted_prewrite_read_preserves_original_intent_deadline(self):
+        self.defer_registration()
+        self.now += 31
+        self.assertFalse(self.controller.admit(self.player, self.observed))
+        self.controller.settle()
+        self.assertEqual(self.actions, [])
+
+    def test_interrupted_prewrite_read_rechecks_source_and_revocation(self):
+        self.defer_registration()
+        self.before['source'] = 'another-source'
+        self.controller.admit(self.player, self.observed)
+        self.assertEqual(self.record()['phase'], 'failed')
+        self.assertEqual(self.actions, [])
+
+    def test_interrupted_prewrite_read_does_not_bypass_revocation(self):
+        self.defer_registration()
+        self.legacy_valid = False
+        self.assertFalse(self.controller.admit(self.player, self.observed))
+        self.controller.settle()
+        self.assertEqual(self.actions, [])
 
     def test_lost_uri_ack_exact_target_can_advance_without_retransmission(self):
         self.uri_outcome = 'unknown-applied'

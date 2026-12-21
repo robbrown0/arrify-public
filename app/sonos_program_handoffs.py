@@ -1,9 +1,10 @@
-"""Durable account-scoped native programs created by fresh Alexa channel Play.
+"""Durable account-scoped native programs created by fresh Alexa music Play.
 
 Opaque containers are resolved on every request, including cached radio
 sessions. A stored program never makes an external queue Arrify-owned.
 """
 from dataclasses import asdict
+from collections import Counter
 import json
 import re
 import secrets
@@ -14,13 +15,16 @@ from .alexa_sonos_native_program import NativeProgramBinding, validate_reference
 KIND = 'alexa-program'
 PROGRAM_SECONDS = 24 * 3600
 FRESH_SECONDS = 30
+FINITE_KINDS = frozenset(('song', 'album', 'artist', 'playlist'))
+PLAY_KINDS = FINITE_KINDS | {'channel'}
+MAX_SELECTION = 10000
 RESOLVABLE = ('uri_sent', 'play_sent', 'confirmed')
 
 
 def scoped_program_label(canonical_name):
     """Factual origin belongs to the ephemeral programme, not track/service."""
     if not isinstance(canonical_name, str) or not canonical_name.strip():
-        raise ValueError('A canonical channel name is required.')
+        raise ValueError('A selection name is required.')
     suffix = ' · via Alexa'
     return canonical_name[:200 - len(suffix)] + suffix
 
@@ -107,8 +111,13 @@ class SonosProgramHandoffs:
                     continue
                 state_row = self.a.db.execute('SELECT state FROM alexa_playback WHERE family=? AND device=?',
                                              (family, row['device'])).fetchone()
-                current = (json.loads(state_row['state']).get('current') or {}) if state_row else {}
-                if current.get('token') and self.a.digest(current['token']) == evidence['item']:
+                state = json.loads(state_row['state']) if state_row else {}
+                current = state.get('current') or {}
+                # Late AudioPlayer callbacks may update its bookkeeping after
+                # takeover. Only a fresh Play replaces this persisted binding.
+                marker = state.get('sonos_program')
+                if (marker == row['id'] or marker is None and current.get('token')
+                        and self.a.digest(current['token']) == evidence['item']):
                     result.append(dict(row))
         return result
 
@@ -159,6 +168,41 @@ class SonosProgramHandoffs:
         with self.a.lock:
             return [dict(row) for row in self.a.db.execute("SELECT * FROM sonos_program_controls WHERE phase='sent' LIMIT 32")]
 
+    def selection(self, state):
+        """Snapshot only the selection already authorized by the custom skill."""
+        kind = state.get('selection_kind')
+        if kind == 'channel':
+            slug = state.get('channel')
+            if not isinstance(slug, str) or not slug:
+                raise PermissionError('The selected channel is unavailable.')
+            return None
+        ids, label = state.get('ids'), state.get('label')
+        if (kind not in FINITE_KINDS or state.get('channel') or state.get('loop')
+                or not isinstance(ids, list) or not 1 <= len(ids) <= MAX_SELECTION
+                or any(type(tid) is not int or tid <= 0 for tid in ids)
+                or not isinstance(label, str) or not 1 <= len(label) <= 200
+                or any(ord(c) < 32 or ord(c) == 127 for c in label)
+                or state.get('index') != 0 or (state.get('current') or {}).get('id') != ids[0]):
+            raise PermissionError('The selected music is unavailable.')
+        result = {'kind': kind, 'ids': list(ids), 'label': label}
+        if state.get('shuffle') is True:
+            original = state.get('original')
+            if (not isinstance(original, list) or len(original) != len(ids)
+                    or any(type(tid) is not int or tid <= 0 for tid in original)
+                    or Counter(original) != Counter(ids)):
+                raise PermissionError('The original music order is unavailable.')
+            result.update(original=list(original), shuffled=True)
+        return result
+
+    def selection_id(self, selection):
+        return self.service.object_id('alexa-selection', self.a.digest(
+            json.dumps(selection, sort_keys=True, separators=(',', ':')))[:32])
+
+    def base_id(self, state):
+        selection = self.selection(state)
+        return (self.selection_id(selection) if selection else self.service.object_id(
+            'channel', self.service.radio.channel_key(state['channel'])))
+
     def current_play(self, claims):
         with self.a.lock:
             row = self.a.db.execute('SELECT state FROM alexa_playback WHERE family=? AND device=?',
@@ -173,21 +217,21 @@ class SonosProgramHandoffs:
                     and value.get('play', {}).get('token') == claims['item']]
         if (not self.legacy.auth.family_valid(claims['u'], claims['f'])
                 or not self.legacy.item_valid(claims) or current.get('token') != claims['item']
-                or current.get('id') != claims['t'] or state.get('selection_kind') != 'channel'
-                or not isinstance(state.get('channel'), str) or not state['channel']
+                or current.get('id') != claims['t'] or state.get('selection_kind') not in PLAY_KINDS
                 or state.get('index') != 0 or state.get('playing') is not True
                 or control.get('action') != 'play' or not 0 <= self.clock() - control.get('at', 0) < FRESH_SECONDS
                 or len(requests) != 1 or not re.fullmatch(r'[a-f0-9]{64}', requests[0])
                 or not started):
-            raise PermissionError('A matching fresh channel Play and Started are required.')
+            raise PermissionError('A matching fresh music Play and Started are required.')
+        self.selection(state)
         return state, requests[0]
 
     def reserve(self, claims, binding, channel, coordinator, evidence):
         if not isinstance(binding, NativeProgramBinding) or claims['u'] != binding.user_id:
             raise PermissionError('The native program account changed.')
         kind, _ = self.service.unpack(channel)
-        if kind != 'channel':
-            raise ValueError('Choose a native channel.')
+        if kind not in ('channel', 'alexa-selection'):
+            raise ValueError('Choose a native music selection.')
         with self.a.transaction():
             state, request = self.current_play(claims)
             existing = self.a.db.execute('SELECT id,device FROM sonos_program_handoffs WHERE family=? AND request=?',
@@ -207,12 +251,16 @@ class SonosProgramHandoffs:
             if household is None or household['household'] != binding.seeded_household_digest:
                 raise PermissionError('The seeded native household changed.')
             native_user = {'id': binding.user_id, 'family': binding.family}
-            definition = self.service.radio.definition(native_user, channel)
-            if self.service.radio.channel_key(state['channel']) != self.service.radio.channel_key(definition['slug']):
-                raise PermissionError('The selected channel changed.')
+            selection = self.selection(state)
+            if channel != self.base_id(state):
+                raise PermissionError('The selected music changed.')
+            if selection is None:
+                self.service.radio.definition(native_user, channel)
             now, ident = self.clock(), secrets.token_hex(16)
             facts = dict(evidence, binding=asdict(binding), item=self.a.digest(claims['item']),
                          track=claims['t'], control=state['last_control'], control_count=state.get('control_count', 0))
+            if selection is not None:
+                facts['selection'] = selection
             self.a.db.execute('INSERT INTO sonos_program_handoffs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                 (ident, claims['f'], claims['d'], request, claims['u'], binding.family,
                  binding.seeded_household_digest, channel, coordinator, now, now + PROGRAM_SECONDS,
@@ -249,6 +297,24 @@ class SonosProgramHandoffs:
                               (json.dumps(evidence, separators=(',', ':')), ident))
         return self.read(ident)
 
+    def consume_initial_mode(self, ident):
+        """A finite source gets one mode write, before its one permitted Play."""
+        with self.a.transaction():
+            record = self.read(ident)
+            if record is None or record['phase'] != 'uri_sent':
+                raise PermissionError('The native source cannot set an initial mode.')
+            self.authorized(record)
+            self.fresh(record)
+            evidence = json.loads(record['evidence'])
+            if evidence.get('selection') is None:
+                raise PermissionError('Only finite selections set an initial mode.')
+            if evidence.get('initial_mode_consumed'):
+                return False
+            evidence['initial_mode_consumed'] = True
+            self.a.db.execute('UPDATE sonos_program_handoffs SET evidence=? WHERE id=?',
+                              (json.dumps(evidence, separators=(',', ':')), ident))
+            return True
+
     def spend(self, ident, before, after):
         if (before, after) not in (('armed', 'uri_sent'), ('uri_sent', 'play_sent'), ('play_sent', 'confirmed')):
             raise ValueError('Invalid native handoff phase.')
@@ -262,6 +328,12 @@ class SonosProgramHandoffs:
             if after == 'uri_sent':
                 evidence = json.loads(record['evidence'])
                 evidence['uri_consumed'] = True
+                row = self.a.db.execute('SELECT state FROM alexa_playback WHERE family=? AND device=?',
+                                        (record['family'], record['device'])).fetchone()
+                state = json.loads(row['state'])
+                state['sonos_program'] = ident
+                self.a.db.execute('UPDATE alexa_playback SET state=? WHERE family=? AND device=?',
+                                  (json.dumps(state), record['family'], record['device']))
                 self.a.db.execute('UPDATE sonos_program_handoffs SET evidence=? WHERE id=?',
                                   (json.dumps(evidence, separators=(',', ':')), ident))
             self.a.db.execute('UPDATE sonos_program_handoffs SET phase=? WHERE id=? AND phase=?', (after, ident, before))
@@ -300,14 +372,29 @@ class SonosProgramHandoffs:
             # Internal metadata construction cannot authorize a radio session.
             # Public callers use the unchanged strict resolver by default.
             self.fresh(record)
-        definition = self.service.radio.definition(user, record['channel'])
         evidence = json.loads(record['evidence'])
-        return {'definition': definition, 'container': container, 'firstTrack': evidence['track'],
+        selection = evidence.get('selection')
+        if selection is not None:
+            checked = self.selection(dict(selection_kind=selection.get('kind'), ids=selection.get('ids'),
+                label=selection.get('label'), index=0, current={'id': evidence['track']},
+                shuffle=selection.get('shuffled'), original=selection.get('original')))
+            if self.selection_id(checked) != record['channel']:
+                raise PermissionError('The native music selection changed.')
+            definition = {'slug': None, 'name': checked['label'], 'kind': checked['kind']}
+        else:
+            definition = self.service.radio.definition(user, record['channel'])
+        return {'definition': definition, 'container': container, 'baseId': record['channel'],
+                'selection': selection, 'firstTrack': evidence['track'],
+                'firstOrdinal': selection['original'].index(evidence['track']) if selection and selection.get('shuffled') else 0,
                 'initialPositionMillis': evidence.get('position', 0) * 1000,
                 'positionAt': evidence.get('position_at', record['created']),
                 'initialAdmissionUntil': record['admit_until']}
 
     def program(self, user, container, *, preparing=False):
         resolved = self.resolve(user, container, preparing=preparing)
+        if resolved['selection'] is not None:
+            return {'id': container, 'itemType': 'program',
+                    'title': scoped_program_label(resolved['definition']['name']), 'mimeType': 'audio/mpeg',
+                    'streamMetadata': {'logo': self.service.auth.origin + '/sonos-assets/service-logo-400.png?v=mark-v2'}}
         program = self.service.radio.program(user, resolved['definition'])
         return dict(program, id=resolved['container'], title=scoped_program_label(program['title']))

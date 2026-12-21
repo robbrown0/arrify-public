@@ -1,4 +1,4 @@
-"""Fresh channel Play may select a verified native Arrify radio program once.
+"""Fresh music Play may select a verified native Arrify radio program once.
 
 Private Queue services are never called. SetURI and Play each consume durable
 permission before transmission; later polling can observe an uncertain result,
@@ -18,6 +18,7 @@ from .alexa_sonos import seconds
 from .alexa_sonos_legacy_source import legacy_source, source_fingerprint
 from .alexa_sonos_native_program import capture, target, xml
 from .sonos_observer import NativeSonosObserver
+from .sonos_program_handoffs import PLAY_KINDS
 
 DP = 'urn:schemas-upnp-org:service:DeviceProperties:1'
 SOAP = 'http://schemas.xmlsoap.org/soap/envelope/'
@@ -26,6 +27,22 @@ FAILURES = (OSError, ValueError, TypeError, KeyError, LookupError, PermissionErr
 PENDING = {'message': 'The speaker request is pending.', 'control_pending': True}
 UNCONFIRMED = {'message': 'I could not confirm the speaker control. Please try again if needed.',
                'control_unconfirmed': True}
+MODE_ACTIONS = frozenset(('shuffle_on', 'shuffle_off', 'loop_on', 'loop_off'))
+PLAY_MODES = {
+    'NORMAL': (False, False, False), 'REPEAT_ALL': (False, True, False),
+    'REPEAT_ONE': (False, False, True), 'SHUFFLE_NOREPEAT': (True, False, False),
+    'SHUFFLE': (True, True, False), 'SHUFFLE_REPEAT_ONE': (True, False, True)}
+
+
+def desired_mode(action, mode):
+    shuffle, repeat, one = PLAY_MODES[mode]
+    if action.startswith('shuffle_'):
+        shuffle = action == 'shuffle_on'
+    else:
+        repeat, one = action == 'loop_on', False
+    return next(key for key, flags in PLAY_MODES.items() if flags == (shuffle, repeat, one))
+
+
 CONTROL_ACTIONS = {'pause': ('Pause', {}), 'stop': ('Stop', {}), 'resume': ('Play', {'Speed': '1'}),
     'next': ('Next', {}), 'previous': ('Previous', {}),
     'start_over': ('Seek', {'Unit': 'REL_TIME', 'Target': '0:00:00'}),
@@ -100,6 +117,9 @@ class NativeProgramController:
         self.clock, self.monotonic, self.get_household = owner.clock, owner.monotonic, get_household
         self.get_registration = get_registration
         self.bindings, self.next_refresh, self.cursor = {}, 0, 0
+        # Only this process may resume its own pre-write admission. Persisted
+        # armed records never acquire selection permission after a restart.
+        self.pending_admissions = {}
 
     def store(self):
         service = getattr(self.p.s, 'sonos', None)
@@ -123,7 +143,7 @@ class NativeProgramController:
 
     def warm_after_play(self, user, data, reply):
         """Schedule the verified first item after command transactions end."""
-        if (self.store() is None or data.get('action') != 'play' or data.get('kind') != 'channel'
+        if (self.store() is None or data.get('action') != 'play' or data.get('kind') not in PLAY_KINDS
                 or not isinstance(reply, dict) or reply.get('behavior') != 'REPLACE_ALL'
                 or getattr(self.a.lock, '_is_owned', lambda: False)()):
             return False
@@ -141,7 +161,7 @@ class NativeProgramController:
             cached = state.get('requests', {}).get(self.a.digest(request), {})
             tid = current.get('id')
             claims = {'u': user['id'], 'f': user['family'], 'd': rows[0]['device'], 't': tid, 'item': token}
-            if (type(tid) is not int or tid <= 0 or state.get('selection_kind') != 'channel'
+            if (type(tid) is not int or tid <= 0 or state.get('selection_kind') != data.get('kind')
                     or control.get('action') != 'play' or not 0 <= self.clock() - control.get('at', 0) < 30
                     or cached.get('behavior') != 'REPLACE_ALL' or cached.get('play', {}).get('token') != token
                     or not self.p.item_valid(claims)):
@@ -169,7 +189,8 @@ class NativeProgramController:
 
     def rpc(self, player, action, values=None):
         if action not in ('GetPositionInfo', 'GetMediaInfo', 'GetTransportInfo', 'SetAVTransportURI',
-                          'Play', 'Pause', 'Stop', 'Next', 'Previous', 'Seek'):
+                          'Play', 'Pause', 'Stop', 'Next', 'Previous', 'Seek',
+                          'GetTransportSettings', 'SetPlayMode'):
             raise ValueError('Unsupported native program action.')
         return self.owner.rpc({'coordinator': player['coordinator']}, action, values or {})
 
@@ -246,8 +267,11 @@ class NativeProgramController:
         with self.a.lock:
             existing = self.a.db.execute('SELECT id FROM sonos_program_handoffs WHERE family=? AND device=? AND request=?',
                 (claims['f'], claims['d'], request)).fetchone()
+        self.pending_admissions = {key: until for key, until in self.pending_admissions.items()
+                                   if self.clock() < until}
         if existing:
-            self.advance(store.read(existing['id']))
+            record = store.read(existing['id'])
+            self.advance_admission(record, allow_select=record['id'] in self.pending_admissions)
             return True
         if not self.duration_ready(claims['t']):
             self.warm_duration(claims['t'])
@@ -263,7 +287,7 @@ class NativeProgramController:
         if not found:
             return False
         binding, _ = found
-        channel = store.service.object_id('channel', store.service.radio.channel_key(state['channel']))
+        channel = store.base_id(state)
         evidence = {'before': source_fingerprint(proof), 'address': player['address'],
                     'position': proof['position'], 'position_at': self.clock(),
                     'aliases': list(dict.fromkeys([claims['d'], state.get('renderer_device', claims['d'])]))}
@@ -275,12 +299,37 @@ class NativeProgramController:
                             instance_id=store.container(record), canonical_base_id=channel,
                             account_reference=True, clock=self.clock)
             record = store.attach_target(record['id'], values)
-            self.advance(record, allow_select=True)
+            if len(self.pending_admissions) >= 32:
+                store.fail(record['id'])
+                return False
+            self.pending_admissions[record['id']] = record['admit_until']
+            self.advance_admission(record, allow_select=True)
         except FAILURES:
-            if store.read(record['id'])['phase'] == 'armed':
+            if record['id'] not in self.pending_admissions and store.read(record['id'])['phase'] == 'armed':
                 store.fail(record['id'])
             raise
         return True
+
+    def advance_admission(self, record, *, allow_select):
+        try:
+            self.advance(record, allow_select=allow_select)
+        except (OSError, http.client.HTTPException) as error:
+            # Network failures before SetURI are safe to re-observe while the
+            # original Play is still fresh. Never renew its deadline or retry
+            # a consumed write; advance() retains the durable phase fence.
+            if isinstance(error, PermissionError):
+                self.pending_admissions.pop(record['id'], None)
+                if self.store().read(record['id'])['phase'] == 'armed':
+                    self.store().fail(record['id'])
+            raise
+        except FAILURES:
+            self.pending_admissions.pop(record['id'], None)
+            if self.store().read(record['id'])['phase'] == 'armed':
+                self.store().fail(record['id'])
+            raise
+        finally:
+            if self.store().read(record['id'])['phase'] != 'armed':
+                self.pending_admissions.pop(record['id'], None)
 
     def selected(self, record, player):
         evidence = json.loads(record['evidence'])
@@ -317,8 +366,10 @@ class NativeProgramController:
                 store.fail(record['id'])
                 return
             limit = min(self.monotonic() + 1.5, self.owner.local.deadline)
-            if (self.monotonic() >= limit or not self.get_registration(player['address'],
-                    evidence['binding']['service_id'], store.service.auth.origin, limit)):
+            if self.monotonic() >= limit:
+                return
+            if not self.get_registration(player['address'],
+                    evidence['binding']['service_id'], store.service.auth.origin, limit):
                 store.fail(record['id'])
                 return
             if self.monotonic() >= self.owner.local.deadline:
@@ -346,6 +397,22 @@ class NativeProgramController:
                 self.warm_duration(evidence['track'])
                 return
             store.fresh(record)
+            selection = evidence.get('selection')
+            if selection is not None:
+                mode = 'SHUFFLE_NOREPEAT' if selection.get('shuffled') else 'NORMAL'
+                current_mode = self.rpc(player, 'GetTransportSettings').get('PlayMode')
+                if current_mode not in PLAY_MODES:
+                    return
+                if current_mode != mode:
+                    if store.consume_initial_mode(record['id']):
+                        try:
+                            self.rpc(player, 'SetPlayMode', {'NewPlayMode': mode})
+                        except FAILURES:
+                            pass
+                    if self.rpc(player, 'GetTransportSettings').get('PlayMode') != mode:
+                        return
+                if not self.selected(record, player):
+                    return
             if not store.spend(record['id'], 'uri_sent', 'play_sent'):
                 return
             try:
@@ -394,7 +461,7 @@ class NativeProgramController:
 
     def native_current(self, record):
         store = self.store()
-        store.resolve({'id': record['uid'], 'family': record['native_family']}, store.container(record))
+        resolved = store.resolve({'id': record['uid'], 'family': record['native_family']}, store.container(record))
         evidence = json.loads(record['evidence'])
         player = self.owner.players().get(record['coordinator'])
         if not player or player['address'] != evidence['address'] or not self.selected(record, player):
@@ -405,17 +472,25 @@ class NativeProgramController:
         tid, user, _, _ = self.observer().current(position)
         if user != {'id': record['uid'], 'family': record['native_family']}:
             raise PermissionError('The native playback account changed.')
+        mode = None
+        if resolved.get('selection') is not None:
+            mode = self.rpc(player, 'GetTransportSettings').get('PlayMode')
+            if mode not in PLAY_MODES:
+                raise ValueError('The native playback mode is unavailable.')
         transport = self.rpc(player, 'GetTransportInfo')
         if transport.get('CurrentTransportStatus') != 'OK' or not self.selected(record, player):
             raise PermissionError('The native source is no longer stable.')
         ordinal = position.get('Track', '0')
         return player, {'track': tid, 'item': self.a.digest(position.get('TrackURI', '')),
             'ordinal': int(ordinal) if isinstance(ordinal, str) and ordinal.isascii() and ordinal.isdigit() else 0,
-            'position': seconds(position.get('RelTime')), 'state': transport.get('CurrentTransportState')}
+            'position': seconds(position.get('RelTime')), 'state': transport.get('CurrentTransportState'),
+            **({'play_mode': mode} if mode is not None else {})}
 
     @staticmethod
     def control_goal(control, current):
         before, action = json.loads(control['evidence']), control['action']
+        if action in MODE_ACTIONS:
+            return current.get('play_mode') == desired_mode(action, before['play_mode'])
         if action == 'pause':
             return current['state'] in ('PAUSED_PLAYBACK', 'STOPPED')
         if action in ('stop', 'resume'):
@@ -450,9 +525,7 @@ class NativeProgramController:
         candidates = store.current_for(user['family'], device)
         if not candidates:
             return None
-        if action not in CONTROL_ACTIONS:
-            if action in ('shuffle_on', 'shuffle_off', 'loop_on', 'loop_off'):
-                return {'message': 'Channels already mix songs and keep playing continuously.'}
+        if action not in CONTROL_ACTIONS and action not in MODE_ACTIONS:
             return None
         raw_request = data.get('request_id')
         if not isinstance(raw_request, str) or not 1 <= len(raw_request) <= 256:
@@ -474,6 +547,8 @@ class NativeProgramController:
             if len(matched) != 1:
                 return dict(UNCONFIRMED)
             record, player, before = matched[0]
+            if action in MODE_ACTIONS and 'play_mode' not in before:
+                return {'message': 'Channels already mix songs and keep playing continuously.'}
             lock = self.owner.route_lock(record['coordinator'])
             if not lock.acquire(timeout=max(0, self.owner.local.deadline - self.monotonic())):
                 return dict(UNCONFIRMED)
@@ -487,7 +562,8 @@ class NativeProgramController:
                     store.finish_control(control, 'unconfirmed')
                     return dict(UNCONFIRMED)
                 if not self.control_goal(control, current):
-                    name, values = CONTROL_ACTIONS[action]
+                    name, values = (('SetPlayMode', {'NewPlayMode': desired_mode(action, before['play_mode'])})
+                                    if action in MODE_ACTIONS else CONTROL_ACTIONS[action])
                     try:
                         self.rpc(player, name, values)
                     except FAILURES:

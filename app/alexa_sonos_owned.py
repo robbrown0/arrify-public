@@ -20,6 +20,7 @@ from urllib.parse import parse_qs, urlsplit
 from xml.etree import ElementTree as ET
 
 from .alexa_playback import PLAYBACK_EVENTS
+from .sonos_program_handoffs import PLAY_KINDS
 from .alexa_sonos import seconds
 from .alexa_sonos_continuity import SonosContinuity, FAILURES, CONTROLS
 from .alexa_sonos_control import metadata
@@ -1239,7 +1240,7 @@ class OwnedSonosQueues:
             return
         native_programs = getattr(self, 'native_programs', None)
         if (native_programs is not None and native_programs.store() is not None
-                and state.get('selection_kind') == 'channel' and recent.get('action') == 'play'):
+                and state.get('selection_kind') in PLAY_KINDS and recent.get('action') == 'play'):
             if started:
                 native_programs.admit(player, observed)
             # Missing account proof is never permission to allocate a private
@@ -1666,7 +1667,7 @@ class OwnedSonosQueues:
                 self.p.command(token, data)
                 return {}
         if (native_programs is not None and native_programs.store() is not None
-                and data.get('action') == 'play' and data.get('kind') == 'channel'):
+                and data.get('action') == 'play' and data.get('kind') in PLAY_KINDS):
             # A new native program is admitted only after its actual Started
             # item identifies the receiver. Never prepare a private slot here.
             with self.a.lock:

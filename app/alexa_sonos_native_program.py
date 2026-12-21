@@ -91,7 +91,7 @@ def capture(observer, position, media, base_household, *, expected_user_id, cloc
         if store is None:
             raise PermissionError('The scoped native program is unavailable.')
         resolved = store.resolve(user, object_id)
-        key = service.radio.channel_key(resolved['definition']['slug'])
+        key = service.unpack(resolved['baseId'])[1]
         kind = 'channel'
     if kind != 'channel' or not re.fullmatch(r'[a-f0-9]{32}', key):
         raise ValueError('Not this server\'s native channel.')
@@ -157,7 +157,7 @@ def target(observer, binding, program, base_household, *, user_id, instance_id=N
     validate_reference(observer, binding, base_household, user_id=user_id, historical=account_reference)
     kind, key = service.unpack(canonical_base_id or program.get('id'))
     title = program.get('title')
-    if (program.get('itemType') != 'program' or kind != 'channel' or not re.fullmatch(r'[a-f0-9]{32}', key)
+    if (program.get('itemType') != 'program' or kind not in ('channel', 'alexa-selection') or not re.fullmatch(r'[a-f0-9]{32}', key)
             or not isinstance(title, str) or not 1 <= len(title) <= 200
             or any(ord(char) < 32 or ord(char) == 127 for char in title)):
         raise ValueError('Invalid selected native program.')
@@ -171,11 +171,11 @@ def target(observer, binding, program, base_household, *, user_id, instance_id=N
         if store is None:
             raise PermissionError('The scoped native program is unavailable.')
         resolved = store.resolve({'id': binding.user_id, 'family': binding.family}, instance_id, preparing=True)
-        expected_base = service.object_id('channel', service.radio.channel_key(resolved['definition']['slug']))
+        expected_base = resolved['baseId']
         from .sonos_program_handoffs import scoped_program_label
         if canonical_base_id != expected_base or title != scoped_program_label(resolved['definition']['name']):
             raise PermissionError('The scoped programme does not match its selected channel.')
-    elif canonical_base_id is not None:
+    elif canonical_base_id is not None or kind != 'channel':
         raise ValueError('A scoped base requires its exact program instance.')
     encoded = quote(instance_id or program['id'], safe='')
     root = E.Element('{' + DIDL + '}DIDL-Lite')
