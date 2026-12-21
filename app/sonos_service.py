@@ -76,7 +76,7 @@ def startup_log(action, status, client, *, link_state=None, service_id=None):
     # All fields are allowlisted labels/numbers. Never log SOAP arguments,
     # callbacks, device identifiers, credentials, or raw HTTP headers.
     LOG.warning('Sonos SMAPI startup: operation=%s status=%d client=%s link=%s service_id=%s',
-                action, 200 if status == 200 else 500,
+                action, status if status in (200, 401, 500) else 500,
                 client if client in CLIENT_TYPES else 'other',
                 link_state if link_state in ('issued', 'reused') else '-',
                 service_id if type(service_id) is int and 1 <= service_id <= 2147483647 else '-')
@@ -475,9 +475,15 @@ class SonosService:
                 try:
                     user = self.request_identity(login, bearer, household_id)
                 except SonosAuthError as error:
-                    if error.code == 'AuthTokenExpired' and login.get('key'):
+                    if (error.code == 'AuthTokenExpired' or error.reason == 'access-token-unknown') and login.get('key'):
                         startup_log(action, 500, client)
-                        return 500, fault('TokenRefreshRequired', self.auth.refresh(login['key'], login['householdId']))
+                        try:
+                            renewed = self.auth.refresh(login['key'], login['householdId'])
+                        except SonosAuthError:
+                            # A supplied refresh key that fails validation is
+                            # a terminal link failure, even with a bearer header.
+                            return 500, fault('AuthTokenExpired')
+                        return 500, fault('TokenRefreshRequired', renewed)
                     raise
                 if action in ('getMetadata', 'search'):
                     term = args.get('term') if action == 'search' else None
@@ -525,11 +531,19 @@ class SonosService:
             startup_log(action, 200, client, link_state=diagnostics.get('link_state'), service_id=service_id)
             return 200, reply(action, result)
         except SonosAuthError as error:
+            # With request-header authentication Sonos cannot receive a SOAP
+            # refresh key on ordinary calls. An expired bearer must be an HTTP
+            # 401 so Sonos invokes refreshAuthToken and retries the request.
+            # An older controller token may have been pruned after another
+            # player refreshed. Challenge all ordinary bearer auth failures;
+            # refreshAuthToken still validates the private key and household.
+            status = 401 if bearer is not None and action not in (
+                'getAppLink', 'getDeviceAuthToken', 'refreshAuthToken', 'reportAccountAction') else 500
             if error.code != 'NOT_LINKED_RETRY':
                 LOG.warning('Sonos SMAPI rejected: operation=%s code=%s reason=%s',
                             action if action in OPERATIONS else 'unknown', error.code, error.reason)
-                startup_log(action, 500, client, service_id=service_id)
-            return 500, fault(error.code)
+                startup_log(action, status, client, service_id=service_id)
+            return status, fault(error.code)
         except LookupError:
             startup_log(action, 500, client, service_id=service_id)
             LOG.warning('Sonos SMAPI rejected: operation=%s code=ItemNotFound',

@@ -10,7 +10,10 @@ from .alexa_transport import origin
 
 LINK_SECONDS = 420
 ACCESS_SECONDS = 3600
-REFRESH_SECONDS = 30 * 86400
+# The household link has no inactivity timeout. Year 9999 represents an
+# explicitly revocable link in the existing NOT NULL expiry schema and keeps
+# generic account-session cleanup from deleting its anchor.
+LINK_EXPIRES = 253402300799
 SECRET = re.compile(r'[A-Za-z0-9_-]{43}')
 # Sonos caps the browser link code at 32 characters. Accept earlier codes only
 # for their existing short lifetime; device/access/refresh secrets stay separate.
@@ -56,6 +59,19 @@ class SonosAuth:
                   REFERENCES native_families(id) ON DELETE CASCADE, expires INTEGER NOT NULL);
               CREATE INDEX IF NOT EXISTS sonos_access_family ON sonos_access(family);
             ''')
+        # Upgrade only links that are still authorized under the old policy.
+        # Never recreate deleted anchors or revive expired/revoked links.
+        with self.a.transaction():
+            families = self.a.db.execute('''SELECT f.id,f.anchor FROM sonos_families x
+                JOIN native_families f ON f.id=x.family JOIN sessions s ON s.digest=f.anchor
+                JOIN users u ON u.id=f.user_id WHERE f.expires>? AND s.expires>?
+                AND s.kind='sonos-refresh' AND u.approved=1 AND u.frozen=0 AND u.deleted_at=0''',
+                (int(self.now()), int(self.now()))).fetchall()
+            for family in families:
+                self.a.db.execute('UPDATE native_families SET expires=? WHERE id=?',
+                                  (LINK_EXPIRES, family['id']))
+                self.a.db.execute('UPDATE sessions SET expires=? WHERE digest=?',
+                                  (LINK_EXPIRES, family['anchor']))
 
     def begin(self, household_id):
         target = self.a.digest(household(household_id))
@@ -123,7 +139,7 @@ class SonosAuth:
                 if not valid:
                     raise SonosAuthError('NOT_LINKED_FAILURE')
                 family = secrets.token_hex(16)
-                now, expires = int(self.now()), int(self.now()) + REFRESH_SECONDS
+                now, expires = int(self.now()), LINK_EXPIRES
                 self.a.db.execute('INSERT INTO sessions VALUES(?,?,?,?)',
                     (self.a.digest(refresh), row['user_id'], expires, 'sonos-refresh'))
                 self.a.db.execute('INSERT INTO native_families VALUES(?,?,?,?,?,?)',
@@ -157,7 +173,11 @@ class SonosAuth:
             row = self.a.db.execute('''SELECT f.user_id,f.id family,x.expires,h.household FROM sonos_access x
                 JOIN native_families f ON f.id=x.family JOIN sonos_families h ON h.family=f.id
                 WHERE x.digest=?''', (self.a.digest(access),)).fetchone()
-            if (not row or not hmac.compare_digest(row['household'], target)
+            if not row:
+                # A different player may have refreshed and pruned this old
+                # access row. A SOAP refresh key can still prove the link.
+                raise SonosAuthError(reason='access-token-unknown')
+            if (not hmac.compare_digest(row['household'], target)
                     or not self.family_valid(row['user_id'], row['family'])):
                 raise SonosAuthError()
             if row['expires'] <= int(self.now()):
@@ -184,19 +204,23 @@ class SonosAuth:
             self.a.db.execute('INSERT OR IGNORE INTO sonos_access VALUES(?,?,?)',
                 (self.a.digest(access), row['family'], now + ACCESS_SECONDS))
             self.a.db.execute('UPDATE native_families SET expires=? WHERE id=?',
-                (now + REFRESH_SECONDS, row['family']))
+                (LINK_EXPIRES, row['family']))
             self.a.db.execute('UPDATE sessions SET expires=? WHERE digest=?',
-                (now + REFRESH_SECONDS, self.a.digest(private_key)))
+                (LINK_EXPIRES, self.a.digest(private_key)))
             return self.result(access, private_key, row['user_id'])
 
     def bearer_identity(self, access):
-        """Cloud Queue uses the same household-bound token without SOAP headers."""
+        """Cloud Queue and HTTP-header SMAPI share the household-bound token."""
         if not isinstance(access, str) or not SECRET.fullmatch(access):
             raise SonosAuthError()
         with self.a.lock:
-            row = self.a.db.execute('''SELECT x.family,f.user_id FROM sonos_access x
-                JOIN native_families f ON f.id=x.family WHERE x.digest=? AND x.expires>?''',
-                (self.a.digest(access), int(self.now()))).fetchone()
+            row = self.a.db.execute('''SELECT x.family,f.user_id,x.expires FROM sonos_access x
+                JOIN native_families f ON f.id=x.family WHERE x.digest=?''',
+                (self.a.digest(access),)).fetchone()
             if not row or not self.family_valid(row['user_id'], row['family']):
                 raise SonosAuthError()
+            if row['expires'] <= int(self.now()):
+                # HTTP-header authentication requires a 401 challenge so Sonos
+                # can call refreshAuthToken and retry without user interaction.
+                raise SonosAuthError('AuthTokenExpired')
             return {'id': row['user_id'], 'family': row['family']}
