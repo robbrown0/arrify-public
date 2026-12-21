@@ -382,7 +382,13 @@ DerivedData. This avoids starting another build after simulator boot. Release
 qualification requires Xcode's successful test-build and test-execution results,
 complete app/core summaries and both UI shard audits on iPhone and iPad. Neither a
 legacy combined-test success banner nor a diagnostic run qualifies this source.
-All test selections, assertions and execution allowances remain unchanged.
+The CI sequence preserves all test selections and execution allowances.
+
+The device-place audiobook recovery tests record the real AVPlayer position when
+playback starts and compare it with the acknowledged selected place. They retain
+continued native clock advancement and reconnect assertions. Checking that start
+position avoids confusing audio played during an awaited save with adoption of a
+different saved place. The recorder forwards normal native playback.
 
 ### Separate design: offline queue continuity (not implemented)
 
