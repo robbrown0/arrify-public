@@ -23,8 +23,7 @@ class UIShardTests(unittest.TestCase):
                      "testAudiobookListLoadsPagesRetriesAndKeepsPositionAfterDetails",
                      "testAudiobookActionsUnreadAndFinishedStayConsistentAcrossShelves",
                      "testHomeScrollPositionSurvivesFullScreenPlayerDismissal",
-                     "testTakeoverFooterClearsLibraryAlbumAndChannelDestinations",
-                     "testTakeoverFooterClearsSearchKeyboardAndSettingsDestinations"]:
+                     "testTakeoverFooterClearsAllDestinations"]:
             self.assertIn("LaunchTests/" + name, tests)
 
     def test_unsupported_test_declarations_fail_closed(self):

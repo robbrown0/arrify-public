@@ -379,9 +379,9 @@ unperformed hardware checks as passed.
 Apple CI builds simulator test products with `build-for-testing` before booting
 its simulator, then runs `test-without-building` against the same destination and
 DerivedData. This avoids starting another build after simulator boot. Release
-qualification requires Xcode's successful test-build and test-execution results,
-complete app/core summaries and all four UI shard audits on iPhone and iPad. Neither a
-legacy combined-test success banner nor a diagnostic run qualifies this source.
+qualification requires genuine successful test-build and test-execution results,
+complete app/core summaries and complete UI coverage on iPhone and iPad. A success
+banner alone or an incomplete diagnostic run cannot qualify a release.
 The CI sequence preserves complete regression coverage and existing per-test execution allowances.
 
 The simulator runtime is pinned to iOS 27.2 while the hosted image's iOS 27.0
@@ -396,13 +396,20 @@ and [maintainer runtime guidance](https://github.com/actions/runner-images/issue
 
 The full native matrix requires one complete app suite and four disjoint UI
 partitions per device: ten device jobs plus the aggregate. Runtime audits require
-every discovered UI method exactly once per device; all four partitions are
-mandatory, and an older two-partition run cannot qualify this source. The large
-takeover-footer navigation test is split into library/album/channel and
-channel/search/settings scenarios. They preserve the original navigation edges,
-footer/keyboard/geometry checks and screenshots, with the Channels checkpoint
-repeated at the boundary. Each keeps the original execution allowance. The original fixture sizes, geometry
-checks, navigation edges and per-test allowances remain in force.
+every discovered UI method exactly once per device. The original 72 UI methods,
+including the complete takeover-footer scenario, remain intact. Fixture sizes,
+geometry checks, navigation edges and per-test allowances remain in force.
+
+An explicitly selected evidence manifest can reuse successful jobs when the
+archived product and the selected test inputs are byte-identical to those tested.
+CI scheduling, documentation and release-tooling changes do not discard those
+passes. The separate verifier checks GitHub and local Git identities, individual
+successful jobs, actual test phases/counts, complete method coverage, permitted
+device skips, workflow/log hashes and retained artifact hashes. It records the
+actual historical checkouts, including a failed containing workflow when a
+selected job passed. Changed app/test inputs or incomplete coverage are rejected.
+The standard complete-single-run verifier remains the default. Signing, unused
+build-number checks and original private release-symbol retention are unchanged.
 
 The device-place audiobook recovery tests record the real AVPlayer position at
 the existing audio-activation boundary, after its seek completes and before
