@@ -1,0 +1,283 @@
+name: Exact candidate iPad app progress diagnosis
+on:
+  push:
+    branches: ['diagnose/apple-runner-health-20261220']
+    paths: ['.github/workflows/apple-ipad-app-progress.yml']
+permissions:
+  contents: read
+jobs:
+  ipad-app:
+    runs-on: xcode-27
+    timeout-minutes: 90
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: d51fac03324c49d7b82af9694b758551963d3ac5
+      - name: Select the same iPad and complete app test target without booting
+        run: |
+          mkdir -p build
+          DEVICE=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(x["udid"] for group in d["devices"].values() for x in group if x["name"].startswith("iPad")))')
+          printf '%s\n' "$DEVICE" > build/app-forensic-device
+          printf '%s\n' '-only-testing:ArrifyAppTests' > build/app-test-selection.txt
+      - name: Start the bounded diagnostic test process
+        run: |
+          cat > build/app-diagnostic-runner.sh <<'RUNNER'
+          #!/bin/bash
+          set -e -o pipefail
+          finish() {
+            code=$?
+            trap - EXIT
+            printf '%s\n' "$code" > build/forensic-app.exit.tmp
+            mv build/forensic-app.exit.tmp build/forensic-app.exit
+          }
+          trap finish EXIT
+          DEVICE=$(cat build/app-forensic-device)
+          ONLY_TESTS=()
+          while IFS= read -r flag; do ONLY_TESTS+=("$flag"); done < build/app-test-selection.txt
+          xcodebuild -jobs 1 -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/forensic-simulator "${ONLY_TESTS[@]}" CODE_SIGNING_ALLOWED=NO -parallel-testing-enabled NO build-for-testing 2>&1 | tee build/forensic-build.log
+          xcrun simctl bootstatus "$DEVICE" -b
+          xcodebuild -jobs 1 -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/forensic-simulator -resultBundlePath build/ForensicIPadApp.xcresult "${ONLY_TESTS[@]}" CODE_SIGNING_ALLOWED=NO -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600 test 2>&1 | tee build/forensic-app.log
+          python3 -c 'import pathlib,re;s=pathlib.Path("build/forensic-app.log").read_text();assert "** TEST SUCCEEDED **" in s;assert re.search(r"Executed 692 tests, with 0 failures \(0 unexpected\)",s);assert not re.search(r"Test Case .* skipped \(",s);print("App coverage verified: 692 tests, zero failures or skips")'
+          RUNNER
+          nohup bash build/app-diagnostic-runner.sh > build/app-diagnostic-runner.log 2>&1 < /dev/null &
+          printf '%s\n' "$!" > build/app-diagnostic.pid
+      - name: Wait and snapshot 01
+        id: snapshot01
+        run: |
+          python3 -u - <<'SNAPSHOT'
+          import os, shutil, time
+          from pathlib import Path
+          base=Path('build')
+          if (base/'forensic-app.exit').exists() and (base/'forensic-final-snapshot').exists():
+              with open(os.environ['GITHUB_OUTPUT'],'a') as stream: stream.write('upload=false\n')
+              raise SystemExit(0)
+          deadline=time.monotonic()+600
+          while not (base/'forensic-app.exit').exists() and time.monotonic()<deadline:
+              time.sleep(15)
+          target=base/'app-snapshot-01';target.mkdir()
+          for name in ('forensic-build.log','forensic-app.log','app-diagnostic-runner.log','app-test-selection.txt','forensic-app.exit'):
+              if (base/name).exists():shutil.copyfile(base/name,target/name)
+          (target/'time.txt').write_text(str(time.time()))
+          if (base/'forensic-app.exit').exists():(base/'forensic-final-snapshot').touch()
+          with open(os.environ['GITHUB_OUTPUT'],'a') as stream:stream.write('upload=true\n')
+          print('Snapshot 01 preserved; test process completed:',(base/'forensic-app.exit').exists())
+          SNAPSHOT
+      - name: Preserve snapshot 01 independently of test completion
+        if: steps.snapshot01.outputs.upload == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ipad-app-progress-${{ github.run_id }}-${{ github.run_attempt }}-01
+          path: build/app-snapshot-01
+          retention-days: 1
+          if-no-files-found: error
+      - name: Wait and snapshot 02
+        id: snapshot02
+        run: |
+          python3 -u - <<'SNAPSHOT'
+          import os, shutil, time
+          from pathlib import Path
+          base=Path('build')
+          if (base/'forensic-app.exit').exists() and (base/'forensic-final-snapshot').exists():
+              with open(os.environ['GITHUB_OUTPUT'],'a') as stream: stream.write('upload=false\n')
+              raise SystemExit(0)
+          deadline=time.monotonic()+600
+          while not (base/'forensic-app.exit').exists() and time.monotonic()<deadline:
+              time.sleep(15)
+          target=base/'app-snapshot-02';target.mkdir()
+          for name in ('forensic-build.log','forensic-app.log','app-diagnostic-runner.log','app-test-selection.txt','forensic-app.exit'):
+              if (base/name).exists():shutil.copyfile(base/name,target/name)
+          (target/'time.txt').write_text(str(time.time()))
+          if (base/'forensic-app.exit').exists():(base/'forensic-final-snapshot').touch()
+          with open(os.environ['GITHUB_OUTPUT'],'a') as stream:stream.write('upload=true\n')
+          print('Snapshot 02 preserved; test process completed:',(base/'forensic-app.exit').exists())
+          SNAPSHOT
+      - name: Preserve snapshot 02 independently of test completion
+        if: steps.snapshot02.outputs.upload == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ipad-app-progress-${{ github.run_id }}-${{ github.run_attempt }}-02
+          path: build/app-snapshot-02
+          retention-days: 1
+          if-no-files-found: error
+      - name: Wait and snapshot 03
+        id: snapshot03
+        run: |
+          python3 -u - <<'SNAPSHOT'
+          import os, shutil, time
+          from pathlib import Path
+          base=Path('build')
+          if (base/'forensic-app.exit').exists() and (base/'forensic-final-snapshot').exists():
+              with open(os.environ['GITHUB_OUTPUT'],'a') as stream: stream.write('upload=false\n')
+              raise SystemExit(0)
+          deadline=time.monotonic()+600
+          while not (base/'forensic-app.exit').exists() and time.monotonic()<deadline:
+              time.sleep(15)
+          target=base/'app-snapshot-03';target.mkdir()
+          for name in ('forensic-build.log','forensic-app.log','app-diagnostic-runner.log','app-test-selection.txt','forensic-app.exit'):
+              if (base/name).exists():shutil.copyfile(base/name,target/name)
+          (target/'time.txt').write_text(str(time.time()))
+          if (base/'forensic-app.exit').exists():(base/'forensic-final-snapshot').touch()
+          with open(os.environ['GITHUB_OUTPUT'],'a') as stream:stream.write('upload=true\n')
+          print('Snapshot 03 preserved; test process completed:',(base/'forensic-app.exit').exists())
+          SNAPSHOT
+      - name: Preserve snapshot 03 independently of test completion
+        if: steps.snapshot03.outputs.upload == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ipad-app-progress-${{ github.run_id }}-${{ github.run_attempt }}-03
+          path: build/app-snapshot-03
+          retention-days: 1
+          if-no-files-found: error
+      - name: Wait and snapshot 04
+        id: snapshot04
+        run: |
+          python3 -u - <<'SNAPSHOT'
+          import os, shutil, time
+          from pathlib import Path
+          base=Path('build')
+          if (base/'forensic-app.exit').exists() and (base/'forensic-final-snapshot').exists():
+              with open(os.environ['GITHUB_OUTPUT'],'a') as stream: stream.write('upload=false\n')
+              raise SystemExit(0)
+          deadline=time.monotonic()+600
+          while not (base/'forensic-app.exit').exists() and time.monotonic()<deadline:
+              time.sleep(15)
+          target=base/'app-snapshot-04';target.mkdir()
+          for name in ('forensic-build.log','forensic-app.log','app-diagnostic-runner.log','app-test-selection.txt','forensic-app.exit'):
+              if (base/name).exists():shutil.copyfile(base/name,target/name)
+          (target/'time.txt').write_text(str(time.time()))
+          if (base/'forensic-app.exit').exists():(base/'forensic-final-snapshot').touch()
+          with open(os.environ['GITHUB_OUTPUT'],'a') as stream:stream.write('upload=true\n')
+          print('Snapshot 04 preserved; test process completed:',(base/'forensic-app.exit').exists())
+          SNAPSHOT
+      - name: Preserve snapshot 04 independently of test completion
+        if: steps.snapshot04.outputs.upload == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ipad-app-progress-${{ github.run_id }}-${{ github.run_attempt }}-04
+          path: build/app-snapshot-04
+          retention-days: 1
+          if-no-files-found: error
+      - name: Wait and snapshot 05
+        id: snapshot05
+        run: |
+          python3 -u - <<'SNAPSHOT'
+          import os, shutil, time
+          from pathlib import Path
+          base=Path('build')
+          if (base/'forensic-app.exit').exists() and (base/'forensic-final-snapshot').exists():
+              with open(os.environ['GITHUB_OUTPUT'],'a') as stream: stream.write('upload=false\n')
+              raise SystemExit(0)
+          deadline=time.monotonic()+600
+          while not (base/'forensic-app.exit').exists() and time.monotonic()<deadline:
+              time.sleep(15)
+          target=base/'app-snapshot-05';target.mkdir()
+          for name in ('forensic-build.log','forensic-app.log','app-diagnostic-runner.log','app-test-selection.txt','forensic-app.exit'):
+              if (base/name).exists():shutil.copyfile(base/name,target/name)
+          (target/'time.txt').write_text(str(time.time()))
+          if (base/'forensic-app.exit').exists():(base/'forensic-final-snapshot').touch()
+          with open(os.environ['GITHUB_OUTPUT'],'a') as stream:stream.write('upload=true\n')
+          print('Snapshot 05 preserved; test process completed:',(base/'forensic-app.exit').exists())
+          SNAPSHOT
+      - name: Preserve snapshot 05 independently of test completion
+        if: steps.snapshot05.outputs.upload == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ipad-app-progress-${{ github.run_id }}-${{ github.run_attempt }}-05
+          path: build/app-snapshot-05
+          retention-days: 1
+          if-no-files-found: error
+      - name: Wait and snapshot 06
+        id: snapshot06
+        run: |
+          python3 -u - <<'SNAPSHOT'
+          import os, shutil, time
+          from pathlib import Path
+          base=Path('build')
+          if (base/'forensic-app.exit').exists() and (base/'forensic-final-snapshot').exists():
+              with open(os.environ['GITHUB_OUTPUT'],'a') as stream: stream.write('upload=false\n')
+              raise SystemExit(0)
+          deadline=time.monotonic()+600
+          while not (base/'forensic-app.exit').exists() and time.monotonic()<deadline:
+              time.sleep(15)
+          target=base/'app-snapshot-06';target.mkdir()
+          for name in ('forensic-build.log','forensic-app.log','app-diagnostic-runner.log','app-test-selection.txt','forensic-app.exit'):
+              if (base/name).exists():shutil.copyfile(base/name,target/name)
+          (target/'time.txt').write_text(str(time.time()))
+          if (base/'forensic-app.exit').exists():(base/'forensic-final-snapshot').touch()
+          with open(os.environ['GITHUB_OUTPUT'],'a') as stream:stream.write('upload=true\n')
+          print('Snapshot 06 preserved; test process completed:',(base/'forensic-app.exit').exists())
+          SNAPSHOT
+      - name: Preserve snapshot 06 independently of test completion
+        if: steps.snapshot06.outputs.upload == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ipad-app-progress-${{ github.run_id }}-${{ github.run_attempt }}-06
+          path: build/app-snapshot-06
+          retention-days: 1
+          if-no-files-found: error
+      - name: Wait and snapshot 07
+        id: snapshot07
+        run: |
+          python3 -u - <<'SNAPSHOT'
+          import os, shutil, time
+          from pathlib import Path
+          base=Path('build')
+          if (base/'forensic-app.exit').exists() and (base/'forensic-final-snapshot').exists():
+              with open(os.environ['GITHUB_OUTPUT'],'a') as stream: stream.write('upload=false\n')
+              raise SystemExit(0)
+          deadline=time.monotonic()+600
+          while not (base/'forensic-app.exit').exists() and time.monotonic()<deadline:
+              time.sleep(15)
+          target=base/'app-snapshot-07';target.mkdir()
+          for name in ('forensic-build.log','forensic-app.log','app-diagnostic-runner.log','app-test-selection.txt','forensic-app.exit'):
+              if (base/name).exists():shutil.copyfile(base/name,target/name)
+          (target/'time.txt').write_text(str(time.time()))
+          if (base/'forensic-app.exit').exists():(base/'forensic-final-snapshot').touch()
+          with open(os.environ['GITHUB_OUTPUT'],'a') as stream:stream.write('upload=true\n')
+          print('Snapshot 07 preserved; test process completed:',(base/'forensic-app.exit').exists())
+          SNAPSHOT
+      - name: Preserve snapshot 07 independently of test completion
+        if: steps.snapshot07.outputs.upload == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ipad-app-progress-${{ github.run_id }}-${{ github.run_attempt }}-07
+          path: build/app-snapshot-07
+          retention-days: 1
+          if-no-files-found: error
+      - name: Wait and snapshot 08
+        id: snapshot08
+        run: |
+          python3 -u - <<'SNAPSHOT'
+          import os, shutil, time
+          from pathlib import Path
+          base=Path('build')
+          if (base/'forensic-app.exit').exists() and (base/'forensic-final-snapshot').exists():
+              with open(os.environ['GITHUB_OUTPUT'],'a') as stream: stream.write('upload=false\n')
+              raise SystemExit(0)
+          deadline=time.monotonic()+600
+          while not (base/'forensic-app.exit').exists() and time.monotonic()<deadline:
+              time.sleep(15)
+          target=base/'app-snapshot-08';target.mkdir()
+          for name in ('forensic-build.log','forensic-app.log','app-diagnostic-runner.log','app-test-selection.txt','forensic-app.exit'):
+              if (base/name).exists():shutil.copyfile(base/name,target/name)
+          (target/'time.txt').write_text(str(time.time()))
+          if (base/'forensic-app.exit').exists():(base/'forensic-final-snapshot').touch()
+          with open(os.environ['GITHUB_OUTPUT'],'a') as stream:stream.write('upload=true\n')
+          print('Snapshot 08 preserved; test process completed:',(base/'forensic-app.exit').exists())
+          SNAPSHOT
+      - name: Preserve snapshot 08 independently of test completion
+        if: steps.snapshot08.outputs.upload == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ipad-app-progress-${{ github.run_id }}-${{ github.run_attempt }}-08
+          path: build/app-snapshot-08
+          retention-days: 1
+          if-no-files-found: error
+      - name: Require the complete 692 app tests and diagnostic to pass
+        run: |
+          test -f build/forensic-app.exit
+          RESULT=$(cat build/forensic-app.exit)
+          test "$RESULT" = 0
+          python3 -c 'import pathlib,re;s=pathlib.Path("build/forensic-app.log").read_text();assert "** TEST SUCCEEDED **" in s;assert re.search(r"Executed 692 tests, with 0 failures \(0 unexpected\)",s);assert not re.search(r"Test Case .* skipped \(",s);print("App coverage verified: 692 tests, zero failures or skips")'
