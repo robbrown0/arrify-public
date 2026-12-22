@@ -1,5 +1,7 @@
 FROM hitdiscovery:0.7.1
 COPY request-bridge/hitdiscovery /app/hitdiscovery
+COPY app/__init__.py app/provider_pacing.py /app/app/
+COPY request-bridge/deploy-overrides/metadata_transport.py /app/hitdiscovery/metadata_transport.py
 USER 21012:21012
 ENTRYPOINT ["python", "-m", "hitdiscovery.request_service"]
 CMD []
