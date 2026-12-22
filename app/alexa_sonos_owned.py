@@ -1241,7 +1241,7 @@ class OwnedSonosQueues:
         native_programs = getattr(self, 'native_programs', None)
         if (native_programs is not None and native_programs.store() is not None
                 and state.get('selection_kind') in PLAY_KINDS and recent.get('action') == 'play'):
-            if started:
+            if started or native_programs.fresh_play_receipt(claims) is not None:
                 native_programs.admit(player, observed)
             # Missing account proof is never permission to allocate a private
             # queue. Ordinary Alexa playback remains until a fresh selection.
@@ -1486,7 +1486,11 @@ class OwnedSonosQueues:
                     device_lock.release()
                     continue
                 try:
-                    self.local.deadline = self.monotonic() + 3
+                    # Native admission has multiple account/source/property
+                    # reads. Its background budget must reach the controller;
+                    # individual RPCs remain capped at 1.5 seconds.
+                    self.local.deadline = self.monotonic() + (
+                        native_programs.admission_budget(row) if native_programs is not None else 3)
                     self.adopt(by_address[row['address']], row)
                 except FAILURES as error:
                     logging.warning('Alexa Sonos owned handoff deferred: %s', type(error).__name__)
@@ -1677,11 +1681,18 @@ class OwnedSonosQueues:
                                                  (user['family'], digest(request))).fetchone()
             if prior or prior_control or len(routes) > 1:
                 return dict(UNCONFIRMED)
+            with self.a.lock:
+                # An inherited cached response is not this process accepting
+                # a new Play, even if Amazon repeats its request after restart.
+                path = '$.requests."' + digest(request) + '"'
+                newly_accepted = self.a.db.execute('''SELECT 1 FROM alexa_playback
+                    WHERE family=? AND json_type(state,?) IS NOT NULL LIMIT 1''',
+                    (user['family'], path)).fetchone() is None
             if routes:
                 reply = self.new_legacy_selection(routes[0], token, data, preserve_migration=False)
             else:
                 reply = self.p.command(token, data)
-            native_programs.warm_after_play(user, data, reply)
+            native_programs.warm_after_play(user, data, reply, newly_accepted=newly_accepted)
             return reply
         if not routes and data.get('action') == 'resume':
             self.adopt_for_resume(user, device)
