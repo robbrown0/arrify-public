@@ -16,7 +16,8 @@ from xml.etree import ElementTree as E
 
 from .alexa_sonos import query, seconds, PLAYER_TIMEOUT, FRESH_SECONDS, POLL_SECONDS
 from .alexa_sonos_discovery import address, MAX_PLAYERS, SonosDiscovery
-from .alexa_sonos_native_program import xml as program_xml, REFERENCE, RINCON
+from .alexa_sonos_native_program import (xml as program_xml, REFERENCE, RINCON,
+    NativeProgramBinding, validate_reference)
 
 DIDL = '{urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/}'
 UPNP = '{urn:schemas-upnp-org:metadata-1-0/upnp/}'
@@ -32,14 +33,24 @@ def program_media(ip, deadline):
     return call(ip, 'GetMediaInfo', {}, deadline)
 
 
+def account_household(ip, service_id, origin, deadline):
+    # Fixed read-only receiver properties; never fetch artwork or follow a URL.
+    from .alexa_sonos_native_handoff import household, registered_service
+    base = household(ip, deadline)
+    if not registered_service(ip, service_id, origin, deadline):
+        raise ValueError('The receiver service belongs to another server.')
+    return base
+
+
 class NativeSonosObserver:
     def __init__(self, service, discovery, *, get=query, clock=time.time,
-                 monotonic=time.monotonic, start=True, owns_discovery=False, get_media=program_media):
+                 monotonic=time.monotonic, start=True, owns_discovery=False, get_media=program_media, get_account_household=account_household):
         self.service, self.discovery = service, discovery
         self.owns_discovery = owns_discovery
         self.origin = urlsplit(service.auth.origin)
         self.get, self.clock, self.monotonic = get, clock, monotonic
         self.get_media = get_media
+        self.get_account_household = get_account_household
         self.lock, self.closed = threading.Lock(), threading.Event()
         self.cached, self.cursor, self.inflight = [], 0, []
         self.workers = ThreadPoolExecutor(max_workers=4, thread_name_prefix='native-sonos-observe')
@@ -94,6 +105,15 @@ class NativeSonosObserver:
             tid = int(match[1])
             user, proof = self.link(raw, tid, 'audio')
             return tid, user, proof, 'audio'
+        tid, item, _ = self.transport_item(position)
+        user, proof = self.link(item.findtext(UPNP + 'albumArtURI') or '', tid, 'artwork')
+        return tid, user, proof, 'artwork'
+
+    def transport_item(self, position):
+        raw = position.get('TrackURI', '')
+        if not isinstance(raw, str) or not 1 <= len(raw) <= 4096:
+            raise ValueError('Missing current Sonos item.')
+        uri = urlsplit(raw)
         if uri.scheme != 'x-sonos-http' or uri.netloc or uri.fragment or not uri.path.endswith('.mp3'):
             raise ValueError('Not native Sonos playback.')
         params = parse_qs(uri.query, keep_blank_values=True, strict_parsing=True, max_num_fields=4)
@@ -117,8 +137,63 @@ class NativeSonosObserver:
         if (len(resources) != 1 or resources[0].text != raw or len(artwork) != 1
                 or item.findtext(UPNP + 'class') != 'object.item.audioItem.musicTrack'):
             raise ValueError('Unverified native Sonos item.')
-        user, proof = self.link(artwork[0].text or '', tid, 'artwork')
-        return tid, user, proof, 'artwork'
+        return tid, item, params
+
+    def wrapped_item(self, position):
+        tid, item, params = self.transport_item(position)
+        if (set(params) != {'sid', 'flags', 'sn'} or int(params['sid'][0]) == 0
+                or any(int(value[0]) > 4294967295 for value in params.values())):
+            raise ValueError('Missing native service account reference.')
+        art = item.findtext(UPNP + 'albumArtURI') or ''
+        if len(art) > 16384 or any(ord(c) < 32 for c in art):
+            raise ValueError('Invalid local artwork reference.')
+        uri = urlsplit(art)
+        query = parse_qs(uri.query, keep_blank_values=True, strict_parsing=True, max_num_fields=3)
+        if (uri.scheme or uri.netloc or uri.fragment or uri.path != '/getaa'
+                or set(query) != {'s', 'u'} or query['s'] != ['1']
+                or query['u'] != [position['TrackURI']]):
+            raise ValueError('Not the current item local artwork reference.')
+        return tid, int(params['sid'][0]), int(params['sn'][0])
+
+    def wrapped_current(self, position, player, deadline):
+        """Observation-only account proof; current() still requires signed media.
+
+        Queue playback can replace signed artwork with /getaa?s=1&u=<TrackURI>.
+        Only an independently captured account receipt, the receiver's physical
+        household and current service endpoint, and an issued track grant can
+        attribute that item. This proof never authorizes handoff or controls.
+        """
+        tid, service_id, serial = self.wrapped_item(position)
+        base = self.get_account_household(player['address'], service_id, self.service.auth.origin, deadline)
+        if self.monotonic() >= deadline:
+            raise TimeoutError('Sonos observation deadline elapsed.')
+        if not self.service.a.lock.acquire(timeout=max(0, min(.05, deadline - self.monotonic()))):
+            raise TimeoutError('Account observation unavailable.')
+        try:
+            rows = self.service.a.db.execute('''SELECT family,uid,binding FROM sonos_program_accounts
+                WHERE household=? LIMIT 65''', (self.service.a.digest(base),)).fetchall()
+            if len(rows) > 64:
+                raise ValueError('Ambiguous native account receipts.')
+            matches = []
+            for row in rows:
+                binding = NativeProgramBinding(**json.loads(row['binding']))
+                if binding.service_id != service_id or binding.serial != serial:
+                    continue
+                if binding.family != row['family'] or binding.user_id != row['uid']:
+                    raise ValueError('Invalid saved account receipt.')
+                validate_reference(self, binding, base, user_id=row['uid'], historical=True)
+                matches.append(row)
+            if len(matches) != 1:
+                raise ValueError('Native playback account is not uniquely verified.')
+            row = matches[0]
+            link = self.service.a.db.execute('''SELECT digest FROM sonos_media_links
+                WHERE family=? AND track=? AND role='artwork' ORDER BY expires DESC,digest LIMIT 1''',
+                (row['family'], tid)).fetchone()
+            if link is None:
+                raise ValueError('No authenticated artwork grant for this account and track.')
+            return (tid, {'id': row['uid'], 'family': row['family']}, link['digest'], 'artwork'), self.service.a.digest(row['binding'])
+        finally:
+            self.service.a.lock.release()
 
     def origin_candidate(self, user, coordinator, deadline):
         legacy = getattr(getattr(getattr(self.service, 's', None), 'alexa', None), 'playback', None)
@@ -238,16 +313,28 @@ class NativeSonosObserver:
     def observe(self, player, deadline):
         deadline = min(deadline, self.monotonic() + PLAYER_TIMEOUT)
         first = self.get(player['address'], 'GetPositionInfo', deadline)
-        tid, user, proof, role = self.current(first)
+        account_proof = None
+        try:
+            current = self.current(first)
+        except ValueError:
+            current, account_proof = self.wrapped_current(first, player, deadline)
+        tid, user, proof, role = current
         transport = self.get(player['address'], 'GetTransportInfo', deadline)
         state = {'PLAYING': 'playing', 'PAUSED_PLAYBACK': 'paused'}.get(transport.get('CurrentTransportState'))
         if state is None or transport.get('CurrentTransportStatus') != 'OK':
             return None
         last = self.get(player['address'], 'GetPositionInfo', deadline)
-        if first.get('TrackURI') != last.get('TrackURI') or self.current(last) != (tid, user, proof, role):
+        if first.get('TrackURI') != last.get('TrackURI'):
+            return None
+        if account_proof:
+            if self.wrapped_item(first) != self.wrapped_item(last):
+                return None
+        elif self.current(last) != current:
+            return None
+        if self.monotonic() >= deadline:
             return None
         seen = self.clock()
-        origin = self.observed_origin(player, user, (tid, user, proof, role), last.get('TrackURI'), deadline)
+        origin = None if account_proof else self.observed_origin(player, user, current, last.get('TrackURI'), deadline)
         current = self.players().get(player['coordinator'])
         if current is None or current['address'] != player['address']:
             return None
@@ -256,6 +343,8 @@ class NativeSonosObserver:
                 'address': player['address'], 'device': current['name'], 'state': state,
                 'position': seconds(last.get('RelTime')), 'duration': seconds(last.get('TrackDuration')),
                 'seen': seen}
+        if account_proof:
+            result['account_proof'] = account_proof
         if origin:
             result['origin'] = origin
         return result
@@ -290,6 +379,17 @@ class NativeSonosObserver:
 
     def valid(self, row):
         with self.service.a.lock:
+            if row.get('account_proof'):
+                account = self.service.a.db.execute(
+                    '''SELECT r.binding,r.household,f.household seeded FROM sonos_program_accounts r
+                    JOIN sonos_families f ON f.family=r.family WHERE r.family=? AND r.uid=?''',
+                    (row['family'], row['user_id'])).fetchone()
+                if account is None or self.service.a.digest(account['binding']) != row['account_proof']:
+                    return False
+                binding = json.loads(account['binding'])
+                if (binding.get('household_digest') != account['household']
+                        or binding.get('seeded_household_digest') != account['seeded']):
+                    return False
             found = self.service.a.db.execute('''SELECT 1 FROM sonos_media_links
                 WHERE digest=? AND family=? AND track=? AND role=?''',
                 (row['proof'], row['family'], row['track'], row['role'])).fetchone()
