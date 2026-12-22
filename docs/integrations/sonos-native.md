@@ -314,3 +314,20 @@ Canonical metadata, object IDs, occurrence IDs and direct Sonos playback are
 unchanged. A queue-scoped presentation revision refreshes previously cached
 track titles without replacing or reordering playback. Sonos may show different
 source fields on different app surfaces.
+
+### Native queue playback in the monitoring feed
+
+Sonos can replace a queued track's signed artwork URL with a relative
+`/getaa?s=1&u=<current-track-reference>` URL. That proxy reference is not an
+access credential. For this exact form, the read-only observer separately
+verifies the receiver's physical household and current Arrify service endpoint,
+then requires a unique previously authenticated account receipt matching the
+service/account serial and an existing artwork grant for that account and track.
+The fresh receiver state and current track must agree across both position reads.
+Missing or ambiguous receipts, another server/household, revoked families,
+changed account bindings, missing grants and expired observations remain excluded.
+
+This fallback supplies monitoring attribution only. It creates no receipts,
+fetches no artwork/audio, sends no transport controls and cannot satisfy the
+signed-media proof used to establish a new native handoff. A stopped receiver
+is omitted even when its queue retains the last track's metadata.
