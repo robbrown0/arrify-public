@@ -399,7 +399,7 @@ class ProgramHandoffTests(unittest.TestCase):
         clock = [100]
         self.controller.monotonic = lambda: clock[0]
         def physical_household(*args):
-            clock[0] = 104
+            clock[0] = 107
             return self.base
         self.controller.get_household = physical_household
         self.controller.admit(self.player, self.observed)

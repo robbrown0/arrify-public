@@ -23,3 +23,12 @@ queue, zero duration reported by the legacy renderer, absent Started, an old
 item failure, duplicate requests, restart and prewrite recovery, and account,
 source, lifecycle, transport and control changes. Tests use isolated data and
 fake receivers; live routine acceptance remains a separate check.
+
+A subsequent routine did send Started, but its native handoff stopped before
+selection after incomplete speaker replies. Native admission now has a bounded
+six-second background read budget instead of sharing three seconds across all
+source, household and service checks. Individual speaker RPCs still have their
+1.5-second cap, shorter caller deadlines still apply, and the original Play
+expires after thirty seconds. Property failures log only the allowlisted action
+and exception class. Delayed-read regression tests cover the real background
+tick, a complete handoff, a shorter caller deadline, and one-use writes.

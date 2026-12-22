@@ -41,6 +41,79 @@ class RoutineStartTests(unittest.TestCase):
             {'action': 'play', 'kind': 'playlist', 'request_id': 'original-alexa-play'},
             {'behavior': 'REPLACE_ALL', 'play': {'token': self.token}}, newly_accepted=True)
 
+    def delayed_speaker_reads(self):
+        elapsed = [100.0]
+        self.owner.monotonic = self.controller.monotonic = lambda: elapsed[0]
+        def delay(seconds, deadline):
+            elapsed[0] += seconds
+            self.now += seconds
+            if elapsed[0] >= deadline:
+                raise TimeoutError('Speaker read exceeded its aggregate deadline')
+        before = self.before_read
+        def read():
+            # Three individually timely AVTransport reads, 0.3 seconds each.
+            delay(.9, self.owner.local.deadline)
+            return before()
+        self.before_read = read
+        def household(ip, deadline):
+            delay(.3, deadline)
+            return self.base
+        def registration(ip, service, origin, deadline):
+            delay(1, deadline)
+            return True
+        self.controller.get_household = household
+        self.controller.get_registration = registration
+        return elapsed
+
+    def test_timely_individual_reads_can_complete_when_total_exceeds_three_seconds(self):
+        self.receipt()
+        elapsed = self.delayed_speaker_reads()
+        self.controller.admit(self.player, self.observed)
+        self.assertGreater(elapsed[0], 103)
+        self.assertLess(elapsed[0], 106)
+        self.assertEqual(self.record()['phase'], 'confirmed')
+        self.assertEqual(self.actions, ['SetAVTransportURI', 'Play'])
+        self.assertEqual(self.record()['admit_until'], self.state['last_control']['at'] + 30)
+
+    def test_background_tick_preserves_native_read_budget_and_does_not_duplicate_writes(self):
+        self.receipt()
+        self.delayed_speaker_reads()
+        self.owner.polls = {}
+        self.owner.load_routes = lambda: []
+        self.owner.adopt = lambda player, observed: OwnedSonosQueues.adopt(self.owner, player, observed)
+        self.observed['address'] = self.player['address']
+        self.owner.observer = type('Observer', (), {
+            'observations': lambda _, **kwargs: [self.observed]})()
+        self.owner.device_lock = lambda *args: __import__('threading').RLock()
+        self.controller.refresh = lambda: None
+        OwnedSonosQueues.tick(self.owner)
+        self.assertEqual(self.record()['phase'], 'confirmed')
+        self.assertEqual(self.actions, ['SetAVTransportURI', 'Play'])
+        self.controller.settle()
+        self.assertEqual(self.actions, ['SetAVTransportURI', 'Play'])
+
+    def test_shorter_caller_deadline_still_prevents_native_write(self):
+        self.receipt()
+        self.delayed_speaker_reads()
+        self.owner.local.deadline = 103
+        with self.assertRaises(TimeoutError):
+            self.controller.admit(self.player, self.observed)
+        self.assertEqual(self.actions, [])
+        self.assertEqual(self.record()['phase'], 'armed')
+
+    def test_longer_read_budget_does_not_extend_original_play_deadline(self):
+        self.state.update(playing=True, events=[{'type': 'started', 'at': self.now,
+            'item': self.service.a.digest(self.token)[:12]}])
+        self.save_state()
+        self.now += 27
+        self.observed['seen'] = self.now
+        self.delayed_speaker_reads()
+        with self.assertRaises(PermissionError):
+            self.controller.admit(self.player, self.observed)
+        self.assertEqual(self.actions, [])
+        self.assertEqual(self.record()['phase'], 'failed')
+        self.assertEqual(self.record()['admit_until'], self.state['last_control']['at'] + 30)
+
     def test_missing_started_long_single_item_routine_hands_off_once_without_fabricating_callback(self):
         self.assertTrue(self.receipt())
         original = json.loads(json.dumps(self.state))
