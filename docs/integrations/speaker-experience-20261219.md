@@ -95,10 +95,17 @@ support path when needed. Do not tell users to disable Alexa+ as the product fix
 [Voice modeling](https://developer.amazon.com/en-US/docs/alexa/music-skills/understand-voice-modeling.html),
 [music skill troubleshooting](https://developer.amazon.com/en-US/docs/alexa/music-skills/troubleshooting.html)
 
-An AWS account and Sonos Developer account are needed. The user reported needing
-to create one or both; no configured AWS identity was found in this workspace.
-The existing Alexa developer account is separate. No new
-music-provider draft, Lambda, catalog upload or publication was performed here.
+The operator has created AWS and Sonos Developer accounts. AWS access to the
+dedicated Arrify Music project and its management account has been verified;
+Northern Virginia is available for Lambda and CloudFormation in that project.
+The other member accounts retain their original regional restrictions. The
+existing Alexa developer account is separate.
+
+An opt-in [native Music adapter and queue backend](alexa-native-music.md) now
+implements the minimum search/initiate/next protocol plus Previous and expired
+item refresh. It is development infrastructure with explicit remaining release
+gates. No native provider publication or catalog upload is implied by these
+protocol tests.
 
 ## Native Sonos service and queue
 
@@ -132,15 +139,22 @@ must use a real queue, preserving skips and track metadata; do not label an
 on-demand track list as a live stream to avoid implementing queue semantics.
 [Stream URL API](https://docs.sonos.com/reference/playbacksession-loadstreamurl-sessionid)
 
-Hardware feasibility was checked on Office with a separate, nondefault native
-Sonos queue and four generated 12-second MP3 tones. All four naturally advanced;
-the receiver returned title, artist, album, artwork and duration for each. Next,
-Previous, pause/resume and a six-second seek were confirmed by read-back. The
-household default queue was not cleared. The generated queue was cleared and
-playback stopped afterward. This was a device SOAP feasibility probe, not the
-production Cloud Queue API, an audible human acceptance test, a spoken Alexa
-test or proof of iOS Control Center presentation. It is not deployed as a public
-native Sonos integration.
+Hardware feasibility was checked on Office with separate, nondefault native
+Sonos queues and generated MP3 tones. Two extended runs each naturally advanced
+through twelve items, at twelve and thirty seconds per item. The receiver
+returned title, artist, album, artwork and duration. Earlier Next, Previous,
+pause/resume and a six-second seek were confirmed by read-back. The user then
+confirmed the full title/artist/album/artwork/timeline UI in the iPad remote
+player, with a screenshot. This does not establish iPhone presentation or a
+spoken Alexa path. The household default queue was not cleared; each test stopped
+and cleared only its own nondefault queue afterward.
+
+The opt-in [native Sonos service](sonos-native.md) now implements household linking,
+SMAPI browse/search/metadata/media, native on-demand queue content, and programmed
+radio windows/reporting. It is development infrastructure pending registered
+service and voice qualification. SOAP feasibility probes, protocol tests and
+screenshots do not establish a production Cloud Queue integration or a public
+native service release.
 
 ## Apple system controls
 
@@ -154,8 +168,11 @@ Apple also documents remote media session extensions for external devices, with
 remote content, capabilities, commands and server push updates. The symbol's
 availability is iOS/iPadOS 27.0. Evaluate this as an explicit Arrify remote-session
 feature with device-scoped authorization and revocation; it needs an app/extension
-build and physical acceptance. It is not a reason to publish fake local playback
-or displace another app's active player. No extension was shipped in this change.
+build and physical acceptance. Arrify already has a remote media extension for
+its authenticated peer playback, including local presence proofs. That path does
+not currently authorize or discover a Sonos-owned session. Do not bypass those
+proofs or publish fake local playback to fill this gap. No Sonos remote-session
+extension was shipped in this change.
 [Remote sessions](https://developer.apple.com/documentation/nowplaying/publishing-remote-media-sessions),
 [extension availability](https://developer.apple.com/documentation/nowplaying/remotemediasessionextension)
 

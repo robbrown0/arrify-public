@@ -1,1 +1,32 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024"><rect width="1024" height="1024" fill="#091512"/><rect x="240" y="490" width="80" height="290" rx="32" fill="#4be89b"/><rect x="356" y="340" width="80" height="440" rx="32" fill="#4be89b"/><rect x="472" y="230" width="80" height="360" rx="32" fill="#4be89b"/><rect x="588" y="340" width="80" height="440" rx="32" fill="#4be89b"/><rect x="704" y="490" width="80" height="290" rx="32" fill="#4be89b"/><rect x="280" y="565" width="464" height="80" rx="36" fill="#4be89b"/></svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="silver" x1="0.12" y1="0.08" x2="0.88" y2="0.95" gradientUnits="objectBoundingBox">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="0.35" stop-color="#e6e9ef"/>
+      <stop offset="0.7" stop-color="#a2aaba"/>
+      <stop offset="1" stop-color="#eff1f5"/>
+    </linearGradient>
+    <linearGradient id="gold" x1="0" y1="0" x2="0.9" y2="1" gradientUnits="objectBoundingBox">
+      <stop offset="0" stop-color="#fff0a4"/>
+      <stop offset="0.42" stop-color="#f4cc64"/>
+      <stop offset="0.78" stop-color="#cf931c"/>
+      <stop offset="1" stop-color="#b4740c"/>
+    </linearGradient>
+    <linearGradient id="grip" x1="0" y1="0" x2="0" y2="1" gradientUnits="objectBoundingBox">
+      <stop offset="0" stop-color="#ffe38d"/>
+      <stop offset="0.5" stop-color="#c78b17"/>
+      <stop offset="1" stop-color="#f4c449"/>
+    </linearGradient>
+  </defs>
+  <g id="mark">
+    <path id="note-a" fill="url(#silver)" d="M310 38 C301 105 320 154 344 211 L382 307 C398 349 420 383 454 411 C417 394 375 388 339 399 L261 168 L158 391 C143 425 113 456 78 462 C42 469 15 446 20 414 C26 379 63 348 98 345 C113 343 125 345 135 350 L242 140 C264 99 287 62 310 38 Z"/>
+    <path fill="#858e9f" fill-opacity="0.35" d="M261 168 L339 399 L351 394 L263 153 L151 388 C141 415 119 441 94 451 C122 431 140 407 151 380 Z"/>
+    <path id="knuckle-guard" fill="url(#gold)" d="M477 184 C496 201 498 224 485 245 C470 270 439 280 409 268 L408 257 C433 265 462 255 475 235 C484 221 482 208 472 198 Z"/>
+    <path id="handle" fill="url(#grip)" d="M404 207 L472 184 C480 181 487 187 489 194 C492 202 487 211 479 214 L413 238 Z"/>
+    <path fill="#9d6711" d="M430 198 L437 196 L446 226 L439 229 Z M449 192 L456 189 L465 220 L458 223 Z M468 185 L475 184 L483 210 L477 215 Z"/>
+    <path id="blade" fill="url(#gold)" d="M28 284 C83 329 188 273 269 239 C315 220 357 208 401 211 L407 243 C363 239 323 254 277 274 C192 312 108 351 58 318 C45 309 35 297 28 284 Z"/>
+    <path fill="#fff0b0" d="M28 284 C83 329 188 273 269 239 C315 220 357 208 401 211 L401 216 C358 213 316 225 271 244 C188 279 87 334 28 284 Z"/>
+    <path id="hand-guard" fill="url(#gold)" d="M389 179 C406 174 418 187 425 206 C435 232 431 256 410 270 C417 250 410 228 401 210 C395 197 386 190 379 194 C378 187 382 181 389 179 Z"/>
+    <path fill="#fff0b0" d="M389 179 C406 174 418 187 425 206 C413 185 398 180 379 194 C378 187 382 181 389 179 Z"/>
+  </g>
+</svg>

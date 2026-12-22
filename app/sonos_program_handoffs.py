@@ -1,0 +1,313 @@
+"""Durable account-scoped native programs created by fresh Alexa channel Play.
+
+Opaque containers are resolved on every request, including cached radio
+sessions. A stored program never makes an external queue Arrify-owned.
+"""
+from dataclasses import asdict
+import json
+import re
+import secrets
+import time
+
+from .alexa_sonos_native_program import NativeProgramBinding, validate_reference
+
+KIND = 'alexa-program'
+PROGRAM_SECONDS = 24 * 3600
+FRESH_SECONDS = 30
+RESOLVABLE = ('uri_sent', 'play_sent', 'confirmed')
+
+
+def scoped_program_label(canonical_name):
+    """Factual origin belongs to the ephemeral programme, not track/service."""
+    if not isinstance(canonical_name, str) or not canonical_name.strip():
+        raise ValueError('A canonical channel name is required.')
+    suffix = ' · via Alexa'
+    return canonical_name[:200 - len(suffix)] + suffix
+
+
+class SonosProgramHandoffs:
+    def __init__(self, service, *, clock=time.time):
+        self.service, self.a, self.clock = service, service.a, clock
+        with self.a.lock:
+            self.a.db.executescript('''
+              CREATE TABLE IF NOT EXISTS sonos_program_accounts(
+                family TEXT PRIMARY KEY REFERENCES native_families(id) ON DELETE CASCADE,
+                uid INTEGER NOT NULL,household TEXT NOT NULL,
+                observed REAL NOT NULL,binding TEXT NOT NULL);
+              CREATE TABLE IF NOT EXISTS sonos_program_handoffs(
+                id TEXT PRIMARY KEY, family TEXT NOT NULL REFERENCES native_families(id) ON DELETE CASCADE,
+                device TEXT NOT NULL, request TEXT NOT NULL, uid INTEGER NOT NULL,
+                native_family TEXT NOT NULL REFERENCES native_families(id) ON DELETE CASCADE,
+                household TEXT NOT NULL, channel TEXT NOT NULL, coordinator TEXT NOT NULL,
+                created REAL NOT NULL, expires REAL NOT NULL, admit_until REAL NOT NULL,
+                phase TEXT NOT NULL, evidence TEXT NOT NULL,
+                UNIQUE(family,device,request));
+              CREATE INDEX IF NOT EXISTS sonos_program_handoffs_native
+                ON sonos_program_handoffs(native_family,uid,coordinator,expires);
+              CREATE TABLE IF NOT EXISTS sonos_program_controls(
+                family TEXT NOT NULL REFERENCES native_families(id) ON DELETE CASCADE,
+                device TEXT NOT NULL,request TEXT NOT NULL,
+                handoff TEXT NOT NULL REFERENCES sonos_program_handoffs(id) ON DELETE CASCADE,
+                action TEXT NOT NULL,created REAL NOT NULL,until REAL NOT NULL,
+                phase TEXT NOT NULL,evidence TEXT NOT NULL,
+                PRIMARY KEY(family,device,request));
+            ''')
+
+    @property
+    def legacy(self):
+        return self.service.s.alexa.playback
+
+    def remember_account(self, observer, binding, base_household):
+        # Only a currently authenticated signed-media observation can create or
+        # replace a receipt. Its original observation time is never renewed.
+        validate_reference(observer, binding, base_household, user_id=binding.user_id)
+        with self.a.transaction():
+            self.a.db.execute('''INSERT INTO sonos_program_accounts VALUES(?,?,?,?,?)
+                ON CONFLICT(family) DO UPDATE SET uid=excluded.uid,household=excluded.household,
+                observed=excluded.observed,binding=excluded.binding WHERE excluded.observed>=sonos_program_accounts.observed''',
+                (binding.family, binding.user_id, binding.household_digest, binding.seen,
+                 json.dumps(asdict(binding), separators=(',', ':'))))
+
+    def account_reference(self, observer, uid, base_household):
+        with self.a.lock:
+            rows = self.a.db.execute('SELECT binding FROM sonos_program_accounts WHERE uid=? AND household=? ORDER BY observed DESC',
+                                    (uid, self.a.digest(base_household))).fetchall()
+        for row in rows:
+            try:
+                values = json.loads(row['binding'])
+                values['query'] = tuple(tuple(pair) for pair in values['query'])
+                binding = NativeProgramBinding(**values)
+                validate_reference(observer, binding, base_household, user_id=uid, historical=True)
+                return binding, base_household
+            except (PermissionError, ValueError, TypeError, KeyError):
+                continue
+        return None
+
+    def read(self, ident):
+        with self.a.lock:
+            row = self.a.db.execute('SELECT * FROM sonos_program_handoffs WHERE id=?', (ident,)).fetchone()
+        return dict(row) if row else None
+
+    def records(self):
+        with self.a.lock:
+            return [dict(row) for row in self.a.db.execute(
+                """SELECT * FROM sonos_program_handoffs WHERE expires>?
+                   AND (phase='play_sent' OR phase IN ('armed','uri_sent') AND admit_until>?)
+                   ORDER BY created DESC LIMIT 32""", (self.clock(), self.clock()))]
+
+    def current_for(self, family, device):
+        with self.a.lock:
+            rows = self.a.db.execute('''SELECT * FROM sonos_program_handoffs WHERE family=?
+                AND (phase IN ('uri_sent','play_sent','confirmed') OR json_extract(evidence,'$.uri_consumed')=1)''',
+                (family,)).fetchall()
+            result = []
+            for row in rows:
+                evidence = json.loads(row['evidence'])
+                if device not in evidence.get('aliases', [row['device']]):
+                    continue
+                state_row = self.a.db.execute('SELECT state FROM alexa_playback WHERE family=? AND device=?',
+                                             (family, row['device'])).fetchone()
+                current = (json.loads(state_row['state']).get('current') or {}) if state_row else {}
+                if current.get('token') and self.a.digest(current['token']) == evidence['item']:
+                    result.append(dict(row))
+        return result
+
+    def control(self, family, device, request):
+        with self.a.lock:
+            row = self.a.db.execute('SELECT * FROM sonos_program_controls WHERE family=? AND device=? AND request=?',
+                                   (family, device, request)).fetchone()
+        return dict(row) if row else None
+
+    def reserve_control(self, record, device, request, action, before):
+        with self.a.transaction():
+            existing = self.control(record['family'], device, request)
+            if existing:
+                return existing, False
+            reused = self.a.db.execute('SELECT device FROM sonos_program_controls WHERE family=? AND request=?',
+                                      (record['family'], request)).fetchone()
+            program_request = self.a.db.execute('SELECT 1 FROM sonos_program_handoffs WHERE family=? AND request=?',
+                                               (record['family'], request)).fetchone()
+            if reused or program_request:
+                raise PermissionError('The speaker request ID was already used.')
+            self.authorized(record)
+            if self.a.db.execute('SELECT count(*) FROM sonos_program_controls WHERE family=?', (record['family'],)).fetchone()[0] >= 8192:
+                raise PermissionError('The speaker control history is full.')
+            self.a.db.execute("UPDATE sonos_program_controls SET phase='unconfirmed' WHERE family=? AND device=? AND phase='sent'",
+                              (record['family'], device))
+            now = self.clock()
+            self.a.db.execute('INSERT INTO sonos_program_controls VALUES(?,?,?,?,?,?,?,?,?)',
+                (record['family'], device, request, record['id'], action, now, now + 30, 'sent', json.dumps(before)))
+            # A fresh explicit control revokes any earlier unsent handoff Play.
+            row = self.a.db.execute('SELECT state FROM alexa_playback WHERE family=? AND device=?',
+                                   (record['family'], record['device'])).fetchone()
+            state = json.loads(row['state'])
+            state['last_control'] = {'action': action, 'at': int(now)}
+            state['control_count'] = state.get('control_count', 0) + 1
+            self.a.db.execute('UPDATE alexa_playback SET state=? WHERE family=? AND device=?',
+                              (json.dumps(state, separators=(',', ':')), record['family'], record['device']))
+        return self.control(record['family'], device, request), True
+
+    def finish_control(self, control, phase):
+        if phase not in ('confirmed', 'unconfirmed'):
+            raise ValueError('Invalid native control outcome.')
+        with self.a.transaction():
+            changed = self.a.db.execute("UPDATE sonos_program_controls SET phase=? WHERE family=? AND device=? AND request=? AND phase='sent'",
+                                       (phase, control['family'], control['device'], control['request'])).rowcount
+        return changed == 1
+
+    def pending_controls(self):
+        with self.a.lock:
+            return [dict(row) for row in self.a.db.execute("SELECT * FROM sonos_program_controls WHERE phase='sent' LIMIT 32")]
+
+    def current_play(self, claims):
+        with self.a.lock:
+            row = self.a.db.execute('SELECT state FROM alexa_playback WHERE family=? AND device=?',
+                                    (claims['f'], claims['d'])).fetchone()
+        state = json.loads(row['state']) if row else {}
+        current, control = state.get('current') or {}, state.get('last_control') or {}
+        item = self.a.digest(claims['item'])
+        started = [event for event in state.get('events', []) if event.get('type') == 'started'
+                   and event.get('item') == item[:12] and event.get('at', 0) >= control.get('at', 0)]
+        requests = [key for key, value in state.get('requests', {}).items()
+                    if value.get('behavior') == 'REPLACE_ALL'
+                    and value.get('play', {}).get('token') == claims['item']]
+        if (not self.legacy.auth.family_valid(claims['u'], claims['f'])
+                or not self.legacy.item_valid(claims) or current.get('token') != claims['item']
+                or current.get('id') != claims['t'] or state.get('selection_kind') != 'channel'
+                or not isinstance(state.get('channel'), str) or not state['channel']
+                or state.get('index') != 0 or state.get('playing') is not True
+                or control.get('action') != 'play' or not 0 <= self.clock() - control.get('at', 0) < FRESH_SECONDS
+                or len(requests) != 1 or not re.fullmatch(r'[a-f0-9]{64}', requests[0])
+                or not started):
+            raise PermissionError('A matching fresh channel Play and Started are required.')
+        return state, requests[0]
+
+    def reserve(self, claims, binding, channel, coordinator, evidence):
+        if not isinstance(binding, NativeProgramBinding) or claims['u'] != binding.user_id:
+            raise PermissionError('The native program account changed.')
+        kind, _ = self.service.unpack(channel)
+        if kind != 'channel':
+            raise ValueError('Choose a native channel.')
+        with self.a.transaction():
+            state, request = self.current_play(claims)
+            existing = self.a.db.execute('SELECT id,device FROM sonos_program_handoffs WHERE family=? AND request=?',
+                (claims['f'], request)).fetchone()
+            if existing:
+                if existing['device'] != claims['d']:
+                    raise PermissionError('The channel request belongs to another device.')
+                return self.read(existing['id'])
+            if self.a.db.execute('SELECT count(*) FROM sonos_program_handoffs WHERE family=?', (claims['f'],)).fetchone()[0] >= 8192:
+                raise PermissionError('The channel handoff history is full.')
+            if not self.service.auth.family_valid(binding.user_id, binding.family):
+                raise PermissionError('The native account proof was revoked.')
+            receipt = self.a.db.execute('SELECT binding FROM sonos_program_accounts WHERE family=?', (binding.family,)).fetchone()
+            if receipt is None or json.loads(receipt['binding']) != json.loads(json.dumps(asdict(binding))):
+                raise PermissionError('An observed native account receipt is required.')
+            household = self.a.db.execute('SELECT household FROM sonos_families WHERE family=?', (binding.family,)).fetchone()
+            if household is None or household['household'] != binding.seeded_household_digest:
+                raise PermissionError('The seeded native household changed.')
+            native_user = {'id': binding.user_id, 'family': binding.family}
+            definition = self.service.radio.definition(native_user, channel)
+            if self.service.radio.channel_key(state['channel']) != self.service.radio.channel_key(definition['slug']):
+                raise PermissionError('The selected channel changed.')
+            now, ident = self.clock(), secrets.token_hex(16)
+            facts = dict(evidence, binding=asdict(binding), item=self.a.digest(claims['item']),
+                         track=claims['t'], control=state['last_control'], control_count=state.get('control_count', 0))
+            self.a.db.execute('INSERT INTO sonos_program_handoffs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                (ident, claims['f'], claims['d'], request, claims['u'], binding.family,
+                 binding.seeded_household_digest, channel, coordinator, now, now + PROGRAM_SECONDS,
+                 state['last_control']['at'] + FRESH_SECONDS, 'armed', json.dumps(facts, separators=(',', ':'))))
+        return self.read(ident)
+
+    def fresh(self, record):
+        if self.clock() >= record['admit_until']:
+            raise PermissionError('The original channel intent expired.')
+        evidence = json.loads(record['evidence'])
+        with self.a.lock:
+            row = self.a.db.execute('SELECT state FROM alexa_playback WHERE family=? AND device=?',
+                                    (record['family'], record['device'])).fetchone()
+        state = json.loads(row['state']) if row else {}
+        current = state.get('current') or {}
+        if (not current.get('token') or self.a.digest(current['token']) != evidence['item']
+                or current.get('id') != evidence['track'] or state.get('last_control') != evidence['control']
+                or state.get('control_count', 0) != evidence['control_count']
+                or record['phase'] == 'armed' and state.get('playing') is not True
+                or not self.legacy.auth.family_valid(record['uid'], record['family'])):
+            raise PermissionError('The original channel intent changed.')
+
+    def attach_target(self, ident, values):
+        with self.a.transaction():
+            record = self.read(ident)
+            evidence = json.loads(record['evidence'])
+            if 'target' in evidence:
+                return record
+            if record['phase'] != 'armed':
+                raise PermissionError('The native handoff target is already fixed.')
+            self.fresh(record)
+            evidence['target'] = dict(values)
+            self.a.db.execute('UPDATE sonos_program_handoffs SET evidence=? WHERE id=?',
+                              (json.dumps(evidence, separators=(',', ':')), ident))
+        return self.read(ident)
+
+    def spend(self, ident, before, after):
+        if (before, after) not in (('armed', 'uri_sent'), ('uri_sent', 'play_sent'), ('play_sent', 'confirmed')):
+            raise ValueError('Invalid native handoff phase.')
+        with self.a.transaction():
+            record = self.read(ident)
+            if record is None or record['phase'] != before:
+                return False
+            self.authorized(record)
+            if after != 'confirmed':
+                self.fresh(record)
+            if after == 'uri_sent':
+                evidence = json.loads(record['evidence'])
+                evidence['uri_consumed'] = True
+                self.a.db.execute('UPDATE sonos_program_handoffs SET evidence=? WHERE id=?',
+                                  (json.dumps(evidence, separators=(',', ':')), ident))
+            self.a.db.execute('UPDATE sonos_program_handoffs SET phase=? WHERE id=? AND phase=?', (after, ident, before))
+        return True
+
+    def fail(self, ident):
+        with self.a.transaction():
+            self.a.db.execute("UPDATE sonos_program_handoffs SET phase='failed' WHERE id=? AND phase IN ('armed','uri_sent','play_sent')", (ident,))
+
+    def container(self, record):
+        return self.service.object_id(KIND, record['id'])
+
+    def authorized(self, record):
+        if (self.clock() >= record['expires']
+                or not self.service.auth.family_valid(record['uid'], record['native_family'])
+                or not self.legacy.auth.family_valid(record['uid'], record['family'])):
+            raise PermissionError('The native handoff accounts are no longer authorized.')
+        with self.a.lock:
+            row = self.a.db.execute('SELECT household FROM sonos_families WHERE family=?', (record['native_family'],)).fetchone()
+        if row is None or row['household'] != record['household']:
+            raise PermissionError('The native handoff household changed.')
+
+    def resolve(self, user, container, *, preparing=False):
+        kind, ident = self.service.unpack(container)
+        if kind != KIND or not re.fullmatch(r'[a-f0-9]{32}', ident):
+            raise LookupError('Unknown native handoff program.')
+        record = self.read(ident)
+        allowed = RESOLVABLE + (('armed',) if preparing is True else ())
+        if (record is None or record['phase'] not in allowed or self.clock() >= record['expires']
+                or user.get('id') != record['uid'] or user.get('family') != record['native_family']
+                or not self.service.auth.family_valid(record['uid'], record['native_family'])
+                or not self.legacy.auth.family_valid(record['uid'], record['family'])):
+            raise PermissionError('The native handoff program is no longer authorized.')
+        self.authorized(record)
+        if record['phase'] == 'armed':
+            # Internal metadata construction cannot authorize a radio session.
+            # Public callers use the unchanged strict resolver by default.
+            self.fresh(record)
+        definition = self.service.radio.definition(user, record['channel'])
+        evidence = json.loads(record['evidence'])
+        return {'definition': definition, 'container': container, 'firstTrack': evidence['track'],
+                'initialPositionMillis': evidence.get('position', 0) * 1000,
+                'positionAt': evidence.get('position_at', record['created']),
+                'initialAdmissionUntil': record['admit_until']}
+
+    def program(self, user, container, *, preparing=False):
+        resolved = self.resolve(user, container, preparing=preparing)
+        program = self.service.radio.program(user, resolved['definition'])
+        return dict(program, id=resolved['container'], title=scoped_program_label(program['title']))

@@ -9,9 +9,13 @@ import hashlib
 import http.client
 import json
 import logging
+import math
+import re
 import secrets
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import parse_qs, urlsplit
 from xml.etree import ElementTree
 from .alexa_sonos import PLAYER_TIMEOUT, query
 from .alexa_sonos_control import control, metadata
@@ -34,6 +38,7 @@ class SonosContinuity:
         self.lock, self.closed = threading.RLock(), threading.Event()
         self.prepared = {}
         self.prepared_at = {}
+        self.duration_worker, self.duration_reads = None, {}
         with self.a.lock:
             self.a.db.execute('''CREATE TABLE IF NOT EXISTS alexa_sonos_routes(
                 family TEXT NOT NULL REFERENCES native_families(id) ON DELETE CASCADE,
@@ -45,6 +50,57 @@ class SonosContinuity:
 
     def close(self):
         self.closed.set()
+        with self.lock:
+            if self.duration_worker:
+                self.duration_worker.shutdown(wait=False, cancel_futures=True)
+
+    def metadata_item(self, item):
+        """Resolve only this authorized occurrence's duration, with bounded wait."""
+        uri = urlsplit(item['url'])
+        match = re.fullmatch(r'/api/v1/alexa/audio/([0-9]+)\.mp3', uri.path)
+        query = parse_qs(uri.query)
+        if (uri.scheme + '://' + uri.netloc != self.p.auth.origin or not match
+                or set(query) != {'grant'} or len(query['grant']) != 1):
+            raise ValueError('Invalid Sonos media item.')
+        tid = int(match[1])
+        claims = self.p.stream_claims(query['grant'][0], tid, 'audio')
+        duration = item.get('durationInSeconds')
+        if type(duration) is int and 0 < duration <= 86400:
+            return item
+        reader = getattr(self.p.s.library, 'technical', None)
+        if not callable(reader) or self.closed.is_set():
+            return item
+        key = (tid, claims['item'])
+        with self.lock:
+            if self.closed.is_set():
+                return item
+            future = self.duration_reads.get(key)
+            if future is None:
+                # One worker and a bounded pending set keep a slow NAS from
+                # consuming the voice/control workers or growing an unbounded
+                # metadata backlog. Completed reads live only for an occurrence.
+                if len(self.duration_reads) >= 64:
+                    old = next((key for key, job in self.duration_reads.items() if job.done()), None)
+                    if old is None:
+                        return item
+                    self.duration_reads.pop(old)
+                if self.duration_worker is None:
+                    self.duration_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix='sonos-audio-details')
+                future = self.duration_worker.submit(reader, tid)
+                self.duration_reads[key] = future
+        try:
+            details = future.result(timeout=0.15)
+            duration = details.get('duration') if isinstance(details, dict) else None
+        except Exception:
+            # Metadata errors may contain private filenames. Playback continues
+            # without a guessed duration; a slow read can finish before the next
+            # observation and refresh the queued metadata then.
+            duration = None
+        if not self.p.item_valid(claims):
+            raise PermissionError('The speaker item is no longer authorized.')
+        if type(duration) in (int, float) and math.isfinite(duration) and 0 < duration <= 86400:
+            return dict(item, durationInSeconds=max(1, round(duration)))
+        return item
 
     @property
     def addresses(self):
@@ -166,10 +222,12 @@ class SonosContinuity:
             state = self.state(claims)
         queued = state.get('queued')
         if queued and self.unchanged(row) and self.p.item_valid(claims):
-            item = self.p.item({'id': claims['u'], 'family': claims['f']}, claims['d'], queued)
+            item = self.metadata_item(self.p.item({'id': claims['u'], 'family': claims['f']}, claims['d'], queued))
+            if not self.unchanged(row) or not self.p.item_valid(claims):
+                return
             # Setting the same next URI is idempotent. Avoid rewriting it every
             # second; retry after an error or a restart rather than losing music.
-            key = (claims['f'], claims['d'], claims['item'], queued['token'])
+            key = (claims['f'], claims['d'], claims['item'], queued['token'], item.get('durationInSeconds'))
             if (self.prepared.get(row['address']) != key
                     or not 0 <= self.clock() - self.prepared_at.get(row['address'], 0) < 1800):
                 self.send_to(row['address'], 'SetNextAVTransportURI',
@@ -183,6 +241,7 @@ class SonosContinuity:
                 self.prepared[row['address']] = key
 
     def replace(self, row, item):
+        item = self.metadata_item(item)
         if not self.unchanged(row):
             raise ValueError('The Sonos source changed.')
         self.send_to(row['address'], 'SetAVTransportURI',

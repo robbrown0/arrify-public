@@ -51,8 +51,8 @@ class DiscoveryTests(unittest.TestCase):
         search = Mock(return_value=['192.168.1.10'])
         discovery = SonosDiscovery(get=get, search=search, start=False)
         self.assertTrue(discovery.refresh())
-        self.assertEqual(discovery.snapshot(), ({'address': '192.168.1.10', 'name': 'Véranda'},
-                                               {'address': '192.168.1.20', 'name': 'Music'}))
+        self.assertEqual(discovery.snapshot(), ({'address': '192.168.1.10', 'name': 'Véranda', 'coordinator': ONE},
+                                               {'address': '192.168.1.20', 'name': 'Music', 'coordinator': TWO}))
         search.assert_called_once()
         self.assertEqual([call.args for call in get.call_args_list], [('192.168.1.10',), ('192.168.1.10', True)])
 
@@ -61,7 +61,7 @@ class DiscoveryTests(unittest.TestCase):
         get = Mock(side_effect=lambda ip, group=False: state if group else description())
         discovery = SonosDiscovery(['192.168.1.10'], get=get, start=False)
         self.assertTrue(discovery.refresh())
-        self.assertEqual(discovery.snapshot(), ({'address': '192.168.1.20', 'name': 'Patio + 1'},))
+        self.assertEqual(discovery.snapshot(), ({'address': '192.168.1.20', 'name': 'Patio + 1', 'coordinator': TWO},))
         state = topology([(TWO, [(TWO, '192.168.1.20', 'Renamed')])])
         self.assertTrue(discovery.refresh())
         self.assertEqual(discovery.snapshot()[0]['name'], 'Renamed')
