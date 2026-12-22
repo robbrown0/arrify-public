@@ -88,6 +88,10 @@ def property_read(ip, deadline, service, action, path, field, maximum=65536):
         if not isinstance(value, str) or not 1 <= len(value) <= maximum:
             raise ValueError('Missing read-only service property.')
         return value
+    except (OSError, http.client.HTTPException) as error:
+        logging.warning('Alexa native handoff property deferred: action=%s error=%s',
+                        action, type(error).__name__)
+        raise
     finally:
         if timer:
             timer.cancel()
@@ -113,6 +117,10 @@ def registered_service(ip, service_id, origin, deadline):
 
 
 class NativeProgramController:
+    # Admission performs several independent speaker reads. Keep this worker
+    # bounded without making all of those reads share one RPC's short budget.
+    admission_seconds = 6
+
     def __init__(self, owner, *, get_household=household, get_registration=registered_service):
         self.owner, self.p, self.a = owner, owner.p, owner.a
         self.clock, self.monotonic, self.get_household = owner.clock, owner.monotonic, get_household
@@ -216,9 +224,9 @@ class NativeProgramController:
         return observer
 
     @contextmanager
-    def budget(self):
+    def budget(self, seconds=3):
         old = getattr(self.owner.local, 'deadline', float('inf'))
-        self.owner.local.deadline = min(old, self.monotonic() + 3)
+        self.owner.local.deadline = min(old, self.monotonic() + seconds)
         try:
             yield
         finally:
@@ -289,7 +297,7 @@ class NativeProgramController:
         return None
 
     def admit(self, player, observed):
-        with self.budget():
+        with self.budget(self.admission_seconds):
             return self.admit_bounded(player, observed)
 
     def admit_bounded(self, player, observed):

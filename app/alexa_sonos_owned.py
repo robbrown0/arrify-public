@@ -1486,7 +1486,11 @@ class OwnedSonosQueues:
                     device_lock.release()
                     continue
                 try:
-                    self.local.deadline = self.monotonic() + 3
+                    # Native admission has multiple account/source/property
+                    # reads. Its background budget must reach the controller;
+                    # individual RPCs remain capped at 1.5 seconds.
+                    self.local.deadline = self.monotonic() + getattr(
+                        native_programs, 'admission_seconds', 3)
                     self.adopt(by_address[row['address']], row)
                 except FAILURES as error:
                     logging.warning('Alexa Sonos owned handoff deferred: %s', type(error).__name__)
