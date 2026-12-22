@@ -34,3 +34,11 @@ and exception class. Delayed-read regression tests cover the real background
 tick, a complete handoff, a shorter caller deadline, and one-use writes.
 The longer budget applies only to a fresh current native music Play; older
 queue preparation and Resume keep their three-second worker budget.
+
+A traced live retry reached the final source read after registration with its
+read budget exhausted. The physical-start snapshot is now reused within that
+same admission, and the redundant source read before registration is removed.
+A complete fresh source read after registration still has to match the original
+fingerprint before the one-use switch can be consumed. Source, playback state,
+item, control and account changes still prevent the switch. The six-second read
+budget and original thirty-second intent deadline are unchanged.
