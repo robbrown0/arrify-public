@@ -6,6 +6,7 @@ but cannot replay the operation or renew its original intent deadline.
 """
 import http.client
 import json
+import logging
 from contextlib import contextmanager
 import math
 import threading
@@ -18,7 +19,7 @@ from .alexa_sonos import seconds
 from .alexa_sonos_legacy_source import legacy_source, source_fingerprint
 from .alexa_sonos_native_program import capture, target, xml
 from .sonos_observer import NativeSonosObserver
-from .sonos_program_handoffs import PLAY_KINDS
+from .sonos_program_handoffs import PLAY_KINDS, PhysicalStart, FRESH_SECONDS
 
 DP = 'urn:schemas-upnp-org:service:DeviceProperties:1'
 SOAP = 'http://schemas.xmlsoap.org/soap/envelope/'
@@ -120,6 +121,7 @@ class NativeProgramController:
         # Only this process may resume its own pre-write admission. Persisted
         # armed records never acquire selection permission after a restart.
         self.pending_admissions = {}
+        self.play_receipts, self.play_receipt_lock = {}, threading.RLock()
 
     def store(self):
         service = getattr(self.p.s, 'sonos', None)
@@ -141,7 +143,7 @@ class NativeProgramController:
         value = self.store().service.playback.cached_durations([tid]).get(tid)
         return type(value) in (int, float) and math.isfinite(value) and 0 < value <= 86400
 
-    def warm_after_play(self, user, data, reply):
+    def warm_after_play(self, user, data, reply, *, newly_accepted=False):
         """Schedule the verified first item after command transactions end."""
         if (self.store() is None or data.get('action') != 'play' or data.get('kind') not in PLAY_KINDS
                 or not isinstance(reply, dict) or reply.get('behavior') != 'REPLACE_ALL'
@@ -166,9 +168,44 @@ class NativeProgramController:
                     or cached.get('behavior') != 'REPLACE_ALL' or cached.get('play', {}).get('token') != token
                     or not self.p.item_valid(claims)):
                 return False
+            # A routine can omit AudioPlayer.Started while replacing an
+            # existing Sonos cloud queue. Retain only this process's verified
+            # command receipt; polling/restarts cannot manufacture a new one.
+            receipt = {'request': self.a.digest(request), 'at': control['at'],
+                       'count': state.get('control_count', 0), 'until': control['at'] + FRESH_SECONDS}
+            key = (user['id'], user['family'], rows[0]['device'], tid, self.a.digest(token))
+        with self.play_receipt_lock:
+            self.play_receipts = {k: v for k, v in self.play_receipts.items() if self.clock() < v['until']}
+            if newly_accepted is True and (key in self.play_receipts or len(self.play_receipts) < 32):
+                self.play_receipts.setdefault(key, receipt)
         # Media's bounded worker does all file/tag work asynchronously, after
         # this account read and the original Play transaction have released.
         return self.warm_duration(tid)
+
+    def fresh_play_receipt(self, claims):
+        key = (claims['u'], claims['f'], claims['d'], claims['t'], self.a.digest(claims['item']))
+        with self.play_receipt_lock:
+            value = self.play_receipts.get(key)
+            return dict(value) if value and 0 <= self.clock() - value['at'] < FRESH_SECONDS else None
+
+    def physical_start(self, player, observed):
+        claims = observed['claims']
+        receipt = self.fresh_play_receipt(claims)
+        if (receipt is None or observed.get('state') != 'playing'
+                or not 0 <= self.clock() - observed.get('seen', float('-inf')) < 3):
+            return None
+        proof = self.owner.read({'coordinator': player['coordinator']})
+        route = {'uid': claims['u'], 'family': claims['f'], 'device': claims['d'],
+                 'coordinator': player['coordinator'], 'legacy_claims': claims}
+        transport = self.rpc(player, 'GetTransportInfo')
+        if (proof['state'] != 'PLAYING' or self.a.digest(proof['uri']) != observed.get('uri_digest')
+                or not legacy_source(route, proof)
+                or transport.get('CurrentTransportState') != 'PLAYING'
+                or transport.get('CurrentTransportStatus') != 'OK'):
+            return None
+        return PhysicalStart(claims['u'], claims['f'], claims['d'], claims['t'],
+            self.a.digest(claims['item']), receipt['request'], receipt['at'], receipt['count'],
+            self.clock(), player['coordinator'], tuple(source_fingerprint(proof)))
 
     def observer(self):
         store = self.store()
@@ -260,10 +297,17 @@ class NativeProgramController:
         if store is None:
             return False
         claims = observed['claims']
+        physical = None
         try:
             state, request = store.current_play(claims)
         except PermissionError:
-            return False
+            physical = self.physical_start(player, observed)
+            if physical is None:
+                return False
+            try:
+                state, request = store.current_play(claims, physical_start=physical)
+            except PermissionError:
+                return False
         with self.a.lock:
             existing = self.a.db.execute('SELECT id FROM sonos_program_handoffs WHERE family=? AND device=? AND request=?',
                 (claims['f'], claims['d'], request)).fetchone()
@@ -282,6 +326,8 @@ class NativeProgramController:
         if (proof['state'] != 'PLAYING' or self.a.digest(proof['uri']) != observed['uri_digest']
                 or not legacy_source(route, proof)):
             return False
+        if physical is not None and tuple(source_fingerprint(proof)) != physical.source:
+            return False
         base = self.physical_household(player)
         found = self.binding_for(claims['u'], base)
         if not found:
@@ -291,7 +337,11 @@ class NativeProgramController:
         evidence = {'before': source_fingerprint(proof), 'address': player['address'],
                     'position': proof['position'], 'position_at': self.clock(),
                     'aliases': list(dict.fromkeys([claims['d'], state.get('renderer_device', claims['d'])]))}
-        record = store.reserve(claims, binding, channel, player['coordinator'], evidence)
+        record = store.reserve(claims, binding, channel, player['coordinator'], evidence,
+                               physical_start=physical)
+        if physical is not None:
+            logging.warning('Alexa native handoff: physical start corroborated track=%d item=%s',
+                            claims['t'], self.a.digest(claims['item'])[:12])
         try:
             native_user = {'id': binding.user_id, 'family': binding.family}
             program = store.program(native_user, store.container(record), preparing=True)

@@ -3,7 +3,7 @@
 Opaque containers are resolved on every request, including cached radio
 sessions. A stored program never makes an external queue Arrify-owned.
 """
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from collections import Counter
 import json
 import re
@@ -19,6 +19,22 @@ FINITE_KINDS = frozenset(('song', 'album', 'artist', 'playlist'))
 PLAY_KINDS = FINITE_KINDS | {'channel'}
 MAX_SELECTION = 10000
 RESOLVABLE = ('uri_sent', 'play_sent', 'confirmed')
+
+
+@dataclass(frozen=True)
+class PhysicalStart:
+    """Current-process Play receipt corroborated by actual receiver reads."""
+    user_id: int
+    family: str
+    device: str
+    track: int
+    item: str
+    request: str
+    control_at: float
+    control_count: int
+    observed_at: float
+    coordinator: str
+    source: tuple
 
 
 def scoped_program_label(canonical_name):
@@ -203,7 +219,7 @@ class SonosProgramHandoffs:
         return (self.selection_id(selection) if selection else self.service.object_id(
             'channel', self.service.radio.channel_key(state['channel'])))
 
-    def current_play(self, claims):
+    def current_play(self, claims, *, physical_start=None):
         with self.a.lock:
             row = self.a.db.execute('SELECT state FROM alexa_playback WHERE family=? AND device=?',
                                     (claims['f'], claims['d'])).fetchone()
@@ -215,25 +231,40 @@ class SonosProgramHandoffs:
         requests = [key for key, value in state.get('requests', {}).items()
                     if value.get('behavior') == 'REPLACE_ALL'
                     and value.get('play', {}).get('token') == claims['item']]
+        physical = (isinstance(physical_start, PhysicalStart)
+            and (physical_start.user_id, physical_start.family, physical_start.device,
+                 physical_start.track, physical_start.item) ==
+                (claims['u'], claims['f'], claims['d'], claims['t'], item)
+            and requests == [physical_start.request]
+            and physical_start.control_at == control.get('at')
+            and physical_start.control_count == state.get('control_count', 0)
+            and control.get('at', 0) <= physical_start.observed_at <= self.clock()
+            and 0 <= self.clock() - physical_start.observed_at < 3
+            and not any(event.get('type') in ('stopped', 'finished', 'failed')
+                and event.get('item') == item[:12] and event.get('at', 0) >= control.get('at', 0)
+                for event in state.get('events', [])))
         if (not self.legacy.auth.family_valid(claims['u'], claims['f'])
                 or not self.legacy.item_valid(claims) or current.get('token') != claims['item']
                 or current.get('id') != claims['t'] or state.get('selection_kind') not in PLAY_KINDS
-                or state.get('index') != 0 or state.get('playing') is not True
+                or state.get('index') != 0 or not (physical or state.get('playing') is True)
                 or control.get('action') != 'play' or not 0 <= self.clock() - control.get('at', 0) < FRESH_SECONDS
                 or len(requests) != 1 or not re.fullmatch(r'[a-f0-9]{64}', requests[0])
-                or not started):
-            raise PermissionError('A matching fresh music Play and Started are required.')
+                or not (started or physical)):
+            raise PermissionError('A matching fresh music Play and observed start are required.')
         self.selection(state)
         return state, requests[0]
 
-    def reserve(self, claims, binding, channel, coordinator, evidence):
+    def reserve(self, claims, binding, channel, coordinator, evidence, *, physical_start=None):
         if not isinstance(binding, NativeProgramBinding) or claims['u'] != binding.user_id:
             raise PermissionError('The native program account changed.')
         kind, _ = self.service.unpack(channel)
         if kind not in ('channel', 'alexa-selection'):
             raise ValueError('Choose a native music selection.')
         with self.a.transaction():
-            state, request = self.current_play(claims)
+            state, request = self.current_play(claims, physical_start=physical_start)
+            if physical_start is not None and (physical_start.coordinator != coordinator
+                    or list(physical_start.source) != evidence.get('before')):
+                raise PermissionError('The physical start belongs to another source.')
             existing = self.a.db.execute('SELECT id,device FROM sonos_program_handoffs WHERE family=? AND request=?',
                 (claims['f'], request)).fetchone()
             if existing:
@@ -259,6 +290,8 @@ class SonosProgramHandoffs:
             now, ident = self.clock(), secrets.token_hex(16)
             facts = dict(evidence, binding=asdict(binding), item=self.a.digest(claims['item']),
                          track=claims['t'], control=state['last_control'], control_count=state.get('control_count', 0))
+            if physical_start is not None:
+                facts['physical_start'] = asdict(physical_start)
             if selection is not None:
                 facts['selection'] = selection
             self.a.db.execute('INSERT INTO sonos_program_handoffs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
@@ -280,6 +313,12 @@ class SonosProgramHandoffs:
                 or current.get('id') != evidence['track'] or state.get('last_control') != evidence['control']
                 or state.get('control_count', 0) != evidence['control_count']
                 or record['phase'] == 'armed' and state.get('playing') is not True
+                    and 'physical_start' not in evidence
+                or record['phase'] == 'armed' and 'physical_start' in evidence
+                    and any(event.get('type') in ('stopped', 'finished', 'failed')
+                    and event.get('item') == evidence['item'][:12]
+                    and event.get('at', 0) >= evidence['control']['at']
+                    for event in state.get('events', []))
                 or not self.legacy.auth.family_valid(record['uid'], record['family'])):
             raise PermissionError('The original channel intent changed.')
 
