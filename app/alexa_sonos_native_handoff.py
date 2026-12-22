@@ -209,6 +209,7 @@ class NativeProgramController:
             return dict(value) if value and 0 <= self.clock() - value['at'] < FRESH_SECONDS else None
 
     def physical_start(self, player, observed):
+        """Return a start receipt and its exact read-only source observation."""
         claims = observed['claims']
         receipt = self.fresh_play_receipt(claims)
         if (receipt is None or observed.get('state') != 'playing'
@@ -223,9 +224,10 @@ class NativeProgramController:
                 or transport.get('CurrentTransportState') != 'PLAYING'
                 or transport.get('CurrentTransportStatus') != 'OK'):
             return None
-        return PhysicalStart(claims['u'], claims['f'], claims['d'], claims['t'],
+        start = PhysicalStart(claims['u'], claims['f'], claims['d'], claims['t'],
             self.a.digest(claims['item']), receipt['request'], receipt['at'], receipt['count'],
             self.clock(), player['coordinator'], tuple(source_fingerprint(proof)))
+        return start, proof
 
     def observer(self):
         store = self.store()
@@ -317,13 +319,14 @@ class NativeProgramController:
         if store is None:
             return False
         claims = observed['claims']
-        physical = None
+        physical, proof = None, None
         try:
             state, request = store.current_play(claims)
         except PermissionError:
-            physical = self.physical_start(player, observed)
-            if physical is None:
+            started = self.physical_start(player, observed)
+            if started is None:
                 return False
+            physical, proof = started
             try:
                 state, request = store.current_play(claims, physical_start=physical)
             except PermissionError:
@@ -340,7 +343,8 @@ class NativeProgramController:
         if not self.duration_ready(claims['t']):
             self.warm_duration(claims['t'])
             return True
-        proof = self.owner.read({'coordinator': player['coordinator']})
+        if proof is None:
+            proof = self.owner.read({'coordinator': player['coordinator']})
         route = {'uid': claims['u'], 'family': claims['f'], 'device': claims['d'],
                  'coordinator': player['coordinator'], 'legacy_claims': claims}
         if (proof['state'] != 'PLAYING' or self.a.digest(proof['uri']) != observed['uri_digest']
@@ -430,11 +434,7 @@ class NativeProgramController:
             if not self.duration_ready(evidence['track']):
                 self.warm_duration(evidence['track'])
                 return
-            proof = self.owner.read({'coordinator': record['coordinator']})
             store.fresh(record)
-            if source_fingerprint(proof) != evidence['before']:
-                store.fail(record['id'])
-                return
             limit = min(self.monotonic() + 1.5, self.owner.local.deadline)
             if self.monotonic() >= limit:
                 return
@@ -444,6 +444,9 @@ class NativeProgramController:
                 return
             if self.monotonic() >= self.owner.local.deadline:
                 return
+            # Registration is read-only. One fresh complete source read after
+            # it fences the write against the original observation; repeating
+            # that same read before registration only spends the intent budget.
             if source_fingerprint(self.owner.read({'coordinator': record['coordinator']})) != evidence['before']:
                 store.fail(record['id'])
                 return

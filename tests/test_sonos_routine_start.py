@@ -41,7 +41,7 @@ class RoutineStartTests(unittest.TestCase):
             {'action': 'play', 'kind': 'playlist', 'request_id': 'original-alexa-play'},
             {'behavior': 'REPLACE_ALL', 'play': {'token': self.token}}, newly_accepted=True)
 
-    def delayed_speaker_reads(self):
+    def delayed_speaker_reads(self, source_seconds=.9):
         elapsed = [100.0]
         self.owner.monotonic = self.controller.monotonic = lambda: elapsed[0]
         def delay(seconds, deadline):
@@ -51,8 +51,8 @@ class RoutineStartTests(unittest.TestCase):
                 raise TimeoutError('Speaker read exceeded its aggregate deadline')
         before = self.before_read
         def read():
-            # Three individually timely AVTransport reads, 0.3 seconds each.
-            delay(.9, self.owner.local.deadline)
+            # Three individually timely AVTransport reads.
+            delay(source_seconds, self.owner.local.deadline)
             return before()
         self.before_read = read
         def household(ip, deadline):
@@ -64,6 +64,55 @@ class RoutineStartTests(unittest.TestCase):
         self.controller.get_household = household
         self.controller.get_registration = registration
         return elapsed
+
+    def test_slow_complete_source_snapshots_finish_without_duplicate_reads(self):
+        for started in (False, True):
+            with self.subTest(started=started):
+                case = RoutineStartTests()
+                case.setUp()
+                try:
+                    if started:
+                        case.state.update(playing=True, events=[{'type': 'started', 'at': case.now,
+                            'item': case.service.a.digest(case.token)[:12]}])
+                        case.save_state()
+                    case.receipt()
+                    elapsed = case.delayed_speaker_reads(source_seconds=1.6)
+                    case.controller.admit(case.player, case.observed)
+                    self.assertLess(elapsed[0], 106)
+                    self.assertEqual(case.record()['phase'], 'confirmed')
+                    self.assertEqual(case.actions, ['SetAVTransportURI', 'Play'])
+                finally:
+                    case.doCleanups()
+
+    def test_final_source_and_authority_checks_survive_physical_proof_reuse(self):
+        for change in ('source', 'pause', 'item', 'control', 'revoked'):
+            with self.subTest(change=change):
+                case = RoutineStartTests()
+                case.setUp()
+                try:
+                    case.receipt()
+                    def registration(*args):
+                        if change == 'source':
+                            case.before['source'] = 'foreign-source'
+                        elif change == 'pause':
+                            case.before['state'] = 'PAUSED_PLAYBACK'
+                        elif change == 'item':
+                            case.state['current']['token'] = 'replacement-item'
+                        elif change == 'control':
+                            case.state['control_count'] += 1
+                        else:
+                            case.legacy_valid = False
+                        case.save_state()
+                        return True
+                    case.controller.get_registration = registration
+                    try:
+                        case.controller.admit(case.player, case.observed)
+                    except PermissionError:
+                        pass
+                    self.assertEqual(case.actions, [])
+                    self.assertEqual(case.record()['phase'], 'failed')
+                finally:
+                    case.doCleanups()
 
     def test_timely_individual_reads_can_complete_when_total_exceeds_three_seconds(self):
         self.receipt()
