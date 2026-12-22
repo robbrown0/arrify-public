@@ -92,6 +92,20 @@ class RoutineStartTests(unittest.TestCase):
         self.controller.settle()
         self.assertEqual(self.actions, ['SetAVTransportURI', 'Play'])
 
+    def test_extended_background_budget_requires_fresh_native_selection(self):
+        self.assertEqual(self.controller.admission_budget(self.observed), 6)
+        self.state['last_control']['action'] = 'resume'
+        self.assertEqual(self.controller.admission_budget(self.observed), 3)
+        self.state['last_control']['action'] = 'play'
+        self.now += 30
+        self.assertEqual(self.controller.admission_budget(self.observed), 3)
+        self.now -= 30
+        self.state['current']['token'] = 'different-occurrence'
+        self.assertEqual(self.controller.admission_budget(self.observed), 3)
+        self.state['current']['token'] = self.token
+        self.controller.store = lambda: None
+        self.assertEqual(self.controller.admission_budget(self.observed), 3)
+
     def test_shorter_caller_deadline_still_prevents_native_write(self):
         self.receipt()
         self.delayed_speaker_reads()

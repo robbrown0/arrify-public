@@ -135,6 +135,18 @@ class NativeProgramController:
         service = getattr(self.p.s, 'sonos', None)
         return getattr(service, 'program_handoffs', None)
 
+    def admission_budget(self, observed):
+        if self.store() is None:
+            return 3
+        claims = observed['claims']
+        state = self.owner.legacy_state(claims)
+        current, control = state.get('current') or {}, state.get('last_control') or {}
+        return (self.admission_seconds if state.get('selection_kind') in PLAY_KINDS
+                and control.get('action') == 'play'
+                and 0 <= self.clock() - control.get('at', 0) < FRESH_SECONDS
+                and (current.get('id'), current.get('token')) == (claims['t'], claims['item'])
+                and observed.get('state') == 'playing' else 3)
+
     def warm_duration(self, tid):
         store = self.store()
         if store is None:

@@ -32,3 +32,5 @@ source, household and service checks. Individual speaker RPCs still have their
 expires after thirty seconds. Property failures log only the allowlisted action
 and exception class. Delayed-read regression tests cover the real background
 tick, a complete handoff, a shorter caller deadline, and one-use writes.
+The longer budget applies only to a fresh current native music Play; older
+queue preparation and Resume keep their three-second worker budget.
