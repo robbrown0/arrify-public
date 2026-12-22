@@ -15,6 +15,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 from .search import normalize
+from .provider_pacing import provider_slot, state_directory
 
 
 def artist_key(value):
@@ -105,6 +106,7 @@ class SimilarArtists:
     """No accounts/listens sent upstream. A single worker, memory reads, private cache."""
     def __init__(self,directory,fetch=None,enabled=True,now=time.time):
         self.lock=threading.RLock();self.now=now;self.fetch=fetch or self._fetch;self.enabled=enabled;self.jobs=queue.Queue(maxsize=32);self.pending=set();self.last_fetch=0;self.fetch_lock=threading.Lock()
+        self.provider_state=state_directory(Path(directory)/'provider-health')
         self.db=sqlite3.connect(str(Path(directory)/'radio.sqlite3'),check_same_thread=False,isolation_level=None)
         os.chmod(Path(directory)/'radio.sqlite3',0o600)
         self.db.execute('CREATE TABLE IF NOT EXISTS related_artists(artist TEXT PRIMARY KEY,checked INTEGER,names TEXT)')
@@ -125,15 +127,18 @@ class SimilarArtists:
             return list(names),checked,key in self.pending
 
     def _fetch(self,url):
-        # Fixed service URLs only; minimum one second between requests, outside
-        # playback/account/catalog locks. Bound response bytes and socket time.
+        # MusicBrainz shares a four-second cross-process gate with discovery.
+        # Keep other services' pacing and bound response bytes/socket time.
         with self.fetch_lock:
             time.sleep(max(0,1.1-(time.monotonic()-self.last_fetch)));self.last_fetch=time.monotonic()
             request=urllib.request.Request(url,headers={'User-Agent':'ArrifyRadio/1.0 (https://arrify.robnets.com)','Accept':'application/json'})
-            with urllib.request.urlopen(request,timeout=6) as response:
-                data=response.read(2*1024*1024+1)
-                if len(data)>2*1024*1024:raise ValueError('Metadata response too large.')
-                return json.loads(data)
+            paced=urllib.parse.urlsplit(url).hostname=='musicbrainz.org'
+            with provider_slot('musicbrainz',self.provider_state,deadline=time.monotonic()+12) if paced else contextlib.nullcontext() as slot:
+                with urllib.request.urlopen(request,timeout=6) as response:
+                    if slot:slot.observe(getattr(response,'headers',{}))
+                    data=response.read(2*1024*1024+1)
+                    if len(data)>2*1024*1024:raise ValueError('Metadata response too large.')
+                    return json.loads(data)
 
     def resolve(self,name):
         escaped=name[:200].replace('\\','\\\\').replace('"','\\"')
