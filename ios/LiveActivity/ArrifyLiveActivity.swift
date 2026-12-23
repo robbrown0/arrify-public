@@ -11,6 +11,7 @@ import UIKit
                     ActivityCover(encoded: context.state.artwork).frame(width: 60, height: 60)
                     VStack(alignment: .leading, spacing: 3) {
                         Text(context.state.title).font(.headline).lineLimit(1)
+                            .truncationMode(context.state.kind == nil || context.state.kind == "music" ? .middle : .tail)
                         Text(context.state.artist).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
                         Text(context.isStale ? "Open Arrify to refresh" : "Playing on \(context.state.destination)")
                             .font(.caption).foregroundStyle(.secondary).lineLimit(1)
@@ -38,6 +39,7 @@ import UIKit
                 DynamicIslandExpandedRegion(.center) {
                     VStack {
                         Text(context.state.title).font(.headline).lineLimit(1)
+                            .truncationMode(context.state.kind == nil || context.state.kind == "music" ? .middle : .tail)
                         Text(context.state.artist).font(.caption).lineLimit(1)
                     }
                 }

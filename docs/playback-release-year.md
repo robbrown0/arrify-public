@@ -41,7 +41,7 @@ while offline. A server metadata refresh is required to obtain missing evidence.
 | CarPlay song rows | The shared presentation title; playback and selection still use the same track IDs |
 | AirPlay receiver metadata | `ReceiverMetadata.make(track:)`; artwork updates reconstruct the year-bearing title from the current track |
 | Remote controls / native remote-media extension | Server music attributes use the formatted bounded title; audiobook attributes remain on their separate path |
-| Live Activities | Server push payloads and client updates retain a complete year within the existing title limit |
+| Live Activities | Server push payloads and client updates retain a complete year within the existing title limit; music cards and the expanded Dynamic Island prefer middle truncation, while audiobook rendering stays unchanged |
 | Native Sonos SMAPI and generated channel/finite Cloud Queues | Formatting at metadata serialization; 76-character queue names retain the complete year |
 | Sonos metadata refresh | The existing bounded window version fingerprint includes per-track years; changing a year does not change queue/context/occurrence IDs |
 | Alexa custom AudioPlayer and locally owned Sonos metadata | Display metadata uses the formatted title; canonical matching and existing spoken responses are unchanged |
