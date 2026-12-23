@@ -11,11 +11,11 @@ year, including when it differs from the supplied metadata.
 The library derives an optional integer `release_year` in its existing in-memory
 catalog snapshot. It prefers a valid researched recording first-release date,
 then cached original-release file tags. An invalid higher-priority date does not
-hide valid original-tag evidence. Ordinary release dates are a fallback only
-when the available album/recording metadata does not identify a compilation,
-remaster or other ambiguous edition. Such dates are best available metadata,
-not a guarantee that every album has been independently researched. Ambiguous
-dates remain absent until suitable original-recording evidence exists.
+hide valid original-tag evidence. Ordinary album/release dates alone are not
+accepted, even when the title does not identify a compilation or remaster:
+an unmarked reissue can carry a newer edition date. Ambiguous dates remain absent
+until suitable original-recording evidence exists. The existing catalog research
+service can supply that evidence independently of playback.
 
 This reuses the existing research and tag-cache services. It adds no playback-time
 external request, file scan, database migration or per-playback database lookup.

@@ -3,9 +3,6 @@ import datetime as dt
 import re
 
 YEAR_SUFFIX = re.compile(r'\([0-9]{4}\)$')
-EDITION = re.compile(r'\b(?:complete|compilation|greatest|best of|anthology|collection|'
-                     r'anniversary|remaster(?:ed)?|deluxe|hits|singles|gold|essential|'
-                     r'live (?:at|in|from))\b', re.I)
 
 
 def _year(value):
@@ -35,13 +32,11 @@ def recording_year(track, tags):
         original = _year(tags.get('year'))
         if original:
             return original
-    # A reissue year alone says nothing about the original recording.
-    album = re.sub(r'[\W_]+', ' ', track.get('album') or '')
-    if (EDITION.search(album) or re.search(r'\bremaster(?:ed)?\b', track.get('title') or '', re.I)
-            or str(track.get('album_artist') or '').casefold() in ('various', 'various artists')):
-        return None
-    return (_year(track.get('catalog_year')) or _year(track.get('year'))
-            or _year(tags.get('year')))
+    # An ordinary album/release tag is not original-recording evidence, even
+    # when the album name does not say "remaster" or "compilation". In the
+    # real catalog, an unmarked 2005 reissue of Songs from the Big Chair has
+    # just such a date. Reuse existing research; never guess from the edition.
+    return None
 
 
 def display_title(track, *, max_length=None):

@@ -6,8 +6,8 @@ from app.release_year import display_title, recording_year
 class ReleaseYearTests(unittest.TestCase):
     def test_prefer_recording_to_reissue_and_hide_ambiguous_dates(self):
         song = {'title': 'A song', 'year': '2014-03-05'}
-        self.assertEqual(recording_year(song, {}), 2014)
-        self.assertEqual(recording_year({}, {'date_source': 'release-tag', 'year': 1985}), 1985)
+        self.assertIsNone(recording_year(song, {}))
+        self.assertIsNone(recording_year({}, {'date_source': 'release-tag', 'year': 1985}))
         for album in ('Greatest Hits', 'Remastered Edition', 'Compilation', 'Deluxe Edition',
                       'The Very Best-Of', 'Gold', 'The Singles', 'Essential Artist'):
             song['album'] = album
@@ -17,6 +17,14 @@ class ReleaseYearTests(unittest.TestCase):
             researched = dict(song, catalog_date_source='researched', catalog_year=1984)
             self.assertEqual(recording_year(researched, original), 1984)
         self.assertIsNone(recording_year({'title': 'A song (2014 Remaster)', 'year': '2014'}, {}))
+
+    def test_unmarked_reissue_date_is_not_claimed_as_an_original_recording_year(self):
+        track = {'title': 'Everybody Wants To Rule The World',
+                 'album': 'Songs From the Big Chair', 'year': '2005'}
+        self.assertIsNone(recording_year(track, {'date_source': 'release-tag', 'year': 2005}))
+        self.assertEqual(recording_year(track, {'date_source': 'original', 'year': 1985}), 1985)
+        track.update(catalog_year=1985, catalog_date_source='researched')
+        self.assertEqual(recording_year(track, {'date_source': 'release-tag', 'year': 2005}), 1985)
 
     def test_omit_unknown_or_invalid_year_and_avoid_repeated_suffixes(self):
         for year in (None, '', False, 0, 1899, 9999, '1985-13-01', '19850', 'about 1985'):
