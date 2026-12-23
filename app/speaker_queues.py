@@ -13,6 +13,7 @@ import re
 import secrets
 import time
 from urllib.parse import urlencode
+from .release_year import display_title
 
 QUEUE_SECONDS = 86400
 MEDIA_SECONDS = 3600
@@ -218,7 +219,10 @@ class SpeakerQueues:
             row = self.s.library.tracks.get(tid)
             if row is None:
                 raise SpeakerQueueError('Song no longer available.')
-            result = {'id': tid, 'title': str(row.get('title') or 'Unknown song')[:200],
+            # Native Alexa also uses this field for speech and selection labels.
+            title = (str(row.get('title') or '')[:200] if self.protocol == 'alexa-music'
+                     else display_title(row, max_length=200))
+            result = {'id': tid, 'title': title or 'Unknown song',
                       'artist': str(row.get('artist') or 'Unknown artist')[:200],
                       'album': str(row.get('album') or '')[:200],
                       'artist_id': row.get('artist_id'), 'album_id': row.get('album_id')}

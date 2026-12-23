@@ -445,7 +445,7 @@ class SonosRadio:
             if tid in metadata_by_track:
                 continue
             try:
-                metadata_by_track[tid] = self.service.playback.metadata(tid, durations=durations)
+                metadata_by_track[tid] = self.service.playback.metadata(tid, durations=durations, title_limit=76)
             except LookupError:
                 metadata_by_track[tid] = None
                 unavailable.add(tid)
@@ -458,7 +458,7 @@ class SonosRadio:
                 items.append({'id': row['occurrence'], 'deleted': True})
                 continue
             track = {'id': {'objectId': self.service.object_id('track', row['track'])},
-                     'name': metadata['title'][:76], 'artist': {'name': metadata['artist'][:76]},
+                     'name': metadata['title'], 'artist': {'name': metadata['artist'][:76]},
                      'album': {'name': metadata['album'][:76]}, 'contentType': 'audio/mpeg',
                      'imageUrl': self.service.playback.media_url(user, row['track'], 'artwork')}
             if 'duration' in metadata:

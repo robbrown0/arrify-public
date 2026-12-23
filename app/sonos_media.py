@@ -13,6 +13,7 @@ import sqlite3
 import threading
 import time
 from urllib.parse import urlencode
+from .release_year import display_title
 from .sonos_auth import SECRET, SonosAuthError
 
 LOG = logging.getLogger(__name__)
@@ -273,7 +274,7 @@ class SonosMedia:
         if priority is not None and priority is not threading.current_thread():
             priority.join()
 
-    def metadata(self, tid, *, technical=False, durations=None):
+    def metadata(self, tid, *, technical=False, durations=None, title_limit=200):
         with self.s.library.index_lock:
             source = self.s.library.tracks.get(tid)
             if source is None:
@@ -293,8 +294,9 @@ class SonosMedia:
                     duration = reader(tid).get('duration')
                 except (OSError, ValueError, KeyError):
                     duration = None
-        result = {key: str(row.get(key) or default)[:200] for key, default in
-                  (('title', 'Unknown song'), ('artist', 'Unknown artist'), ('album', ''))}
+        result = {'title': display_title(row, max_length=title_limit) or 'Unknown song',
+                  'artist': str(row.get('artist') or 'Unknown artist')[:200],
+                  'album': str(row.get('album') or '')[:200]}
         result.update(id=tid, artist_id=row.get('artist_id'), album_id=row.get('album_id'))
         if self.duration(duration):
             result['duration'] = max(1, round(duration))

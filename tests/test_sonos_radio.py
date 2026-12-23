@@ -28,6 +28,16 @@ class SonosRadioFixture(SonosFixture):
 
 
 class SonosRadioTests(SonosRadioFixture):
+    def test_display_year_in_smapi_and_radio_preserves_the_title_and_window_limit(self):
+        self.library.tracks[1]['release_year'] = 1985
+        self.library.tracks[3].update(title='X' * 72, release_year=1998)
+        self.assertEqual(self.service.track(self.user, 1)['title'], 'First song (1985)')
+        queue = self.radio.session(self.user, self.container, 'year-display')
+        items = self.radio.window(self.user, queue, {})['items']
+        self.assertEqual([item['track']['name'] for item in items[:3]],
+                         ['First song (1985)', 'Second song', 'X' * 72])
+        self.assertEqual(self.library.tracks[1]['title'], 'First song')
+
     def test_context_identifies_arrify_with_public_art_without_account_or_technical_labels(self):
         queue = self.radio.session(self.user, self.container, 'attribution')
         context = self.radio.context(self.user, queue)

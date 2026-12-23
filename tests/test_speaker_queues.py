@@ -23,6 +23,14 @@ class SpeakerQueueTests(Fixture):
         url = self.queues.media_url(self.user, queue, occurrence, role)
         return parse_qs(urlsplit(url).query)['grant'][0]
 
+    def test_sonos_display_year_does_not_change_alexa_speech_or_the_catalog(self):
+        self.library.tracks[1]['release_year'] = 1985
+        speakers = SpeakerQueues(self.s, self.auth, 'alexa-sonos', now=lambda: self.clock)
+        self.assertEqual(speakers.metadata(1)['title'], 'First song (1985)')
+        self.assertEqual(speakers.metadata(2)['title'], 'Second song')
+        self.assertEqual(self.queues.metadata(1)['title'], 'First song')
+        self.assertEqual(self.library.tracks[1]['title'], 'First song')
+
     def test_repeated_prefetch_is_stable_without_marking_anything_playing(self):
         queue = self.create()
         first = self.queues.window(self.user, queue)['items'][0]
