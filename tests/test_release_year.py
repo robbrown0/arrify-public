@@ -27,8 +27,10 @@ class ReleaseYearTests(unittest.TestCase):
         self.assertEqual(recording_year(track, {'date_source': 'release-tag', 'year': 2005}), 1985)
 
     def test_omit_unknown_or_invalid_year_and_avoid_repeated_suffixes(self):
-        for year in (None, '', False, 0, 1899, 9999, '1985-13-01', '19850', 'about 1985'):
-            self.assertIsNone(recording_year({'year': year}, {}))
+        for year in (None, '', False, 0, 1899, 9999, '1985-13-01', '1900-02-29', '19850', 'about 1985'):
+            self.assertIsNone(recording_year(
+                {'catalog_date_source': 'researched', 'catalog_year': year},
+                {'date_source': 'original', 'year': year}))
             self.assertEqual(display_title({'title': 'Song', 'release_year': year}), 'Song')
         for title in ('', 'Song (1985)', 'Song (1985) ', 'Song (1984)', 'Song (1984) '):
             self.assertEqual(display_title({'title': title, 'release_year': 1985}), title)
@@ -57,6 +59,9 @@ class ReleaseYearTests(unittest.TestCase):
 
     def test_dates_and_presentation_do_not_mutate_the_metadata_inputs(self):
         from copy import deepcopy
+        for date, expected in (('1985', 1985), ('1985-02', 1985), ('1985-02-28', 1985),
+                               ('2000-02-29', 2000), ('1900-01-01', 1900)):
+            self.assertEqual(recording_year({}, {'date_source': 'original', 'year': date}), expected)
         tracks = [{'title': "The Boys of Summer", 'catalog_year': 1984, 'catalog_date_source': 'researched'},
                   {'title': "Don't You (Forget About Me)", 'catalog_year': 1985, 'catalog_date_source': 'recording-original'},
                   {'title': '  Unknown year  ', 'album': 'Original album'}]
