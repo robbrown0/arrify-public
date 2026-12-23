@@ -19,12 +19,12 @@
    if(badge.dataset.tvSource==='spotify')badge.href=source==='spotify'&&/^[A-Za-z0-9]{22}$/.test(String(now?.id||''))?'https://open.spotify.com/track/'+now.id:'https://open.spotify.com/';
    if(badge.dataset.tvSource==='apple')badge.href=source==='apple'&&/^[0-9]{1,20}$/.test(String(now?.id||''))?'https://music.apple.com/song/'+now.id:'https://music.apple.com/';
   }
-  text('tv-title',now?.title||'The party is warming up.');text('tv-artist',now?.artist||'New requests appear automatically.');text('tv-album',now?.album||'');text('tv-playback-label',!now?'WAITING FOR MUSIC':!p.playback?.online?'PLAYER OFFLINE':p.playing?'NOW PLAYING':'PAUSED');
+  text('tv-title',window.ArrifyListening.trackTitle(now)||'The party is warming up.');text('tv-artist',now?.artist||'New requests appear automatically.');text('tv-album',now?.album||'');text('tv-playback-label',!now?'WAITING FOR MUSIC':!p.playback?.online?'PLAYER OFFLINE':p.playing?'NOW PLAYING':'PAUSED');
   text('tv-requester',now?.requested_by||'');$('tv-requester').hidden=!now?.requested_by;
   text('tv-requests-status',p.open?'Requests are open':'Requests paused · You can still join when reopened');
   if(qr!==p.qr_url){qr=p.qr_url;$('tv-qr').src=qr}$('tv-qr').hidden=false;
   const upcoming=p.items.filter(t=>t.status==='queued'),signature=JSON.stringify(upcoming);text('tv-queue-count',Math.max(0,p.total-(now?1:0))+' songs');
-  if(queue!==signature){queue=signature;$('tv-queue').replaceChildren();for(const [i,t] of upcoming.slice(0,5).entries()){const li=document.createElement('li'),number=document.createElement('span'),copy=document.createElement('div'),title=document.createElement('strong'),artist=document.createElement('small');number.textContent=i+1;title.textContent=t.title;artist.textContent=t.artist+(t.requested_by?' · '+t.requested_by:'');copy.append(title,artist);li.append(number,copy);$('tv-queue').append(li)}if(!upcoming.length){const li=document.createElement('li');li.textContent='More requests will appear here.';$('tv-queue').append(li)}}
+  if(queue!==signature){queue=signature;$('tv-queue').replaceChildren();for(const [i,t] of upcoming.slice(0,5).entries()){const li=document.createElement('li'),number=document.createElement('span'),copy=document.createElement('div'),title=document.createElement('strong'),artist=document.createElement('small');number.textContent=i+1;title.textContent=window.ArrifyListening.trackTitle(t);artist.textContent=t.artist+(t.requested_by?' · '+t.requested_by:'');copy.append(title,artist);li.append(number,copy);$('tv-queue').append(li)}if(!upcoming.length){const li=document.createElement('li');li.textContent='More requests will appear here.';$('tv-queue').append(li)}}
   tick();
   if(new URLSearchParams(location.search).has('print')&&!printed){printed=true;Promise.all([$('tv-qr').decode(),...Array.from(p.wifi?.include_print?$('tv-wifi')?.querySelectorAll('img')||[]:[],img=>img.decode())]).then(()=>window.print()).catch(()=>{})}
  }

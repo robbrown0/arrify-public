@@ -45,6 +45,16 @@ window.ArrifyPlayer=(()=>{
   }
   function setAttr(node,key,value){if(node.getAttribute(key)!==String(value))node.setAttribute(key,String(value))}
   function toggleClass(node,key,value){if(node.classList.contains(key)!==!!value)node.classList.toggle(key,!!value)}
+  function paintDockTitle(track,title=window.ArrifyListening.trackTitle(track)){
+    const node=$('#now-title');
+    if(node.textContent===title)return;
+    if(!track||title===track.title){node.textContent=title;return}
+    // Ellipsize the name first on narrow screens. Keep one accessible title.
+    const name=document.createElement('span'),year=document.createElement('span');
+    name.className='dock-song-name';name.textContent=track.title.trim();
+    year.textContent=title.slice(name.textContent.length);
+    node.replaceChildren(name,year);
+  }
   function sync(){
     if(!options||document.hidden)return;
     const state=options.getState(),t=state?.track,audio=options.getAudio(),isParty=!!(state?.party_name||state?.party_id);
@@ -53,7 +63,8 @@ window.ArrifyPlayer=(()=>{
     if(previewing&&!state?.party_preview)options.restoreTimeline?.();previewing=!!state?.party_preview;
     const listening=options.getListening?.()||{},remote=Boolean(listening.remote),session=listening.session;
     const playing=!state?.party_preview&&(remote?listening.playing:Boolean(t&&(!audio.paused||options.isStarting?.())));
-    setUI($('#now-art'),'hidden',!t);setUI($('#now-like'),'hidden',!t||isParty);if(t&&$('#now-art').getAttribute('src')!==t.artwork)$('#now-art').src=t.artwork;setUI($('#now-title'),'textContent',t?.title||'');setUI($('#now-artist'),'textContent',t?.artist||'');setUI($('#play-pause'),'disabled',!t);
+    const title=window.ArrifyListening.trackTitle(t);
+    setUI($('#now-art'),'hidden',!t);setUI($('#now-like'),'hidden',!t||isParty);if(t&&$('#now-art').getAttribute('src')!==t.artwork)$('#now-art').src=t.artwork;paintDockTitle(t,title);setUI($('#now-artist'),'textContent',t?.artist||'');setUI($('#play-pause'),'disabled',!t);
     setUI($('#next'),'disabled',!!state?.party_preview||!state?.upcoming?.length);setUI($('#previous'),'disabled',!!state?.party_preview||!state?.history?.length);
     setUI($('#np-clear-queue'),'hidden',isParty);setUI($('#np-edit-queue'),'hidden',isParty);
     const canRepeat=!isParty&&!state?.channel&&(!state?.station||state.station.mode==='mix'),repeat=state?.repeat||'off';
@@ -75,7 +86,7 @@ window.ArrifyPlayer=(()=>{
     });
     setUI($('#np-add-playlist'),'disabled',!t||isParty);
     const modes=dialog.querySelector('.queue-mode-controls');if(modes){modes.hidden=isParty||editingQueue;const r=modes.querySelector('.queue-repeat');setUI(r,'disabled',!canRepeat||!t);setAttr(r,'aria-pressed',String(repeat!=='off'));setUI(r,'innerHTML',icon('repeat')+'<span>Repeat '+repeat+'</span>');const sh=modes.querySelector('[data-control="shuffle"]');setUI(sh,'innerHTML',icon('shuffle')+'<span>Shuffle</span>');}
-    setUI($('#np-title'),'textContent',t?.title||(state?.party_name?'':'The needle’s up.'));
+    setUI($('#np-title'),'textContent',title||(state?.party_name?'':'The needle’s up.'));
     setUI($('#np-artist'),'textContent',t?.artist||(state?.party_name?'':'Pick a record.'));
     setAttr($('#np-artist'),'href',t?.artist_id?'#artists/'+t.artist_id:'#artists');
     setUI($('#np-album'),'textContent',t?.album||'');
@@ -92,7 +103,7 @@ window.ArrifyPlayer=(()=>{
     const channel=state?.channel&&options.getHome()?.collections.find(p=>p.slug===state.channel);
     setUI($('#np-heading'),'textContent',state?.party_name||state?.station?.name||(channel?channel.name:t?.album||'Your music'));
 
-    setUI($('#np-next-song'),'textContent',state?.next?state.next.title+' · '+state.next.artist:'The queue is yours to fill.');
+    setUI($('#np-next-song'),'textContent',state?.next?window.ArrifyListening.trackTitle(state.next)+' · '+state.next.artist:'The queue is yours to fill.');
     const profile=remote?(session.profile||'original'):(audio.dataset.profile||$('#profile').value),source=(remote?session.quality||t?.quality:t?.quality)||'Quality unavailable';
     const quality=!remote&&options.getTransport?.().gapless?'PCM · 44.1 kHz':profile==='aac'?'AAC · 192 kbps':profile==='mp3'?'MP3 · 192 kbps':profile==='flac'?'FLAC stream':source==='Lossless'?'Lossless':source;
     const streaming=!state?.party_preview&&(remote?Boolean(t&&session.online&&session.playing&&session.observed==='playing'&&session.ack===session.intent):Boolean(t&&!audio.paused&&!audio.ended&&!audio.error&&audio.readyState>=2&&audio.dataset.trackId===String(t.id)));
@@ -109,7 +120,7 @@ window.ArrifyPlayer=(()=>{
     setUI($('#np-elapsed'),'textContent',$('#elapsed').textContent);setUI($('#np-duration'),'textContent',$('#duration').textContent);
     $('#np-volume').value=audio.volume;
     if(t?.id!==lastLayoutTrack){lastLayoutTrack=t?.id;fitArtwork()}
-    const signature=JSON.stringify([state?.current,state?.upcoming?.slice(0,250),state?.channel,state?.station,state?.repeat,state?.party_id,state?.queue]);
+    const signature=JSON.stringify([state?.current,title,state?.upcoming?.slice(0,250),state?.channel,state?.station,state?.repeat,state?.party_id,state?.queue]);
     if(signature!==lastQueue){
       lastQueue=signature;
       selectedQueue.clear();renderSheetQueue(state);
@@ -130,8 +141,11 @@ window.ArrifyPlayer=(()=>{
     const t=state?.track,party=!!(state?.party_name||state?.party_id);if(party)editingQueue=false;
     $('#np-edit-queue').textContent=editingQueue?'Done':'Edit';$('#np-queue .np-queue-heading h2').textContent=editingQueue?'Edit Queue':'Queue';
     $('#np-queue').classList.toggle('queue-edit-mode',editingQueue);const modes=dialog.querySelector('.queue-mode-controls');if(modes)modes.hidden=party||editingQueue;
-    const rows=(state?.queue||[]).map((track,i)=>'<div class="sheet-track" data-queue-index="'+i+'">'+(editingQueue?'<input type="checkbox" data-queue-select="'+i+'" aria-label="Select '+escapeText(track.title)+'" '+(selectedQueue.has(i)?'checked':'')+'>':'')+'<img src="'+escapeText(track.artwork)+'" alt=""><div class="sheet-track-copy"><strong>'+escapeText(track.title)+'</strong><small>'+escapeText(track.artist)+'</small></div>'+(!party?'<button class="queue-drag" data-queue-drag="'+i+'" aria-label="Reorder '+escapeText(track.title)+'. Use arrow keys to move." title="Drag to reorder; arrow keys also work">≡</button>':'')+'</div>').join('');
-    $('#np-queue-items').innerHTML=(t?'<div class="sheet-track sheet-current"><img src="'+escapeText(t.artwork)+'" alt=""><div class="sheet-track-copy"><strong>'+escapeText(t.title)+'</strong><small>'+escapeText(t.artist)+'</small></div><button data-control="play-pause" aria-label="Play or pause current song">'+icon(options.getAudio().paused?'play':'pause')+'</button></div>':'')+'<p class="queue-label">COMING UP</p>'+rows+(!rows?'<p class="muted">Your queue is clear.</p>':'');
+    const rows=(state?.queue||[]).map((track,i)=>{
+      const title=escapeText(window.ArrifyListening.trackTitle(track));
+      return '<div class="sheet-track" data-queue-index="'+i+'">'+(editingQueue?'<input type="checkbox" data-queue-select="'+i+'" aria-label="Select '+title+'" '+(selectedQueue.has(i)?'checked':'')+'>':'')+'<img src="'+escapeText(track.artwork)+'" alt=""><div class="sheet-track-copy"><strong>'+title+'</strong><small>'+escapeText(track.artist)+'</small></div>'+(!party?'<button class="queue-drag" data-queue-drag="'+i+'" aria-label="Reorder '+title+'. Use arrow keys to move." title="Drag to reorder; arrow keys also work">≡</button>':'')+'</div>';
+    }).join('');
+    $('#np-queue-items').innerHTML=(t?'<div class="sheet-track sheet-current"><img src="'+escapeText(t.artwork)+'" alt=""><div class="sheet-track-copy"><strong>'+escapeText(window.ArrifyListening.trackTitle(t))+'</strong><small>'+escapeText(t.artist)+'</small></div><button data-control="play-pause" aria-label="Play or pause current song">'+icon(options.getAudio().paused?'play':'pause')+'</button></div>':'')+'<p class="queue-label">COMING UP</p>'+rows+(!rows?'<p class="muted">Your queue is clear.</p>':'');
     let actions=$('#np-queue-edit-actions');if(!actions){actions=document.createElement('div');actions.id='np-queue-edit-actions';actions.className='queue-edit-actions';$('#np-queue').append(actions)}
     actions.hidden=!editingQueue;actions.innerHTML='<button class="chip" data-queue-move-selection '+(!selectedQueue.size?'disabled':'')+'>Move up</button><button class="chip" data-queue-move-down '+(!selectedQueue.size?'disabled':'')+'>Move down</button><button class="chip" data-queue-remove-selection '+(!selectedQueue.size?'disabled':'')+'>Remove'+(selectedQueue.size?' ('+selectedQueue.size+')':'')+'</button>';
   }
@@ -264,7 +278,7 @@ window.ArrifyPlayer=(()=>{
   const rows=dialog.querySelector('[data-'+provider+'-queue-items]'),signature=JSON.stringify([t,upcoming]);if(rows._queueKey!==signature){rows._queueKey=signature;const row=item=>'<div class="queue-track"><img src="'+esc(artwork(item)||'/assets/icon-192.png')+'" alt=""><div><strong>'+esc(item.title)+'</strong><small>'+esc(item.artist)+(item.requested_by?' · '+esc(item.requested_by):'')+'</small></div></div>';rows.innerHTML=(t?'<p class="queue-label">'+(t.status==='playing'?'PLAYING NOW':'UP FIRST')+'</p>'+row(t):'')+'<p class="queue-label">COMING UP</p>'+upcoming.map(row).join('')+(!upcoming.length?'<p class="muted">Add songs to this party to keep listening.</p>':'')}
   window.ArrifyPlayer.fitLayout(dialog);
  }
-  return{setQueueSheet,init,sync,open,close,attachAudio,likeIcon,paintLike,icon,fitLayout,createExternalDialog,externalMiniHTML,renderExternalDialog};
+  return{setQueueSheet,init,sync,open,close,attachAudio,likeIcon,paintLike,paintDockTitle,icon,fitLayout,createExternalDialog,externalMiniHTML,renderExternalDialog};
 })();
 
 window.ArrifyPlayer.musicServiceHeading=(provider,name,connected=false)=>{const apple=provider==='apple';const mark=apple?'<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M17.05 12.54c.03 3.15 2.76 4.2 2.79 4.21-.02.07-.44 1.5-1.44 2.98-.87 1.28-1.77 2.56-3.19 2.59-1.39.03-1.84-.84-3.43-.84-1.59 0-2.09.81-3.4.87-1.37.05-2.41-1.39-3.29-2.66C3.3 17.1 1.93 12.37 3.77 9.18c.92-1.58 2.55-2.58 4.32-2.61 1.35-.03 2.62.91 3.43.91.81 0 2.33-1.13 3.93-.96.67.03 2.55.27 3.76 2.04-.1.06-2.24 1.3-2.16 3.98ZM14.43 4.8c.73-.88 1.23-2.1 1.1-3.31-1.05.04-2.31.7-3.06 1.58-.67.77-1.26 2-1.1 3.18 1.17.09 2.36-.59 3.06-1.45Z"/></svg>':'<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="11" fill="currentColor"/><g fill="none" stroke="#101b13" stroke-width="1.6" stroke-linecap="round"><path d="M5.7 8.5c4-1.2 8.4-.8 12 1.2M6.6 12c3.3-.9 6.9-.5 9.9 1.1M7.5 15.3c2.7-.6 5.2-.3 7.7 1"/></g></svg>';return '<div class="music-service-heading"><span class="music-service-mark music-service-'+provider+'">'+mark+'</span><div><h3>'+name+'</h3><span class="music-service-state'+(connected?' is-connected':'')+'">'+(connected?'Connected':'Account connection')+'</span></div></div>'};

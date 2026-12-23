@@ -5,7 +5,7 @@ import ArrifyCore
 /// Embedded bytes allow supported receivers to show covers without bearer credentials.
 @MainActor enum ReceiverMetadata {
     static func make(track: Track, artwork: Data?) -> [AVMetadataItem] {
-        make(title:track.title, artist:track.artist, album:track.album, artwork:artwork)
+        make(title:track.playbackTitle, artist:track.artist, album:track.album, artwork:artwork)
     }
     static func make(title: String, artist: String, album: String, artwork: Data?) -> [AVMetadataItem] {
         func text(_ identifier: AVMetadataIdentifier, _ value: String) -> AVMetadataItem {

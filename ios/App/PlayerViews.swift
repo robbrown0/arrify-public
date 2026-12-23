@@ -43,12 +43,13 @@ struct MiniPlayerView: View {
                             ArtworkView(image: playback.artwork, artwork: playback.artworkStore).frame(width: 40, height: 40)
                                 .clipShape(RoundedRectangle(cornerRadius: 7))
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(track.title).font(.subheadline.weight(.semibold)).lineLimit(1)
+                                Text(track.playbackTitle).font(.subheadline.weight(.semibold)).lineLimit(1)
+                                    .truncationMode(track.releaseYear == nil ? .tail : .middle)
                                 Text(track.artist).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                             }
                             Spacer(minLength: 0)
                         }.contentShape(Rectangle())
-                    }.buttonStyle(.plain).accessibilityLabel("Now playing, \(track.title), \(track.artist)").accessibilityIdentifier("expandPlayer")
+                    }.buttonStyle(.plain).accessibilityLabel("Now playing, \(track.playbackTitle), \(track.artist)").accessibilityIdentifier("expandPlayer")
                     if !playback.serverConnection.connected || playback.serverConnection.degraded { ServerConnectionBadge(connection: playback.serverConnection) }
                     AirPlayPicker(enabled: playback.controlsLocalOutput, onDismiss: { playback.outputSelectionChanged() }, onPresent: { playback.refreshOutput(trigger: "picker-presented") }).frame(width: 44, height: 44).accessibilityIdentifier("miniAirPlay")
                     Button { Task { await playback.send(playback.showsPauseControl ? "pause" : "resume") } } label: {
@@ -161,7 +162,7 @@ struct NowPlayingView: View {
         VStack(spacing: 18) {
             HStack {
             VStack(alignment: .leading, spacing: 5) {
-                Text(playback.track?.title ?? "Nothing playing").font(.title2.bold()).lineLimit(2)
+                Text(playback.track?.playbackTitle ?? "Nothing playing").font(.title2.bold()).lineLimit(2)
                 Text(playback.track?.artist ?? "").font(.title3).foregroundStyle(.white.opacity(0.65)).lineLimit(2)
             }.frame(maxWidth: .infinity, alignment: .leading)
             if let track = playback.track {
@@ -303,7 +304,7 @@ struct UpNextView: View {
                         Button { Task { await change("queue_jump", index: entry.index) } } label: {
                             HStack { trackRow(entry.track); Spacer(); Image(systemName: "play.fill").font(.caption) }
                                 .contentShape(Rectangle())
-                        }.buttonStyle(.plain).accessibilityLabel("Play queued \(entry.track.title)")
+                        }.buttonStyle(.plain).accessibilityLabel("Play queued \(entry.track.playbackTitle)")
                             .accessibilityIdentifier("queueEntry-\(entry.index)")
                             .contextMenu {
                                 Button("Play now", systemImage: "play.fill") { Task { await change("queue_jump", index: entry.index) } }
@@ -359,7 +360,7 @@ struct UpNextView: View {
     }
     private func trackRow(_ track: Track, status: TrackPlaybackStatus? = nil) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(track.title).lineLimit(2).foregroundStyle(status == nil ? Color.primary : Color.green)
+            Text(track.playbackTitle).lineLimit(2).foregroundStyle(status == nil ? Color.primary : Color.green)
             Text(track.artist).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
             if let status { TrackPlaybackLabel(status: status) }
         }.accessibilityElement(children: .combine).accessibilityValue(status?.rawValue ?? "")
@@ -468,12 +469,12 @@ struct TabletPlayerBar: View {
                     HStack(spacing: 12) {
                         ArtworkView(image: playback.artwork, artwork: playback.artworkStore).frame(width: 56, height: 56).clipShape(RoundedRectangle(cornerRadius: 9))
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(track.title).font(.headline).lineLimit(2)
+                            Text(track.playbackTitle).font(.headline).lineLimit(2)
                             Text(track.artist).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
                             Text(playback.contextName).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                         }.frame(maxWidth: .infinity, alignment: .leading)
                     }.contentShape(Rectangle())
-                }.buttonStyle(.plain).accessibilityLabel("Now playing, \(track.title), \(track.artist)").accessibilityIdentifier("expandPlayer")
+                }.buttonStyle(.plain).accessibilityLabel("Now playing, \(track.playbackTitle), \(track.artist)").accessibilityIdentifier("expandPlayer")
                 VStack(spacing: 8) {
                     HStack(spacing: 16) {
                         Button { Task { await playback.send("previous") } } label: { Image(systemName: "backward.end.fill").frame(width: 44, height: 44) }.accessibilityLabel("Previous song").disabled(playback.skipPending)

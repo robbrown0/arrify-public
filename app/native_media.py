@@ -22,7 +22,7 @@ from .native_auth import NativeError
 
 from .media_identity import source_revision, cache_source_revision
 from .media_type import original_mime
-from .native_library import track as track_metadata
+from .native_library import media_track
 from tinytag import TinyTag, TinyTagException
 
 
@@ -291,7 +291,7 @@ class NativeMedia:
                 items.append({'track_id': tid, 'source_revision': revision, 'profile': profile,
                     'state': state, 'duration_seconds': duration, 'mime_type': mime, 'size_bytes': size, 'url': url,
                     'url_expires': expires if url else None, 'range_supported': True,
-                    'track': track_metadata({**dict(row), 'id': tid, 'artwork': '/api/v1/artwork/' + str(tid)})})
+                    'track': media_track(self.s.library, tid, row)})
                 if stable_revision:
                     # A current legacy fingerprint allows a new client to retain
                     # an exactly matching completed cache during migration.

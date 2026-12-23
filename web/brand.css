@@ -111,6 +111,9 @@ body{font-size:var(--read-body);line-height:1.55}
 :root[data-text-size=large]{--read-body:17px;--read-caption:15px;--read-small:14px;--song-size:19px;--dock-song-size:17px;--expanded-song-size:clamp(31px,3vw,45px)}
 :root[data-text-size=largest]{--read-body:18px;--read-caption:16px;--read-small:15px;--song-size:22px;--dock-song-size:19px;--expanded-song-size:clamp(35px,3.3vw,49px)}
 .track-name,.track-table .track-name{font-size:var(--song-size);line-height:1.45}
+#now-title:has(.dock-song-name){display:flex}
+#now-title .dock-song-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#now-title .dock-song-name+span{flex:none;white-space:pre}
 #now-title{font-size:var(--dock-song-size)}
 .queue-track strong,.np-queue .queue-track strong,.np-up-next>.np-next-song{font-size:var(--song-size);line-height:1.45}
 .np-song-heading h1{font-size:var(--expanded-song-size);line-height:1.2}

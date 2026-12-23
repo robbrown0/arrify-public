@@ -17,7 +17,7 @@ struct DownloadedUpNextView: View {
                         ForEach(Array(queue.upcoming.enumerated()), id: \.element.key) { offset, song in
                             Button { Task { await playback.send("queue_jump", index: queue.index + 1 + offset) } } label: {
                                 HStack { songRow(song); Spacer(); Image(systemName: "checkmark.circle.fill").foregroundStyle(.green) }
-                            }.buttonStyle(.plain).accessibilityLabel("Play queued \(song.track.title)")
+                            }.buttonStyle(.plain).accessibilityLabel("Play queued \(song.track.playbackTitle)")
                                 .contextMenu {
                                     Button("Play next", systemImage: "text.line.first.and.arrowtriangle.forward") {
                                         Task { await playback.send("reorder", from: offset, to: 0) }
@@ -44,7 +44,7 @@ struct DownloadedUpNextView: View {
     }
     private func songRow(_ song: DownloadedSong) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(song.track.title).lineLimit(2)
+            Text(song.track.playbackTitle).lineLimit(2)
             Text(song.track.artist).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
         }.accessibilityElement(children: .combine)
     }

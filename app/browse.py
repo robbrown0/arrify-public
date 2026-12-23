@@ -90,8 +90,11 @@ class Browse:
             self.tags={i:(modified,json.loads(payload)) for i,modified,payload in db.execute('SELECT * FROM browse_tags')}
             self.charts={key:json.loads(payload) for key,payload in db.execute('SELECT key,payload FROM browse_charts')}
         if start:
-            threading.Thread(target=self.background,daemon=True,name='arrify-browse-tags').start()
-            threading.Thread(target=self.chart_background,daemon=True,name='arrify-browse-charts').start()
+            self.start()
+
+    def start(self):
+        threading.Thread(target=self.background,daemon=True,name='arrify-browse-tags').start()
+        threading.Thread(target=self.chart_background,daemon=True,name='arrify-browse-charts').start()
 
     def connect(self):
         db=sqlite3.connect(self.path);os.chmod(self.path,0o600)

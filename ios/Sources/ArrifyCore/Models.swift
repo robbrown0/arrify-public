@@ -36,6 +36,22 @@ public struct Track: Codable, Identifiable, Equatable, Sendable {
     public var albumId: String?
     public var artistId: String?
     public var popularity: SongPopularity?
+    public var releaseYear: Int?
+
+    /// Keep the catalog title intact for matching, sharing and searching.
+    public var playbackTitle: String {
+        guard let releaseYear, (1900...2099).contains(releaseYear) else { return title }
+        let name = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let suffix = "(\(releaseYear))"
+        guard !name.isEmpty, !name.hasSuffix(suffix) else { return title }
+        return name + " " + suffix
+    }
+
+    /// Keep the Live Activity payload bounded without publishing a partial year.
+    public var activityTitle: String {
+        let display = playbackTitle
+        return display.count <= 100 ? display : String(title.prefix(100))
+    }
 }
 public struct ServerBranding: Codable, Equatable, Sendable {
     public let revision: String
@@ -263,7 +279,10 @@ public struct MediaItem: Codable, Sendable {
 
     /// Completed local bytes never require a persisted streaming capability.
     public func localCacheMetadata() -> Self {
-        let localTrack = track.map { Track(id: $0.id, title: $0.title, artist: $0.artist, album: $0.album, artwork: nil) }
+        let localTrack = track.map {
+            Track(id: $0.id, title: $0.title, artist: $0.artist, album: $0.album,
+                  artwork: nil, releaseYear: $0.releaseYear)
+        }
         return Self(track: localTrack, trackId: trackId, sourceRevision: sourceRevision,
                     profile: profile, state: "ready", url: nil, urlExpires: nil,
                     sizeBytes: sizeBytes, mimeType: mimeType, durationSeconds: durationSeconds,

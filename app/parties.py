@@ -149,7 +149,10 @@ class Parties:
 
     def track(self,tid):
         t=self.lib.track(int(tid))
-        return {k:t.get(k,'') for k in ('id','title','artist','album')}
+        item = {k:t.get(k,'') for k in ('id','title','artist','album')}
+        if 'release_year' in t:
+            item['release_year'] = t['release_year']
+        return item
 
     def touch(self,pid):self.a.db.execute('UPDATE parties SET revision=revision+1 WHERE id=?',(pid,))
 

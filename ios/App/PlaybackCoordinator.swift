@@ -4318,7 +4318,7 @@ struct PlaybackNetworkSnapshot: Sendable {
     private func updateReceiverMetadata() {
         guard let track, track.id == currentTrackID else { return }
         guard let item = player.currentItem else { return }
-        let key = "\(ObjectIdentifier(item)):\(track.id):\(artworkRevision)"
+        let key = "\(ObjectIdentifier(item)):\(track.id):\(track.releaseYear ?? 0):\(artworkRevision)"
         guard receiverMetadataKey != key else { return }
         receiverMetadataKey = key
         item.externalMetadata = ReceiverMetadata.make(track: track, artwork: receiverArtwork)
@@ -4334,10 +4334,10 @@ struct PlaybackNetworkSnapshot: Sendable {
         guard controlsLocalOutput, permission.enabled, loadedKey != nil, let track else { return }
         let displayTimeline = timeline
         let occurrence = downloadedQueue?.occurrence.uuidString ?? String(state?.playId ?? 0)
-        let signature = "\(track.id):\(artworkRevision):\(Int(displayTimeline.duration ?? 0)):\(occurrence)"
+        let signature = "\(track.id):\(track.releaseYear ?? 0):\(artworkRevision):\(Int(displayTimeline.duration ?? 0)):\(occurrence)"
         guard nowPlayingGate.shouldPublish(signature: signature, position: position,
                                           rate: isPlaying ? Double(player.rate) : 0, now: ProcessInfo.processInfo.systemUptime) else { return }
-        var info: [String: Any] = [MPMediaItemPropertyTitle: track.title,
+        var info: [String: Any] = [MPMediaItemPropertyTitle: track.playbackTitle,
             MPMediaItemPropertyArtist: track.artist, MPMediaItemPropertyAlbumTitle: track.album,
             MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
             MPNowPlayingInfoPropertyIsLiveStream: false,

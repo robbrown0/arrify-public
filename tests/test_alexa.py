@@ -22,6 +22,7 @@ from app.accounts import Accounts
 from app.alexa import AlexaIntegration, configuration
 from app.alexa_auth import AlexaAuth, OAuthError
 from app.alexa_playback import AlexaPlayback
+from app.alexa_sonos_control import metadata as sonos_metadata
 from app import alexa_skill, alexa_transport
 from app.connections import ActiveStreams
 from app.native_auth import NativeError, NativeSessions
@@ -203,6 +204,19 @@ class EchoQueueTests(Fixture):
             with self.subTest(kind=kind):
                 self.play('play', kind=kind, query=query)
                 self.assertEqual(self.state()['ids'], expected)
+
+    def test_release_year_only_changes_speaker_display_metadata(self):
+        track = self.library.tracks[1]
+        track['release_year'] = 1985
+        reply = self.play('play', kind='song', query='First song')
+        self.assertEqual(reply['label'], 'First song')
+        self.assertEqual(track['title'], 'First song')
+        directive = alexa_skill.directive(reply, CONFIG['origin'])[0]
+        self.assertEqual(directive['audioItem']['metadata']['title'], 'First song (1985)')
+        for item, title in [(reply['play'], 'First song (1985)'),
+                            (self.play('play', kind='song', query='Second song')['play'], 'Second song')]:
+            xml = ElementTree.fromstring(sonos_metadata(item))
+            self.assertEqual(xml.findtext('.//{http://purl.org/dc/elements/1.1/}title'), title)
 
     def test_nearly_finished_does_not_advance_until_actual_start(self):
         first = self.play('play', kind='playlist', query='Road trip')['play']

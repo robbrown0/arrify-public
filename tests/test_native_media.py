@@ -308,6 +308,23 @@ class NativeMediaHTTPTests(unittest.TestCase):
             contract_test.validate(self, result[1], {'$ref':'#/components/schemas/'+('Manifest' if result[0] == 200 else 'Error')})
         return result
 
+    def test_manifest_and_queue_keep_release_year_separate_from_title(self):
+        from app.native_playback import queue_page
+        self.lib.tracks[1]['release_year'] = 1985
+        self.lib.tracks[2]['release_year'] = 1986
+        self.lib.music._track_file = lambda tid: ({'mime_type': 'audio/mpeg', 'year': '2020',
+                                                   'title': f'Song {tid}'}, str(self.audio))
+        status, manifest = self.manifest()
+        self.assertEqual(status, 200)
+        current, _, unknown = [item['track'] for item in manifest['items']]
+        self.assertEqual((current['title'], current['release_year']), ('Song 1', 1985))
+        self.assertNotIn('release_year', unknown)
+        queued = queue_page(self.s.listening, self.uid, '/queue')['items']
+        self.assertEqual(queued[0]['track']['release_year'], 1986)
+        self.assertNotIn('release_year', queued[1]['track'])
+        self.assertEqual(self.s.parties.track(1)['release_year'], 1985)
+        self.assertEqual(self.s.parties.track(1)['title'], 'Song 1')
+
     def test_native_window_get_head_range_and_no_broader_privilege(self):
         status, manifest = self.manifest()
         self.assertEqual(status, 200)

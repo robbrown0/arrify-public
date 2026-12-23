@@ -14,6 +14,7 @@ from app.catalog_engine import Catalog, CATALOG_COLUMNS, CATALOG_JOIN, _public_r
 from tinytag import TinyTag
 from app.errors import CatalogError
 from app.playback_work import PlaybackWorkBusy
+from .release_year import recording_year
 
 
 @contextmanager
@@ -54,6 +55,9 @@ class Library:
         self.music.db.execute('CREATE TABLE IF NOT EXISTS arrify_audio_details(track_id INTEGER PRIMARY KEY, modified_ns INTEGER NOT NULL, payload TEXT NOT NULL)')
         from .metadata import Metadata
         self.metadata = Metadata(directory, self)
+        # Load cached original tags for the first snapshot, before starting workers.
+        from .browse import Browse
+        self.discovery = Browse(directory, self, start=False)
         self.reindex()
         self.refresh_error = False
         self.last_refresh_success = 0
@@ -64,8 +68,8 @@ class Library:
         self.radio = Radio(directory, self)
         from .popularity import Popularity
         self.popularity = Popularity(directory, self.radio.similar._fetch, self.popularity_artists)
-        from .browse import Browse
-        self.discovery = Browse(directory, self, start=os.environ.get('ARRIFY_BROWSE_INDEX','1')=='1')
+        if os.environ.get('ARRIFY_BROWSE_INDEX','1') == '1':
+            self.discovery.start()
         self.metadata.start()
 
     def popularity_artists(self):
@@ -109,6 +113,10 @@ class Library:
             quality = {r['track_id']: dict(r) for r in m.db.execute('SELECT * FROM track_technical')}
             memberships = [(r[0],r[1]) for r in m.db.execute('SELECT playlist_slug,track_id FROM playlist_tracks') if not m.dynamic_playlists.get(r[0])]
         overrides = self.metadata.snapshot() if hasattr(self, 'metadata') else {}
+        tags = {}
+        if hasattr(self, 'discovery'):
+            with self.discovery.lock:
+                tags = dict(self.discovery.tags)
         exclusions=m._audio_exclusions() if hasattr(m,'_audio_exclusions') else {}
         cleanup_path = Path('/data/catalog-cleanup.json')
         cleanup = json.loads(cleanup_path.read_text()) if cleanup_path.exists() else {}
@@ -206,6 +214,10 @@ class Library:
                 # Refetch default images retained by clients during the outage.
                 t['artwork'] += ('&' if '?' in t['artwork'] else '?') + 'r=2'
             t.update(album_id=aid, artist_id=rid, artist_credit_id=self.key(t['artist']))
+            modified, info = tags.get(t['id'], (None, {}))
+            release_year = recording_year(t, info if modified == row['modified_ns'] else {})
+            if release_year:
+                t['release_year'] = release_year
             tracks[t['id']] = t
             album = albums.setdefault(aid, {'id':aid, 'name':t['album'] or 'Unknown album', 'artist':artist, 'artwork':t['artwork'], 'year':t.get('year',''), 'track_ids':[]})
             album['track_ids'].append(t['id'])

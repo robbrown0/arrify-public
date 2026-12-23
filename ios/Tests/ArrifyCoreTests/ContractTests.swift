@@ -5,6 +5,38 @@ import FoundationNetworking
 #endif
 
 final class ContractTests: XCTestCase {
+    func testPlaybackYearSurvivesCachingWithoutChangingTheSongTitle() throws {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let data = Data(#"{"track_id":9,"profile":"original","state":"ready","track":{"id":9,"title":"Everybody Wants to Rule the World","artist":"Tears for Fears","album":"Songs from the Big Chair","release_year":1985}}"#.utf8)
+        let item = try decoder.decode(MediaItem.self, from: data)
+        let track = try XCTUnwrap(item.track)
+        XCTAssertEqual(track.playbackTitle, "Everybody Wants to Rule the World (1985)")
+        XCTAssertEqual(track.activityTitle, track.playbackTitle)
+        XCTAssertEqual(track.title, "Everybody Wants to Rule the World")
+        let cached = item.localCacheMetadata()
+        XCTAssertEqual(cached.track?.playbackTitle, track.playbackTitle)
+        XCTAssertEqual(cached.track?.title, track.title)
+    }
+
+    func testPlaybackTitleOmitsUnavailableInvalidOrRepeatedYear() throws {
+        let legacy = Data(#"{"id":9,"title":"Song (Live)","artist":"Artist","album":"Album"}"#.utf8)
+        var track = try JSONDecoder().decode(Track.self, from: legacy)
+        XCTAssertEqual(track.playbackTitle, track.title)
+        for year in [0, 1899, 9999] {
+            track.releaseYear = year
+            XCTAssertEqual(track.playbackTitle, track.title)
+        }
+        track.releaseYear = 1985
+        XCTAssertEqual(track.playbackTitle, "Song (Live) (1985)")
+        for title in ["Song (1985)", "Song (1985) ", ""] {
+            let labeled = Track(id: 9, title: title, artist: "Artist", album: "Album", artwork: nil, releaseYear: 1985)
+            XCTAssertEqual(labeled.playbackTitle, title)
+        }
+        let long = Track(id: 9, title: String(repeating: "x", count: 97), artist: "Artist", album: "Album", artwork: nil, releaseYear: 1985)
+        XCTAssertEqual(long.activityTitle, long.title)
+    }
+
     func testCarPlayArtworkIsOptionalForOldServersAndDecodesVersionedServerPaths() throws {
         let decoder=JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
         let legacy=try decoder.decode(LibraryEntry.self,from:Data(#"{"id":"demo","kind":"channels","name":"Demo channel","subtitle":"","section":"channels","artwork":"/api/v1/stations/artwork/demo","track_count":2}"#.utf8))

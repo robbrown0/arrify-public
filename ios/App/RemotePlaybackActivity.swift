@@ -359,7 +359,7 @@ extension RemotePlaybackNativeSession {
         }
     }
     private func content(state: PlaybackState, track: Track, destination: String) -> ActivityContent<PlaybackActivityAttributes.ContentState> {
-        ActivityContent(state: .init(title: String(track.title.prefix(100)), artist: String(track.artist.prefix(100)), destination: String(destination.prefix(80)), playing: state.playing, updatedAt: Date().timeIntervalSince1970, artwork: (thumbnailID == track.id ? thumbnail : nil) ?? (activity?.content.state.trackID == track.id ? activity?.content.state.artwork : nil), trackID: track.id), staleDate: lastLegacyVerification.addingTimeInterval(90))
+        ActivityContent(state: .init(title: track.activityTitle, artist: String(track.artist.prefix(100)), destination: String(destination.prefix(80)), playing: state.playing, updatedAt: Date().timeIntervalSince1970, artwork: (thumbnailID == track.id ? thumbnail : nil) ?? (activity?.content.state.trackID == track.id ? activity?.content.state.artwork : nil), trackID: track.id), staleDate: lastLegacyVerification.addingTimeInterval(90))
     }
     /// Synchronous ownership fence; network/system teardown drains separately
     /// and must never delay local playback or allow an old callback to publish.

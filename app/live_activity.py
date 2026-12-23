@@ -12,6 +12,7 @@ import subprocess
 import threading
 import time
 from .native_auth import NativeError
+from .release_year import display_title
 from .local_presence import LocalPresence
 from .activity_artwork import ActivityArtwork
 from .native_playback import snapshot
@@ -202,7 +203,7 @@ class LiveActivities:
             ended = (row['expires'] <= now or row['verified_until'] <= now or status['owner'] != row['owner']
                      or status.get('epoch') != row['epoch'] or not track or now - status.get('seen', 0) > 120)
             if ended: track = {}
-            content = {'title': str(track.get('title') or 'Playback ended')[:200], 'artist': str(track.get('artist') or '')[:200],
+            content = {'title': display_title(track, max_length=200) or 'Playback ended', 'artist': str(track.get('artist') or '')[:200],
                        'destination': 'Another device' if ended else str(status.get('output') or status.get('device_name') or 'Another device')[:100],
                        'playing': bool(status['playing']) and not ended, 'updatedAt': now}
             content['trackID'] = track.get('id')
