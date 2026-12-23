@@ -163,6 +163,7 @@ struct NowPlayingView: View {
             HStack {
             VStack(alignment: .leading, spacing: 5) {
                 Text(playback.track?.playbackTitle ?? "Nothing playing").font(.title2.bold()).lineLimit(2)
+                    .truncationMode(playback.track?.releaseYear == nil ? .tail : .middle)
                 Text(playback.track?.artist ?? "").font(.title3).foregroundStyle(.white.opacity(0.65)).lineLimit(2)
             }.frame(maxWidth: .infinity, alignment: .leading)
             if let track = playback.track {
@@ -361,6 +362,7 @@ struct UpNextView: View {
     private func trackRow(_ track: Track, status: TrackPlaybackStatus? = nil) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(track.playbackTitle).lineLimit(2).foregroundStyle(status == nil ? Color.primary : Color.green)
+                .truncationMode(track.releaseYear == nil ? .tail : .middle)
             Text(track.artist).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
             if let status { TrackPlaybackLabel(status: status) }
         }.accessibilityElement(children: .combine).accessibilityValue(status?.rawValue ?? "")
@@ -470,6 +472,7 @@ struct TabletPlayerBar: View {
                         ArtworkView(image: playback.artwork, artwork: playback.artworkStore).frame(width: 56, height: 56).clipShape(RoundedRectangle(cornerRadius: 9))
                         VStack(alignment: .leading, spacing: 4) {
                             Text(track.playbackTitle).font(.headline).lineLimit(2)
+                                .truncationMode(track.releaseYear == nil ? .tail : .middle)
                             Text(track.artist).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
                             Text(playback.contextName).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                         }.frame(maxWidth: .infinity, alignment: .leading)

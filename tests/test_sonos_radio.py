@@ -28,6 +28,22 @@ class SonosRadioFixture(SonosFixture):
 
 
 class SonosRadioTests(SonosRadioFixture):
+    def test_year_refresh_changes_only_presentation_version_not_queue_occurrences(self):
+        queue = self.radio.session(self.user, self.container, 'release-year-refresh')
+        before = self.radio.window(self.user, queue, {})
+        ids = [row['id'] for row in before['items']]
+        self.library.tracks[1]['release_year'] = 1985
+        after = self.radio.window(self.user, queue, {})
+        self.assertNotEqual(after['queueVersion'], before['queueVersion'])
+        self.assertEqual(after['contextVersion'], before['contextVersion'])
+        self.assertEqual([row['id'] for row in after['items']], ids)
+        names = [row['track']['name'] for row in after['items']]
+        self.assertIn('First song (1985)', names)
+        self.library.tracks[1].pop('release_year')
+        final = self.radio.window(self.user, queue, {})
+        self.assertEqual(final['queueVersion'], before['queueVersion'])
+        self.assertEqual([row['track']['name'] for row in final['items']], [row['track']['name'] for row in before['items']])
+
     def test_display_year_in_smapi_and_radio_preserves_the_title_and_window_limit(self):
         self.library.tracks[1]['release_year'] = 1985
         self.library.tracks[3].update(title='X' * 72, release_year=1998)
@@ -35,7 +51,7 @@ class SonosRadioTests(SonosRadioFixture):
         queue = self.radio.session(self.user, self.container, 'year-display')
         items = self.radio.window(self.user, queue, {})['items']
         self.assertEqual([item['track']['name'] for item in items[:3]],
-                         ['First song (1985)', 'Second song', 'X' * 72])
+                         ['First song (1985)', 'Second song', 'X' * 68 + '… (1998)'])
         self.assertEqual(self.library.tracks[1]['title'], 'First song')
 
     def test_context_identifies_arrify_with_public_art_without_account_or_technical_labels(self):

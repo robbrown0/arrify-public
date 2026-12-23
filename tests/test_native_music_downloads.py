@@ -16,6 +16,22 @@ class NativeMusicDownloadTests(unittest.TestCase):
     call=media_fixtures.NativeMediaHTTPTests.call
     raw=media_fixtures.NativeMediaHTTPTests.raw
 
+    def test_download_manifest_preserves_year_and_never_changes_the_audio_file(self):
+        import hashlib
+        before = (hashlib.sha256(self.audio.read_bytes()).hexdigest(), self.audio.stat().st_mtime_ns)
+        original_title = self.lib.tracks[1]['title']
+        self.lib.music._track_file = lambda tid: ({'mime_type': 'audio/mpeg', 'year': '2020',
+                                                  'title': self.lib.tracks[tid]['title']}, str(self.audio))
+        self.lib.tracks[1]['release_year'] = 1985
+        status, result = self.manifest({'ids': [1, 2]})
+        self.assertEqual(status, 200)
+        self.assertEqual(result['items'][0]['track']['release_year'], 1985)
+        self.assertNotIn('release_year', result['items'][1]['track'])
+        self.assertEqual(result['items'][0]['track']['title'], original_title)
+        self.assertEqual(self.lib.tracks[1]['title'], original_title)
+        self.assertEqual(before, (hashlib.sha256(self.audio.read_bytes()).hexdigest(), self.audio.stat().st_mtime_ns))
+
+
     def manifest(self, data, token=None):
         c=http.client.HTTPConnection('127.0.0.1',self.s.server_port,timeout=5)
         try:

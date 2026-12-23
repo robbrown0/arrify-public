@@ -15,6 +15,7 @@ from . import alexa_transport as transport
 from .alexa_auth import OAuthError
 from .alexa_music_adapter import event_bytes, error_response
 from .speaker_queues import MEDIA_SECONDS, SpeakerQueues, SpeakerQueueError
+from .release_year import display_title
 
 KINDS = {'TRACK': 'song', 'ALBUM': 'album', 'ARTIST': 'artist', 'PLAYLIST': 'playlist', 'STATION': 'channel'}
 DURATION_WAIT_SECONDS = 0.15
@@ -36,8 +37,9 @@ def media_error(kind):
             'payload': {'type': kind, 'message': 'The requested Arrify content is unavailable.'}}
 
 
-def name(value):
-    return {'display': value, 'speech': {'type': 'PLAIN_TEXT', 'text': value}}
+def name(value, *, display=None):
+    return {'display': value if display is None else display,
+            'speech': {'type': 'PLAIN_TEXT', 'text': value}}
 
 
 def entities(value):
@@ -223,6 +225,8 @@ class NativeMusic:
             return metadata
         with self.s.library.index_lock:
             source = dict(self.s.library.tracks.get(selection['ids'][0], {}))
+        if kind == 'TRACK':
+            metadata['name'] = name(selection['label'], display=display_title(source, max_length=200) or selection['label'])
         def confirmed(value, field):
             if not isinstance(value, str) or not value.strip() or value.strip().casefold() == 'unknown ' + field:
                 return None
@@ -251,7 +255,7 @@ class NativeMusic:
         duration = self.duration(row['track'], track, deadline=duration_deadline)
         # Scoped media URLs recheck account, queue and occurrence authorization
         # after the bounded technical read, before publishing any item response.
-        metadata = {'type': 'TRACK', 'name': name(track['title']),
+        metadata = {'type': 'TRACK', 'name': name(track['title'], display=track.get('display_title')),
                     'authors': [{'name': name(track['artist'])}],
                     'art': {'sources': [{'url': self.playback.media_url(user, queue, occurrence, 'artwork'), 'size': 'LARGE'}]}}
         if track['album']:

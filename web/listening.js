@@ -2,9 +2,9 @@
 window.ArrifyListening={
  trackTitle(track){
   const title=track?.title||'',year=track?.release_year;
-  if(!Number.isInteger(year)||year<1900||year>2099)return title;
+  if(!Number.isInteger(year)||year<1900||year>new Date().getFullYear())return title;
   const name=title.trim(),suffix='('+year+')';
-  return !name||name.endsWith(suffix)?title:name+' '+suffix;
+  return !name||/\([0-9]{4}\)$/.test(name)?title:name+' '+suffix;
  },
  device(){const n=navigator,ua=n.userAgent,newId=()=>typeof crypto.randomUUID==='function'?crypto.randomUUID():Array.from(crypto.getRandomValues(new Uint8Array(16)),v=>v.toString(16).padStart(2,'0')).join('');let id=newId(),restored=false;try{const previous=sessionStorage.getItem('arrify:listening-tab'),reload=performance.getEntriesByType('navigation')[0]?.type==='reload';if(reload&&/^[a-f0-9-]{16,64}$/.test(previous||'')){id=previous;restored=true}sessionStorage.setItem('arrify:listening-tab',id)}catch{}return{id,restored,name:/iPhone/.test(ua)?'iPhone':/iPad/.test(ua)||(n.platform==='MacIntel'&&n.maxTouchPoints>1)?'iPad':/Android/.test(ua)?'Android':/Mac/.test(n.platform)?'Mac':/Win/.test(n.platform)?'Windows':'Browser'}},
  remote(state,id){return Boolean(state?.listening?.owner&&state.listening.owner!==id)},

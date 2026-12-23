@@ -2,6 +2,11 @@
 import datetime as dt
 import re
 
+YEAR_SUFFIX = re.compile(r'\([0-9]{4}\)$')
+EDITION = re.compile(r'\b(?:complete|compilation|greatest|best of|anthology|collection|'
+                     r'anniversary|remaster(?:ed)?|deluxe|hits|singles|gold|essential|'
+                     r'live (?:at|in|from))\b', re.I)
+
 
 def _year(value):
     # Only accept a year or a date, never guess from free text or a filename.
@@ -23,12 +28,17 @@ def _year(value):
 def recording_year(track, tags):
     """Prefer recording-level dates over the release date of this edition."""
     if track.get('catalog_date_source') in ('researched', 'recording-original'):
-        return _year(track.get('catalog_year'))
+        verified = _year(track.get('catalog_year'))
+        if verified:
+            return verified
     if tags.get('date_source') == 'original':
-        return _year(tags.get('year'))
+        original = _year(tags.get('year'))
+        if original:
+            return original
     # A reissue year alone says nothing about the original recording.
-    if re.search(r'\b(?:complete|compilation|greatest|best of|anthology|collection|anniversary|remaster(?:ed)?|deluxe|live (?:at|in|from))\b',
-                 track.get('album') or '', re.I) or re.search(r'\bremaster(?:ed)?\b', track.get('title') or '', re.I):
+    album = re.sub(r'[\W_]+', ' ', track.get('album') or '')
+    if (EDITION.search(album) or re.search(r'\bremaster(?:ed)?\b', track.get('title') or '', re.I)
+            or str(track.get('album_artist') or '').casefold() in ('various', 'various artists')):
         return None
     return (_year(track.get('catalog_year')) or _year(track.get('year'))
             or _year(tags.get('year')))
@@ -39,10 +49,17 @@ def display_title(track, *, max_length=None):
     title = str(track.get('title') or '')
     year = track.get('release_year')
     if type(year) is int and 1900 <= year <= dt.date.today().year:
-        suffix = f'({year})'
         name = title.strip()
-        if name and not name.endswith(suffix):
-            result = f'{name} {suffix}'
+        if name:
+            existing = YEAR_SUFFIX.search(name)
+            suffix = existing[0] if existing else f'({year})'
+            result = title if existing else f'{name} {suffix}'
             if max_length is None or len(result) <= max_length:
                 return result
+            # Sonos and remote payloads are bounded. Shorten the song name,
+            # rather than dropping or cutting the year at the right edge.
+            base = name[:existing.start()].rstrip() if existing else name
+            room = max_length - len(suffix) - 1
+            if room >= 2 and base:
+                return base[:room - 1].rstrip() + '… ' + suffix
     return title[:max_length]

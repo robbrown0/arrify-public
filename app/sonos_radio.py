@@ -310,7 +310,12 @@ class SonosRadio:
         durations = {}
         for offset in range(0, len(tids), MAX_DURATION_TRACKS):
             durations.update(self.service.playback.cached_durations(tids[offset:offset + MAX_DURATION_TRACKS]))
-        duration_version = self.a.digest(json.dumps([(row['occurrence'], durations.get(row['track']))
+        # Include presentation-only year changes in the already bounded window
+        # fingerprint. Refresh cached metadata without replacing occurrences,
+        # changing queue order, or performing a new catalog/provider lookup.
+        with self.s.library.index_lock:
+            years = {tid: self.s.library.tracks.get(tid, {}).get('release_year') for tid in tids}
+        duration_version = self.a.digest(json.dumps([(row['occurrence'], durations.get(row['track']), years.get(row['track']))
             for row in retained], separators=(',', ':')))[:12]
         catalog = self.a.digest(str(getattr(self.s.library, 'last_refresh_success', '')))[:12]
         queue_version = 'q:' + queue + ':' + str(last) + ':' + catalog + ':d:' + duration_version

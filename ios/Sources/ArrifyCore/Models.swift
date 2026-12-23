@@ -40,17 +40,28 @@ public struct Track: Codable, Identifiable, Equatable, Sendable {
 
     /// Keep the catalog title intact for matching, sharing and searching.
     public var playbackTitle: String {
-        guard let releaseYear, (1900...2099).contains(releaseYear) else { return title }
+        formattedPlaybackTitle(limit: nil)
+    }
+
+    private func formattedPlaybackTitle(limit: Int?) -> String {
+        let fallback = limit.map { String(title.prefix($0)) } ?? title
+        let year = Calendar(identifier: .gregorian).component(.year, from: Date())
+        guard let releaseYear, (1900...year).contains(releaseYear) else { return fallback }
         let name = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let suffix = "(\(releaseYear))"
-        guard !name.isEmpty, !name.hasSuffix(suffix) else { return title }
-        return name + " " + suffix
+        guard !name.isEmpty else { return fallback }
+        let existing = name.range(of: #"\([0-9]{4}\)$"#, options: .regularExpression)
+        let suffix = existing.map { String(name[$0]) } ?? "(\(releaseYear))"
+        let display = existing == nil ? name + " " + suffix : title
+        guard let limit, display.count > limit else { return display }
+        let base = existing.map { String(name[..<$0.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines) } ?? name
+        let room = limit - suffix.count - 1
+        guard room >= 2, !base.isEmpty else { return fallback }
+        return String(base.prefix(room - 1)).trimmingCharacters(in: .whitespacesAndNewlines) + "… " + suffix
     }
 
     /// Keep the Live Activity payload bounded without publishing a partial year.
     public var activityTitle: String {
-        let display = playbackTitle
-        return display.count <= 100 ? display : String(title.prefix(100))
+        formattedPlaybackTitle(limit: 100)
     }
 }
 public struct ServerBranding: Codable, Equatable, Sendable {

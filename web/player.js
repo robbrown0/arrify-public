@@ -48,11 +48,12 @@ window.ArrifyPlayer=(()=>{
   function paintDockTitle(track,title=window.ArrifyListening.trackTitle(track)){
     const node=$('#now-title');
     if(node.textContent===title)return;
-    if(!track||title===track.title){node.textContent=title;return}
+    const suffix=/\s*\([0-9]{4}\)\s*$/.exec(title);
+    if(!track||!suffix||!suffix.index){node.textContent=title;return}
     // Ellipsize the name first on narrow screens. Keep one accessible title.
     const name=document.createElement('span'),year=document.createElement('span');
-    name.className='dock-song-name';name.textContent=track.title.trim();
-    year.textContent=title.slice(name.textContent.length);
+    name.className='dock-song-name';name.textContent=title.slice(0,suffix.index);
+    year.textContent=title.slice(suffix.index);
     node.replaceChildren(name,year);
   }
   function sync(){

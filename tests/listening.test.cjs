@@ -8,8 +8,9 @@ test('playback titles show a supplied release year once and keep the original tr
  assert.equal(track.title,title);
  assert.equal(l.trackTitle({...track,title:'  '+title+' '}),title+' (1985)');
  assert.equal(l.trackTitle({...track,title:title+' (1985) '}),title+' (1985) ');
+ assert.equal(l.trackTitle({...track,title:title+' (1984) '}),title+' (1984) ');
  assert.equal(l.trackTitle({...track,title:'  '}),'  ');
  assert.equal(l.trackTitle(null),'');
- for(const release_year of [undefined,null,0,1899,2100,1985.5,'1985','unknown'])
+ for(const release_year of [undefined,null,0,1899,new Date().getFullYear()+1,2100,1985.5,'1985','unknown'])
   assert.equal(l.trackTitle({title,release_year,year:2014}),title);
 });

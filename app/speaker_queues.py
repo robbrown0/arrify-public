@@ -226,6 +226,8 @@ class SpeakerQueues:
                       'artist': str(row.get('artist') or 'Unknown artist')[:200],
                       'album': str(row.get('album') or '')[:200],
                       'artist_id': row.get('artist_id'), 'album_id': row.get('album_id')}
+            if self.protocol == 'alexa-music':
+                result['display_title'] = display_title(row, max_length=200) or 'Unknown song'
             duration = row.get('duration')
             if type(duration) in (int, float) and math.isfinite(duration) and 0 < duration <= 86400:
                 result['duration'] = duration

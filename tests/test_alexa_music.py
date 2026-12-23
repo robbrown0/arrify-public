@@ -13,6 +13,22 @@ from test_alexa import CONFIG, Fixture
 
 
 class NativeMusicTests(Fixture):
+    def test_native_display_year_preserves_spoken_selection_and_item_names(self):
+        self.library.tracks[1]['release_year'] = 1985
+        metadata = self.search('approved-track-1', 'TRACK')['payload']['content']['metadata']
+        self.assertEqual(metadata['name']['display'], 'First song (1985)')
+        self.assertEqual(metadata['name']['speech']['text'], 'First song')
+        user = self.user
+        queue = self.music.playback.create(user, [1, 2], label='Road trip', request='release-year', content_id='content')
+        first = self.music.playback.window(user, queue)['items'][0]
+        item = self.music.render_item(user, queue, first, has_next=True)
+        self.assertEqual(item['metadata']['name']['display'], 'First song (1985)')
+        self.assertEqual(item['metadata']['name']['speech']['text'], 'First song')
+        next_item = self.music.playback.window(user, queue)['items'][1]
+        following = self.music.render_item(user, queue, next_item, has_next=False)
+        self.assertEqual(following['metadata']['name']['display'], 'Second song')
+        self.assertEqual(self.library.tracks[1]['title'], 'First song')
+
     def setUp(self):
         super().setUp()
         self.linked()
