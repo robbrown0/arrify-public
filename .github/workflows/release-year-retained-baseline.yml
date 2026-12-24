@@ -1,0 +1,83 @@
+name: Verify release-year retained baseline
+'on':
+  push:
+    branches:
+    - ci/release-year-proof-20261224
+permissions:
+  contents: read
+  actions: read
+  statuses: write
+concurrency:
+  group: verify-release-year-retained-baseline
+  cancel-in-progress: false
+jobs:
+  baseline-reuse:
+    name: retained ${{ matrix.kind }} coverage
+    strategy:
+      fail-fast: false
+      matrix:
+        kind:
+        - server
+        - web
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+    - name: Resolve the authorized release candidate
+      id: source
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        gh api "repos/$GITHUB_REPOSITORY/pulls/189" > "$RUNNER_TEMP/release-pr.json"
+        python3 - <<'PYPR' >> "$GITHUB_OUTPUT"
+        import json,os,re
+        from pathlib import Path
+        value=json.loads((Path(os.environ['RUNNER_TEMP'])/'release-pr.json').read_text())
+        assert value['state']=='open' and value['head']['repo']['full_name']==os.environ['GITHUB_REPOSITORY']
+        assert value['head']['ref']=='feature/playback-release-year-20261223'
+        sha=value['head']['sha'];assert re.fullmatch('[0-9a-f]{40}',sha)
+        print('sha='+sha)
+        PYPR
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      with:
+        ref: ${{ steps.source.outputs.sha }}
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Verify new release guard rejection cases
+      if: matrix.kind == 'web'
+      run: |
+        python3 -m unittest discover -s tests -p test_testflight_evidence_reuse.py -v
+        python3 -m unittest discover -s tests -p test_testflight_qualification.py -v
+        python3 -m unittest discover -s ios/tools -p test_ui_test_shards.py -v
+        python3 -m unittest discover -s ios/tools -p test_release_diagnostics.py -v
+    - name: Verify retained successful baseline and exact unchanged inputs
+      env:
+        GH_TOKEN: ${{ github.token }}
+        SOURCE_SHA: ${{ steps.source.outputs.sha }}
+        BASELINE_KIND: ${{ matrix.kind }}
+      run: |
+        test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+        python3 tools/testflight_evidence_reuse.py --repo "$GITHUB_REPOSITORY" --source "$SOURCE_SHA" --baseline-manifest ios/qualification/build89-baseline.json --baseline-kind "$BASELINE_KIND" --baseline-run 51472358991 --output "build/retained-$BASELINE_KIND.json"
+    - name: Preserve actual verification receipt
+      if: success()
+      timeout-minutes: 2
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: retained-${{ matrix.kind }}-${{ steps.source.outputs.sha }}-${{ github.run_id }}
+        path: build/retained-*.json
+        retention-days: 30
+    - name: Report verified results for the actual tested source
+      if: always() && steps.source.outputs.sha != ''
+      env:
+        GH_TOKEN: ${{ github.token }}
+        SOURCE_SHA: ${{ steps.source.outputs.sha }}
+        BASELINE_KIND: ${{ matrix.kind }}
+        CHECK_RESULT: ${{ job.status }}
+      run: |
+        if [ "$CHECK_RESULT" = "success" ]; then
+          RESULT=success
+          DESCRIPTION="Verified unchanged inputs against passing baseline 51472358991"
+        else
+          RESULT=failure
+          DESCRIPTION="Retained baseline verification failed; inspect actual job logs"
+        fi
+        gh api "repos/$GITHUB_REPOSITORY/statuses/$SOURCE_SHA" --method POST -f state="$RESULT" -f context="$BASELINE_KIND" -f description="$DESCRIPTION" -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
