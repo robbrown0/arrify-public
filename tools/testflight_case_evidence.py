@@ -73,9 +73,19 @@ def inspect_ui(m, repo, archive, entry, repository, get, logs, cases):
     job = get(f"actions/jobs/{entry['job']}")
     expected_name = f"qualify ({entry['device']}, ui, {'all' if focus else entry['part']})"
     conclusion = entry.get('jobConclusion', 'success')
+    metadata_failure = entry.get('nonTestFailure') == 'missing-simulator-siri-metadata'
+    m.require('nonTestFailure' not in entry or metadata_failure, 'Unreviewed non-test failure classification')
     m.require(entry['jobName'] == job['name'] == expected_name and job['run_id'] == entry['run']
               and job['status'] == 'completed' and job['conclusion'] == conclusion, 'Case evidence job differs')
-    if conclusion == 'failure':
+    if metadata_failure:
+        m.require(not focus and source == '0d5349cb7f40d64d65d91a68fc7e0e83a5a979e9'
+                  and conclusion == 'failure' and 'excludedFailures' not in entry,
+                  'Unreviewed simulator metadata failure')
+        m.require([s['name'] for s in job['steps'] if s['conclusion'] == 'failure'] == ['Verify packaged Siri shortcuts and voice assets']
+                  and any(s.get('name') == 'Qualify app and UI regressions' and s['conclusion'] == 'success' for s in job['steps'])
+                  and all(s['conclusion'] in ('success', 'skipped', 'failure') for s in job['steps']),
+                  'Simulator metadata failure hides another failed stage')
+    elif conclusion == 'failure':
         m.require(not focus and entry['device'] == 'iPhone' and CASE in full
                   and entry.get('excludedFailures') == [CASE] and set(kept) == set(full) - {CASE},
                   'Unreviewed failed-job reuse')
@@ -90,7 +100,16 @@ def inspect_ui(m, repo, archive, entry, repository, get, logs, cases):
     m.require(checkouts and get('git/commits/' + checkouts[0])['tree']['sha'] == get('git/commits/' + source)['tree']['sha']
               and 'Xcode_27.1.app' in log, 'Case source checkout or toolchain differs')
     expected_skips = m.PHONE_SKIPS & set(full) if entry['device'] == 'iPhone' else set()
-    if conclusion == 'failure':
+    if metadata_failure:
+        m.require('warning: Metadata extraction skipped, no AppIntents.framework dependency found' in log
+                  and re.search(r"FileNotFoundError: .*Arrify\.app/Metadata\.appintents/extract\.actionsdata", log),
+                  'Missing reviewed metadata extraction failure')
+        skipped = m.test_result(log, len(full), len(expected_skips), cases=full)
+        m.require(skipped == expected_skips and set(kept) == (set(full) - {CASE} if CASE in full else set(full)),
+                  'Metadata failure hides missing or failed UI cases')
+        m.require(f"UI coverage verified: {len(full)}/{len(cases)} methods in shard {entry['part'] + 1}/4" in log,
+                  'Missing original UI audit before metadata failure')
+    elif conclusion == 'failure':
         skipped = failed_case_fragment(m, log, full, kept, expected_skips)
     else:
         skipped = m.test_result(log, len(full), len(expected_skips), cases=full)
@@ -98,14 +117,17 @@ def inspect_ui(m, repo, archive, entry, repository, get, logs, cases):
         if not focus:
             m.require(f"UI coverage verified: {len(full)}/{len(cases)} methods in shard {entry['part'] + 1}/4" in log,
                       'Missing complete original UI audit')
-    if not focus and 'selectedCases' in entry:
+    if not focus and 'selectedCases' in entry and not metadata_failure:
         m.require(CASE in full and set(kept) == set(full) - {CASE}, 'Only the freshly replaced sign-in case may be excluded')
     item = dict(job=entry['job'], name=expected_name, checkout=checkouts[0], conclusion=conclusion,
                 run=entry['run'], containerConclusion=run['conclusion'], logSha256=entry['jobLogSha256'],
                 methods=len(kept), skips=len(skipped), skippedMethods=sorted(skipped))
     if 'selectedCases' in entry:
         item['selectedCases'] = sorted(kept)
-        if conclusion == 'failure': item['excludedFailures'] = [CASE]
+        if conclusion == 'failure' and not metadata_failure: item['excludedFailures'] = [CASE]
+    if metadata_failure:
+        item['selectedCases'] = sorted(kept)
+        item['failedChecks'] = ['simulator-siri-metadata-extraction']
     return item, set(kept)
 
 
@@ -142,7 +164,9 @@ def verify(helpers, repo, source, manifest, get, logs, download, repository):
                 m.require(set(e.get('selectedCases', [])) == set(cases[correction_part::4]) - {CASE},
                           'Old sign-in case must be replaced by the fresh corrected execution')
             else:
-                m.require('selectedCases' not in e and 'jobConclusion' not in e and 'excludedFailures' not in e,
+                m.require(('selectedCases' not in e and 'jobConclusion' not in e and 'excludedFailures' not in e)
+                          or not focus and e.get('nonTestFailure') == 'missing-simulator-siri-metadata'
+                          and e.get('jobConclusion') == 'failure' and 'excludedFailures' not in e,
                           'Unreviewed case exception')
             item, methods = inspect_ui(m, repo, source, e, repository, get, logs, cases)
         m.require(not covered[e['device']] & methods, 'Duplicate corrected-case coverage')

@@ -777,3 +777,43 @@ class ReviewedSignInCaseGuards(unittest.TestCase):
             manifest['native']=entries[:-1]
             with self.assertRaisesRegex(reuse.EvidenceError,'evidence roles'):
                 self.proof.verify(reuse.__dict__,REPO,TARGET,manifest,get,lambda _:None,lambda _:None,self.repository)
+
+
+class SimulatorMetadataFailureEvidenceGuards(unittest.TestCase):
+    setUp = ReviewedSignInCaseGuards.setUp
+    focused_fixture = ReviewedSignInCaseGuards.focused_fixture
+    def metadata_fixture(self):
+        e,job,run,_,base_get=self.focused_fixture()
+        old='0d5349cb7f40d64d65d91a68fc7e0e83a5a979e9'
+        self.repository.files[old]=copy.deepcopy(self.repository.files[TESTED])
+        cases=reuse.inventory(self.repository,TARGET,'ios/UITests',qualified=True);part=3;full=cases[part::4]
+        skips=reuse.PHONE_SKIPS&set(full)
+        log='2026-12-24T00:00:00Z '+old+'\nXcode_27.1.app\n** TEST BUILD SUCCEEDED **\n'
+        for case in full:
+            suite,method=case.split('/');state='skipped' if case in skips else 'passed'
+            log+=f"Test Case '-[ArrifyUITests.{suite} {method}]' started.\nTest Case '-[ArrifyUITests.{suite} {method}]' {state} (1.000 seconds).\n"
+        log+=ReuseGuards.summary(len(full),len(skips))+'** TEST EXECUTE SUCCEEDED **\n'
+        log+=f'UI coverage verified: {len(full)}/{len(cases)} methods in shard {part+1}/4\n'
+        log+='warning: Metadata extraction skipped, no AppIntents.framework dependency found\n'
+        log+="FileNotFoundError: [Errno 2] No such file: 'build/simulator/Arrify.app/Metadata.appintents/extract.actionsdata'\n"
+        e.update(source=old,workflowHead=old,part=part,jobName='qualify (iPhone, ui, 3)',jobConclusion='failure',nonTestFailure='missing-simulator-siri-metadata',selectedCases=full,jobLogSha256=reuse.digest(log.encode()))
+        job.update(name=e['jobName'],conclusion='failure',steps=[{'name':'Qualify app and UI regressions','conclusion':'success'},{'name':'Verify packaged Siri shortcuts and voice assets','conclusion':'failure'}]);run['head_sha']=old
+        def get(path):
+            if path.startswith('git/commits/'):return {'tree':{'sha':self.repository.tree(path.rsplit('/',1)[1])}}
+            return base_get(path)
+        return e,job,run,log,get,cases
+
+    def test_only_completed_ui_cases_can_survive_the_known_metadata_check_failure(self):
+        e,job,run,log,get,cases=self.metadata_fixture()
+        item,methods=self.proof.inspect_ui(self.m,REPO,TARGET,e,self.repository,get,lambda _:log,cases)
+        self.assertEqual(item['conclusion'],'failure')
+        self.assertEqual(item['failedChecks'],['simulator-siri-metadata-extraction'])
+        self.assertEqual(methods,set(e['selectedCases']))
+        self.assertNotIn('excludedFailures',item)
+
+    def test_another_failed_step_or_missing_extraction_signature_is_rejected(self):
+        e,job,run,log,get,cases=self.metadata_fixture()
+        job['steps'].append({'name':'Other guard','conclusion':'failure'})
+        with self.assertRaises(reuse.EvidenceError):self.proof.inspect_ui(self.m,REPO,TARGET,e,self.repository,get,lambda _:log,cases)
+        job['steps'].pop();log=log.replace('FileNotFoundError','ValueError');e['jobLogSha256']=reuse.digest(log.encode())
+        with self.assertRaises(reuse.EvidenceError):self.proof.inspect_ui(self.m,REPO,TARGET,e,self.repository,get,lambda _:log,cases)
