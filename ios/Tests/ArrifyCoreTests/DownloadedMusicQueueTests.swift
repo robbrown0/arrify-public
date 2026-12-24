@@ -2,6 +2,57 @@ import XCTest
 @testable import ArrifyCore
 
 final class DownloadedMusicQueueTests: XCTestCase {
+    func testYearRefreshKeepsCheckpointIdentityCursorAndQueueEdits() throws {
+        let saved = try collection()
+        var queue = try DownloadedMusicQueue(collection: saved, readySongs: saved.songs, startingKey: saved.songs[2].key)
+        XCTAssertTrue(queue.remove(saved.songs[7].key))
+        queue.setShuffle(true) { $0.reverse() }
+        XCTAssertTrue(queue.setRepeat("all"))
+        let checkpoint = try XCTUnwrap(DownloadedMusicCheckpoint(queue: queue, position: 42))
+        var restored = checkpoint.queue
+        XCTAssertNil(restored.yearRevision, "Older queues have no year revision")
+        for year in [1985, 1984, nil] as [Int?] {
+            let available = Dictionary(uniqueKeysWithValues: saved.songs.map { song in
+                var track = song.track; track.releaseYear = year
+                return (song.key, DownloadedSong(track: track, sourceRevision: song.sourceRevision,
+                    sizeBytes: song.sizeBytes, mimeType: song.mimeType, durationSeconds: song.durationSeconds))
+            })
+            restored = try XCTUnwrap(restored.refreshingReleaseYears(from: available))
+            XCTAssertTrue(restored.valid)
+            XCTAssertEqual(restored.id, queue.id); XCTAssertEqual(restored.occurrence, queue.occurrence)
+            XCTAssertEqual(restored.index, queue.index); XCTAssertEqual(restored.songs.map(\.key), queue.songs.map(\.key))
+            XCTAssertEqual(restored.shuffle, queue.shuffle); XCTAssertEqual(restored.repeatMode, queue.repeatMode)
+            XCTAssertFalse(restored.playing); XCTAssertEqual(restored.current?.track.releaseYear, year)
+            XCTAssertNotNil(restored.yearRevision)
+            let unchanged = try XCTUnwrap(restored.refreshingReleaseYears(from: available))
+            XCTAssertEqual(unchanged.yearRevision, restored.yearRevision)
+            let resumed = try XCTUnwrap(DownloadedMusicCheckpoint(queue: restored, position: checkpoint.position))
+            XCTAssertEqual(resumed.position, 42)
+            restored = try JSONDecoder().decode(DownloadedMusicQueue.self, from: JSONEncoder().encode(resumed.queue))
+            XCTAssertTrue(restored.valid)
+        }
+        XCTAssertNil(queue.current?.track.releaseYear, "Refreshing a checkpoint must not mutate its source queue")
+    }
+
+    func testYearRefreshRejectsChangedBytesAndOtherTrackMetadata() throws {
+        let saved = try collection(), song = saved.songs[0]
+        let queue = try DownloadedMusicQueue(collection: saved, readySongs: [song])
+        var changedTitle = song.track
+        changedTitle = Track(id: song.id, title: "Different recording", artist: changedTitle.artist,
+                             album: changedTitle.album, artwork: changedTitle.artwork, releaseYear: 1985)
+        let rejected = [
+            DownloadedSong(track: song.track, sourceRevision: String(repeating: "c", count: 64), sizeBytes: song.sizeBytes, mimeType: song.mimeType),
+            DownloadedSong(track: song.track, sourceRevision: song.sourceRevision, sizeBytes: song.sizeBytes + 1, mimeType: song.mimeType),
+            DownloadedSong(track: song.track, sourceRevision: song.sourceRevision, sizeBytes: song.sizeBytes, mimeType: "audio/flac"),
+            DownloadedSong(track: song.track, sourceRevision: song.sourceRevision, sizeBytes: song.sizeBytes, mimeType: song.mimeType, durationSeconds: 1),
+            DownloadedSong(track: changedTitle, sourceRevision: song.sourceRevision, sizeBytes: song.sizeBytes, mimeType: song.mimeType)
+        ]
+        XCTAssertNil(queue.refreshingReleaseYears(from: [:]))
+        for replacement in rejected {
+            XCTAssertNil(queue.refreshingReleaseYears(from: [song.key: replacement]))
+        }
+    }
+
     private func collection() throws -> MusicDownloadCollection {
         let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
         let songs = try (1...8).map { id in
@@ -80,9 +131,15 @@ final class DownloadedMusicQueueTests: XCTestCase {
     func testRemoteOccurrenceCanBeAdoptedWithoutInventingAServerRevision() throws {
         let saved = try collection(); var queue = try DownloadedMusicQueue(collection: saved, readySongs: saved.songs)
         let occurrence = UUID()
-        XCTAssertTrue(queue.adoptServerQueue(Array(saved.songs.dropFirst()), occurrence: occurrence,
+        let selection = saved.songs.dropFirst().map { song in
+            var track = song.track; track.releaseYear = 1985
+            return DownloadedSong(track: track, sourceRevision: song.sourceRevision,
+                sizeBytes: song.sizeBytes, mimeType: song.mimeType, durationSeconds: song.durationSeconds)
+        }
+        XCTAssertTrue(queue.adoptServerQueue(selection, occurrence: occurrence,
                                             playing: false, shuffle: false, repeatMode: "off"))
         XCTAssertEqual(queue.current?.id, 2); XCTAssertEqual(queue.occurrence, occurrence)
+        XCTAssertEqual(queue.current?.track.playbackTitle, "Song 2 (1985)")
         XCTAssertFalse(queue.playing); XCTAssertTrue(queue.valid)
         queue.setPlaying(true); XCTAssertTrue(queue.advance()); XCTAssertEqual(queue.current?.id, 3)
         XCTAssertNotEqual(queue.occurrence, occurrence)

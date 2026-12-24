@@ -14,6 +14,8 @@ public struct DownloadedMusicQueue: Codable, Sendable {
     public private(set) var playing = true
     public private(set) var shuffle = false
     public private(set) var repeatMode = "off"
+    /// Invalidates only saved display metadata, without changing playback identity.
+    public private(set) var yearRevision: UUID?
     public var current: DownloadedSong? { songs.indices.contains(index) ? songs[index] : nil }
     public var upcoming: [DownloadedSong] { songs.indices.contains(index) ? Array(songs.dropFirst(index + 1)) : [] }
     public init(collection: MusicDownloadCollection, readySongs: [DownloadedSong], startingKey: String? = nil, shuffled: Bool = false) throws {
@@ -34,10 +36,11 @@ public struct DownloadedMusicQueue: Codable, Sendable {
         guard !selection.isEmpty, selection.count <= 10000, selection.allSatisfy(\.valid),
               Set(selection.map(\.id)).count == selection.count, ["off", "one", "all"].contains(repeatMode) else { return false }
         let keys = Set(selection.map(\.key))
+        let selected = Dictionary(uniqueKeysWithValues: selection.map { ($0.key, $0) })
         let history = Array(songs.prefix(index).filter { !keys.contains($0.key) }.suffix(10000 - selection.count))
         songs = history + selection; index = history.count
         let retained = Set(songs.map(\.key))
-        var order = canonical.filter { retained.contains($0.key) }
+        var order = canonical.filter { retained.contains($0.key) }.map { selected[$0.key] ?? $0 }
         let originalKeys = Set(order.map(\.key))
         order += songs.filter { !originalKeys.contains($0.key) }
         canonical = order
@@ -52,6 +55,28 @@ public struct DownloadedMusicQueue: Codable, Sendable {
               Set(songs.map(\.key)).count == songs.count, ["off", "one", "all"].contains(repeatMode) else { return false }
         let saved = Dictionary(uniqueKeysWithValues: canonical.map { ($0.key, $0) })
         return songs.allSatisfy { saved[$0.key] == $0 }
+    }
+    /// A researched year must not discard a saved cursor or relabel other bytes.
+    public func refreshingReleaseYears(from available: [String: DownloadedSong]) -> Self? {
+        guard valid else { return nil }
+        var replacements: [String: DownloadedSong] = [:]
+        var changed = false
+        for song in songs {
+            guard let incoming = available[song.key] else { return nil }
+            var track = song.track
+            track.releaseYear = incoming.track.releaseYear
+            let expected = DownloadedSong(track: track, sourceRevision: song.sourceRevision,
+                sizeBytes: song.sizeBytes, mimeType: song.mimeType, durationSeconds: song.durationSeconds)
+            guard incoming == expected else { return nil }
+            replacements[song.key] = incoming
+            changed = changed || song.track.releaseYear != incoming.track.releaseYear
+        }
+        guard changed else { return self }
+        var result = self
+        result.songs = songs.map { replacements[$0.key] ?? $0 }
+        result.canonical = canonical.map { replacements[$0.key] ?? $0 }
+        result.yearRevision = UUID()
+        return result
     }
     @discardableResult public mutating func advance(automatic: Bool = false) -> Bool {
         guard current != nil else { playing = false; return false }

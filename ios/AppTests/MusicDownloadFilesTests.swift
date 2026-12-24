@@ -107,6 +107,18 @@ import ArrifyCore
         let restored = try await MusicDownloadFiles(root: root, authority: MusicDownloadAuthority()).savedPlayback()
         XCTAssertEqual(restored?.position, 45); XCTAssertFalse(restored?.queue.playing ?? true)
         XCTAssertEqual(restored?.queue.id, queue.id)
+        var track = song.track; track.releaseYear = 1985
+        let fresh = DownloadedSong(track: track, sourceRevision: song.sourceRevision,
+            sizeBytes: song.sizeBytes, mimeType: song.mimeType, durationSeconds: song.durationSeconds)
+        let refreshed = try XCTUnwrap(queue.refreshingReleaseYears(from: [song.key: fresh]))
+        try await files.rememberPlayback(try XCTUnwrap(DownloadedMusicCheckpoint(queue: refreshed, position: 45)), version: 1)
+        let updated = try await MusicDownloadFiles(root: root, authority: MusicDownloadAuthority()).savedPlayback()
+        XCTAssertEqual(updated?.queue.current?.track.playbackTitle, "Saved song (1985)")
+        XCTAssertEqual(updated?.queue.id, queue.id); XCTAssertEqual(updated?.queue.occurrence, queue.occurrence)
+        XCTAssertEqual(updated?.position, 45)
+        let metadataWrite = try queuePath.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        try await files.rememberPlayback(try XCTUnwrap(DownloadedMusicCheckpoint(queue: refreshed, position: 46)), version: 1)
+        XCTAssertEqual(try queuePath.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate, metadataWrite)
         // A crash between the two atomic publications must not bind an old
         // cursor to an unrelated queue file.
         try Data("{}".utf8).write(to: queuePath)

@@ -162,6 +162,36 @@ final class PlaybackTransitionTests: XCTestCase {
         XCTAssertEqual(sent, 0, "Offline downloaded skips are local queue operations")
     }
 
+    @MainActor func testDownloadedYearRefreshResumesCursorWithoutChangingOfflineQueueIdentity() async throws {
+        let (player, transport) = try await fixture()
+        let (downloads, collection, root) = try await permanentDownloads(player)
+        defer { player.stop(); downloads.clear(); try? FileManager.default.removeItem(at: root) }
+        let queue = try DownloadedMusicQueue(collection: collection, readySongs: collection.songs,
+                                             startingKey: collection.songs[1].key)
+        downloads.rememberPlayback(queue, position: 42, version: 1)
+        let songs = collection.songs.map { song in
+            var track = song.track; track.releaseYear = 1985
+            return DownloadedSong(track: track, sourceRevision: song.sourceRevision,
+                sizeBytes: song.sizeBytes, mimeType: song.mimeType, durationSeconds: song.durationSeconds)
+        }
+        let refreshed = MusicDownloadCollection(id: collection.id, source: collection.source, item: collection.item,
+            revision: collection.revision, songs: songs, savedAt: collection.savedAt)
+        await transport.setNetworkUnavailable(true)
+        await player.playDownloaded(refreshed)
+        for _ in 0..<200 where !player.isPlaying { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(player.isPlaying); XCTAssertFalse(player.playbackFailed)
+        XCTAssertEqual(player.currentTrackID, 2)
+        XCTAssertGreaterThan(player.position, 41.5)
+        XCTAssertEqual(player.track?.playbackTitle, "Saved song 2 (1985)")
+        XCTAssertEqual(player.downloadedQueue?.id, queue.id)
+        XCTAssertEqual(player.downloadedQueue?.occurrence, queue.occurrence)
+        XCTAssertEqual(downloads.savedPlayback?.queue.current?.track.releaseYear, 1985)
+        XCTAssertGreaterThan(downloads.savedPlayback?.position ?? 0, 41.5)
+        XCTAssertEqual((player.player.currentItem?.asset as? AVURLAsset)?.url, downloads.file(songs[1]))
+        let nextRequests = await transport.nextRequests
+        XCTAssertEqual(nextRequests, 0)
+    }
+
     @MainActor func testPermanentDownloadInterruptionAndUserPauseCannotBeOverriddenByResumeAdvice() async throws {
         let (player, transport) = try await fixture(audioLifecycle: .legacy)
         let (downloads, collection, root) = try await permanentDownloads(player)

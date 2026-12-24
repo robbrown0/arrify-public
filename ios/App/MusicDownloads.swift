@@ -265,7 +265,7 @@ struct MusicDownloadStatus {
     }
     func rememberPlayback(_ queue: DownloadedMusicQueue, position: Double, version: Int) {
         guard let disk else { return }
-        let identity = queue.id.uuidString + ":" + String(version)
+        let identity = queue.id.uuidString + ":" + String(version) + ":" + (queue.yearRevision?.uuidString ?? "")
         let candidate = identity == playbackCheckpointIdentity ? savedPlayback?.movingCursor(to: position) : DownloadedMusicCheckpoint(queue: queue, position: position)
         guard let checkpoint = candidate else { return }
         let previous = playbackCheckpointTask, ticket = epoch

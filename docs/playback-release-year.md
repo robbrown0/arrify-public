@@ -36,6 +36,10 @@ cache file, the cache refreshes and persists that display field without fetching
 or rewriting audio. Corrections and removals survive relaunch; unchanged years
 do not cause additional index writes. Other track metadata and file identity
 remain unchanged.
+Downloaded queues also refresh only the year when all other metadata and byte
+identity match, retaining the saved cursor, order, occurrence and queue ID. A
+separate optional year revision updates the saved display metadata once, without
+turning a metadata correction into a playback or ownership transition.
 
 ## Display boundaries
 

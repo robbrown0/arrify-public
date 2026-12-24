@@ -150,7 +150,7 @@ actor MusicDownloadFiles {
         return try authority.perform { DownloadedMusicCheckpoint(queue: queue, position: cursor.position) }
     }
     func rememberPlayback(_ checkpoint: DownloadedMusicCheckpoint, version: Int) throws {
-        let identity = checkpoint.queue.id.uuidString + ":" + String(version)
+        let identity = checkpoint.queue.id.uuidString + ":" + String(version) + ":" + (checkpoint.queue.yearRevision?.uuidString ?? "")
         if checkpointIdentity != identity || checkpointDigest == nil {
             let bytes = try JSONEncoder().encode(checkpoint.queue)
             guard bytes.count <= 32 * 1024 * 1024 else { throw APIError.invalidResponse }

@@ -3751,8 +3751,8 @@ struct PlaybackNetworkSnapshot: Sendable {
         var initialPosition = 0.0
         if startingKey == nil, !shuffled, let checkpoint = downloads.savedPlayback,
            checkpoint.queue.collectionId == collection.id,
-           checkpoint.queue.songs.allSatisfy({ readyByKey[$0.key] == $0 }) {
-            queue = checkpoint.queue; queue.setPlaying(true); initialPosition = checkpoint.position
+           let restored = checkpoint.queue.refreshingReleaseYears(from: readyByKey) {
+            queue = restored; queue.setPlaying(true); initialPosition = checkpoint.position
         } else if let fresh = try? DownloadedMusicQueue(collection: collection, readySongs: ready, startingKey: startingKey, shuffled: shuffled) {
             queue = fresh
         } else { message = "Download this song before playing it on this device."; return }
