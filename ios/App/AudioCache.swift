@@ -310,7 +310,7 @@ import ArrifyCore
     }
     private func updateCoverageMetadata(_ media: [MediaItem]) {
         coverageMetadata = coverageMetadata.filter { files[$0.key] != nil }
-        var migrated = false
+        var metadataChanged = false
         for var item in media.prefix(Self.maximumEntries) {
             if item.durationSeconds == nil, item.sourceRevision != nil,
                let previous = coverageMetadata[item.trackId], key(previous) == key(item),
@@ -319,10 +319,24 @@ import ArrifyCore
             if let entry = files[item.trackId], entry.key != key(item), matchesLegacy(entry, item),
                lookup(item).url != nil {
                 files[item.trackId] = Entry(key: key(item), url: entry.url, bytes: entry.bytes, media: item.localCacheMetadata())
-                migrated = true
+                metadataChanged = true
+            } else if let entry = files[item.trackId], entry.key == key(item),
+                      item.sizeBytes == entry.bytes, let incoming = item.track, incoming.id == item.trackId {
+                // Research can add/correct/remove a year without changing audio.
+                // Refresh only display metadata for these exact completed bytes.
+                var metadata = entry.media
+                if var retained = metadata.track {
+                    guard retained.id == item.trackId, retained.releaseYear != incoming.releaseYear else { continue }
+                    retained.releaseYear = incoming.releaseYear
+                    metadata.track = retained
+                } else {
+                    metadata.track = item.localCacheMetadata().track
+                }
+                files[item.trackId] = Entry(key: entry.key, url: entry.url, bytes: entry.bytes, media: metadata)
+                metadataChanged = true
             }
         }
-        if migrated { persistCompletedFiles() }
+        if metadataChanged { persistCompletedFiles() }
         coverageRevision = UUID()
         onStatusChange?()
     }

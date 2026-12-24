@@ -31,6 +31,11 @@ metadata and downloaded-song records preserve the optional year through Codable
 round trips, without persisting streaming credentials or changing file identity.
 Previously saved metadata without a year remains usable; no year is fabricated
 while offline. A server metadata refresh is required to obtain missing evidence.
+When an existing manifest supplies a changed year for the exact same completed
+cache file, the cache refreshes and persists that display field without fetching
+or rewriting audio. Corrections and removals survive relaunch; unchanged years
+do not cause additional index writes. Other track metadata and file identity
+remain unchanged.
 
 ## Display boundaries
 
