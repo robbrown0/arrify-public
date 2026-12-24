@@ -50,7 +50,7 @@ jobs:
         if: matrix.suite != 'ui' && !inputs.download_presentation_only && !inputs.book_artwork_only && !inputs.music_startup_only && !inputs.book_controls_only && (matrix.device == 'iPhone' || inputs.ipad_only || inputs.volume_alignment_only)
         run: bash ios/tools/prepare_entitlements.sh build/device/Build/Products/Release-iphoneos/Arrify.app ios/App/Arrify.entitlements
       - name: Preflight runner health and pinned Apple tools
-        timeout-minutes: 5
+        timeout-minutes: 8
         env:
           DEVICE_FAMILY: ${{ matrix.device }}
         run: |
@@ -82,7 +82,7 @@ jobs:
               assert free>=5*1024**3,'Runner has insufficient free workspace disk'
               print(json.dumps(report),flush=True)
               print('Runner preflight: idle-load admission started',flush=True)
-              report['idleAdmission']=wait_for_host(read_load,timeout=180,report=lambda row:print(json.dumps(row),flush=True))
+              report['idleAdmission']=wait_for_host(read_load,timeout=360,report=lambda row:print(json.dumps(row),flush=True))
               report['status']='ready'
               print('Runner preflight passed; compilation and post-boot admission remain required.',flush=True)
           except Exception as error:
