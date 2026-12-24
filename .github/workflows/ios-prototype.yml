@@ -1,112 +1,8 @@
 name: iOS prototype
 on:
-  pull_request:
-    paths: ['ios/**', '.github/workflows/ios*.yml']
   push:
-    branches: ['main']
-    paths: ['ios/**', '.github/workflows/ios*.yml']
-  workflow_dispatch:
-    inputs:
-      sign_in_accessibility_only:
-        description: Verify only sign-in accessibility and no-autoplay on both devices
-        type: boolean
-        default: false
-      ui_qualification_only:
-        description: Complete four UI partitions on both devices; retains separately verified app results
-        type: boolean
-        default: false
-      music_continuity_only:
-        description: EOF clock rollback, downloaded ownership admission, playing-row timer and long music presets; full qualification remains separate
-        type: boolean
-        default: false
-      music_transport_only:
-        description: Current-song timer, native sharing, incoming links and held-Next UI regressions on both devices; full qualification remains separate
-        type: boolean
-        default: false
-      download_presentation_only:
-        description: Native download progress, paused/completed layouts and verified local playback on both devices
-        type: boolean
-        default: false
-      identification_presentation_only:
-        description: Preview Tagged songs, action spacing and voice search on both devices; full release qualification remains separate
-        type: boolean
-        default: false
-      playback_priority_only:
-        description: Explicit Play priority, cached continuity, resumable deferrals and routing
-        type: boolean
-        default: false
-      search_keyboard_only:
-        description: First-focus Search keyboard, recovery classification and stale-item protection
-        type: boolean
-        default: false
-      diagnostic_share_only:
-        description: Isolate diagnostic export and share-sheet persistence on both devices
-        type: boolean
-        default: false
-      remote_reliability_only:
-        description: Focused remote lifecycle, diagnostic export, and cache serviceability regressions
-        type: boolean
-        default: false
-      carplay_only:
-        description: CarPlay artwork and audiobook audio-session regressions
-        type: boolean
-        default: false
-      ipad_only:
-        description: Rerun iPad qualification after a simulator infrastructure failure
-        type: boolean
-        default: false
-      audiobooks_only:
-        description: Audiobook download, session, handoff, player, and catalog boundary checks
-        type: boolean
-        default: false
-      read_recovery_only:
-        description: Playback app regressions plus Home and saved-song recovery UI checks
-        type: boolean
-        default: false
-      cache_recovery_only:
-        description: Cached recovery, trustworthy readiness, offline skips and cache retention
-        type: boolean
-        default: false
-      music_startup_only:
-        description: Media startup, requested successor admission, and seek recovery checks
-        type: boolean
-        default: false
-      navigation_refresh_only:
-        description: Targeted chart refresh, music destination, and catalog paging checks
-        type: boolean
-        default: false
-      volume_alignment_only:
-        description: Targeted iPad mini-player volume layout qualification
-        type: boolean
-        default: false
-      book_paging_only:
-        description: Audiobook continuous scrolling, page retry and pagination ownership checks
-        type: boolean
-        default: false
-      book_shelf_recovery_only:
-        description: Isolate the known-books foreground recovery UI scenario on both devices
-        type: boolean
-        default: false
-      book_artwork_only:
-        description: Series row artwork pixels, foreground and refresh recovery, cache and shared read checks
-        type: boolean
-        default: false
-      book_ui_only:
-        description: Isolate continuous list/grid paging and bookshelf recovery UI on both devices
-        type: boolean
-        default: false
-      book_controls_only:
-        description: Audiobook local playback recovery, live controls, downloads and nested details
-        type: boolean
-        default: false
-      queue_interaction_only:
-        description: Focused queue occurrence pagination and row interaction
-        type: boolean
-        default: false
-      album_grid_only:
-        description: Album cover-grid position across page appends in title and recent order
-        type: boolean
-        default: false
+    branches: ['ci/release89-fresh-phone-signin-20261224']
+
 permissions:
   contents: read
 concurrency:
@@ -118,13 +14,8 @@ jobs:
       fail-fast: false
       max-parallel: 3
       matrix:
-        device: ${{ fromJSON((inputs.ipad_only || inputs.volume_alignment_only) && '["iPad"]' || '["iPhone","iPad"]') }}
-        suite: ${{ fromJSON((inputs.sign_in_accessibility_only || inputs.ui_qualification_only || inputs.music_transport_only || inputs.identification_presentation_only || inputs.queue_interaction_only || inputs.diagnostic_share_only || inputs.album_grid_only || inputs.book_ui_only || inputs.book_shelf_recovery_only) && '["ui"]' || (inputs.music_continuity_only || inputs.download_presentation_only || inputs.playback_priority_only || inputs.search_keyboard_only || inputs.remote_reliability_only || inputs.carplay_only || inputs.book_artwork_only || inputs.cache_recovery_only || inputs.music_startup_only || inputs.book_controls_only || inputs.book_paging_only || inputs.volume_alignment_only || inputs.navigation_refresh_only || inputs.read_recovery_only || inputs.audiobooks_only) && '["targeted"]' || '["app","ui"]') }}
-        shard: ${{ fromJSON((inputs.sign_in_accessibility_only || inputs.music_continuity_only || inputs.music_transport_only || inputs.identification_presentation_only || inputs.download_presentation_only || inputs.queue_interaction_only || inputs.playback_priority_only || inputs.search_keyboard_only || inputs.diagnostic_share_only || inputs.remote_reliability_only || inputs.carplay_only || inputs.book_artwork_only || inputs.album_grid_only || inputs.book_ui_only || inputs.book_shelf_recovery_only || inputs.cache_recovery_only || inputs.music_startup_only || inputs.book_controls_only || inputs.book_paging_only || inputs.volume_alignment_only || inputs.navigation_refresh_only || inputs.read_recovery_only || inputs.audiobooks_only) && '["all"]' || '["0","1","2","3"]') }}
-        exclude:
-          - { suite: app, shard: '1' }
-          - { suite: app, shard: '2' }
-          - { suite: app, shard: '3' }
+        include:
+          - {device: iPhone, suite: ui, shard: 'all'}
     runs-on: xcode-27
     timeout-minutes: 90
     env:
@@ -210,7 +101,7 @@ jobs:
         if: matrix.suite != 'app'
         env:
           DEVICE_FAMILY: ${{ matrix.device }}
-          SIGN_IN_ACCESSIBILITY_ONLY: ${{ inputs.sign_in_accessibility_only }}
+          SIGN_IN_ACCESSIBILITY_ONLY: 'true'
           QUEUE_INTERACTION_ONLY: ${{ inputs.queue_interaction_only }}
           VOLUME_ONLY: ${{ inputs.volume_alignment_only }}
           UI_SHARD: ${{ matrix.shard }}
