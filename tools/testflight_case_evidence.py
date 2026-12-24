@@ -13,6 +13,25 @@ NEW = '1ddd5006bd3be4204977f276631e0a048801c0808d62635a7bb34c7b145f0d50'
 PATTERN = r'^    @MainActor func testSignInIsAccessibleAndDoesNotAutoplay\(\) \{\n.*?^    \}'
 
 
+def replacement_phone_admission(m, manifest, get):
+    replacement = manifest.get('replacementPhoneRun')
+    if replacement is None:
+        return None
+    m.require(type(replacement) is int and replacement > 0
+              and replacement not in (manifest['missingNativeRun'], manifest['focusedNativeRun']),
+              'Invalid independent missing-phone run')
+    original = get('actions/jobs/159411558106')
+    notes = get('check-runs/159411558106/annotations')
+    m.require(original['run_id'] == manifest['missingNativeRun']
+              and original['name'] == 'qualify (iPhone, ui, 0)'
+              and original['status'] == 'completed' and original['conclusion'] == 'cancelled'
+              and not original.get('runner_name') and not original.get('steps')
+              and notes and all('The job was not acquired by Runner of type hosted even after multiple attempts'
+                                in note.get('message', '') for note in notes),
+              'Independent phone coverage requires the original zero-step allocation failure')
+    return replacement
+
+
 def ui_inputs(m, repository, source, selected):
     rows = dict(repository.snapshot(source))
     text = repository.read(source, FILE).decode()
@@ -147,6 +166,7 @@ def verify(helpers, repo, source, manifest, get, logs, download, repository):
     app_count = len(m.inventory(repository, source, 'ios/AppTests'))
     core_count = len(m.inventory(repository, source, 'ios/Tests'))
     entries = manifest['native']
+    replacement_phone = replacement_phone_admission(m, manifest, get)
     roles = [(e['device'], e['kind'], e.get('part')) for e in entries]
     expected = {(d, 'app', None) for d in ('iPhone', 'iPad')} | {
         (d, 'ui', p) for d in ('iPhone', 'iPad') for p in (*range(4), 'sign-in')}
@@ -164,7 +184,10 @@ def verify(helpers, repo, source, manifest, get, logs, download, repository):
                                           app_count, core_count, ui_parts=4, strict_app=True)
         else:
             focus = e['part'] == 'sign-in'
-            m.require(e['run'] == manifest['focusedNativeRun' if focus else 'missingNativeRun'], 'Case run differs from manifest')
+            expected_run = (manifest['focusedNativeRun'] if focus else replacement_phone
+                            if replacement_phone and e['device'] == 'iPhone' and e['part'] == 0
+                            else manifest['missingNativeRun'])
+            m.require(e['run'] == expected_run, 'Case run differs from manifest')
             if not focus and e['part'] == correction_part:
                 m.require(set(e.get('selectedCases', [])) == set(cases[correction_part::4]) - {CASE},
                           'Old sign-in case must be replaced by the fresh corrected execution')

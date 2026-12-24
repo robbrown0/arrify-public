@@ -817,3 +817,25 @@ class SimulatorMetadataFailureEvidenceGuards(unittest.TestCase):
         with self.assertRaises(reuse.EvidenceError):self.proof.inspect_ui(self.m,REPO,TARGET,e,self.repository,get,lambda _:log,cases)
         job['steps'].pop();log=log.replace('FileNotFoundError','ValueError');e['jobLogSha256']=reuse.digest(log.encode())
         with self.assertRaises(reuse.EvidenceError):self.proof.inspect_ui(self.m,REPO,TARGET,e,self.repository,get,lambda _:log,cases)
+
+
+class IndependentMissingPhoneEvidenceGuards(unittest.TestCase):
+    def setUp(self):
+        spec=importlib.util.spec_from_file_location('case_proof',Path(__file__).resolve().parents[1]/'tools/testflight_case_evidence.py')
+        self.proof=importlib.util.module_from_spec(spec);spec.loader.exec_module(self.proof)
+        self.m=__import__('types').SimpleNamespace(**reuse.__dict__)
+        self.manifest=dict(missingNativeRun=100,focusedNativeRun=200,replacementPhoneRun=300)
+        self.job=dict(run_id=100,name='qualify (iPhone, ui, 0)',status='completed',conclusion='cancelled',runner_name='',steps=[])
+        self.notes=[{'message':'The job was not acquired by Runner of type hosted even after multiple attempts'}]
+    def get(self,path):return self.notes if path.startswith('check-runs/') else self.job
+    def test_independent_phone_job_is_bound_to_the_original_unexecuted_role(self):
+        self.assertEqual(self.proof.replacement_phone_admission(self.m,self.manifest,self.get),300)
+        for change in (dict(runner_name='Mac'),dict(steps=[{'name':'Test'}]),dict(conclusion='failure'),dict(name='qualify (iPad, ui, 0)'),dict(run_id=999)):
+            old=dict(self.job);self.job.update(change)
+            with self.assertRaises(reuse.EvidenceError):self.proof.replacement_phone_admission(self.m,self.manifest,self.get)
+            self.job=old
+    def test_unknown_cancellation_or_relabelled_run_cannot_replace_tests(self):
+        self.notes=[{'message':'User cancelled'}]
+        with self.assertRaises(reuse.EvidenceError):self.proof.replacement_phone_admission(self.m,self.manifest,self.get)
+        self.manifest['replacementPhoneRun']=200
+        with self.assertRaises(reuse.EvidenceError):self.proof.replacement_phone_admission(self.m,self.manifest,self.get)
