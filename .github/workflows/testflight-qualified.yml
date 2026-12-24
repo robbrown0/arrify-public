@@ -57,9 +57,11 @@ jobs:
           NATIVE_RUN: ${{ inputs.native_run }}
           BASELINE_RUN: ${{ inputs.baseline_run }}
           EVIDENCE_MANIFEST: ${{ inputs.evidence_manifest }}
+          REQUESTED_BUILD: ${{ inputs.build_number }}
+          REQUESTED_VERSION: ${{ inputs.app_version }}
         run: |
           if [ -n "$EVIDENCE_MANIFEST" ]; then
-            python3 tools/testflight_evidence_reuse.py --repo "$GITHUB_REPOSITORY" --source "$SOURCE_SHA" --manifest "$EVIDENCE_MANIFEST" --native-run "$NATIVE_RUN" --baseline-run "$BASELINE_RUN" --output build/qualified-source.json
+            python3 tools/testflight_evidence_reuse.py --repo "$GITHUB_REPOSITORY" --source "$SOURCE_SHA" --manifest "$EVIDENCE_MANIFEST" --native-run "$NATIVE_RUN" --baseline-run "$BASELINE_RUN" --build-number "$REQUESTED_BUILD" --app-version "$REQUESTED_VERSION" --output build/qualified-source.json
           else
             python3 tools/testflight_qualification.py --repo "$GITHUB_REPOSITORY" --source "$SOURCE_SHA" --native-run "$NATIVE_RUN" --baseline-run "$BASELINE_RUN" --output build/qualified-source.json
           fi
@@ -96,6 +98,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BUILD_NUMBER: ${{ inputs.build_number }}
         run: gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "qualified-source-$BUILD_NUMBER-$GITHUB_RUN_ATTEMPT" --dir build
+      - name: Verify real macOS signing and symbol retention guards
+        run: |
+          python3 -m unittest discover -s ios/tools -p test_certificate_extraction.py -v
+          python3 -m unittest discover -s ios/tools -p test_distribution_entitlements.py -v
+          python3 -m unittest discover -s ios/tools -p test_release_diagnostics.py -v
       - name: Sign and upload TestFlight build
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}

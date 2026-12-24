@@ -546,6 +546,8 @@ def main():
     parser.add_argument('--baseline-manifest')
     parser.add_argument('--baseline-kind', choices=('server', 'web'))
     parser.add_argument('--baseline-run', type=int, required=True)
+    parser.add_argument('--build-number', type=int)
+    parser.add_argument('--app-version')
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
     require(re.fullmatch('[0-9a-f]{40}', args.source or ''), 'Expected full source SHA')
@@ -577,6 +579,9 @@ def main():
         subprocess.run(['git', 'merge-base', '--is-ancestor', args.source, 'origin/main'], cwd=GitRepository().root, check=True)
         manifest = json.loads(blob(get, args.source, args.manifest))
         require((args.manifest == PARTITIONED_MANIFEST_PATH) == (manifest.get('schema') == 4), 'Manifest path/schema mismatch')
+        if manifest.get('schema') == 4:
+            require(args.build_number == manifest['build'] and args.app_version == manifest['version'],
+                    'Requested release differs from committed qualification')
         require(manifest['missingNativeRun'] == args.native_run and manifest['baseline']['run'] == args.baseline_run, 'Workflow inputs differ from manifest')
         result = verify(args.repo, args.source, manifest, get, read_log,
                         lambda artifact: api(f'actions/artifacts/{artifact}/zip'))
