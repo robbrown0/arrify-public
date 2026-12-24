@@ -94,6 +94,11 @@ def inspect_ui(m, repo, archive, entry, repository, get, logs, cases):
     else:
         m.require(conclusion == 'success' and all(s['conclusion'] in ('success', 'skipped') for s in job['steps']),
                   'Case job has not passed')
+        if focus:
+            passed = {s.get('name') for s in job['steps'] if s['conclusion'] == 'success'}
+            m.require({'Verify Siri metadata before simulator tests',
+                       'Verify packaged Siri shortcuts and voice assets'} <= passed,
+                      'Corrected case requires both actual simulator metadata checks')
     log = m.canonical(logs(entry['job']))
     m.require(m.digest(log.encode()) == entry['jobLogSha256'], 'Case log digest differs')
     checkouts = re.findall(r'(?m)^\S+Z ([0-9a-f]{40})\s*$', log)

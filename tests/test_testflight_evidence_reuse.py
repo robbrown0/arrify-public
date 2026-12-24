@@ -727,7 +727,7 @@ class ReviewedSignInCaseGuards(unittest.TestCase):
         e = dict(device='iPhone', kind='ui', part='sign-in', source=source, run=run_id, job=jid,
                  jobName='qualify (iPhone, ui, all)', workflowHead=source, workflow='.github/workflows/ios-prototype.yml',
                  workflowSha256=reuse.digest(b'focused workflow'), jobLogSha256=reuse.digest(log.encode()))
-        job = dict(id=jid, run_id=run_id, name=e['jobName'], status='completed', conclusion='success', steps=[{'conclusion':'success'}])
+        job = dict(id=jid, run_id=run_id, name=e['jobName'], status='completed', conclusion='success', steps=[{'name': name, 'conclusion':'success'} for name in ('Verify Siri metadata before simulator tests', 'Verify packaged Siri shortcuts and voice assets')])
         run = dict(head_sha=source, path=e['workflow'], status='completed', conclusion='success',
                    repository={'full_name':REPO}, head_repository={'full_name':REPO})
         def get(path):
