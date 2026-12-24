@@ -7,13 +7,17 @@ on:
         required: true
         type: string
       native_run:
-        description: Successful complete iOS prototype qualification run
+        description: Full native run or missing-coverage run bound by evidence manifest
         required: true
         type: string
       baseline_run:
-        description: Successful release baseline run for the identical source tree
+        description: Successful release baseline with identical verified inputs
         required: true
         type: string
+      evidence_manifest:
+        description: Optional committed manifest proving reusable unchanged product and test coverage
+        type: string
+        default: ''
       build_number:
         description: New unused App Store build number
         required: true
@@ -43,14 +47,22 @@ jobs:
         with:
           fetch-depth: 0
       - name: Verify guard rejection cases
-        run: python3 -m unittest discover -s tests -p test_testflight_qualification.py -v
+        run: |
+          python3 -m unittest discover -s tests -p test_testflight_qualification.py -v
+          python3 -m unittest discover -s tests -p test_testflight_evidence_reuse.py -v
       - name: Verify complete qualification and identical archive source
         env:
           GH_TOKEN: ${{ github.token }}
           SOURCE_SHA: ${{ inputs.source_sha }}
           NATIVE_RUN: ${{ inputs.native_run }}
           BASELINE_RUN: ${{ inputs.baseline_run }}
-        run: python3 tools/testflight_qualification.py --repo "$GITHUB_REPOSITORY" --source "$SOURCE_SHA" --native-run "$NATIVE_RUN" --baseline-run "$BASELINE_RUN" --output build/qualified-source.json
+          EVIDENCE_MANIFEST: ${{ inputs.evidence_manifest }}
+        run: |
+          if [ -n "$EVIDENCE_MANIFEST" ]; then
+            python3 tools/testflight_evidence_reuse.py --repo "$GITHUB_REPOSITORY" --source "$SOURCE_SHA" --manifest "$EVIDENCE_MANIFEST" --native-run "$NATIVE_RUN" --baseline-run "$BASELINE_RUN" --output build/qualified-source.json
+          else
+            python3 tools/testflight_qualification.py --repo "$GITHUB_REPOSITORY" --source "$SOURCE_SHA" --native-run "$NATIVE_RUN" --baseline-run "$BASELINE_RUN" --output build/qualified-source.json
+          fi
       - name: Preserve source qualification receipt
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

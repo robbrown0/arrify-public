@@ -12,13 +12,18 @@ spec.loader.exec_module(shards)
 class UIShardTests(unittest.TestCase):
     def test_full_partition_includes_reported_regressions_once(self):
         tests = shards.discover(ROOT / "ios/UITests")
-        selected = [shards.select(tests, index, 2) for index in range(2)]
-        self.assertEqual(sorted(selected[0] + selected[1]), tests)
-        self.assertFalse(set(selected[0]) & set(selected[1]))
+        for count in (2, 4):
+            with self.subTest(count=count):
+                selected = [shards.select(tests, index, count) for index in range(count)]
+                self.assertEqual(sorted(test for part in selected for test in part), tests)
+                self.assertTrue(all(selected))
+                for index, part in enumerate(selected):
+                    self.assertFalse(set(part) & set(test for other in selected[index+1:] for test in other))
         for name in ["testTabletVolumeVisibleSliderStaysCenteredAfterLateLayoutAndRotation",
                      "testAudiobookListLoadsPagesRetriesAndKeepsPositionAfterDetails",
                      "testAudiobookActionsUnreadAndFinishedStayConsistentAcrossShelves",
-                     "testHomeScrollPositionSurvivesFullScreenPlayerDismissal"]:
+                     "testHomeScrollPositionSurvivesFullScreenPlayerDismissal",
+                     "testTakeoverFooterClearsAllDestinations"]:
             self.assertIn("LaunchTests/" + name, tests)
 
     def test_unsupported_test_declarations_fail_closed(self):

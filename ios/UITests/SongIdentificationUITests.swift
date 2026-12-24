@@ -180,7 +180,28 @@ final class SongIdentificationUITests: XCTestCase {
         XCTAssertTrue(shazam.isHittable)
         capture("Recognition actions with accessibility text", app)
         XCTAssertTrue(app.buttons["closeSongIdentification"].isHittable)
-        app.buttons["closeSongIdentification"].tap(); openTags(app)
+        app.buttons["closeSongIdentification"].tap()
+        let navigation = app.buttons["tabletNavigationMenu"]
+        if navigation.exists {
+            XCTAssertTrue(navigation.isHittable); navigation.tap()
+            let list = app.descendants(matching: .any)["tabletNavigationList"].firstMatch
+            XCTAssertTrue(list.waitForExistence(timeout: 5))
+            let tagged = list.buttons["Tagged songs"].firstMatch
+            // At accessibility sizes, a clipped row can be hittable while its
+            // center lies outside the list. Reveal the complete target first.
+            let targetVisible = {
+                tagged.exists && tagged.isHittable && list.frame.insetBy(dx: 0, dy: 4).contains(tagged.frame)
+            }
+            for _ in 0..<20 {
+                if targetVisible() { break }
+                scrollOneStep(list)
+            }
+            XCTAssertTrue(targetVisible(), "Reveal the complete navigation row before tapping")
+            capture("Tablet navigation with accessibility text", app)
+            tagged.tap()
+        } else {
+            openTags(app)
+        }
         let tag = app.buttons["taggedSong-12345"]
         let library = app.descendants(matching: .any)["taggedSongsLibrary"].firstMatch
         XCTAssertTrue(library.waitForExistence(timeout: 10))
