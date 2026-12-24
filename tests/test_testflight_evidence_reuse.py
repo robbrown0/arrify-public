@@ -487,3 +487,156 @@ class MethodIdentityGuards(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class PartitionedReuseGuards(unittest.TestCase):
+    """Release 89 retains whole all-app jobs and adds all eight current UI jobs."""
+    summary = staticmethod(ReuseGuards.summary)
+    get = ReuseGuards.get
+    verify = ReuseGuards.verify
+    rehash = ReuseGuards.rehash
+
+    def setUp(self):
+        ReuseGuards.setUp(self)
+        apps = self.manifest['native'][:2]
+        required = ['Record Apple toolchain', 'Test API contracts',
+                    'Compile simulator tests before booting the runtime', 'Warm the selected simulator',
+                    'Require sustained stable host load before XCTest', 'Qualify app and UI regressions',
+                    'Verify packaged Siri shortcuts and voice assets', 'Preserve simulator build and test results']
+        for e in apps:
+            e['appExecution'] = 'all-app-with-recovery-ui'
+            e['jobName'] = f"qualify ({e['device']}, targeted, all)"
+            job = self.jobs[e['job']]
+            job['name'] = e['jobName']
+            names = list(required)
+            if e['device'] == 'iPhone':
+                names += ['Build for physical devices without signing', 'Verify archive capability preservation']
+            job['steps'] = [{'name': name, 'conclusion': 'success'} for name in names]
+            log = '2026-12-21T01:00:00Z ' + TESTED + '\nXcode_27.1.app\n'
+            log += "Test Suite 'ArrifyCoreTests.xctest' passed at NOW\n" + self.summary(1)
+            log += '** TEST BUILD SUCCEEDED **\n'
+            log += "Test Suite 'ArrifyUITests.xctest' passed at NOW\n" + self.summary(4)
+            log += "Test Suite 'ArrifyAppTests.xctest' passed at NOW\n" + self.summary(2)
+            log += '** TEST EXECUTE SUCCEEDED **\n'
+            self.logs[e['job']] = log
+            self.rehash(e)
+        entries = list(apps)
+        for index, (device, part) in enumerate((d, p) for d in ('iPhone', 'iPad') for p in range(4)):
+            jid = 1000 + index
+            chosen = self.cases[part::4]
+            skipped = reuse.PHONE_SKIPS & set(chosen) if device == 'iPhone' else set()
+            name = f'qualify ({device}, ui, {part})'
+            self.jobs[jid] = {'id': jid, 'run_id': 100, 'name': name, 'status': 'completed', 'conclusion': 'success',
+                              'steps': [{'name': 'Qualify app and UI regressions', 'conclusion': 'success'}]}
+            log = '2026-12-21T01:00:00Z ' + TESTED + '\nXcode_27.1.app\n** TEST BUILD SUCCEEDED **\n'
+            for case in chosen:
+                suite, method = case.split('/')
+                state = 'skipped' if case in skipped else 'passed'
+                log += f"Test Case '-[ArrifyUITests.{suite} {method}]' started.\n"
+                log += f"Test Case '-[ArrifyUITests.{suite} {method}]' {state} (1.000 seconds).\n"
+            log += self.summary(len(chosen), len(skipped))
+            log += '** TEST EXECUTE SUCCEEDED **\n'
+            log += f'UI coverage verified: {len(chosen)}/{len(self.cases)} methods in shard {part + 1}/4\n'
+            self.logs[jid] = log
+            entries.append({'device': device, 'kind': 'ui', 'part': part, 'source': TESTED,
+                            'run': 100, 'job': jid, 'jobName': name, 'workflowHead': DRIVER,
+                            'workflow': '.github/workflows/ios-prototype.yml',
+                            'workflowSha256': reuse.digest(b'native workflow'), 'jobLogSha256': reuse.digest(log.encode())})
+        self.manifest.update(schema=4, build=89, native=entries)
+
+    def test_retains_real_complete_app_jobs_and_requires_all_four_ui_partitions(self):
+        receipt = self.verify()
+        self.assertEqual(len(receipt['jobs']), 12)
+        self.assertEqual(receipt['appMethodsPerDevice'], 2)
+        self.assertEqual(receipt['uiMethodsPerDevice'], 6)
+        self.assertEqual([j['coreMethods'] for j in receipt['jobs'][:2]], [1, 1])
+        self.assertEqual([j['methods'] for j in receipt['jobs'][:2]], [2, 2])
+
+    def test_missing_or_repeated_ui_partition_cannot_qualify(self):
+        original = copy.deepcopy(self.manifest)
+        for entries in (original['native'][:-1], original['native'][:-1] + [original['native'][-2]]):
+            self.manifest['native'] = entries
+            with self.assertRaisesRegex(reuse.EvidenceError, 'four-way native evidence roles'):
+                self.verify()
+
+    def test_four_targeted_ui_cases_never_replace_a_release_partition(self):
+        e = self.manifest['native'][2]
+        e.update(selectedCases=self.cases[:1])
+        with self.assertRaisesRegex(reuse.EvidenceError, 'whole successful'):
+            self.verify()
+
+    def test_failed_fragment_cannot_be_relabelled_successful(self):
+        self.manifest['native'][2]['jobConclusion'] = 'failure'
+        with self.assertRaisesRegex(reuse.EvidenceError, 'whole successful'):
+            self.verify()
+
+    def test_later_small_suite_cannot_hide_missing_complete_app_suite(self):
+        e = self.manifest['native'][0]
+        self.logs[e['job']] = self.logs[e['job']].replace('ArrifyAppTests.xctest', 'Unrelated.xctest')
+        self.rehash(e)
+        with self.assertRaisesRegex(reuse.EvidenceError, 'named app suite'):
+            self.verify()
+
+    def test_ipad_requires_its_own_successful_core_suite(self):
+        e = self.manifest['native'][1]
+        self.logs[e['job']] = self.logs[e['job']].replace('ArrifyCoreTests.xctest', 'Unrelated.xctest')
+        self.rehash(e)
+        with self.assertRaisesRegex(reuse.EvidenceError, 'Core tests'):
+            self.verify()
+
+    def test_skipped_app_execution_or_phone_device_build_is_rejected(self):
+        job = self.jobs[self.manifest['native'][0]['job']]
+        for name in ('Qualify app and UI regressions', 'Build for physical devices without signing'):
+            stage = next(s for s in job['steps'] if s['name'] == name)
+            stage['conclusion'] = 'skipped'
+            with self.assertRaisesRegex(reuse.EvidenceError, 'qualification stages'):
+                self.verify()
+            stage['conclusion'] = 'success'
+
+    def test_workflow_label_without_reviewed_app_execution_is_rejected(self):
+        self.manifest['native'][0].pop('appExecution')
+        with self.assertRaisesRegex(reuse.EvidenceError, 'app execution'):
+            self.verify()
+
+    def test_any_product_or_test_change_rejects_retained_results(self):
+        for path in ('ios/App/main.swift', 'ios/AppTests/Tests.swift', 'ios/Tests/CoreTests.swift', 'ios/UITests/Cases.swift'):
+            old = self.repository.files[TARGET][path]
+            self.repository.files[TARGET][path] += b'\n// changed input'
+            with self.assertRaisesRegex(reuse.EvidenceError, 'inputs changed'):
+                self.verify()
+            self.repository.files[TARGET][path] = old
+
+    def test_missing_case_or_unapproved_skip_is_rejected(self):
+        e = self.manifest['native'][-1]
+        self.logs[e['job']] = self.logs[e['job']].replace(' passed (1.000 seconds)', ' skipped (1.000 seconds)')
+        self.rehash(e)
+        with self.assertRaises(reuse.EvidenceError):
+            self.verify()
+
+    def test_job_logs_and_actual_checkout_remain_bound(self):
+        e = self.manifest['native'][0]
+        self.logs[e['job']] += '\nchanged'
+        with self.assertRaisesRegex(reuse.EvidenceError, 'log digest'):
+            self.verify()
+
+    def test_other_baseline_changes_remain_disallowed(self):
+        self.repository.files[TARGET]['web.js'] += b'changed'
+        with self.assertRaisesRegex(reuse.EvidenceError, 'baseline inputs changed'):
+            self.verify()
+
+    def test_ci_only_edits_and_reviewed_notes_preserve_input_equivalence(self):
+        self.repository.files[TARGET]['.github/workflows/ios-prototype.yml'] = b'ui scheduling only'
+        self.repository.files[TARGET]['docs/playback-release-year.md'] = b'cache evidence documentation'
+        self.repository.files[TARGET]['docs/releases/0.4.1-89.md'] = b'Release 89 notes'
+        self.verify()
+
+    def test_wrong_build_and_legacy_two_way_audits_are_rejected(self):
+        self.manifest['build'] = 88
+        with self.assertRaisesRegex(reuse.EvidenceError, 'partitioned release manifest'):
+            self.verify()
+        self.manifest['build'] = 89
+        e = self.manifest['native'][2]
+        self.logs[e['job']] = self.logs[e['job']].replace('shard 1/4', 'shard 1/2')
+        self.rehash(e)
+        with self.assertRaisesRegex(reuse.EvidenceError, 'runtime audit'):
+            self.verify()
