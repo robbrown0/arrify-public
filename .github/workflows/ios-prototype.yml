@@ -1,5 +1,6 @@
 name: iOS prototype
 on:
+  workflow_dispatch:
   push:
     branches: ['ci/release89-fresh-phone-signin-20261224']
 
