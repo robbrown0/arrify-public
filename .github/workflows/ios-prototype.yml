@@ -115,6 +115,64 @@ jobs:
             xcrun simctl erase "$DEVICE"
           fi
           xcrun simctl bootstatus "$DEVICE" -b
+      - name: Recover one unstable simulator startup before final host admission
+        timeout-minutes: 15
+        env:
+          DEVICE_FAMILY: ${{ matrix.device }}
+        run: |
+          set -o pipefail
+          python3 - <<'PYBOOTRECOVERY' 2>&1 | tee build/simulator-boot-recovery.log
+          import json,os,subprocess,sys
+          from pathlib import Path
+          sys.path.insert(0,'ios/tools')
+          from ci_simulator import select_device
+          from wait_for_host import read_load,wait_for_host
+
+          def recover_boot(device,wait,run,snapshot,events):
+              events.append('initial-probe')
+              try:
+                  ready=wait(180)
+              except TimeoutError:
+                  snapshot()
+                  events.append('restart-requested')
+                  run(['xcrun','simctl','shutdown',device],60)
+                  events.append('shutdown-complete')
+                  idle=wait(360)
+                  events.append('idle-admitted')
+                  run(['xcrun','simctl','bootstatus',device,'-b'],180)
+                  events.append('restart-complete')
+                  return dict(status='awaiting-final-host-check',restartCompleted=True,idleAdmission=idle)
+              return dict(status='awaiting-final-host-check',restartCompleted=False,initialAdmission=ready)
+
+          def wait(timeout):
+              return wait_for_host(read_load,timeout=timeout,report=lambda row:print(json.dumps(row),flush=True))
+
+          def run(args,timeout):
+              subprocess.run(args,check=True,timeout=timeout)
+
+          def snapshot():
+              for name,args in (('processes',['ps','-axo','pid,ppid,pcpu,pmem,state,comm']),('memory',['vm_stat'])):
+                  try:
+                      result=subprocess.run(args,text=True,capture_output=True,timeout=10)
+                      value=result.stdout+result.stderr
+                  except subprocess.SubprocessError as error:
+                      value=type(error).__name__+': '+str(error)
+                  Path('build/simulator-boot-recovery-'+name+'.log').write_text(value)
+
+          report=dict(status='checking',restartCompleted=False,events=[])
+          try:
+              assert not list(Path('build').glob('*Tests.xcresult')),'Simulator recovery cannot replay executed tests'
+              payload=json.loads(subprocess.check_output(['xcrun','simctl','list','devices','available','-j'],text=True,timeout=30))
+              device=select_device(payload,os.environ['DEVICE_FAMILY'],os.environ['SIMULATOR_RUNTIME'])
+              report.update(device=device['name'],udid=device['udid'],runtime=os.environ['SIMULATOR_RUNTIME'])
+              report.update(recover_boot(device['udid'],wait,run,snapshot,report['events']))
+              print('Simulator startup recovery complete; the unchanged final host gate must still pass.',flush=True)
+          except Exception as error:
+              report.update(status='failed',errorClass=type(error).__name__,reason=str(error))
+              raise
+          finally:
+              Path('build/simulator-boot-recovery.json').write_text(json.dumps(report,indent=2)+'\n')
+          PYBOOTRECOVERY
       - name: Require sustained stable host load before XCTest
         timeout-minutes: 22
         run: |
@@ -339,6 +397,8 @@ jobs:
             build/runner-preflight.json
             build/runner-preflight.log
             build/runner-preflight-processes.log
+            build/simulator-boot-recovery.json
+            build/simulator-boot-recovery*.log
             build/host-rejected-processes.log
             build/host-rejected-memory.log
             build/host-health.log
