@@ -11,6 +11,7 @@ import argparse
 import base64
 import hashlib
 import io
+import importlib.util
 import json
 from pathlib import Path
 import re
@@ -38,6 +39,7 @@ REVIEWED_CASE_BODIES = frozenset({
     'd5225366b315b14eceb917b2af9ecd715f8b9b185ea525da29bce389357fcc86',
 })
 BASELINE_TOOLING = frozenset({
+    'tools/testflight_case_evidence.py',
     'tools/testflight_qualification.py', 'tools/testflight_evidence_reuse.py',
     'tests/test_testflight_qualification.py', 'tests/test_testflight_evidence_reuse.py',
     # Presentation documentation is not copied into the runtime/test image.
@@ -399,6 +401,11 @@ def inspect_job(repo, archive, entry, repository, get, logs, download, expected_
 
 def verify(repo, source, manifest, get, logs, download, repository=None):
     repository = repository or GitRepository()
+    if manifest.get('schema') == 5:
+        spec = importlib.util.spec_from_file_location('case_proof', Path(__file__).with_name('testflight_case_evidence.py'))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module.verify(globals(), repo, source, manifest, get, logs, download, repository)
     tree = assert_source(repository, get, source)
     if manifest.get('schema') == 4:
         return verify_partitioned(repo, source, manifest, get, logs, download, repository, tree)
@@ -578,8 +585,8 @@ def main():
         require(args.manifest in (MANIFEST_PATH, PARTITIONED_MANIFEST_PATH) and args.native_run is not None, 'Unexpected committed evidence path')
         subprocess.run(['git', 'merge-base', '--is-ancestor', args.source, 'origin/main'], cwd=GitRepository().root, check=True)
         manifest = json.loads(blob(get, args.source, args.manifest))
-        require((args.manifest == PARTITIONED_MANIFEST_PATH) == (manifest.get('schema') == 4), 'Manifest path/schema mismatch')
-        if manifest.get('schema') == 4:
+        require((args.manifest == PARTITIONED_MANIFEST_PATH) == (manifest.get('schema') in (4, 5)), 'Manifest path/schema mismatch')
+        if manifest.get('schema') in (4, 5):
             require(args.build_number == manifest['build'] and args.app_version == manifest['version'],
                     'Requested release differs from committed qualification')
         require(manifest['missingNativeRun'] == args.native_run and manifest['baseline']['run'] == args.baseline_run, 'Workflow inputs differ from manifest')
