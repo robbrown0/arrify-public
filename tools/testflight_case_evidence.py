@@ -32,6 +32,29 @@ def replacement_phone_admission(m, manifest, get):
     return replacement
 
 
+def replacement_focused_phone_admission(m, manifest, get, logs):
+    replacement = manifest.get('replacementFocusedPhoneRun')
+    if replacement is None:
+        return None
+    m.require(type(replacement) is int and replacement > 0
+              and replacement not in (manifest['missingNativeRun'], manifest['focusedNativeRun'], manifest.get('replacementPhoneRun')),
+              'Invalid independent corrected-phone run')
+    original = get('actions/jobs/159450153572')
+    steps = original.get('steps', [])
+    m.require(original['run_id'] == manifest['focusedNativeRun']
+              and original['name'] == 'qualify (iPhone, ui, all)'
+              and original['status'] == 'completed' and original['conclusion'] == 'failure'
+              and [s['name'] for s in steps if s['conclusion'] == 'failure'] == ['Require sustained stable host load before XCTest']
+              and any(s['name'] == 'Qualify app and UI regressions' and s['conclusion'] == 'skipped' for s in steps)
+              and all(s['conclusion'] in ('success', 'skipped', 'failure') for s in steps),
+              'Independent corrected phone requires the original pre-XCTest host failure')
+    log = m.canonical(logs(159450153572))
+    m.require('Simulator host load did not settle before the bounded XCTest admission deadline' in log
+              and not re.search(r'Test Case .* started\.', log) and '** TEST EXECUTE' not in log,
+              'Independent corrected phone cannot replace an executed or unknown test failure')
+    return replacement
+
+
 def ui_inputs(m, repository, source, selected):
     rows = dict(repository.snapshot(source))
     text = repository.read(source, FILE).decode()
@@ -167,6 +190,7 @@ def verify(helpers, repo, source, manifest, get, logs, download, repository):
     core_count = len(m.inventory(repository, source, 'ios/Tests'))
     entries = manifest['native']
     replacement_phone = replacement_phone_admission(m, manifest, get)
+    replacement_focus = replacement_focused_phone_admission(m, manifest, get, logs)
     roles = [(e['device'], e['kind'], e.get('part')) for e in entries]
     expected = {(d, 'app', None) for d in ('iPhone', 'iPad')} | {
         (d, 'ui', p) for d in ('iPhone', 'iPad') for p in (*range(4), 'sign-in')}
@@ -184,7 +208,8 @@ def verify(helpers, repo, source, manifest, get, logs, download, repository):
                                           app_count, core_count, ui_parts=4, strict_app=True)
         else:
             focus = e['part'] == 'sign-in'
-            expected_run = (manifest['focusedNativeRun'] if focus else replacement_phone
+            expected_run = (replacement_focus if focus and replacement_focus and e['device'] == 'iPhone' else
+                            manifest['focusedNativeRun'] if focus else replacement_phone
                             if replacement_phone and e['device'] == 'iPhone' and e['part'] == 0
                             else manifest['missingNativeRun'])
             m.require(e['run'] == expected_run, 'Case run differs from manifest')

@@ -839,3 +839,31 @@ class IndependentMissingPhoneEvidenceGuards(unittest.TestCase):
         with self.assertRaises(reuse.EvidenceError):self.proof.replacement_phone_admission(self.m,self.manifest,self.get)
         self.manifest['replacementPhoneRun']=200
         with self.assertRaises(reuse.EvidenceError):self.proof.replacement_phone_admission(self.m,self.manifest,self.get)
+
+
+class IndependentCorrectedPhoneEvidenceGuards(unittest.TestCase):
+    def setUp(self):
+        spec=importlib.util.spec_from_file_location('case_proof',Path(__file__).resolve().parents[1]/'tools/testflight_case_evidence.py')
+        self.proof=importlib.util.module_from_spec(spec);spec.loader.exec_module(self.proof)
+        self.m=__import__('types').SimpleNamespace(**reuse.__dict__)
+        self.manifest=dict(missingNativeRun=100,focusedNativeRun=200,replacementPhoneRun=300,replacementFocusedPhoneRun=400)
+        self.job=dict(run_id=200,name='qualify (iPhone, ui, all)',status='completed',conclusion='failure',steps=[{'name':'Require sustained stable host load before XCTest','conclusion':'failure'},{'name':'Qualify app and UI regressions','conclusion':'skipped'}])
+        self.log='Simulator host load did not settle before the bounded XCTest admission deadline'
+    def verify(self):return self.proof.replacement_focused_phone_admission(self.m,self.manifest,lambda _:self.job,lambda _:self.log)
+    def test_fresh_case_requires_the_original_unexecuted_host_failure(self):
+        self.assertEqual(self.verify(),400)
+        for change in (dict(run_id=999),dict(name='qualify (iPad, ui, all)'),dict(status='in_progress'),dict(conclusion='success')):
+            old=dict(self.job);self.job.update(change)
+            with self.assertRaises(reuse.EvidenceError):self.verify()
+            self.job=old
+    def test_executed_unknown_or_another_failed_stage_cannot_be_replaced(self):
+        original=self.log
+        for log in ('Unknown failure',original+'\n** TEST EXECUTE FAILED **',original+"\nTest Case '-[ArrifyUITests.X testOne]' started."):
+            self.log=log
+            with self.assertRaises(reuse.EvidenceError):self.verify()
+        self.log=original;self.job['steps'].append({'name':'Other check','conclusion':'failure'})
+        with self.assertRaises(reuse.EvidenceError):self.verify()
+    def test_replacement_cannot_relabel_an_existing_evidence_run(self):
+        for value in (100,200,300,'400',0):
+            self.manifest['replacementFocusedPhoneRun']=value
+            with self.assertRaises(reuse.EvidenceError):self.verify()
