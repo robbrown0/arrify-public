@@ -49,6 +49,50 @@ jobs:
       - name: Verify archive capability preservation
         if: matrix.suite != 'ui' && !inputs.download_presentation_only && !inputs.book_artwork_only && !inputs.music_startup_only && !inputs.book_controls_only && (matrix.device == 'iPhone' || inputs.ipad_only || inputs.volume_alignment_only)
         run: bash ios/tools/prepare_entitlements.sh build/device/Build/Products/Release-iphoneos/Arrify.app ios/App/Arrify.entitlements
+      - name: Preflight runner health and pinned Apple tools
+        timeout-minutes: 5
+        env:
+          DEVICE_FAMILY: ${{ matrix.device }}
+        run: |
+          set -o pipefail
+          mkdir -p build
+          python3 - <<'PYPREFLIGHT' 2>&1 | tee build/runner-preflight.log
+          import json,os,platform,shutil,subprocess,sys,time
+          from pathlib import Path
+          sys.path.insert(0,'ios/tools')
+          from ci_simulator import select_device
+          from wait_for_host import read_load,wait_for_host
+          report={'status':'checking','machine':platform.machine()}
+          try:
+              developer=Path(os.environ['DEVELOPER_DIR'])
+              assert developer.is_dir(),'Pinned Xcode developer directory is unavailable'
+              version=subprocess.check_output(['xcodebuild','-version'],text=True,timeout=30).strip()
+              assert version.splitlines()[0].strip()=='Xcode 27.1','Pinned Xcode 27.1 is unavailable'
+              report['toolchain']=version
+              subprocess.run(['xcrun','simctl','shutdown','all'],check=True,timeout=30)
+              payload=json.loads(subprocess.check_output(['xcrun','simctl','list','devices','available','-j'],text=True,timeout=30))
+              runtime=os.environ['SIMULATOR_RUNTIME']
+              device=select_device(payload,os.environ['DEVICE_FAMILY'],runtime)
+              report.update(runtime=runtime,device=device['name'],udid=device['udid'])
+              memory=int(subprocess.check_output(['sysctl','-n','hw.memsize'],text=True,timeout=10).strip())
+              cpu=int(subprocess.check_output(['sysctl','-n','hw.ncpu'],text=True,timeout=10).strip())
+              free=shutil.disk_usage('.').free
+              report.update(cpuCount=cpu,totalMemoryBytes=memory,freeDiskBytes=free)
+              assert cpu>0 and memory>=6*1024**3,'Runner has insufficient physical memory'
+              assert free>=5*1024**3,'Runner has insufficient free workspace disk'
+              print(json.dumps(report),flush=True)
+              print('Runner preflight: idle-load admission started',flush=True)
+              report['idleAdmission']=wait_for_host(read_load,timeout=180,report=lambda row:print(json.dumps(row),flush=True))
+              report['status']='ready'
+              print('Runner preflight passed; compilation and post-boot admission remain required.',flush=True)
+          except Exception as error:
+              report.update(status='failed',errorClass=type(error).__name__,reason=str(error))
+              result=subprocess.run(['ps','-axo','pid,ppid,pcpu,pmem,state,comm'],text=True,capture_output=True,timeout=10)
+              Path('build/runner-preflight-processes.log').write_text(result.stdout)
+              raise
+          finally:
+              Path('build/runner-preflight.json').write_text(json.dumps(report,indent=2)+'\n')
+          PYPREFLIGHT
       - name: Compile simulator tests before booting the runtime
         timeout-minutes: 15
         env:
@@ -75,7 +119,11 @@ jobs:
         timeout-minutes: 22
         run: |
           set -o pipefail
-          python3 ios/tools/wait_for_host.py 2>&1 | tee build/host-readiness.log
+          if ! python3 ios/tools/wait_for_host.py 2>&1 | tee build/host-readiness.log; then
+            ps -axo pid,ppid,pcpu,pmem,state,comm > build/host-rejected-processes.log || true
+            vm_stat > build/host-rejected-memory.log || true
+            exit 1
+          fi
       - name: Qualify playback app regressions
         timeout-minutes: 60
         if: matrix.suite == 'app'
@@ -288,6 +336,11 @@ jobs:
             build/ui-test-selection.txt
             build/ui-test.log
             build/app-test.log
+            build/runner-preflight.json
+            build/runner-preflight.log
+            build/runner-preflight-processes.log
+            build/host-rejected-processes.log
+            build/host-rejected-memory.log
             build/host-health.log
             build/host-readiness.log
             build/host-readiness.json
