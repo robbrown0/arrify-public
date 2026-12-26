@@ -189,7 +189,9 @@ class Metadata:
                 if duration:broad+=' AND dur:['+str(max(0,int(duration)-3000))+' TO '+str(int(duration)+3000)+']'
                 result=fetch('https://musicbrainz.org/ws/2/recording/?'+urllib.parse.urlencode({'query':broad,'fmt':'json','limit':25}))
             candidates=result.get('recordings',[])
-            if result.get('recording-count',len(candidates))>len(candidates):return None,'Too many plausible recordings; a fingerprint or manual recording identifier is needed.'
+            total=result.get('count',result.get('recording-count',len(candidates)))
+            if type(total) is not int or total!=len(candidates) or result.get('offset',0)!=0:
+                return None,'Incomplete or ambiguous search results; a fingerprint or manual recording identifier is needed.'
         if album_live and not date_only:
             candidates=[r for r in candidates if 'live' in versions(r.get('title','')+' '+r.get('disambiguation',''))]
         candidates=[r for r in candidates if isinstance(r,dict) and MBID.fullmatch(r.get('id','')) and (match_identity(track,r) or rid and r.get('id')==rid)]

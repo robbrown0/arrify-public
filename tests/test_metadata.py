@@ -99,5 +99,8 @@ class MetadataTests(unittest.TestCase):
             with self.assertRaises(Error) as error:method()
             self.assertEqual(error.exception.status,403)
     def test_truncated_search_results_never_presented_as_unique(self):
-        self.m.fetch=lambda url:{'recordings':[self.record],'recording-count':200}
-        p,_=self.m.lookup(self.track,self.tag);self.assertIsNone(p)
+        for paging in ({'count':200,'offset':0},{'recording-count':200},{'count':'invalid'}, {'count':1,'offset':25}):
+            for date_only in (False,True):
+                with self.subTest(paging=paging,date_only=date_only):
+                    with patch.object(self.m,'cached_fetch',return_value={'recordings':[self.record],**paging}):
+                        p,_=self.m.lookup(self.track,self.tag,date_only=date_only);self.assertIsNone(p)
