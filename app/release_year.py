@@ -24,6 +24,16 @@ def _year(value):
 
 def recording_year(track, tags):
     """Prefer recording-level dates over the release date of this edition."""
+    if track.get('recording_date_manual_override'):
+        manual = _year(track.get('catalog_year'))
+        if manual:
+            return manual
+    if track.get('recording_date_source') == 'recording-audit':
+        audited = _year(track.get('recording_release_date'))
+        if audited:
+            return audited
+    if track.get('recording_date_withheld'):
+        return None
     if track.get('catalog_date_source') in ('researched', 'recording-original'):
         verified = _year(track.get('catalog_year'))
         if verified:

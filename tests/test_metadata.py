@@ -62,10 +62,35 @@ class MetadataTests(unittest.TestCase):
         with self.assertRaises(ValueError):self.m.edit({'action':'accept','id':1,'revision':self.m.revision(j)})
     def test_keep_current_never_changes_catalog_and_no_requeue(self):
         j=self.proposal();self.m.edit({'action':'reject','id':1,'revision':self.m.revision(j)});self.assertEqual(self.m.overrides,{});self.assertEqual(self.m.enqueue(),0)
+
+    def test_genre_update_retains_manual_year_choice_and_its_source(self):
+        current={'modified':self.modified,'values':{'year':1984},'source':'https://label.example/original','confidence':100,'manual_year':True}
+        self.m.overrides[1]=current
+        j=self.pending()
+        j=self.m.save_job({**j,'state':'review','proposal':{'values':{'genres':['rock']},'url':'https://musicbrainz.org/recording/'+RID,'confidence':95}})
+        self.m.edit({'action':'accept','id':1,'revision':self.m.revision(j)},automatic=True)
+        self.assertTrue(self.m.is_manual_year(1))
+        self.assertEqual(self.m.overrides[1]['values']['year'],1984)
+        self.assertEqual(self.m.overrides[1]['year_source'],current['source'])
     def test_automatic_research_only_applies_strong_recording_metadata(self):
         j=self.pending()
         with patch('app.metadata.TinyTag.get',return_value=self.tag):self.m.research(j)
         self.assertEqual(self.m.jobs[1]['state'],'applied');self.assertTrue(self.m.jobs[1]['automatic'])
+    def test_normal_automatic_research_cannot_replace_a_manual_year(self):
+        current={'modified':self.modified,'values':{'year':1984},'source':'https://label.example/original','confidence':95,'manual_year':True}
+        self.m.overrides[1]=current
+        j=self.proposal()
+        result=self.m.edit({'action':'accept','id':1,'revision':self.m.revision(j)},automatic=True)
+        self.assertEqual(result['state'],'review')
+        self.assertEqual(self.m.overrides[1],current)
+        self.assertFalse(self.m.changed)
+    def test_automatic_agreement_preserves_manual_year_provenance(self):
+        current={'modified':self.modified,'values':{'year':1967},'source':'https://label.example/original','confidence':95,'manual_year':True}
+        self.m.overrides[1]=current
+        j=self.proposal()
+        self.m.edit({'action':'accept','id':1,'revision':self.m.revision(j)},automatic=True)
+        self.assertTrue(self.m.is_manual_year(1))
+        self.assertEqual(self.m.overrides[1]['year_source'],current['source'])
     def test_verified_date_does_not_apply_artist_level_genre(self):
         self.record['genres']=[]
         job=self.pending()
@@ -89,5 +114,8 @@ class MetadataTests(unittest.TestCase):
             with self.assertRaises(Error) as error:method()
             self.assertEqual(error.exception.status,403)
     def test_truncated_search_results_never_presented_as_unique(self):
-        self.m.fetch=lambda url:{'recordings':[self.record],'recording-count':200}
-        p,_=self.m.lookup(self.track,self.tag);self.assertIsNone(p)
+        for paging in ({'count':200,'offset':0},{'recording-count':200},{'count':'invalid'}, {'count':1,'offset':25}):
+            for date_only in (False,True):
+                with self.subTest(paging=paging,date_only=date_only):
+                    with patch.object(self.m,'cached_fetch',return_value={'recordings':[self.record],**paging}):
+                        p,_=self.m.lookup(self.track,self.tag,date_only=date_only);self.assertIsNone(p)

@@ -14,7 +14,8 @@ from app.catalog_engine import Catalog, CATALOG_COLUMNS, CATALOG_JOIN, _public_r
 from tinytag import TinyTag
 from app.errors import CatalogError
 from app.playback_work import PlaybackWorkBusy
-from .release_year import recording_year
+from .release_year import recording_year, _year
+from .recording_dates import project as project_recording_date
 
 
 @contextmanager
@@ -113,6 +114,9 @@ class Library:
             quality = {r['track_id']: dict(r) for r in m.db.execute('SELECT * FROM track_technical')}
             memberships = [(r[0],r[1]) for r in m.db.execute('SELECT playlist_slug,track_id FROM playlist_tracks') if not m.dynamic_playlists.get(r[0])]
         overrides = self.metadata.snapshot() if hasattr(self, 'metadata') else {}
+        date_audit = getattr(getattr(self, 'metadata', None), 'date_audit', None)
+        audited_dates = date_audit.snapshot() if date_audit else {}
+        manual_years = self.metadata.manual_recording_years() if hasattr(getattr(self, 'metadata', None), 'manual_recording_years') else set()
         tags = {}
         if hasattr(self, 'discovery'):
             with self.discovery.lock:
@@ -143,6 +147,8 @@ class Library:
         for row in rows:
             if exclusions.get((row['source'],row['relative_path'])) == (row['size'],row['modified_ns']):continue
             t = _public_row(row)
+            edition_year = _year(row['year'])
+            if edition_year: t['edition_year'] = edition_year
             override = overrides.get(t['id'])
             if override and override['modified'] == row['modified_ns']:
                 values = override['values']
@@ -151,6 +157,9 @@ class Library:
                 if values.get('genres'): t['catalog_genres'] = values['genres']
                 if values.get('year'):
                     t['catalog_year'] = values['year']; t['year'] = str(values['year']); t['catalog_date_source'] = 'researched'
+                    if t['id'] in manual_years:
+                        t['recording_date_manual_override'] = True
+                        t['recording_date_manual_source'] = override.get('year_source',override.get('source'))
                 t['catalog_metadata_source'] = override['source']
             repair = cleanup.get('tracks',{}).get(str(t['id']))
             if (repair and repair['modified_ns'] == row['modified_ns']
@@ -215,11 +224,12 @@ class Library:
                 t['artwork'] += ('&' if '?' in t['artwork'] else '?') + 'r=2'
             t.update(album_id=aid, artist_id=rid, artist_credit_id=self.key(t['artist']))
             modified, info = tags.get(t['id'], (None, {}))
+            project_recording_date(t, audited_dates.get(t['id']), row['modified_ns'])
             release_year = recording_year(t, info if modified == row['modified_ns'] else {})
             if release_year:
                 t['release_year'] = release_year
             tracks[t['id']] = t
-            album = albums.setdefault(aid, {'id':aid, 'name':t['album'] or 'Unknown album', 'artist':artist, 'artwork':t['artwork'], 'year':t.get('year',''), 'track_ids':[]})
+            album = albums.setdefault(aid, {'id':aid, 'name':t['album'] or 'Unknown album', 'artist':artist, 'artwork':t['artwork'], 'year':str(edition_year) if edition_year else '', 'track_ids':[]})
             album['track_ids'].append(t['id'])
             for ref in t['artist_refs']:
                 artists.setdefault(ref['id'], {'id':ref['id'],'name':ref['name'],'artwork':t['artwork'],'track_ids':[]})['track_ids'].append(t['id'])
