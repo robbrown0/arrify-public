@@ -361,6 +361,20 @@ extension NowPlayingArtworkTests {
         XCTAssertEqual(book.first { $0.identifier == .commonIdentifierAlbumName }?.stringValue, "Chapter 2")
         XCTAssertEqual(book.first { $0.identifier == .commonIdentifierArtwork }?.dataValue, jpeg)
     }
+    @MainActor func testAirPlayYearSurvivesArtworkRefreshAndDoesNotCarryToTheNextTrack() throws {
+        var song = try JSONDecoder().decode(Track.self, from: Data(#"{"id":1,"title":"Song","artist":"Artist","album":"Album"}"#.utf8))
+        song.releaseYear = 1985
+        let next = try JSONDecoder().decode(Track.self, from: Data(#"{"id":2,"title":"Next","artist":"Artist","album":"Album"}"#.utf8))
+        for artwork in [nil, Data([0xff, 0xd8, 0xff, 0xd9])] {
+            XCTAssertEqual(ReceiverMetadata.make(track: song, artwork: artwork)
+                .first { $0.identifier == .commonIdentifierTitle }?.stringValue, "Song (1985)")
+        }
+        XCTAssertEqual(ReceiverMetadata.make(track: next, artwork: nil)
+            .first { $0.identifier == .commonIdentifierTitle }?.stringValue, "Next")
+        XCTAssertEqual(ReceiverMetadata.make(title: "Book", artist: "Author", album: "Chapter", artwork: nil)
+            .first { $0.identifier == .commonIdentifierTitle }?.stringValue, "Book")
+        XCTAssertEqual(song.title, "Song")
+    }
     @MainActor func testArtworkResizesToReceiverBoundsWithoutDistortingAspect() {
         let image = UIGraphicsImageRenderer(size: CGSize(width: 200, height: 100)).image { context in
             UIColor.green.setFill(); context.fill(CGRect(x: 0, y: 0, width: 200, height: 100))

@@ -11,6 +11,7 @@ import subprocess
 from .library import PlaybackConflict
 import time
 from .native_auth import NativeError
+from .release_year import display_title
 
 
 class RemoteMedia:
@@ -184,7 +185,7 @@ class RemoteMedia:
             except (ValueError,TypeError): return 0.0
             return max(0.0,value) if math.isfinite(value) else 0.0
         return dict(id=row['id'], owner=row['owner'], epoch=row['epoch'],
-            trackID=str(track.get('id') or ''), title=str(track.get('title') or '')[:100],
+            trackID=str(track.get('id') or ''), title=display_title(track, max_length=100),
             artist=str(track.get('artist') or '')[:100], album=str(track.get('album') or '')[:100],
             destination=str(status.get('output') or status.get('device_name') or 'Another device')[:80],
             playing=bool(status['playing']), position=finite(state.get('position')), duration=finite(status.get('duration')),

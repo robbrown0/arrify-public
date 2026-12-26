@@ -15,6 +15,7 @@ from .channels import PersonalStations
 from .errors import CatalogError
 from .playback_work import PlaybackWorkBusy
 from .playlists import Playlists
+from .release_year import display_title
 
 PLAYBACK_EVENTS = ('started', 'stopped', 'finished', 'failed', 'nearly_finished')
 
@@ -258,7 +259,7 @@ class AlexaPlayback:
         artwork = self.auth.origin + '/api/v1/alexa/artwork/' + str(tid) + '?' + urlencode(
             {'grant': self.sign(dict(claims, role='artwork'))})
         result = {'url': audio, 'token': value['token'], 'offsetInMilliseconds': offset,
-                  'title': str(row.get('title') or 'Unknown song')[:200],
+                  'title': display_title(row, max_length=200) or 'Unknown song',
                   'subtitle': str(row.get('artist') or 'Unknown artist')[:200], 'artwork': artwork,
                   'album': str(row.get('album') or '')[:200]}
         duration = row.get('duration')

@@ -12,9 +12,20 @@ from . import carplay_artwork
 
 def track(row):
     return {'id': row['id'], 'title': row.get('title') or '', 'artist': row.get('artist') or '',
+            **({'release_year': row['release_year']} if 'release_year' in row else {}),
             'album': row.get('album') or '', 'artwork': row.get('artwork'),
             'album_id': row.get('album_id'), 'artist_id': row.get('artist_id'),
             'popularity': row.get('popularity'), 'quality': row.get('quality')}
+
+
+def media_track(library, tid, row):
+    # The file lookup supplies source metadata. Only the in-memory catalog
+    # knows the recording's researched year. Do not rescan media at play time.
+    metadata = track({**dict(row), 'id': tid, 'artwork': '/api/v1/artwork/' + str(tid)})
+    indexed = library.tracks.get(tid)
+    if indexed and 'release_year' in indexed:
+        metadata['release_year'] = indexed['release_year']
+    return metadata
 
 
 def enrich_popularity(library, items):

@@ -36,6 +36,33 @@ public struct Track: Codable, Identifiable, Equatable, Sendable {
     public var albumId: String?
     public var artistId: String?
     public var popularity: SongPopularity?
+    public var releaseYear: Int?
+
+    /// Keep the catalog title intact for matching, sharing and searching.
+    public var playbackTitle: String {
+        formattedPlaybackTitle(limit: nil)
+    }
+
+    private func formattedPlaybackTitle(limit: Int?) -> String {
+        let fallback = limit.map { String(title.prefix($0)) } ?? title
+        let year = Calendar(identifier: .gregorian).component(.year, from: Date())
+        guard let releaseYear, (1900...year).contains(releaseYear) else { return fallback }
+        let name = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return fallback }
+        let existing = name.range(of: #"\([0-9]{4}\)$"#, options: .regularExpression)
+        let suffix = existing.map { String(name[$0]) } ?? "(\(releaseYear))"
+        let display = existing == nil ? name + " " + suffix : title
+        guard let limit, display.count > limit else { return display }
+        let base = existing.map { String(name[..<$0.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines) } ?? name
+        let room = limit - suffix.count - 1
+        guard room >= 2, !base.isEmpty else { return fallback }
+        return String(base.prefix(room - 1)).trimmingCharacters(in: .whitespacesAndNewlines) + "… " + suffix
+    }
+
+    /// Keep the Live Activity payload bounded without publishing a partial year.
+    public var activityTitle: String {
+        formattedPlaybackTitle(limit: 100)
+    }
 }
 public struct ServerBranding: Codable, Equatable, Sendable {
     public let revision: String
@@ -263,7 +290,10 @@ public struct MediaItem: Codable, Sendable {
 
     /// Completed local bytes never require a persisted streaming capability.
     public func localCacheMetadata() -> Self {
-        let localTrack = track.map { Track(id: $0.id, title: $0.title, artist: $0.artist, album: $0.album, artwork: nil) }
+        let localTrack = track.map {
+            Track(id: $0.id, title: $0.title, artist: $0.artist, album: $0.album,
+                  artwork: nil, releaseYear: $0.releaseYear)
+        }
         return Self(track: localTrack, trackId: trackId, sourceRevision: sourceRevision,
                     profile: profile, state: "ready", url: nil, urlExpires: nil,
                     sizeBytes: sizeBytes, mimeType: mimeType, durationSeconds: durationSeconds,

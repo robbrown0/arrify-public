@@ -4,6 +4,68 @@ import ArrifyCore
 @testable import Arrify
 
 @MainActor final class MusicCachePersistenceTests: XCTestCase {
+    func testYearRefreshForExistingBytesPersistsWithoutDownloadingOrChangingIdentity() async throws {
+        let directory = try root(); defer { try? FileManager.default.removeItem(at: directory) }
+        let writes = DiskWriteTestCounter(), scope = "server/account-a"
+        let disk = MusicCachePersistence(root: directory, beforeCommit: { writes.record() })
+        let original = try media(), record = try await install(disk, scope: scope, media: original)
+        disk.save(.init(files: [record], playback: nil), scope: scope); await disk.waitForIdle()
+        let cache = AudioCache(persistence: disk)
+        _ = await cache.restorePersistence(scope: scope)
+        let url = try XCTUnwrap(cache.file(for: original))
+        let modified = try FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate] as? Date
+        func remember(_ item: MediaItem) throws {
+            let object = try JSONSerialization.jsonObject(with: JSONEncoder().encode(item))
+            let raw: [String: Any] = ["ownerEpoch": 1, "queueRevision": 1,
+                                     "retryAfterSeconds": 1, "items": [object]]
+            let manifest = try JSONDecoder().decode(Manifest.self, from: JSONSerialization.data(withJSONObject: raw))
+            cache.rememberCoverage(manifest, state: try state(owner: "owner"))
+        }
+        var refreshed = try media(title: "A changed server title")
+        refreshed.track?.releaseYear = 1985
+        try remember(refreshed); await disk.waitForIdle()
+        XCTAssertEqual(cache.completedMedia(1)?.track?.playbackTitle, "Local song (1985)")
+        XCTAssertEqual(cache.completedMedia(1)?.track?.title, original.track?.title)
+        XCTAssertEqual(cache.completedMedia(1)?.sourceRevision, original.sourceRevision)
+        XCTAssertEqual(cache.file(for: original), url)
+        XCTAssertEqual(cache.downloadedBytes, 4)
+        let savedWrites = writes.count
+        for _ in 0..<20 { try remember(refreshed) }
+        await disk.waitForIdle()
+        XCTAssertEqual(writes.count, savedWrites, "Unchanged year metadata must not rewrite the completed-file index")
+        let restarted = AudioCache(persistence: MusicCachePersistence(root: directory))
+        _ = await restarted.restorePersistence(scope: scope)
+        XCTAssertEqual(restarted.completedMedia(1)?.track?.playbackTitle, "Local song (1985)")
+        XCTAssertEqual(restarted.file(for: original), url)
+        var wrongRevision = try media(revision: "replacement")
+        wrongRevision.track?.releaseYear = 2005
+        try remember(wrongRevision)
+        var wrongSize = try media(bytes: 5)
+        wrongSize.track?.releaseYear = 2005
+        try remember(wrongSize)
+        var wrongTrack = original
+        wrongTrack.track = try media(id: 2).track
+        wrongTrack.track?.releaseYear = 2005
+        try remember(wrongTrack)
+        XCTAssertEqual(cache.completedMedia(1)?.track?.releaseYear, 1985, "Other recordings cannot relabel cached bytes")
+        var omittedTrack = original
+        omittedTrack.track = nil
+        try remember(omittedTrack)
+        XCTAssertEqual(cache.completedMedia(1)?.track?.releaseYear, 1985, "An old payload without track metadata must remain usable")
+        refreshed.track?.releaseYear = 1984
+        try remember(refreshed)
+        XCTAssertEqual(cache.completedMedia(1)?.track?.playbackTitle, "Local song (1984)")
+        refreshed.track?.releaseYear = nil
+        try remember(refreshed); await disk.waitForIdle()
+        let cleared = AudioCache(persistence: MusicCachePersistence(root: directory))
+        _ = await cleared.restorePersistence(scope: scope)
+        XCTAssertEqual(cleared.completedMedia(1)?.track?.playbackTitle, "Local song")
+        XCTAssertEqual(try Data(contentsOf: url), Data([1, 2, 3, 4]))
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate] as? Date, modified)
+        let raw = try String(contentsOf: disk.directory(scope: scope).appendingPathComponent("index.json"), encoding: .utf8)
+        XCTAssertFalse(raw.contains("SECRET"))
+    }
+
     func testExactLegacyCacheMigratesToStableVersionWithoutDownloadingAndSurvivesRelaunch() async throws {
         let directory = try root(); defer { try? FileManager.default.removeItem(at: directory) }
         let disk = MusicCachePersistence(root: directory), scope = "server/account-a"
@@ -52,11 +114,11 @@ import ArrifyCore
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         return url
     }
-    private func media(id: Int = 1, bytes: Int = 4, revision: String = "v1") throws -> MediaItem {
+    private func media(id: Int = 1, bytes: Int = 4, revision: String = "v1", title: String = "Local song") throws -> MediaItem {
         let raw: [String: Any] = ["track_id": id, "source_revision": revision, "profile": "original",
             "state": "ready", "size_bytes": bytes, "mime_type": "audio/wav", "duration_seconds": 30,
             "url": "/api/v1/stream/1?native_grant=SECRET", "url_expires": 999999999,
-            "track": ["id": id, "title": "Local song", "artist": "Artist", "album": "Album",
+            "track": ["id": id, "title": title, "artist": "Artist", "album": "Album",
                       "artwork": "/cover?grant=SECRET"]]
         let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
         return try decoder.decode(MediaItem.self, from: JSONSerialization.data(withJSONObject: raw))

@@ -997,6 +997,12 @@
           "title": {
             "type": "string"
           },
+          "release_year": {
+            "type": "integer",
+            "minimum": 1900,
+            "maximum": 2099,
+            "description": "Optional recording year for playback displays. Omitted when unknown. The title remains unchanged."
+          },
           "artist": {
             "type": "string"
           },

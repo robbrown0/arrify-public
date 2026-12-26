@@ -1,0 +1,5 @@
+# Optional, development-only dependencies for export_sonos_brand.py.
+cairosvg==2.9.1
+Pillow==13.0.0
+fonttools==4.69.1
+brotli==1.2.1

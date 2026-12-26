@@ -487,3 +487,383 @@ class MethodIdentityGuards(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class PartitionedReuseGuards(unittest.TestCase):
+    """Release 89 retains whole all-app jobs and adds all eight current UI jobs."""
+    summary = staticmethod(ReuseGuards.summary)
+    get = ReuseGuards.get
+    verify = ReuseGuards.verify
+    rehash = ReuseGuards.rehash
+
+    def setUp(self):
+        ReuseGuards.setUp(self)
+        apps = self.manifest['native'][:2]
+        required = ['Record Apple toolchain', 'Test API contracts',
+                    'Compile simulator tests before booting the runtime', 'Warm the selected simulator',
+                    'Require sustained stable host load before XCTest', 'Qualify app and UI regressions',
+                    'Verify packaged Siri shortcuts and voice assets', 'Preserve simulator build and test results']
+        for e in apps:
+            e['appExecution'] = 'all-app-with-recovery-ui'
+            e['jobName'] = f"qualify ({e['device']}, targeted, all)"
+            job = self.jobs[e['job']]
+            job['name'] = e['jobName']
+            names = list(required)
+            if e['device'] == 'iPhone':
+                names += ['Build for physical devices without signing', 'Verify archive capability preservation']
+            job['steps'] = [{'name': name, 'conclusion': 'success'} for name in names]
+            log = '2026-12-21T01:00:00Z ' + TESTED + '\nXcode_27.1.app\n'
+            log += "Test Suite 'ArrifyCoreTests.xctest' passed at NOW\n" + self.summary(1)
+            log += '** TEST BUILD SUCCEEDED **\n'
+            log += "Test Suite 'ArrifyUITests.xctest' passed at NOW\n" + self.summary(4)
+            log += "Test Suite 'ArrifyAppTests.xctest' passed at NOW\n" + self.summary(2)
+            log += '** TEST EXECUTE SUCCEEDED **\n'
+            self.logs[e['job']] = log
+            self.rehash(e)
+        entries = list(apps)
+        for index, (device, part) in enumerate((d, p) for d in ('iPhone', 'iPad') for p in range(4)):
+            jid = 1000 + index
+            chosen = self.cases[part::4]
+            skipped = reuse.PHONE_SKIPS & set(chosen) if device == 'iPhone' else set()
+            name = f'qualify ({device}, ui, {part})'
+            self.jobs[jid] = {'id': jid, 'run_id': 100, 'name': name, 'status': 'completed', 'conclusion': 'success',
+                              'steps': [{'name': 'Qualify app and UI regressions', 'conclusion': 'success'}]}
+            log = '2026-12-21T01:00:00Z ' + TESTED + '\nXcode_27.1.app\n** TEST BUILD SUCCEEDED **\n'
+            for case in chosen:
+                suite, method = case.split('/')
+                state = 'skipped' if case in skipped else 'passed'
+                log += f"Test Case '-[ArrifyUITests.{suite} {method}]' started.\n"
+                log += f"Test Case '-[ArrifyUITests.{suite} {method}]' {state} (1.000 seconds).\n"
+            log += self.summary(len(chosen), len(skipped))
+            log += '** TEST EXECUTE SUCCEEDED **\n'
+            log += f'UI coverage verified: {len(chosen)}/{len(self.cases)} methods in shard {part + 1}/4\n'
+            self.logs[jid] = log
+            entries.append({'device': device, 'kind': 'ui', 'part': part, 'source': TESTED,
+                            'run': 100, 'job': jid, 'jobName': name, 'workflowHead': DRIVER,
+                            'workflow': '.github/workflows/ios-prototype.yml',
+                            'workflowSha256': reuse.digest(b'native workflow'), 'jobLogSha256': reuse.digest(log.encode())})
+        self.manifest.update(schema=4, build=89, native=entries)
+
+    def test_retains_real_complete_app_jobs_and_requires_all_four_ui_partitions(self):
+        receipt = self.verify()
+        self.assertEqual(len(receipt['jobs']), 12)
+        self.assertEqual(receipt['appMethodsPerDevice'], 2)
+        self.assertEqual(receipt['uiMethodsPerDevice'], 6)
+        self.assertEqual([j['coreMethods'] for j in receipt['jobs'][:2]], [1, 1])
+        self.assertEqual([j['methods'] for j in receipt['jobs'][:2]], [2, 2])
+
+    def test_missing_or_repeated_ui_partition_cannot_qualify(self):
+        original = copy.deepcopy(self.manifest)
+        for entries in (original['native'][:-1], original['native'][:-1] + [original['native'][-2]]):
+            self.manifest['native'] = entries
+            with self.assertRaisesRegex(reuse.EvidenceError, 'four-way native evidence roles'):
+                self.verify()
+
+    def test_four_targeted_ui_cases_never_replace_a_release_partition(self):
+        e = self.manifest['native'][2]
+        e.update(selectedCases=self.cases[:1])
+        with self.assertRaisesRegex(reuse.EvidenceError, 'whole successful'):
+            self.verify()
+
+    def test_failed_fragment_cannot_be_relabelled_successful(self):
+        self.manifest['native'][2]['jobConclusion'] = 'failure'
+        with self.assertRaisesRegex(reuse.EvidenceError, 'whole successful'):
+            self.verify()
+
+    def test_later_small_suite_cannot_hide_missing_complete_app_suite(self):
+        e = self.manifest['native'][0]
+        self.logs[e['job']] = self.logs[e['job']].replace('ArrifyAppTests.xctest', 'Unrelated.xctest')
+        self.rehash(e)
+        with self.assertRaisesRegex(reuse.EvidenceError, 'named app suite'):
+            self.verify()
+
+    def test_ipad_requires_its_own_successful_core_suite(self):
+        e = self.manifest['native'][1]
+        self.logs[e['job']] = self.logs[e['job']].replace('ArrifyCoreTests.xctest', 'Unrelated.xctest')
+        self.rehash(e)
+        with self.assertRaisesRegex(reuse.EvidenceError, 'Core tests'):
+            self.verify()
+
+    def test_skipped_app_execution_or_phone_device_build_is_rejected(self):
+        job = self.jobs[self.manifest['native'][0]['job']]
+        for name in ('Qualify app and UI regressions', 'Build for physical devices without signing'):
+            stage = next(s for s in job['steps'] if s['name'] == name)
+            stage['conclusion'] = 'skipped'
+            with self.assertRaisesRegex(reuse.EvidenceError, 'qualification stages'):
+                self.verify()
+            stage['conclusion'] = 'success'
+
+    def test_workflow_label_without_reviewed_app_execution_is_rejected(self):
+        self.manifest['native'][0].pop('appExecution')
+        with self.assertRaisesRegex(reuse.EvidenceError, 'app execution'):
+            self.verify()
+
+    def test_any_product_or_test_change_rejects_retained_results(self):
+        for path in ('ios/App/main.swift', 'ios/AppTests/Tests.swift', 'ios/Tests/CoreTests.swift', 'ios/UITests/Cases.swift'):
+            old = self.repository.files[TARGET][path]
+            self.repository.files[TARGET][path] += b'\n// changed input'
+            with self.assertRaisesRegex(reuse.EvidenceError, 'inputs changed'):
+                self.verify()
+            self.repository.files[TARGET][path] = old
+
+    def test_missing_case_or_unapproved_skip_is_rejected(self):
+        e = self.manifest['native'][-1]
+        self.logs[e['job']] = self.logs[e['job']].replace(' passed (1.000 seconds)', ' skipped (1.000 seconds)')
+        self.rehash(e)
+        with self.assertRaises(reuse.EvidenceError):
+            self.verify()
+
+    def test_job_logs_and_actual_checkout_remain_bound(self):
+        e = self.manifest['native'][0]
+        self.logs[e['job']] += '\nchanged'
+        with self.assertRaisesRegex(reuse.EvidenceError, 'log digest'):
+            self.verify()
+
+    def test_other_baseline_changes_remain_disallowed(self):
+        self.repository.files[TARGET]['web.js'] += b'changed'
+        with self.assertRaisesRegex(reuse.EvidenceError, 'baseline inputs changed'):
+            self.verify()
+
+    def test_ci_only_edits_and_reviewed_notes_preserve_input_equivalence(self):
+        self.repository.files[TARGET]['.github/workflows/ios-prototype.yml'] = b'ui scheduling only'
+        self.repository.files[TARGET]['docs/playback-release-year.md'] = b'cache evidence documentation'
+        self.repository.files[TARGET]['docs/releases/0.4.1-89.md'] = b'Release 89 notes'
+        self.verify()
+
+    def test_wrong_build_and_legacy_two_way_audits_are_rejected(self):
+        self.manifest['build'] = 88
+        with self.assertRaisesRegex(reuse.EvidenceError, 'partitioned release manifest'):
+            self.verify()
+        self.manifest['build'] = 89
+        e = self.manifest['native'][2]
+        self.logs[e['job']] = self.logs[e['job']].replace('shard 1/4', 'shard 1/2')
+        self.rehash(e)
+        with self.assertRaisesRegex(reuse.EvidenceError, 'runtime audit'):
+            self.verify()
+
+
+OLD_SIGN_IN_BODY = '    @MainActor func testSignInIsAccessibleAndDoesNotAutoplay() {\n        let app = XCUIApplication()\n        app.launchEnvironment["ARRIFY_UI_TESTING"] = "1"\n        app.launch()\n        XCTAssertTrue(app.textFields["serverAddress"].waitForExistence(timeout: 10))\n        XCTAssertTrue(app.textFields["username"].exists)\n        XCTAssertTrue(app.secureTextFields["password"].exists)\n        XCTAssertFalse(app.buttons["signIn"].isEnabled)\n        XCTAssertFalse(app.buttons["Pause"].exists)\n        let attachment = XCTAttachment(screenshot: app.screenshot())\n        attachment.name = "Arrify sign-in"; attachment.lifetime = .keepAlways\n        add(attachment)\n    }'
+NEW_SIGN_IN_BODY = '    @MainActor func testSignInIsAccessibleAndDoesNotAutoplay() {\n        let app = XCUIApplication()\n        app.launchEnvironment["ARRIFY_UI_TESTING"] = "1"\n        app.launch()\n        XCTAssertTrue(app.textFields["serverAddress"].waitForExistence(timeout: 10))\n        XCTAssertTrue(app.textFields["username"].exists)\n        XCTAssertTrue(app.secureTextFields["password"].exists)\n        let signIn = app.buttons["signIn"]\n        // Form materializes rows as they enter view. Reveal the disabled control\n        // on smaller screens and with larger text before checking its state.\n        for _ in 0..<3 where !signIn.exists { app.collectionViews.firstMatch.swipeUp() }\n        XCTAssertTrue(signIn.waitForExistence(timeout: 5))\n        XCTAssertFalse(signIn.isEnabled)\n        XCTAssertFalse(app.buttons["Pause"].exists)\n        let attachment = XCTAttachment(screenshot: app.screenshot())\n        attachment.name = "Arrify sign-in"; attachment.lifetime = .keepAlways\n        add(attachment)\n    }'
+
+
+class ReviewedSignInCaseGuards(unittest.TestCase):
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location('case_proof', Path(__file__).resolve().parents[1] / 'tools/testflight_case_evidence.py')
+        self.proof = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.proof)
+        self.repository = Repository()
+        for revision, body in ((TESTED, OLD_SIGN_IN_BODY), (TARGET, NEW_SIGN_IN_BODY)):
+            self.repository.files[revision][self.proof.FILE] = ('class LaunchTests: XCTestCase {\n' + body + '\n}\n').encode()
+        self.m = __import__('types').SimpleNamespace(**reuse.__dict__)
+
+    def test_only_reviewed_method_can_differ_for_other_retained_cases(self):
+        selected = ['LaunchTests/testOne']
+        self.assertEqual(self.proof.ui_inputs(self.m, self.repository, TESTED, selected),
+                         self.proof.ui_inputs(self.m, self.repository, TARGET, selected))
+        self.repository.files[TARGET]['ios/UITests/Cases.swift'] += b'\n// changed shared helper'
+        self.assertNotEqual(self.proof.ui_inputs(self.m, self.repository, TESTED, selected),
+                            self.proof.ui_inputs(self.m, self.repository, TARGET, selected))
+
+    def test_corrected_case_requires_actual_fresh_corrected_method(self):
+        with self.assertRaisesRegex(reuse.EvidenceError, 'fresh corrected source'):
+            self.proof.ui_inputs(self.m, self.repository, TESTED, [self.proof.CASE])
+        self.proof.ui_inputs(self.m, self.repository, TARGET, [self.proof.CASE])
+
+    def test_arbitrary_method_edit_is_not_an_unchanged_input(self):
+        self.repository.files[TARGET][self.proof.FILE] = self.repository.files[TARGET][self.proof.FILE].replace(b'XCTAssertFalse(signIn.isEnabled)', b'XCTAssertTrue(true)')
+        with self.assertRaisesRegex(reuse.EvidenceError, 'Unreviewed sign-in'):
+            self.proof.ui_inputs(self.m, self.repository, TARGET, ['LaunchTests/testOne'])
+
+    def test_changes_outside_reviewed_method_still_change_fingerprint(self):
+        selected = ['LaunchTests/testOne']
+        before = self.proof.ui_inputs(self.m, self.repository, TARGET, selected)
+        self.repository.files[TARGET][self.proof.FILE] += b'\nlet changedFixture = 1'
+        self.assertNotEqual(before, self.proof.ui_inputs(self.m, self.repository, TARGET, selected))
+
+    def fragment(self):
+        full = [self.proof.CASE, 'LaunchTests/testOne', 'LaunchTests/testTabletSearchKeepsHeaderAndPlayerVisible']
+        kept, skips = set(full) - {self.proof.CASE}, {full[-1]}
+        log = '** TEST BUILD SUCCEEDED **\n'
+        for case in full:
+            suite, method = case.split('/')
+            state = 'failed' if case == self.proof.CASE else 'skipped' if case in skips else 'passed'
+            log += f"Test Case '-[ArrifyUITests.{suite} {method}]' started.\n"
+            log += f"Test Case '-[ArrifyUITests.{suite} {method}]' {state} (1.000 seconds).\n"
+        log += 'Executed 3 tests, with 1 test skipped and 1 failure (0 unexpected)\n** TEST EXECUTE FAILED **\n'
+        return log, full, kept, skips
+
+    def test_failed_job_preserves_actual_failure_and_legitimate_phone_skip(self):
+        log, full, kept, skips = self.fragment()
+        self.assertEqual(self.proof.failed_case_fragment(self.m, log, full, kept, skips), skips)
+
+    def test_additional_failure_or_unapproved_skip_cannot_be_retained(self):
+        log, full, kept, skips = self.fragment()
+        for changed in (log.replace('testOne]\' passed', 'testOne]\' failed'),
+                        log.replace('testOne]\' passed', 'testOne]\' skipped')):
+            with self.assertRaises(reuse.EvidenceError):
+                self.proof.failed_case_fragment(self.m, changed, full, kept, skips)
+
+    def test_missing_start_or_terminal_case_cannot_contribute_coverage(self):
+        log, full, kept, skips = self.fragment()
+        for changed in (log.replace("Test Case '-[ArrifyUITests.LaunchTests testOne]' started.\n", ''),
+                        log.replace("Test Case '-[ArrifyUITests.LaunchTests testOne]' passed (1.000 seconds).\n", '')):
+            with self.assertRaises(reuse.EvidenceError):
+                self.proof.failed_case_fragment(self.m, changed, full, kept, skips)
+
+    def test_compiler_error_or_forged_successful_phase_is_rejected(self):
+        log, full, kept, skips = self.fragment()
+        for changed in (log + '\nApp.swift:12: error: compiler failure\n',
+                        log.replace('TEST EXECUTE FAILED', 'TEST EXECUTE SUCCEEDED'),
+                        log.replace('1 failure (0 unexpected)', '0 failures (0 unexpected)')):
+            with self.assertRaises(reuse.EvidenceError):
+                self.proof.failed_case_fragment(self.m, changed, full, kept, skips)
+
+    def focused_fixture(self):
+        source, jid, run_id = TARGET, 900, 901
+        log = '2026-12-24T00:00:00Z ' + source + '\nXcode_27.1.app\n** TEST BUILD SUCCEEDED **\n'
+        suite, method = self.proof.CASE.split('/')
+        log += f"Test Case '-[ArrifyUITests.{suite} {method}]' started.\nTest Case '-[ArrifyUITests.{suite} {method}]' passed (1.000 seconds).\n"
+        log += 'Executed 1 test, with 0 failures (0 unexpected)\n** TEST EXECUTE SUCCEEDED **\n'
+        e = dict(device='iPhone', kind='ui', part='sign-in', source=source, run=run_id, job=jid,
+                 jobName='qualify (iPhone, ui, all)', workflowHead=source, workflow='.github/workflows/ios-prototype.yml',
+                 workflowSha256=reuse.digest(b'focused workflow'), jobLogSha256=reuse.digest(log.encode()))
+        job = dict(id=jid, run_id=run_id, name=e['jobName'], status='completed', conclusion='success', steps=[{'name': name, 'conclusion':'success'} for name in ('Verify Siri metadata before simulator tests', 'Verify packaged Siri shortcuts and voice assets')])
+        run = dict(head_sha=source, path=e['workflow'], status='completed', conclusion='success',
+                   repository={'full_name':REPO}, head_repository={'full_name':REPO})
+        def get(path):
+            if path.startswith('git/commits/'):
+                return {'tree':{'sha':self.repository.tree(path.rsplit('/',1)[1])}}
+            if path.startswith('contents/'):
+                return {'encoding':'base64','content':base64.b64encode(b'focused workflow').decode()}
+            if path == 'actions/jobs/900':return job
+            if path == 'actions/runs/901':return run
+            raise AssertionError(path)
+        return e, job, run, log, get
+
+    def test_fresh_focused_job_requires_real_case_and_source_provenance(self):
+        e, job, run, log, get = self.focused_fixture()
+        item, cases = self.proof.inspect_ui(self.m, REPO, TARGET, e, self.repository, get, lambda _:log, [self.proof.CASE])
+        self.assertEqual(cases, {self.proof.CASE});self.assertEqual(item['methods'],1)
+        job['conclusion'] = 'failure'
+        with self.assertRaises(reuse.EvidenceError):
+            self.proof.inspect_ui(self.m, REPO, TARGET, e, self.repository, get, lambda _:log, [self.proof.CASE])
+
+    def test_focused_job_cannot_change_device_or_omit_real_execution(self):
+        e, job, run, log, get = self.focused_fixture()
+        e['device']='iPad'
+        with self.assertRaises(reuse.EvidenceError):
+            self.proof.inspect_ui(self.m, REPO, TARGET, e, self.repository, get, lambda _:log, [self.proof.CASE])
+        e['device']='iPhone';log=log.replace('TEST EXECUTE SUCCEEDED','TEST EXECUTE FAILED');e['jobLogSha256']=reuse.digest(log.encode())
+        with self.assertRaises(reuse.EvidenceError):
+            self.proof.inspect_ui(self.m, REPO, TARGET, e, self.repository, get, lambda _:log, [self.proof.CASE])
+
+    def test_complete_corrected_coverage_requires_fresh_case_on_both_devices(self):
+        cases=reuse.inventory(self.repository,TARGET,'ios/UITests',qualified=True);part=cases.index(self.proof.CASE)%4
+        entries=[]
+        for device in ('iPhone','iPad'):
+            entries.append(dict(device=device,kind='app',workflow='.github/workflows/ios-prototype.yml',appExecution='all-app-with-recovery-ui',job=len(entries)+1))
+            for index in range(4):
+                row=dict(device=device,kind='ui',part=index,run=100,workflow='.github/workflows/ios-prototype.yml',job=len(entries)+1)
+                if index==part:row['selectedCases']=sorted(set(cases[index::4])-{self.proof.CASE})
+                entries.append(row)
+            entries.append(dict(device=device,kind='ui',part='sign-in',run=200,workflow='.github/workflows/ios-prototype.yml',job=len(entries)+1))
+        manifest=dict(schema=5,version='0.4.1',build=89,native=entries,missingNativeRun=100,focusedNativeRun=200,baseline={'run':500})
+        def inspect(*args):
+            e=args[3];kept=e.get('selectedCases',[self.proof.CASE] if e.get('part')=='sign-in' else cases[e['part']::4]);return {'job':e['job']},set(kept)
+        def get(path):return {'tree':{'sha':self.repository.tree(path.rsplit('/',1)[1])}}
+        with patch.object(reuse,'inspect_job',return_value=({'job':0},set())),patch.object(reuse,'verify_baseline',return_value=[]),patch.object(self.proof,'inspect_ui',inspect):
+            receipt=self.proof.verify(reuse.__dict__,REPO,TARGET,manifest,get,lambda _:None,lambda _:None,self.repository)
+            self.assertEqual(receipt['uiMethodsPerDevice'],len(cases))
+            manifest['native']=entries[:-1]
+            with self.assertRaisesRegex(reuse.EvidenceError,'evidence roles'):
+                self.proof.verify(reuse.__dict__,REPO,TARGET,manifest,get,lambda _:None,lambda _:None,self.repository)
+
+
+class SimulatorMetadataFailureEvidenceGuards(unittest.TestCase):
+    setUp = ReviewedSignInCaseGuards.setUp
+    focused_fixture = ReviewedSignInCaseGuards.focused_fixture
+    def metadata_fixture(self):
+        e,job,run,_,base_get=self.focused_fixture()
+        old='0d5349cb7f40d64d65d91a68fc7e0e83a5a979e9'
+        self.repository.files[old]=copy.deepcopy(self.repository.files[TESTED])
+        cases=reuse.inventory(self.repository,TARGET,'ios/UITests',qualified=True);part=3;full=cases[part::4]
+        skips=reuse.PHONE_SKIPS&set(full)
+        log='2026-12-24T00:00:00Z '+old+'\nXcode_27.1.app\n** TEST BUILD SUCCEEDED **\n'
+        for case in full:
+            suite,method=case.split('/');state='skipped' if case in skips else 'passed'
+            log+=f"Test Case '-[ArrifyUITests.{suite} {method}]' started.\nTest Case '-[ArrifyUITests.{suite} {method}]' {state} (1.000 seconds).\n"
+        log+=ReuseGuards.summary(len(full),len(skips))+'** TEST EXECUTE SUCCEEDED **\n'
+        log+=f'UI coverage verified: {len(full)}/{len(cases)} methods in shard {part+1}/4\n'
+        log+='warning: Metadata extraction skipped, no AppIntents.framework dependency found\n'
+        log+="FileNotFoundError: [Errno 2] No such file: 'build/simulator/Arrify.app/Metadata.appintents/extract.actionsdata'\n"
+        e.update(source=old,workflowHead=old,part=part,jobName='qualify (iPhone, ui, 3)',jobConclusion='failure',nonTestFailure='missing-simulator-siri-metadata',selectedCases=full,jobLogSha256=reuse.digest(log.encode()))
+        job.update(name=e['jobName'],conclusion='failure',steps=[{'name':'Qualify app and UI regressions','conclusion':'success'},{'name':'Verify packaged Siri shortcuts and voice assets','conclusion':'failure'}]);run['head_sha']=old
+        def get(path):
+            if path.startswith('git/commits/'):return {'tree':{'sha':self.repository.tree(path.rsplit('/',1)[1])}}
+            return base_get(path)
+        return e,job,run,log,get,cases
+
+    def test_only_completed_ui_cases_can_survive_the_known_metadata_check_failure(self):
+        e,job,run,log,get,cases=self.metadata_fixture()
+        item,methods=self.proof.inspect_ui(self.m,REPO,TARGET,e,self.repository,get,lambda _:log,cases)
+        self.assertEqual(item['conclusion'],'failure')
+        self.assertEqual(item['failedChecks'],['simulator-siri-metadata-extraction'])
+        self.assertEqual(methods,set(e['selectedCases']))
+        self.assertNotIn('excludedFailures',item)
+
+    def test_another_failed_step_or_missing_extraction_signature_is_rejected(self):
+        e,job,run,log,get,cases=self.metadata_fixture()
+        job['steps'].append({'name':'Other guard','conclusion':'failure'})
+        with self.assertRaises(reuse.EvidenceError):self.proof.inspect_ui(self.m,REPO,TARGET,e,self.repository,get,lambda _:log,cases)
+        job['steps'].pop();log=log.replace('FileNotFoundError','ValueError');e['jobLogSha256']=reuse.digest(log.encode())
+        with self.assertRaises(reuse.EvidenceError):self.proof.inspect_ui(self.m,REPO,TARGET,e,self.repository,get,lambda _:log,cases)
+
+
+class IndependentMissingPhoneEvidenceGuards(unittest.TestCase):
+    def setUp(self):
+        spec=importlib.util.spec_from_file_location('case_proof',Path(__file__).resolve().parents[1]/'tools/testflight_case_evidence.py')
+        self.proof=importlib.util.module_from_spec(spec);spec.loader.exec_module(self.proof)
+        self.m=__import__('types').SimpleNamespace(**reuse.__dict__)
+        self.manifest=dict(missingNativeRun=100,focusedNativeRun=200,replacementPhoneRun=300)
+        self.job=dict(run_id=100,name='qualify (iPhone, ui, 0)',status='completed',conclusion='cancelled',runner_name='',steps=[])
+        self.notes=[{'message':'The job was not acquired by Runner of type hosted even after multiple attempts'}]
+    def get(self,path):return self.notes if path.startswith('check-runs/') else self.job
+    def test_independent_phone_job_is_bound_to_the_original_unexecuted_role(self):
+        self.assertEqual(self.proof.replacement_phone_admission(self.m,self.manifest,self.get),300)
+        for change in (dict(runner_name='Mac'),dict(steps=[{'name':'Test'}]),dict(conclusion='failure'),dict(name='qualify (iPad, ui, 0)'),dict(run_id=999)):
+            old=dict(self.job);self.job.update(change)
+            with self.assertRaises(reuse.EvidenceError):self.proof.replacement_phone_admission(self.m,self.manifest,self.get)
+            self.job=old
+    def test_unknown_cancellation_or_relabelled_run_cannot_replace_tests(self):
+        self.notes=[{'message':'User cancelled'}]
+        with self.assertRaises(reuse.EvidenceError):self.proof.replacement_phone_admission(self.m,self.manifest,self.get)
+        self.manifest['replacementPhoneRun']=200
+        with self.assertRaises(reuse.EvidenceError):self.proof.replacement_phone_admission(self.m,self.manifest,self.get)
+
+
+class IndependentCorrectedPhoneEvidenceGuards(unittest.TestCase):
+    def setUp(self):
+        spec=importlib.util.spec_from_file_location('case_proof',Path(__file__).resolve().parents[1]/'tools/testflight_case_evidence.py')
+        self.proof=importlib.util.module_from_spec(spec);spec.loader.exec_module(self.proof)
+        self.m=__import__('types').SimpleNamespace(**reuse.__dict__)
+        self.manifest=dict(missingNativeRun=100,focusedNativeRun=200,replacementPhoneRun=300,replacementFocusedPhoneRun=400)
+        self.job=dict(run_id=200,name='qualify (iPhone, ui, all)',status='completed',conclusion='failure',steps=[{'name':'Require sustained stable host load before XCTest','conclusion':'failure'},{'name':'Qualify app and UI regressions','conclusion':'skipped'}])
+        self.log='Simulator host load did not settle before the bounded XCTest admission deadline'
+    def verify(self):return self.proof.replacement_focused_phone_admission(self.m,self.manifest,lambda _:self.job,lambda _:self.log)
+    def test_fresh_case_requires_the_original_unexecuted_host_failure(self):
+        self.assertEqual(self.verify(),400)
+        for change in (dict(run_id=999),dict(name='qualify (iPad, ui, all)'),dict(status='in_progress'),dict(conclusion='success')):
+            old=dict(self.job);self.job.update(change)
+            with self.assertRaises(reuse.EvidenceError):self.verify()
+            self.job=old
+    def test_executed_unknown_or_another_failed_stage_cannot_be_replaced(self):
+        original=self.log
+        for log in ('Unknown failure',original+'\n** TEST EXECUTE FAILED **',original+"\nTest Case '-[ArrifyUITests.X testOne]' started."):
+            self.log=log
+            with self.assertRaises(reuse.EvidenceError):self.verify()
+        self.log=original;self.job['steps'].append({'name':'Other check','conclusion':'failure'})
+        with self.assertRaises(reuse.EvidenceError):self.verify()
+    def test_replacement_cannot_relabel_an_existing_evidence_run(self):
+        for value in (100,200,300,'400',0):
+            self.manifest['replacementFocusedPhoneRun']=value
+            with self.assertRaises(reuse.EvidenceError):self.verify()

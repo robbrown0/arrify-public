@@ -1261,7 +1261,12 @@ final class LaunchTests: XCTestCase {
         XCTAssertTrue(app.textFields["serverAddress"].waitForExistence(timeout: 10))
         XCTAssertTrue(app.textFields["username"].exists)
         XCTAssertTrue(app.secureTextFields["password"].exists)
-        XCTAssertFalse(app.buttons["signIn"].isEnabled)
+        let signIn = app.buttons["signIn"]
+        // Form materializes rows as they enter view. Reveal the disabled control
+        // on smaller screens and with larger text before checking its state.
+        for _ in 0..<3 where !signIn.exists { app.collectionViews.firstMatch.swipeUp() }
+        XCTAssertTrue(signIn.waitForExistence(timeout: 5))
+        XCTAssertFalse(signIn.isEnabled)
         XCTAssertFalse(app.buttons["Pause"].exists)
         let attachment = XCTAttachment(screenshot: app.screenshot())
         attachment.name = "Arrify sign-in"; attachment.lifetime = .keepAlways

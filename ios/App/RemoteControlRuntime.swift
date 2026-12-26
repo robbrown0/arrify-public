@@ -35,7 +35,7 @@ import Foundation
                 epoch: activity.attributes.ownerEpoch, command: command, nonce: nonce, proof: proof)
             guard let id = state.currentTrackId else { await activity.end(nil, dismissalPolicy: .immediate); return }
             let track = try await client.track(id)
-            await activity.update(ActivityContent(state: .init(title: String(track.title.prefix(100)), artist: String(track.artist.prefix(100)),
+            await activity.update(ActivityContent(state: .init(title: track.activityTitle, artist: String(track.artist.prefix(100)),
                 destination: String((state.output ?? activity.content.state.destination).prefix(80)), playing: state.playing,
                 updatedAt: Date().timeIntervalSince1970, artwork: activity.content.state.trackID == id ? activity.content.state.artwork : nil, trackID: id), staleDate: verificationStarted.addingTimeInterval(90)))
             let thumbnail = await ActivityThumbnail.load(api: client, trackID: id)

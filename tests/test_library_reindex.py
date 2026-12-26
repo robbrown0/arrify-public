@@ -24,6 +24,22 @@ class ReindexTests(unittest.TestCase):
     def tearDown(self):
         self.db.close();self.tmp.cleanup()
 
+    def test_release_year_follows_recording_evidence_and_file_version(self):
+        self.assertNotIn('release_year', self.lib.track(1))
+        self.lib.discovery.tags[1] = (1, {'year': 1985, 'date_source': 'original'})
+        self.lib.reindex()
+        self.assertEqual(self.lib.track(1)['release_year'], 1985)
+        self.lib.metadata = SimpleNamespace(snapshot=lambda: {
+            1: {'modified': 1, 'source': 'test', 'values': {'year': 1984}}})
+        self.lib.reindex()
+        self.assertEqual(self.lib.track(1)['release_year'], 1984)
+        self.assertEqual(self.lib.track(1)['title'], 'One')
+        self.db.execute('UPDATE tracks SET modified_ns=2 WHERE id=1')
+        self.lib.reindex()
+        self.assertNotIn('release_year', self.lib.track(1))
+        self.assertEqual(tuple(self.db.execute('SELECT title,relative_path FROM tracks').fetchone()),
+                         ('One', 'one.mp3'))
+
     def test_unchanged_refresh_preserves_derived_indexes(self):
         catalog=self.lib.radio_index;search=self.lib.search
         self.lib.discovery.page({'kind':'songs'});browse=self.lib.discovery.view()

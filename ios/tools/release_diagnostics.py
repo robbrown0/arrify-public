@@ -75,21 +75,29 @@ def qualification(path, source):
         if row.get("conclusion") in ("success", "failure"): job["conclusion"] = row["conclusion"]
         if row.get("conclusion") == "failure" and "selectedCases" not in row:
             raise ValueError("Failed job lacks retained case proof")
+        if row.get("failedChecks") and "selectedCases" not in row:
+            raise ValueError("Non-test failure lacks retained case proof")
         if "selectedCases" in row:
             selected = row["selectedCases"]
             excluded = row.get("excludedFailures", [])
             skipped = row.get("skippedMethods", [])
+            failed_checks = row.get("failedChecks", [])
             valid = lambda values: isinstance(values, list) and 0 < len(values) <= 200 and all(
                 isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9_]+/test[A-Za-z0-9_]+", v) for v in values) and len(set(values)) == len(values)
             valid_skips = isinstance(skipped, list) and (not skipped or valid(skipped))
             if (not valid(selected) or row.get("methods") != len(selected) or not valid_skips
                     or row.get("skips") != len(skipped) or not set(skipped) <= set(selected)):
                 raise ValueError("Invalid retained case proof")
-            if (row.get("conclusion") == "failure" or excluded) and (not valid(excluded) or set(selected) & set(excluded)):
+            metadata_failure = (failed_checks == ["simulator-siri-metadata-extraction"]
+                                and row.get("conclusion") == "failure" and not excluded)
+            if failed_checks and not metadata_failure:
+                raise ValueError("Unreviewed non-test failure proof")
+            if (row.get("conclusion") == "failure" or excluded) and not metadata_failure and (not valid(excluded) or set(selected) & set(excluded)):
                 raise ValueError("Failed job lacks excluded-case proof")
             job["selectedCases"] = sorted(selected)
             if skipped: job["skippedMethods"] = sorted(skipped)
             if excluded: job["excludedFailures"] = sorted(excluded)
+            if metadata_failure: job["failedChecks"] = failed_checks
         if re.fullmatch(r"[0-9a-f]{40}", row.get("checkout", "")):
             job["checkout"] = row["checkout"]
         if re.fullmatch(r"[A-Za-z0-9 (),_-]{1,100}", row.get("name", "")):

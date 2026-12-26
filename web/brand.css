@@ -111,6 +111,9 @@ body{font-size:var(--read-body);line-height:1.55}
 :root[data-text-size=large]{--read-body:17px;--read-caption:15px;--read-small:14px;--song-size:19px;--dock-song-size:17px;--expanded-song-size:clamp(31px,3vw,45px)}
 :root[data-text-size=largest]{--read-body:18px;--read-caption:16px;--read-small:15px;--song-size:22px;--dock-song-size:19px;--expanded-song-size:clamp(35px,3.3vw,49px)}
 .track-name,.track-table .track-name{font-size:var(--song-size);line-height:1.45}
+#now-title:has(.dock-song-name){display:flex}
+#now-title .dock-song-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#now-title .dock-song-name+span{flex:none;white-space:pre}
 #now-title{font-size:var(--dock-song-size)}
 .queue-track strong,.np-queue .queue-track strong,.np-up-next>.np-next-song{font-size:var(--song-size);line-height:1.45}
 .np-song-heading h1{font-size:var(--expanded-song-size);line-height:1.2}
@@ -502,9 +505,9 @@ dialog.action-dialog{width:min(480px,calc(100vw - 32px));padding:28px;box-sizing
 /* Keep the main page scrollable without a visible browser scroll rail. */
 @media screen{html,body{scrollbar-width:none;-ms-overflow-style:none}html::-webkit-scrollbar,body::-webkit-scrollbar{display:none;width:0;height:0}}
 
-/* Monochrome station marks on black, retaining official artwork proportions. */
+/* Full-color official channel covers fill the tile, including their backgrounds. */
 .photo-cover.channel-logo{background:#000}
-.photo-cover.channel-logo img{object-fit:contain;width:100%;height:100%;padding:14%;filter:grayscale(1) invert(1) brightness(1.5)}
+.photo-cover.channel-logo img{object-fit:cover;width:100%;height:100%;padding:0;filter:none}
 
 .channel-credit{margin:28px 0 0;color:var(--muted);font-size:var(--read-caption)}
 .channel-credit a{display:inline-flex;align-items:center;gap:8px;min-height:44px}

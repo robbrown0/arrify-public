@@ -11,6 +11,7 @@ import argparse
 import base64
 import hashlib
 import io
+import importlib.util
 import json
 from pathlib import Path
 import re
@@ -20,6 +21,8 @@ import zipfile
 
 MANIFEST_PATH = 'ios/qualification/build88-evidence.json'
 BASELINE_MANIFEST_PATH = 'ios/qualification/build88-baseline.json'
+PARTITIONED_MANIFEST_PATH = 'ios/qualification/build89-evidence.json'
+PARTITIONED_BASELINE_PATH = 'ios/qualification/build89-baseline.json'
 PHONE_SKIPS = frozenset({
     'LaunchTests/testTabletNewSearchLeavesPreviousDetail',
     'LaunchTests/testTabletSearchKeepsHeaderAndPlayerVisible',
@@ -36,8 +39,13 @@ REVIEWED_CASE_BODIES = frozenset({
     'd5225366b315b14eceb917b2af9ecd715f8b9b185ea525da29bce389357fcc86',
 })
 BASELINE_TOOLING = frozenset({
+    'tools/testflight_case_evidence.py',
     'tools/testflight_qualification.py', 'tools/testflight_evidence_reuse.py',
     'tests/test_testflight_qualification.py', 'tests/test_testflight_evidence_reuse.py',
+    # Presentation documentation is not copied into the runtime/test image.
+    'docs/playback-release-year.md',
+    # Build-specific notes are validated separately by the release guard suite.
+    'docs/releases/0.4.1-89.md',
 })
 CI_ONLY_TOOLS = frozenset('ios/tools/' + name for name in (
     'ci_simulator.py', 'wait_for_host.py', 'ui_test_shards.py',
@@ -208,6 +216,9 @@ def assert_role(entry):
     if entry['workflow'] == '.github/workflows/ios-prototype.yml':
         shard = 0 if entry['kind'] == 'app' else entry['part']
         expected = f"qualify ({entry['device']}, {entry['kind']}, {shard})"
+        if entry.get('appExecution') == 'all-app-with-recovery-ui':
+            require(role in {('iPhone', 'app', None), ('iPad', 'app', None)}, 'Invalid complete app role')
+            expected = f"qualify ({entry['device']}, targeted, all)"
     elif entry['workflow'] == '.github/workflows/apple-ui1-progress.yml':
         require(role == ('iPhone', 'ui', 1), 'Diagnostic device or suite differs')
         expected = 'ui1'
@@ -256,14 +267,17 @@ def passed_ui_fragment(log, run_cases, selected, excluded):
     return phases
 
 
-def inspect_job(repo, archive, entry, repository, get, logs, download, expected_cases, app_count, core_count):
+def inspect_job(repo, archive, entry, repository, get, logs, download, expected_cases, app_count, core_count,
+                ui_parts=2, strict_app=False):
     assert_role(entry)
     source = entry['source']
     assert_source(repository, get, source)
     kind = entry['kind']
-    chosen_inputs = entry.get('selectedCases', expected_cases[entry['part']::2]) if kind == 'ui' else None
-    source_fingerprint = selected_input_fingerprint(repository, source, kind, chosen_inputs)
-    require(source_fingerprint == selected_input_fingerprint(repository, archive, kind, chosen_inputs),
+    chosen_inputs = entry.get('selectedCases', expected_cases[entry['part']::ui_parts]) if kind == 'ui' else None
+    inputs = (lambda revision: fingerprint(repository.snapshot(revision), kind)) if strict_app else (
+        lambda revision: selected_input_fingerprint(repository, revision, kind, chosen_inputs))
+    source_fingerprint = inputs(source)
+    require(source_fingerprint == inputs(archive),
             'Product or selected test inputs changed')
     run = get(f"actions/runs/{entry['run']}")
     require(run['repository']['full_name'] == run['head_repository']['full_name'] == repo, 'Unexpected evidence repository')
@@ -319,14 +333,28 @@ def inspect_job(repo, archive, entry, repository, get, logs, download, expected_
     if kind == 'app':
         test_result(combined, app_count, 0)
         item.update(methods=app_count, skips=0)
-        if entry['device'] == 'iPhone':
+        if strict_app:
+            require(entry.get('appExecution') == 'all-app-with-recovery-ui', 'Unreviewed retained app selection')
+            required_steps = {
+                'Record Apple toolchain', 'Test API contracts',
+                'Compile simulator tests before booting the runtime', 'Warm the selected simulator',
+                'Require sustained stable host load before XCTest', 'Qualify app and UI regressions',
+                'Verify packaged Siri shortcuts and voice assets', 'Preserve simulator build and test results',
+            }
+            if entry['device'] == 'iPhone':
+                required_steps |= {'Build for physical devices without signing', 'Verify archive capability preservation'}
+            passed_steps = {step.get('name') for step in job['steps'] if step['conclusion'] == 'success'}
+            require(required_steps <= passed_steps, 'Missing complete app qualification stages')
+            summary = re.search(r"Test Suite 'ArrifyAppTests\.xctest' passed at [^\n]+\n(?:\S+Z\s+)?\s*Executed (\d+) tests, with 0 failures \(0 unexpected\)", combined)
+            require(summary and int(summary[1]) == app_count, 'Incomplete named app suite')
+        if entry['device'] == 'iPhone' or strict_app:
             summary = re.search(r"Test Suite 'ArrifyCoreTests\.xctest' passed at [^\n]+\n(?:\S+Z\s+)?\s*Executed (\d+) tests, with 0 failures \(0 unexpected\)", combined)
             require(summary and int(summary[1]) == core_count, 'Incomplete shared Core tests')
             item['coreMethods'] = core_count
         return item, set()
     require(entry['kind'] == 'ui' and entry['device'] in ('iPhone', 'iPad')
-            and entry['part'] in (0, 1), 'Invalid UI evidence selection')
-    selected = expected_cases[entry['part']::2]
+            and entry['part'] in range(ui_parts), 'Invalid UI evidence selection')
+    selected = expected_cases[entry['part']::ui_parts]
     if 'selectedCases' in entry:
         chosen = entry['selectedCases']
         require(entry['part'] == 1 and chosen
@@ -363,7 +391,7 @@ def inspect_job(repo, archive, entry, repository, get, logs, download, expected_
     skipped = len(PHONE_SKIPS & set(selected)) if entry['device'] == 'iPhone' else 0
     skips = test_result(combined, len(selected), skipped, cases=selected)
     require(skips == (PHONE_SKIPS & set(selected) if entry['device'] == 'iPhone' else set()), 'Unexpected UI skips')
-    audit = f"UI coverage verified: {len(selected)}/{len(expected_cases)} methods in shard {entry['part'] + 1}/2"
+    audit = f"UI coverage verified: {len(selected)}/{len(expected_cases)} methods in shard {entry['part'] + 1}/{ui_parts}"
     require(audit in job_log or audit in combined, 'Missing original UI runtime audit')
     item.update(methods=len(selected), skips=skipped, skippedMethods=sorted(skips))
     if 'artifact' in entry:
@@ -373,7 +401,14 @@ def inspect_job(repo, archive, entry, repository, get, logs, download, expected_
 
 def verify(repo, source, manifest, get, logs, download, repository=None):
     repository = repository or GitRepository()
+    if manifest.get('schema') == 5:
+        spec = importlib.util.spec_from_file_location('case_proof', Path(__file__).with_name('testflight_case_evidence.py'))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module.verify(globals(), repo, source, manifest, get, logs, download, repository)
     tree = assert_source(repository, get, source)
+    if manifest.get('schema') == 4:
+        return verify_partitioned(repo, source, manifest, get, logs, download, repository, tree)
     require(manifest.get('schema') in (1, 2, 3) and manifest.get('version') == '0.4.1' and manifest.get('build') == 88,
             'Unexpected evidence manifest')
     cases = inventory(repository, source, 'ios/UITests', qualified=True)
@@ -431,6 +466,49 @@ def verify(repo, source, manifest, get, logs, download, repository=None):
             'appMethodsPerDevice': app_count, 'evidenceManifestSha256': digest(json.dumps(manifest, sort_keys=True).encode())}
 
 
+def verify_partitioned(repo, source, manifest, get, logs, download, repository, tree):
+    """Keep whole successful app jobs and require every current four-way UI case.
+
+    This schema accepts no failed fragments, selected-case exceptions, or changed
+    tests. A targeted workflow is app evidence only when its named complete app
+    and Core suites passed; its four UI cases do not replace any release shard.
+    """
+    require(manifest.get('version') == '0.4.1' and manifest.get('build') == 89,
+            'Unexpected partitioned release manifest')
+    cases = inventory(repository, source, 'ios/UITests', qualified=True)
+    app_count = len(inventory(repository, source, 'ios/AppTests'))
+    core_count = len(inventory(repository, source, 'ios/Tests'))
+    entries = manifest['native']
+    roles = [(e['device'], e['kind'], e.get('part')) for e in entries]
+    expected = {(d, 'app', None) for d in ('iPhone', 'iPad')} | {
+        (d, 'ui', p) for d in ('iPhone', 'iPad') for p in range(4)}
+    require(len(roles) == len(set(roles)) == 10 and set(roles) == expected,
+            'Missing or duplicate four-way native evidence roles')
+    require(len({e['job'] for e in entries}) == 10, 'Evidence job reused for multiple roles')
+    require(all(e['workflow'] == '.github/workflows/ios-prototype.yml'
+                and not any(key in e for key in ('fragments', 'selectedCases', 'excludedFailures', 'jobConclusion', 'artifact'))
+                for e in entries), 'Partitioned evidence requires whole successful standard jobs')
+    require(all(e['run'] == manifest['missingNativeRun'] for e in entries if e['kind'] == 'ui'),
+            'Four-way UI run differs from manifest')
+    require(all(e.get('appExecution') == 'all-app-with-recovery-ui' for e in entries if e['kind'] == 'app')
+            and all('appExecution' not in e for e in entries if e['kind'] == 'ui'), 'Invalid app execution declaration')
+    covered = {'iPhone': set(), 'iPad': set()}
+    evidence = []
+    for entry in entries:
+        item, methods = inspect_job(repo, source, entry, repository, get, logs, download,
+                                    cases, app_count, core_count, ui_parts=4, strict_app=True)
+        require(not methods & covered[entry['device']], 'Duplicate UI coverage')
+        covered[entry['device']].update(methods)
+        evidence.append(item)
+    require(all(methods == set(cases) for methods in covered.values()), 'Incomplete device UI coverage')
+    evidence.extend(verify_baseline(repo, source, manifest['baseline'], get, logs, repository))
+    return {'source': source, 'tree': tree, 'native_run': manifest['missingNativeRun'],
+            'baseline_run': manifest['baseline']['run'], 'jobs': evidence,
+            'verification': 'unchanged-product-and-test-inputs-four-ui-partitions',
+            'uiMethodsPerDevice': len(cases), 'appMethodsPerDevice': app_count,
+            'evidenceManifestSha256': digest(json.dumps(manifest, sort_keys=True).encode())}
+
+
 def verify_baseline(repo, source, baseline, get, logs, repository=None, only_kind=None):
     repository = repository or GitRepository()
     require(only_kind in (None, 'server', 'web'), 'Invalid baseline selection')
@@ -475,6 +553,8 @@ def main():
     parser.add_argument('--baseline-manifest')
     parser.add_argument('--baseline-kind', choices=('server', 'web'))
     parser.add_argument('--baseline-run', type=int, required=True)
+    parser.add_argument('--build-number', type=int)
+    parser.add_argument('--app-version')
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
     require(re.fullmatch('[0-9a-f]{40}', args.source or ''), 'Expected full source SHA')
@@ -490,20 +570,25 @@ def main():
         return json.loads(api(path))
     read_log = lambda job: api(f'actions/jobs/{job}/logs').decode()
     if args.baseline_manifest:
-        require(args.baseline_manifest == BASELINE_MANIFEST_PATH and args.baseline_kind, 'Unexpected baseline evidence selection')
+        require(args.baseline_manifest in (BASELINE_MANIFEST_PATH, PARTITIONED_BASELINE_PATH) and args.baseline_kind, 'Unexpected baseline evidence selection')
         repository = GitRepository()
         require(subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=repository.root, text=True).strip() == args.source,
                 'Baseline check checkout differs from tested source')
         manifest = json.loads(blob(get, args.source, args.baseline_manifest))
-        require(manifest.get('schema') == 1 and manifest.get('version') == '0.4.1' and manifest.get('build') == 88
+        expected_build = 89 if args.baseline_manifest == PARTITIONED_BASELINE_PATH else 88
+        require(manifest.get('schema') == 1 and manifest.get('version') == '0.4.1' and manifest.get('build') == expected_build
                 and manifest['baseline']['run'] == args.baseline_run, 'Unexpected baseline manifest')
         jobs = verify_baseline(args.repo, args.source, manifest['baseline'], get, read_log, repository, args.baseline_kind)
         result = {'source': args.source, 'tree': repository.tree(args.source), 'baseline_run': args.baseline_run,
                   'verification': 'unchanged-baseline-inputs', 'jobs': jobs}
     else:
-        require(args.manifest == MANIFEST_PATH and args.native_run is not None, 'Unexpected committed evidence path')
+        require(args.manifest in (MANIFEST_PATH, PARTITIONED_MANIFEST_PATH) and args.native_run is not None, 'Unexpected committed evidence path')
         subprocess.run(['git', 'merge-base', '--is-ancestor', args.source, 'origin/main'], cwd=GitRepository().root, check=True)
         manifest = json.loads(blob(get, args.source, args.manifest))
+        require((args.manifest == PARTITIONED_MANIFEST_PATH) == (manifest.get('schema') in (4, 5)), 'Manifest path/schema mismatch')
+        if manifest.get('schema') in (4, 5):
+            require(args.build_number == manifest['build'] and args.app_version == manifest['version'],
+                    'Requested release differs from committed qualification')
         require(manifest['missingNativeRun'] == args.native_run and manifest['baseline']['run'] == args.baseline_run, 'Workflow inputs differ from manifest')
         result = verify(args.repo, args.source, manifest, get, read_log,
                         lambda artifact: api(f'actions/artifacts/{artifact}/zip'))

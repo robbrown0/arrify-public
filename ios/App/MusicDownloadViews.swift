@@ -17,7 +17,7 @@ struct DownloadedUpNextView: View {
                         ForEach(Array(queue.upcoming.enumerated()), id: \.element.key) { offset, song in
                             Button { Task { await playback.send("queue_jump", index: queue.index + 1 + offset) } } label: {
                                 HStack { songRow(song); Spacer(); Image(systemName: "checkmark.circle.fill").foregroundStyle(.green) }
-                            }.buttonStyle(.plain).accessibilityLabel("Play queued \(song.track.title)")
+                            }.buttonStyle(.plain).accessibilityLabel("Play queued \(song.track.playbackTitle)")
                                 .contextMenu {
                                     Button("Play next", systemImage: "text.line.first.and.arrowtriangle.forward") {
                                         Task { await playback.send("reorder", from: offset, to: 0) }
@@ -44,7 +44,8 @@ struct DownloadedUpNextView: View {
     }
     private func songRow(_ song: DownloadedSong) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(song.track.title).lineLimit(2)
+            Text(song.track.playbackTitle).lineLimit(2)
+                .truncationMode(song.track.releaseYear == nil ? .tail : .middle)
             Text(song.track.artist).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
         }.accessibilityElement(children: .combine)
     }
@@ -223,7 +224,7 @@ struct MusicDownloadDetail: View {
             if model.musicDownloads.isReady(song) {
                 Button { Task { await model.playback.playDownloaded(collection, startingKey: song.key) } } label: {
                     songMetadata(song, number: number)
-                }.buttonStyle(.plain).accessibilityLabel("Play \(song.track.title), \(song.track.artist)")
+                }.buttonStyle(.plain).accessibilityLabel("Play \(song.track.playbackTitle), \(song.track.artist)")
                     .accessibilityValue("Downloaded")
             } else { songMetadata(song, number: number) }
             Group {
@@ -246,7 +247,8 @@ struct MusicDownloadDetail: View {
             Text(number, format: .number).font(.subheadline).monospacedDigit().foregroundStyle(.secondary)
                 .frame(minWidth: 20).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
-                Text(song.track.title).foregroundStyle(.primary).lineLimit(2)
+                Text(song.track.playbackTitle).foregroundStyle(.primary).lineLimit(2)
+                    .truncationMode(song.track.releaseYear == nil ? .tail : .middle)
                 if !song.track.artist.isEmpty { Text(song.track.artist).font(.subheadline).foregroundStyle(.secondary).lineLimit(1) }
             }
             Spacer(minLength: 8)

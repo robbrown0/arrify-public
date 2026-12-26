@@ -138,7 +138,8 @@ def groups(tree, seed):
             raise ValueError('Invalid Sonos group.')
         identities.add(ip)
         suffix = ' + ' + str(len(members) - 1) if len(members) > 1 else ''
-        result.append({'address': ip, 'name': name[:80 - len(suffix)] + suffix})
+        result.append({'address': ip, 'name': name[:80 - len(suffix)] + suffix,
+                       'coordinator': coordinator})
     if not seen or not result or len(result) > MAX_PLAYERS:
         raise ValueError('Unverified Sonos household.')
     return tuple(result)

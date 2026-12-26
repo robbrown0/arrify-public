@@ -251,6 +251,9 @@ def queue_page(listening, uid, request_path):
         for index in range(offset, min(len(ids), offset + limit)):
             try: track = listening.p.lib.track(ids[index])
             except ValueError: continue
-            items.append({'index': index, 'track': {k: track.get(k) for k in ('id','title','artist','album','artwork')}})
+            item = {k: track.get(k) for k in ('id','title','artist','album','artwork')}
+            if 'release_year' in track:
+                item['release_year'] = track['release_year']
+            items.append({'index': index, 'track': item})
         return {'revision': current, 'total': len(ids), 'items': items,
                 'next_offset': offset + limit if offset + limit < len(ids) else None}

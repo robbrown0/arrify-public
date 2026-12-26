@@ -346,3 +346,26 @@ class NativeSymbolicationTests(unittest.TestCase):
 
 
 if __name__ == '__main__': unittest.main()
+
+
+class NonTestFailureRetentionTests(unittest.TestCase):
+    def test_preserves_failed_metadata_check_and_completed_test_cases(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/'qualification.json'
+            row=dict(job=9,conclusion='failure',methods=1,skips=0,selectedCases=['LaunchTests/testPassed'],failedChecks=['simulator-siri-metadata-extraction'])
+            path.write_text(json.dumps(dict(source=SOURCE,tree='b'*40,jobs=[row])))
+            result=retention.qualification(path,SOURCE)['jobs'][0]
+            self.assertEqual(result['conclusion'],'failure')
+            self.assertEqual(result['selectedCases'],row['selectedCases'])
+            self.assertEqual(result['failedChecks'],row['failedChecks'])
+            self.assertNotIn('excludedFailures',result)
+
+    def test_unknown_mislabelled_or_unproved_non_test_failure_is_rejected(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/'qualification.json'
+            original=dict(job=9,conclusion='failure',methods=1,skips=0,selectedCases=['LaunchTests/testPassed'],failedChecks=['simulator-siri-metadata-extraction'])
+            variants=[dict(original,failedChecks=['signing']),dict(original,conclusion='success'),dict(original,excludedFailures=['LaunchTests/testOther'])]
+            missing=dict(original);missing.pop('selectedCases');variants.append(missing)
+            for row in variants:
+                path.write_text(json.dumps(dict(source=SOURCE,tree='b'*40,jobs=[row])))
+                with self.assertRaises(ValueError):retention.qualification(path,SOURCE)

@@ -13,7 +13,7 @@ import os
 import time
 from urllib.parse import parse_qs, urlencode, urlparse
 from .native_auth import NativeError
-from .native_library import selection, track
+from .native_library import selection, media_track
 from .media_identity import source_revision
 from .media_type import original_mime, audio_mime
 from .errors import CatalogError
@@ -73,7 +73,7 @@ class NativeMusicDownloads:
                 stat=os.stat(filename);identity=source_revision(filename,stat)
                 if stat.st_size<=0:raise ValueError('Empty media')
                 token=self.grant(uid,family['id'],expires,tid,identity)
-                items.append({'track_id':tid,'track':track({**dict(row),'id':tid,'artwork':'/api/v1/artwork/'+str(tid)}),
+                items.append({'track_id':tid,'track':media_track(self.s.library,tid,row),
                               'source_revision':identity,'size_bytes':stat.st_size,'mime_type':original_mime(filename,row['mime_type']),
                               'duration_seconds':self.s.native_media.duration(filename,identity),
                               'url':self.AUDIO+str(tid)+'?'+urlencode({'download_grant':token}),'url_expires':expires})

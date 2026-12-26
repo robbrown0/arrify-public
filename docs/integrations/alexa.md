@@ -161,6 +161,12 @@ callback state, native ownership, listening history or playback queues.
 
 ### Optional Sonos queue continuity
 
+The separate experimental `"sonos_owned_queues": true` option uses account-owned,
+non-default Sonos queues for the first track and subsequent metadata. It implies
+coordinator discovery and replaces the next-URI compatibility controller. See
+[owned queue behavior and qualification](alexa-sonos-owned-queues.md) before
+enabling it. It remains off by default pending actual spoken-path acceptance.
+
 For name-independent coverage on the server's LAN, use:
 
 ```json
@@ -189,6 +195,15 @@ current item, a valid linked account, an unambiguous destination and fresh finis
 evidence. Discovery does not extend control to other sources or users' queues.
 This is a LAN compatibility path; an internet-hosted server cannot discover a
 customer's private network. A native Sonos service is needed for that experience.
+
+Local continuity handoffs include parser-confirmed track duration in native
+metadata when available. One bounded metadata worker reads only authorized queue
+occurrences, and controls wait at most 150 ms for it. A delayed result refreshes
+the upcoming item's metadata without advancing the queue or recording listening.
+Source and account authorization are checked again after metadata work. Missing
+or invalid duration is omitted. This does not change the first AudioPlayer track's
+handoff eligibility, establish the Sonos app's Now Playing display, or supply a
+registered-service provider badge.
 
 Some Sonos Alexa renderers acknowledge track completion but do not fetch the
 next `AudioPlayer.ENQUEUE` item. This differs from an Echo playing through its
@@ -338,3 +353,47 @@ or console access is needed to change and submit that draft.
 Deployment, account-linking configuration and certification assets are generated
 from the tested skill package; client secrets belong only in private configuration.
 The integration stays disabled until its publisher/client configuration is installed.
+
+### Native Sonos handoff for finite music
+
+With the existing opted-in native Sonos handoff enabled and an authenticated
+account/household receipt available, a fresh custom-skill Play for a song,
+artist, album or playlist can now use the same native source as a channel.
+The custom skill still sends its initial AudioPlayer response; the server must
+observe that exact item actually playing on the verified receiver before it
+can spend the one-use handoff permission. Missing proof preserves ordinary
+Alexa playback. Restart, polling, stale Started events and ambiguous control
+replies never authorize a fresh takeover or a retransmission.
+
+A finite handoff snapshots the already-authorized Alexa selection, including
+its original order, initial shuffle intent and any repeated recordings. An
+initially shuffled selection starts on the exact already-selected occurrence
+in the original order, with renderer shuffle enabled; disabling shuffle
+therefore restores natural ordering. Ordered starts clear a previous repeat
+or shuffle mode. Initial mode writes also consume a durable one-use intent. Each occurrence has a
+different stable ID. Finite windows end explicitly; stations continue extending.
+The original track and observed position are used for the initial native load.
+Track title, artist, album, artwork and confirmed duration travel in the native
+Cloud Queue metadata. Existing account and household security checks apply to
+every request. Both the originating Alexa family and native Sonos family must
+remain valid.
+
+Alexa Next, Previous, Pause, Resume, Stop and Start Over control the verified
+native source after takeover. Finite shuffle and loop commands read the actual
+renderer mode, preserve the other mode, consume a durable intent before sending
+SetPlayMode, and confirm by observation. The Sonos player owns these modes;
+Arrify does not also shuffle or loop a separate Alexa queue. Channels disable
+finite shuffle/repeat policies. Unknown modes or a changed source fail closed.
+The existing Alexa `repeat` action restarts the current song; `loop_on/off`
+controls queue repetition. Sonos-app seeking and repeat-one are permitted by
+finite playback policies, subject to actual renderer/UI qualification.
+
+Queue visibility and controls depend on the Sonos app and renderer. This change
+supplies finite Cloud Queue windows and skip-to-item policy; it does not add
+Sonos queue-editing APIs or claim that every app exposes an editable queue for
+this source. Arrify's personal-playlist editor still prevents duplicate track
+entries; the playback path preserves repeats already present in a resolved
+collection. Metadata/software tests do not establish physical UI acceptance.
+
+This path is independent of the native Alexa Music Lambda relay. It requires
+no AWS deployment, native-provider speech routing or uploaded Amazon catalog.

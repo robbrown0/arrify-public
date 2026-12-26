@@ -93,6 +93,17 @@ class RemoteMediaTests(unittest.TestCase):
             with self.assertRaises(NativeError): self.remote.dispatch(self.grant,data)
         with self.assertRaises(NativeError): self.remote.create(self.uid,self.login['access_token'],dict(id='bad',owner_device_id='player',owner_epoch=3,nonce='fake',proof='fake'))
 
+    def test_remote_display_year_does_not_change_title_or_play_identity(self):
+        self.bind()
+        self.state['track']['release_year'] = 1985
+        first = self.remote.dispatch(self.grant, dict(action='read', **self.proof('status')))
+        self.assertEqual(first['title'], 'Song (1985)')
+        self.assertEqual(self.state['track']['title'], 'Song')
+        del self.state['track']['release_year']
+        second = self.remote.dispatch(self.grant, dict(action='read', **self.proof('status')))
+        self.assertEqual(second['title'], 'Song')
+        self.assertEqual(first['playID'], second['playID'])
+
     def test_verified_read_preserves_changed_owner_output_without_track_change(self):
         self.bind()
         self.state['listening']['output']='AirPlay'

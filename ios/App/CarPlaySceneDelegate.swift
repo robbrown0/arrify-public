@@ -560,7 +560,7 @@ import UIKit
                   row("Shuffle",symbol:"shuffle") { await $0.playMusic(source,shuffle:true) }]
         let selected=Array(page.items.dropFirst(start).prefix(count))
         let trackRows=selected.map { track in
-            row(track.title,detail:track.artist,symbol:"music.note") { await $0.playMusic(source,track:track.id) }
+            row(track.playbackTitle,detail:track.artist,symbol:"music.note") { await $0.playMusic(source,track:track.id) }
         }
         rows += trackRows
         if start>0 { rows.append(row("Previous songs",symbol:"chevron.left") { [weak template] owner in

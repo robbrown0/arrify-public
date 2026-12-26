@@ -7,6 +7,14 @@ on:
     paths: ['ios/**', '.github/workflows/ios*.yml']
   workflow_dispatch:
     inputs:
+      sign_in_accessibility_only:
+        description: Verify only sign-in accessibility and no-autoplay on both devices
+        type: boolean
+        default: false
+      ui_qualification_only:
+        description: Complete four UI partitions on both devices; retains separately verified app results
+        type: boolean
+        default: false
       music_continuity_only:
         description: EOF clock rollback, downloaded ownership admission, playing-row timer and long music presets; full qualification remains separate
         type: boolean
@@ -102,7 +110,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: ios-${{ github.ref }}
+  group: ios-${{ github.ref }}${{ inputs.sign_in_accessibility_only && '-sign-in-accessibility' || '' }}
   cancel-in-progress: true
 jobs:
   qualify:
@@ -111,8 +119,8 @@ jobs:
       max-parallel: 3
       matrix:
         device: ${{ fromJSON((inputs.ipad_only || inputs.volume_alignment_only) && '["iPad"]' || '["iPhone","iPad"]') }}
-        suite: ${{ fromJSON((inputs.music_transport_only || inputs.identification_presentation_only || inputs.queue_interaction_only || inputs.diagnostic_share_only || inputs.album_grid_only || inputs.book_ui_only || inputs.book_shelf_recovery_only) && '["ui"]' || (inputs.music_continuity_only || inputs.download_presentation_only || inputs.playback_priority_only || inputs.search_keyboard_only || inputs.remote_reliability_only || inputs.carplay_only || inputs.book_artwork_only || inputs.cache_recovery_only || inputs.music_startup_only || inputs.book_controls_only || inputs.book_paging_only || inputs.volume_alignment_only || inputs.navigation_refresh_only || inputs.read_recovery_only || inputs.audiobooks_only) && '["targeted"]' || '["app","ui"]') }}
-        shard: ${{ fromJSON((inputs.music_continuity_only || inputs.music_transport_only || inputs.identification_presentation_only || inputs.download_presentation_only || inputs.queue_interaction_only || inputs.playback_priority_only || inputs.search_keyboard_only || inputs.diagnostic_share_only || inputs.remote_reliability_only || inputs.carplay_only || inputs.book_artwork_only || inputs.album_grid_only || inputs.book_ui_only || inputs.book_shelf_recovery_only || inputs.cache_recovery_only || inputs.music_startup_only || inputs.book_controls_only || inputs.book_paging_only || inputs.volume_alignment_only || inputs.navigation_refresh_only || inputs.read_recovery_only || inputs.audiobooks_only) && '["all"]' || '["0","1","2","3"]') }}
+        suite: ${{ fromJSON((inputs.sign_in_accessibility_only || inputs.ui_qualification_only || inputs.music_transport_only || inputs.identification_presentation_only || inputs.queue_interaction_only || inputs.diagnostic_share_only || inputs.album_grid_only || inputs.book_ui_only || inputs.book_shelf_recovery_only) && '["ui"]' || (inputs.music_continuity_only || inputs.download_presentation_only || inputs.playback_priority_only || inputs.search_keyboard_only || inputs.remote_reliability_only || inputs.carplay_only || inputs.book_artwork_only || inputs.cache_recovery_only || inputs.music_startup_only || inputs.book_controls_only || inputs.book_paging_only || inputs.volume_alignment_only || inputs.navigation_refresh_only || inputs.read_recovery_only || inputs.audiobooks_only) && '["targeted"]' || '["app","ui"]') }}
+        shard: ${{ fromJSON((inputs.sign_in_accessibility_only || inputs.music_continuity_only || inputs.music_transport_only || inputs.identification_presentation_only || inputs.download_presentation_only || inputs.queue_interaction_only || inputs.playback_priority_only || inputs.search_keyboard_only || inputs.diagnostic_share_only || inputs.remote_reliability_only || inputs.carplay_only || inputs.book_artwork_only || inputs.album_grid_only || inputs.book_ui_only || inputs.book_shelf_recovery_only || inputs.cache_recovery_only || inputs.music_startup_only || inputs.book_controls_only || inputs.book_paging_only || inputs.volume_alignment_only || inputs.navigation_refresh_only || inputs.read_recovery_only || inputs.audiobooks_only) && '["all"]' || '["0","1","2","3"]') }}
         exclude:
           - { suite: app, shard: '1' }
           - { suite: app, shard: '2' }
@@ -156,7 +164,9 @@ jobs:
         run: |
           DEVICE=$(xcrun simctl list devices available -j | python3 ios/tools/ci_simulator.py --family "$DEVICE_FAMILY" --runtime "$SIMULATOR_RUNTIME")
           xcrun simctl shutdown all
-          xcodebuild -jobs 1 -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator CODE_SIGNING_ALLOWED=NO -parallel-testing-enabled NO build-for-testing
+          xcodebuild -jobs 1 -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator CODE_SIGNING_ALLOWED=NO -parallel-testing-enabled NO ENABLE_DEBUG_DYLIB=NO build-for-testing
+      - name: Verify Siri metadata before simulator tests
+        run: python3 ios/tools/verify_siri_metadata.py build/simulator/Build/Products/Debug-iphonesimulator/Arrify.app
       - name: Warm the selected simulator
         timeout-minutes: 5
         env:
@@ -200,6 +210,7 @@ jobs:
         if: matrix.suite != 'app'
         env:
           DEVICE_FAMILY: ${{ matrix.device }}
+          SIGN_IN_ACCESSIBILITY_ONLY: ${{ inputs.sign_in_accessibility_only }}
           QUEUE_INTERACTION_ONLY: ${{ inputs.queue_interaction_only }}
           VOLUME_ONLY: ${{ inputs.volume_alignment_only }}
           UI_SHARD: ${{ matrix.shard }}
@@ -226,6 +237,9 @@ jobs:
         run: |
           DEVICE=$(xcrun simctl list devices available -j | python3 ios/tools/ci_simulator.py --family "$DEVICE_FAMILY" --runtime "$SIMULATOR_RUNTIME")
           ONLY_TESTS=(-only-testing:ArrifyUITests)
+          if [ "$SIGN_IN_ACCESSIBILITY_ONLY" = "true" ]; then
+            ONLY_TESTS=(-only-testing:ArrifyUITests/LaunchTests/testSignInIsAccessibleAndDoesNotAutoplay)
+          fi
           mkdir -p build
           if [ "$QUEUE_INTERACTION_ONLY" = "true" ]; then
             ONLY_TESTS=(-only-testing:ArrifyUITests/LaunchTests/testLargeQueueLoadsEveryOccurrenceAtVisiblePageBoundaries)
