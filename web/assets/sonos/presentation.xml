@@ -3,6 +3,7 @@
   <PresentationMap type="Search">
     <Match>
       <SearchCategories>
+        <Category id="all" mappedId="all"/>
         <Category id="artists" mappedId="artists"/>
         <Category id="albums" mappedId="albums"/>
         <Category id="tracks" mappedId="tracks"/>

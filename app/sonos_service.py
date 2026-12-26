@@ -12,6 +12,7 @@ from xml.etree import ElementTree as E
 from .playlists import Playlists
 from .sonos_auth import SonosAuth, SonosAuthError
 from .sonos_media import SonosMedia
+from .sonos_search import CATEGORIES as SEARCH_CATEGORIES, page as search_page
 
 SOAP = 'http://schemas.xmlsoap.org/soap/envelope/'
 NS = 'http://www.sonos.com/Services/1.1'
@@ -102,7 +103,16 @@ def reply(action, data):
     response = E.SubElement(body, '{' + NS + '}' + action + 'Response')
     # This notification's response has an empty complexType in the Sonos WSDL.
     if action != 'reportAccountAction':
-        element(response, action + 'Result', data)
+        if action == 'search' and '_search_order' in data:
+            # The All category mixes object types. Preserve its page order in
+            # XML instead of regrouping collections and tracks by dictionary key.
+            result = E.SubElement(response, '{' + NS + '}searchResult')
+            for key in ('index', 'count', 'total'):
+                element(result, key, data[key])
+            for key, row in data['_search_order']:
+                element(result, key, row)
+        else:
+            element(response, action + 'Result', data)
     return E.tostring(root, encoding='utf-8', xml_declaration=True)
 
 
@@ -294,7 +304,7 @@ class SonosService:
             row.get('artwork'), row.get('artworks'), self.curated_ids(row)], separators=(',', ':')))
             for row in self.curated_collections()]
         fingerprints = {'catalog': [getattr(self.s.library, 'last_refresh_success', None), len(self.s.library.tracks),
-                                    'browse-presentation:4', curated],
+                                    'browse-presentation:5', curated],
                         'favorites': [[(p['id'], p['edit_revision']) for p in self.visible_playlists(user).values()],
                                       self.radio.channels(user)]}
         result = {}
@@ -321,14 +331,14 @@ class SonosService:
     def browse(self, user, ident, index=0, count=100, recursive=False, term=None):
         if type(index) is not int or type(count) is not int or not 0 <= index <= 1000000 or not 1 <= count <= 100:
             raise ValueError('Choose a bounded Sonos page.')
+        if term is not None and ident in dict(SEARCH_CATEGORIES):
+            return search_page(self, user, ident, term, index, count)
         entries, tracks = [], False
         rows = []
         if ident == 'root':
             entries = [self.folder(key, title, kind) for key, title, kind in ROOT_COLLECTIONS]
         elif ident == 'search':
-            entries = [{'id': key, 'itemType': 'search', 'title': title} for key, title in
-                       (('tracks', 'Songs'), ('artists', 'Artists'), ('albums', 'Albums'),
-                        ('playlists', 'Playlists'), ('stations', 'Stations'))]
+            entries = [{'id': key, 'itemType': 'search', 'title': title} for key, title in SEARCH_CATEGORIES]
         elif ident in ('artists', 'albums'):
             rows = self.rows()
             kind = ident[:-1]
@@ -491,6 +501,10 @@ class SonosService:
                         raise ValueError('Invalid Sonos search.')
                     result = self.browse(user, args.get('id', 'root'), int(args.get('index', '0')),
                                          int(args.get('count', '100')), args.get('recursive') in ('true', '1'), term)
+                    if action == 'search':
+                        category = args.get('id') if args.get('id') in dict(SEARCH_CATEGORIES) else 'scoped'
+                        LOG.warning('Sonos SMAPI search: category=%s count=%d total=%d client=%s',
+                                    category, result['count'], result['total'], client if client in CLIENT_TYPES else 'other')
                 elif action == 'getLastUpdate':
                     result = self.last_update(user)
                 elif action == 'getUserInfo':

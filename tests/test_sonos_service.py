@@ -200,8 +200,63 @@ class SonosServiceTests(SonosFixture):
         categories = {node.findtext('{' + NS + '}id') for node in root.findall('.//{' + NS + '}mediaCollection')}
         presentation = E.parse(Path(__file__).resolve().parents[1] / 'web/assets/sonos/presentation.xml')
         mappings = {node.get('id'): node.get('mappedId') for node in presentation.findall('.//Category')}
-        self.assertEqual(categories, {'artists', 'albums', 'tracks', 'playlists', 'stations'})
+        self.assertEqual(categories, {'all', 'artists', 'albums', 'tracks', 'playlists', 'stations'})
         self.assertEqual(mappings, {key: key for key in categories})
+
+    def test_track_and_all_search_match_punctuation_typos_and_artist_tokens_without_playback(self):
+        from app.search import Search
+        self.library.tracks[1].update(title="Don't You (Forget About Me)", artist='Simple Minds',
+                                      album='The Best of Simple Minds', release_year=1985)
+        self.library.search = Search(list(self.library.tracks.values()), [], [])
+        queries = ("Don't You (Forget About Me)", 'Dont you forget about me',
+                   'Don’t you forget about me', 'Forget about me dont you',
+                   'Dont you forgte about me', 'Simple Minds dont you forget about me')
+        with patch.object(self.service, 'rows', side_effect=AssertionError('Track search must reuse the published index')):
+            for query in queries:
+                with self.subTest(query=query):
+                    status, root = self.call('search', {'id':'tracks', 'term':query})
+                    self.assertEqual(status,200)
+                    self.assertEqual(self.find(root,'total'),'1')
+                    self.assertEqual(self.find(root,'title'),"Don't You (Forget About Me) (1985)")
+        status, root = self.call('search', {'id':'all','term':'Dont you forget about me'})
+        self.assertEqual(status,200)
+        self.assertEqual(self.find(root,'total'),'1')
+        self.assertEqual(self.find(root,'title'),"Don't You (Forget About Me) (1985)")
+        self.assertNotIn('_search_order',E.tostring(root,encoding='unicode'))
+        self.assertEqual(self.a.db.execute('SELECT count(*) FROM history').fetchone()[0],0)
+        self.assertEqual(self.a.db.execute('SELECT count(*) FROM sonos_radio_sessions').fetchone()[0],0)
+        with self.assertLogs('app.sonos_service',level='WARNING') as logged:
+            self.call('search',{'id':'tracks','term':'Dont you forget about me'})
+        text='\n'.join(logged.output)
+        self.assertIn('category=tracks count=1 total=1',text)
+        for private in ('Dont you forget about me',self.login['token'],self.login['key'],self.household):
+            self.assertNotIn(private,text)
+
+    def test_all_search_mixed_results_have_stable_cross_page_order_and_counts(self):
+        for tid in (1,2):
+            self.library.tracks[tid].update(title='Match Song '+str(tid),artist='Match Artist',
+                                          artist_id='match-artist',album='Match Album',album_id='match-album')
+        Playlists(self.a,self.library).edit(self.uid,{'name':'Match Playlist','track_ids':[1]})
+        self.library.music=SimpleNamespace(playlist_definitions=[{'slug':'match-station','name':'Match Station'}],
+                                          collection_section=lambda slug:'channels')
+        self.a.db.execute('INSERT INTO station_preferences(user_id,items,revision) VALUES(?,?,?)',
+                          (self.uid,json.dumps([{'slug':'match-station'}]),1))
+        def entries(root):
+            result=root.find('.//{'+NS+'}searchResult')
+            return [(n.tag,n.findtext('{'+NS+'}id')) for n in result
+                    if n.tag in ('{'+NS+'}mediaCollection','{'+NS+'}mediaMetadata')]
+        status, root=self.call('search',{'id':'all','term':'match','count':100})
+        self.assertEqual(status,200)
+        whole=entries(root);self.assertEqual(len(whole),6)
+        self.assertEqual(self.find(root,'total'),'6')
+        paged=[]
+        for index in range(6):
+            status, root=self.call('search',{'id':'all','term':'match','index':index,'count':1})
+            self.assertEqual(status,200);self.assertEqual(self.find(root,'count'),'1')
+            self.assertEqual(self.find(root,'total'),'6');paged.extend(entries(root))
+        self.assertEqual(paged,whole);self.assertEqual(len(set(paged)),6)
+        _, empty=self.call('search',{'id':'all','term':'match','index':6,'count':1})
+        self.assertEqual(self.find(empty,'count'),'0');self.assertEqual(entries(empty),[])
 
     def test_browser_link_polling_has_documented_faults_then_retries_successfully(self):
         status, root = self.call('getAppLink', {'householdId': self.household})
@@ -331,6 +386,9 @@ class SonosServiceTests(SonosFixture):
             self.assertEqual(status, 200)
             self.assertEqual(self.find(missing, 'total'), '0')
             self.assertEqual(programs(missing), [])
+        status, all_results = self.call('search', {'id':'all','term':'the'})
+        self.assertEqual(status,200)
+        self.assertEqual([row[1] for row in programs(all_results)],['The Bridge','The Spectrum'])
         self.assertEqual(self.a.db.execute('SELECT count(*) FROM speaker_queues').fetchone()[0], 0)
         self.assertEqual(self.a.db.execute('SELECT count(*) FROM history').fetchone()[0], 0)
         for term in ('', 'a' * 201):

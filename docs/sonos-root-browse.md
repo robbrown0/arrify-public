@@ -34,6 +34,26 @@ unused registrations through Sonos' Content Services account management; deletin
 server-side families does not remove their picker entries. Preserve the working
 registration and its favorites during cleanup.
 
+## Search
+
+SMAPI song search shares the published local search index used by Arrify's native
+and web players. Apostrophes, parentheses, case and accents are normalized;
+existing token/prefix matching and bounded typo tolerance apply. Displayed release
+years do not alter canonical titles or search identity. Search requires no external
+catalog lookup or media-file read and creates no playback queue or history.
+
+The advertised categories are `all`, `artists`, `albums`, `tracks`, `playlists`
+and `stations`. The `all` response mixes those existing content types with stable
+combined pagination. Personal/shared playlist access, curated visibility and
+selected/hidden stations use the same policies as browse. Artwork grants are
+created only for the returned page.
+
+For integrations configured in the Sonos developer portal, verify Search
+Capabilities lists the supported category IDs. Enable category **All** with mapped
+ID `all` to use Sonos's recommended combined search. Existing individual category
+IDs remain supported. Deploy the backend and updated presentation map before
+saving or submitting a portal change. Existing account links need not be recreated.
+
 Sources:
 
 - [Add root browse](https://docs.sonos.com/docs/add-root-browse)
@@ -41,3 +61,4 @@ Sources:
 - [Configure display types](https://docs.sonos.com/docs/configure-display-types)
 - [Root browse errors and token refresh](https://docs.sonos.com/docs/root-browse-errors-and-token-refresh)
 - [Remove a content service account](https://support.sonos.com/en-gb/article/remove-a-content-service-account-from-sonos)
+- [Sonos search categories and Universal Search](https://docs.sonos.com/docs/add-search)
