@@ -49,6 +49,27 @@ class ReindexTests(unittest.TestCase):
         self.assertIs(self.lib.discovery.view(),browse)
         self.assertIs(self.lib.radio.pools['sentinel'],catalog)
 
+    def test_audited_recording_date_preserves_compilation_edition_and_catalog_identity(self):
+        from app.recording_dates import identity
+        self.db.execute("INSERT INTO track_metadata(track_id,year,source_type,confidence,file_modified_ns,updated_at) VALUES(1,'2001','embedded',95,1,1)")
+        self.lib.reindex()
+        before=dict(self.lib.track(1))
+        result=dict(policy=1,state='verified',modified=1,identity=identity(before),year=1985,
+                    original_release_date='1985-02-19',confidence=95,
+                    recording_id='12345678-1234-1234-1234-123456789abc',
+                    source='https://musicbrainz.org/recording/12345678-1234-1234-1234-123456789abc')
+        self.lib.metadata=SimpleNamespace(snapshot=lambda:{},date_audit=SimpleNamespace(snapshot=lambda:{1:result}))
+        self.lib.reindex()
+        track=self.lib.track(1)
+        self.assertEqual(track['release_year'],1985)
+        self.assertEqual(track['edition_year'],2001)
+        self.assertEqual(self.lib.albums[track['album_id']]['year'],'2001')
+        self.assertEqual((track['id'],track['title'],track['album_id']),(before['id'],before['title'],before['album_id']))
+        self.assertEqual(self.db.execute('SELECT year FROM track_metadata WHERE track_id=1').fetchone()[0],'2001')
+        self.db.execute('UPDATE tracks SET modified_ns=2 WHERE id=1')
+        self.lib.reindex()
+        self.assertNotIn('release_year',self.lib.track(1))
+
     def test_changed_track_and_removed_track_replace_indexes(self):
         old=self.lib.discovery.view()
         self.db.execute("UPDATE tracks SET title='New title' WHERE id=1")
