@@ -143,7 +143,7 @@ class RecordingDateAudit:
             tag_modified, tag = tags.get(tid, (None, {}))
             if tag_modified != modified: tag = {}
             item['before'] = dict(display_year=_year(track.get('release_year')), edition_year=_year(track.get('edition_year')),
-                                  researched_year=_year(track.get('catalog_year')), source=track.get('catalog_metadata_source'),
+                                  researched_year=_year(track.get('catalog_year')), source=track.get('recording_date_manual_source',track.get('catalog_metadata_source')),
                                   embedded_date_source=tag.get('date_source'), embedded_year=_year(tag.get('year')))
             old = self.results.get(tid, {})
             if (old.get('state') == 'verified' and old.get('modified') == modified
@@ -251,7 +251,7 @@ class RecordingDateAudit:
                 if proposed.get('confidence', 0) >= 95 and recording_hint(proposed.get('url')) == candidate:
                     hint = candidate
             if not hint and override.get('modified') == item['modified'] and override.get('confidence', 0) >= 95:
-                hint = recording_hint(override.get('source'))
+                hint = recording_hint(override.get('year_source',override.get('source')))
             if not hint: hint = item.get('prior_recording_id')
             if not isinstance(hint, str) or not MBID.fullmatch(hint): hint = None
             tag = TinyTag.get(filename, duration=True, image=False)
@@ -259,7 +259,7 @@ class RecordingDateAudit:
             if not proposal or not proposal.get('auto') or not _year(proposal.get('original_release_date')):
                 # A provider outage is handled below. An identity/date ambiguity
                 # cannot be converted to a guessed year by an album-date fallback.
-                retain_manual = override.get('confidence') == 100 and bool(override.get('source'))
+                retain_manual = self.metadata.is_manual_year(item['id'])
                 self.save({**item, 'state': 'review', 'reason': reason, 'withhold': not retain_manual}, publish=not retain_manual)
                 return True
             if (os.stat(filename).st_mtime_ns != item['modified']
@@ -268,7 +268,8 @@ class RecordingDateAudit:
                 self.save({**item, 'state': 'stale', 'reason': 'Recording changed during verification.'})
                 return True
             year = _year(proposal['original_release_date'])
-            if (override.get('modified') == item['modified'] and override.get('confidence') == 100
+            with self.metadata.lock: override = dict(self.metadata.overrides.get(item['id'], {}))
+            if (override.get('modified') == item['modified'] and self.metadata.is_manual_year(item['id'],override)
                     and _year(override.get('values', {}).get('year')) not in (None, year)):
                 self.save({**item, 'state': 'review', 'reason': 'Recording date conflicts with an existing manually verified source.',
                            'withhold': False, 'proposal': proposal}, publish=False)

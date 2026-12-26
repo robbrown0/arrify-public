@@ -116,6 +116,7 @@ class Library:
         overrides = self.metadata.snapshot() if hasattr(self, 'metadata') else {}
         date_audit = getattr(getattr(self, 'metadata', None), 'date_audit', None)
         audited_dates = date_audit.snapshot() if date_audit else {}
+        manual_years = self.metadata.manual_recording_years() if hasattr(getattr(self, 'metadata', None), 'manual_recording_years') else set()
         tags = {}
         if hasattr(self, 'discovery'):
             with self.discovery.lock:
@@ -156,6 +157,9 @@ class Library:
                 if values.get('genres'): t['catalog_genres'] = values['genres']
                 if values.get('year'):
                     t['catalog_year'] = values['year']; t['year'] = str(values['year']); t['catalog_date_source'] = 'researched'
+                    if t['id'] in manual_years:
+                        t['recording_date_manual_override'] = True
+                        t['recording_date_manual_source'] = override.get('year_source',override.get('source'))
                 t['catalog_metadata_source'] = override['source']
             repair = cleanup.get('tracks',{}).get(str(t['id']))
             if (repair and repair['modified_ns'] == row['modified_ns']

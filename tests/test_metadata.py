@@ -62,6 +62,16 @@ class MetadataTests(unittest.TestCase):
         with self.assertRaises(ValueError):self.m.edit({'action':'accept','id':1,'revision':self.m.revision(j)})
     def test_keep_current_never_changes_catalog_and_no_requeue(self):
         j=self.proposal();self.m.edit({'action':'reject','id':1,'revision':self.m.revision(j)});self.assertEqual(self.m.overrides,{});self.assertEqual(self.m.enqueue(),0)
+
+    def test_genre_update_retains_manual_year_choice_and_its_source(self):
+        current={'modified':self.modified,'values':{'year':1984},'source':'https://label.example/original','confidence':100,'manual_year':True}
+        self.m.overrides[1]=current
+        j=self.pending()
+        j=self.m.save_job({**j,'state':'review','proposal':{'values':{'genres':['rock']},'url':'https://musicbrainz.org/recording/'+RID,'confidence':95}})
+        self.m.edit({'action':'accept','id':1,'revision':self.m.revision(j)},automatic=True)
+        self.assertTrue(self.m.is_manual_year(1))
+        self.assertEqual(self.m.overrides[1]['values']['year'],1984)
+        self.assertEqual(self.m.overrides[1]['year_source'],current['source'])
     def test_automatic_research_only_applies_strong_recording_metadata(self):
         j=self.pending()
         with patch('app.metadata.TinyTag.get',return_value=self.tag):self.m.research(j)

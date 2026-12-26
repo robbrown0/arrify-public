@@ -89,6 +89,20 @@ class Metadata:
     def snapshot(self):
         with self.lock:return dict(self.overrides)
 
+    def is_manual_year(self,tid,override=None):
+        from .release_year import _year
+        with self.lock:
+            current=self.overrides.get(tid,{}) if override is None else override
+            if not _year(current.get('values',{}).get('year')):return False
+            if current.get('confidence')==100 or current.get('manual_year') is True:return True
+            if current.get('manual_year') is False:return False
+            job=self.jobs.get(tid,{})
+            return (job.get('modified')==current.get('modified') and job.get('automatic') is False
+                    and (job.get('state')=='reverted' or job.get('state')=='applied' and 'year' in job.get('proposal',{}).get('values',{})))
+
+    def manual_recording_years(self):
+        with self.lock:return {tid for tid,value in self.overrides.items() if self.is_manual_year(tid,value)}
+
     def save_job(self,job):
         job={**job,'updated':int(time.time())}
         with contextlib.closing(self.connect()) as db:
@@ -250,7 +264,9 @@ class Metadata:
                 if os.stat(filename).st_mtime_ns!=job['modified']:raise ValueError('The file changed. Wait for a new scan.')
                 proposal=job['proposal'];values=proposal['values']
                 if not values or any(k not in ('genres','year','title','artist') for k in values):raise ValueError('Invalid metadata correction.')
-                result={'modified':job['modified'],'values':{**(current or {}).get('values',{}),**values},'source':proposal['url'],'confidence':proposal['confidence']};job['previous']=current;job['state']='applied'
+                manual_year=not automatic if 'year' in values else self.is_manual_year(tid,current or {})
+                year_source=proposal['url'] if 'year' in values else (current or {}).get('year_source',(current or {}).get('source'))
+                result={'modified':job['modified'],'values':{**(current or {}).get('values',{}),**values},'source':proposal['url'],'confidence':proposal['confidence'],'manual_year':manual_year,'year_source':year_source};job['previous']=current;job['state']='applied'
             elif action=='undo':result=job.get('previous');job['state']='reverted'
             else:result=current;job['state']='rejected'
             job['updated']=int(time.time());job['automatic']=automatic

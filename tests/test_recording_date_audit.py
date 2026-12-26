@@ -170,6 +170,26 @@ class RecordingDateAuditTests(unittest.TestCase):
         self.assertEqual(result['state'],'review');self.assertFalse(result['withhold'])
         self.assertEqual(self.m.overrides[1]['values'],{'year':1984,'genres':['rock']})
 
+    def test_legacy_manually_accepted_year_is_kept_even_without_confidence_100(self):
+        self.m.overrides[1]=dict(modified=self.modified,values={'year':1984},confidence=95,source='https://musicbrainz.org/recording/'+RID)
+        self.m.jobs[1]=dict(modified=self.modified,state='applied',automatic=False,proposal={'values':{'year':1984}})
+        result=self.run_audit()
+        self.assertEqual(result['state'],'review');self.assertFalse(result['withhold'])
+
+    def test_manual_date_chosen_during_lookup_is_not_replaced(self):
+        fetch=self.m.fetch
+        def edit_during_lookup(url):
+            self.m.overrides[1]=dict(modified=self.modified,values={'year':1984},confidence=95,manual_year=True,source='manual')
+            return fetch(url)
+        self.m.fetch=edit_during_lookup
+        result=self.run_audit()
+        self.assertEqual(result['state'],'review');self.assertFalse(result['withhold'])
+
+    def test_manual_presentation_precedes_a_previous_automated_audit(self):
+        shown=dict(self.track,catalog_year=1984,recording_date_manual_override=True,
+                   recording_date_source='recording-audit',recording_release_date='1985')
+        self.assertEqual(recording_year(shown,{}),1984)
+
     def test_existing_manual_rejection_is_not_silently_overridden(self):
         self.m.jobs[1]={'modified':self.modified,'state':'rejected'}
         result=self.run_audit()

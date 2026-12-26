@@ -66,6 +66,11 @@ class ReindexTests(unittest.TestCase):
         self.assertEqual(self.lib.albums[track['album_id']]['year'],'2001')
         self.assertEqual((track['id'],track['title'],track['album_id']),(before['id'],before['title'],before['album_id']))
         self.assertEqual(self.db.execute('SELECT year FROM track_metadata WHERE track_id=1').fetchone()[0],'2001')
+        self.lib.metadata.snapshot=lambda:{1:{'modified':1,'source':'manual','values':{'year':1984}}}
+        self.lib.metadata.manual_recording_years=lambda:{1}
+        self.lib.reindex()
+        self.assertEqual(self.lib.track(1)['release_year'],1984)
+        self.assertEqual(self.lib.albums[track['album_id']]['year'],'2001')
         self.db.execute('UPDATE tracks SET modified_ns=2 WHERE id=1')
         self.lib.reindex()
         self.assertNotIn('release_year',self.lib.track(1))
