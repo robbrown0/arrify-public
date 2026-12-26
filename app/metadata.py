@@ -266,8 +266,13 @@ class Metadata:
                 if os.stat(filename).st_mtime_ns!=job['modified']:raise ValueError('The file changed. Wait for a new scan.')
                 proposal=job['proposal'];values=proposal['values']
                 if not values or any(k not in ('genres','year','title','artist') for k in values):raise ValueError('Invalid metadata correction.')
-                manual_year=not automatic if 'year' in values else self.is_manual_year(tid,current or {})
-                year_source=proposal['url'] if 'year' in values else (current or {}).get('year_source',(current or {}).get('source'))
+                existing_manual=bool(current and current.get('modified')==job['modified'] and self.is_manual_year(tid,current))
+                if automatic and existing_manual and 'year' in values and values['year']!=current['values']['year']:
+                    self.save_job({**job,'reason':'Recording year conflicts with an existing manual choice; automatic correction was withheld.'})
+                    return {'ok':True,'state':'review'}
+                manual_year=existing_manual if automatic or 'year' not in values else True
+                keep_year_source='year' not in values or automatic and existing_manual
+                year_source=(current or {}).get('year_source',(current or {}).get('source')) if keep_year_source else proposal['url']
                 result={'modified':job['modified'],'values':{**(current or {}).get('values',{}),**values},'source':proposal['url'],'confidence':proposal['confidence'],'manual_year':manual_year,'year_source':year_source};job['previous']=current;job['state']='applied'
             elif action=='undo':result=job.get('previous');job['state']='reverted'
             else:result=current;job['state']='rejected'

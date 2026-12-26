@@ -76,6 +76,21 @@ class MetadataTests(unittest.TestCase):
         j=self.pending()
         with patch('app.metadata.TinyTag.get',return_value=self.tag):self.m.research(j)
         self.assertEqual(self.m.jobs[1]['state'],'applied');self.assertTrue(self.m.jobs[1]['automatic'])
+    def test_normal_automatic_research_cannot_replace_a_manual_year(self):
+        current={'modified':self.modified,'values':{'year':1984},'source':'https://label.example/original','confidence':95,'manual_year':True}
+        self.m.overrides[1]=current
+        j=self.proposal()
+        result=self.m.edit({'action':'accept','id':1,'revision':self.m.revision(j)},automatic=True)
+        self.assertEqual(result['state'],'review')
+        self.assertEqual(self.m.overrides[1],current)
+        self.assertFalse(self.m.changed)
+    def test_automatic_agreement_preserves_manual_year_provenance(self):
+        current={'modified':self.modified,'values':{'year':1967},'source':'https://label.example/original','confidence':95,'manual_year':True}
+        self.m.overrides[1]=current
+        j=self.proposal()
+        self.m.edit({'action':'accept','id':1,'revision':self.m.revision(j)},automatic=True)
+        self.assertTrue(self.m.is_manual_year(1))
+        self.assertEqual(self.m.overrides[1]['year_source'],current['source'])
     def test_verified_date_does_not_apply_artist_level_genre(self):
         self.record['genres']=[]
         job=self.pending()
