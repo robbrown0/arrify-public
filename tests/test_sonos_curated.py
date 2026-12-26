@@ -46,6 +46,23 @@ class SonosCuratedTests(SonosFixture):
     def find(root, key):
         return root.findtext('.//{' + NS + '}' + key)
 
+    def test_all_search_keeps_private_and_hidden_collections_out_and_only_mints_the_page(self):
+        with patch.object(self.service.playback,'media_url',wraps=self.service.playback.media_url) as mint:
+            status,root=self.call('search',{'id':'all','term':'mix','count':100})
+        self.assertEqual(status,200)
+        ids={node.findtext('{'+NS+'}id') for node in root.findall('.//{'+NS+'}mediaCollection')}
+        expected={self.service.object_id('curated',slug) for slug in ('z-mix','a-mix')}
+        expected.update(self.service.object_id('playlist',pid) for pid in (self.personal,self.shared))
+        self.assertEqual(ids,expected);self.assertEqual(mint.call_count,4)
+        for query in ('Other Private Mix','Hidden Mix','Legacy Snapshot'):
+            status,root=self.call('search',{'id':'all','term':query})
+            self.assertEqual(status,200);self.assertEqual(self.find(root,'total'),'0')
+        with patch.object(self.service.playback,'media_url',wraps=self.service.playback.media_url) as mint:
+            status,root=self.call('search',{'id':'all','term':'mix','index':1,'count':1})
+        self.assertEqual(status,200);self.assertEqual(self.find(root,'count'),'1')
+        self.assertEqual(mint.call_count,1)
+        self.assertNotIn('_art_tid',E.tostring(root,encoding='unicode'))
+
     def test_curated_playlists_and_moods_precede_personal_shared_playlists_in_source_order(self):
         status, root = self.call('getMetadata', {'id': 'playlists'})
         self.assertEqual(status, 200)
