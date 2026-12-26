@@ -122,11 +122,18 @@ jobs:
         run: |
           set -o pipefail
           python3 - <<'PYBOOTRECOVERY' 2>&1 | tee build/simulator-boot-recovery.log
-          import json,os,subprocess,sys
+          import json,os,subprocess,sys,uuid
           from pathlib import Path
           sys.path.insert(0,'ios/tools')
-          from ci_simulator import select_device
           from wait_for_host import read_load,wait_for_host
+
+          def selected_device(record,family,runtime):
+              assert isinstance(record,dict) and record.get('status')=='ready','Selected simulator preflight did not pass'
+              assert record.get('runtime')==runtime,'Selected simulator runtime changed'
+              name=record.get('device');udid=record.get('udid')
+              assert family in ('iPhone','iPad') and isinstance(name,str) and name.startswith(family+' '),'Selected simulator family changed'
+              assert isinstance(udid,str) and str(uuid.UUID(udid)).lower()==udid.lower(),'Selected simulator identity is invalid'
+              return dict(name=name,udid=udid)
 
           def recover_boot(device,wait,run,snapshot,events):
               events.append('initial-probe')
@@ -162,8 +169,8 @@ jobs:
           report=dict(status='checking',restartCompleted=False,events=[])
           try:
               assert not list(Path('build').glob('*Tests.xcresult')),'Simulator recovery cannot replay executed tests'
-              payload=json.loads(subprocess.check_output(['xcrun','simctl','list','devices','available','-j'],text=True,timeout=30))
-              device=select_device(payload,os.environ['DEVICE_FAMILY'],os.environ['SIMULATOR_RUNTIME'])
+              preflight=json.loads(Path('build/runner-preflight.json').read_text())
+              device=selected_device(preflight,os.environ['DEVICE_FAMILY'],os.environ['SIMULATOR_RUNTIME'])
               report.update(device=device['name'],udid=device['udid'],runtime=os.environ['SIMULATOR_RUNTIME'])
               report.update(recover_boot(device['udid'],wait,run,snapshot,report['events']))
               print('Simulator startup recovery complete; the unchanged final host gate must still pass.',flush=True)
