@@ -94,6 +94,9 @@ final class CatalogRotationTests: XCTestCase {
         XCTAssertTrue(app.navigationBars[title].waitForExistence(timeout: 10))
         let songTitle = "Album song \(id) — Long recording title for rotating album and artist details"
         let song = app.buttons["songRow-\(id)"]
+        // List mounts cells lazily. With the artwork header and playback footer
+        // visible, the first recording can start below the phone's viewport.
+        reveal(song, in: app)
         XCTAssertTrue(song.waitForExistence(timeout: 15), "The chosen album/artist must contain its own recording")
         let like = app.buttons["Add to Liked songs: \(songTitle)"]
         let unlike = app.buttons["Remove from Liked songs: \(songTitle)"]
@@ -116,7 +119,7 @@ final class CatalogRotationTests: XCTestCase {
         }
         for identifier in ["playCollection", "shuffleCollection"] {
             let control = app.buttons[identifier]
-            reveal(control, in: app)
+            reveal(control, in: app, missingAbove: true)
             XCTAssertTrue(control.isEnabled && control.isHittable)
         }
         let download = app.buttons["downloadMusicCollection"]
@@ -156,7 +159,7 @@ final class CatalogRotationTests: XCTestCase {
         reveal(submit, in: app); submit.tap()
     }
 
-    @MainActor private func reveal(_ element: XCUIElement, in app: XCUIApplication) {
+    @MainActor private func reveal(_ element: XCUIElement, in app: XCUIApplication, missingAbove: Bool = false) {
         for _ in 0..<10 {
             let frame = element.exists ? element.frame : .zero
             let window = app.frame
@@ -166,7 +169,9 @@ final class CatalogRotationTests: XCTestCase {
             let bottom = min(window.maxY - 70, keyboard.exists ? keyboard.frame.minY - 8 : window.maxY,
                              footer.exists ? footer.frame.minY - 8 : window.maxY)
             if !frame.isEmpty, frame.minY >= top, frame.maxY <= bottom, element.isHittable { return }
-            let down = !frame.isEmpty && frame.midY < top
+            // A recycled header has no frame; its known position is above the
+            // recording controls, whereas an unmounted song starts below it.
+            let down = frame.isEmpty ? missingAbove : frame.midY < top
             let x = window.minX + window.width * (UIDevice.current.userInterfaceIdiom == .pad ? 0.7 : 0.5)
             let start = app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: x, dy: top + (bottom-top) * (down ? 0.3 : 0.75)))
             let end = app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: x, dy: top + (bottom-top) * (down ? 0.75 : 0.3)))

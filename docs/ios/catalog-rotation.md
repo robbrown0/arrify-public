@@ -26,6 +26,11 @@ phone and tablet search keyboards, Albums grid/list, artist albums and All songs
 favorite/menu controls, collection actions, distinct selections and Back navigation.
 Debug fixtures remain excluded from Release builds.
 
+Detail-screen tests scroll past the artwork header before requiring the recording
+cell, and scroll back up for collection actions. Native List cells can be absent
+from the accessibility hierarchy until their part of the list is revealed; waiting
+without scrolling does not test whether that recording exists or remains usable.
+
 Full app and UI qualification on both devices remains mandatory before TestFlight
 upload. Swift syntax parsing on Linux is an additional check and does not replace
 an Apple SDK build or runtime validation. Physical iOS 27.3.1 acceptance is needed
