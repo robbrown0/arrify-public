@@ -21,13 +21,22 @@ final class CatalogRotationTests: XCTestCase {
         exerciseSongsRotation(playing: true, searching: true)
     }
 
-    @MainActor private func exerciseSongsRotation(playing: Bool, searching: Bool) {
+    @MainActor func testPopulatedSongsRotationAfterForegroundReturnKeepsNavigationResponsive() {
+        exerciseSongsRotation(playing: true, searching: false, populatedRows: true, foregroundReturn: true)
+    }
+
+    @MainActor private func exerciseSongsRotation(playing: Bool, searching: Bool,
+                                                  populatedRows: Bool = false, foregroundReturn: Bool = false) {
         XCUIDevice.shared.orientation = .portrait
         defer { XCUIDevice.shared.orientation = .portrait }
         let app = XCUIApplication()
         app.launchEnvironment["ARRIFY_UI_TESTING"] = "1"
         app.launchEnvironment["ARRIFY_UI_LONG_LIST"] = "1"
         if playing { app.launchEnvironment["ARRIFY_UI_ROW_PLAYBACK"] = "1" }
+        if populatedRows {
+            app.launchEnvironment["ARRIFY_UI_ROTATION_ROWS"] = "1"
+            app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryXXXL"]
+        }
         app.launch()
         XCTAssertTrue(app.textFields["username"].waitForExistence(timeout: 20))
         app.textFields["username"].tap(); app.textFields["username"].typeText("listener")
@@ -52,6 +61,10 @@ final class CatalogRotationTests: XCTestCase {
         }
         let sequence: [UIDeviceOrientation] = [.landscapeLeft, .portrait, .landscapeRight, .portrait]
         for cycle in 0..<3 {
+            if foregroundReturn {
+                XCUIDevice.shared.press(.home)
+                app.activate()
+            }
             for orientation in sequence {
                 XCUIDevice.shared.orientation = orientation
                 let ready = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
