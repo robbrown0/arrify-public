@@ -14,10 +14,7 @@ final class CatalogRotationTests: XCTestCase {
         exerciseSongsRotation(playing: true, searching: false)
     }
 
-    @MainActor func testSongsRotationWithSearchKeyboardKeepsNavigationResponsive() throws {
-        guard UIDevice.current.userInterfaceIdiom != .pad else {
-            throw XCTSkip("The iPhone Songs drawer owns this keyboard; iPad has a separate persistent search header.")
-        }
+    @MainActor func testSongsRotationWithSearchKeyboardKeepsNavigationResponsive() {
         exerciseSongsRotation(playing: true, searching: true)
     }
 
@@ -198,9 +195,17 @@ final class CatalogRotationTests: XCTestCase {
         XCTAssertTrue(songs.waitForExistence(timeout: 10)); songs.tap()
         let initial = app.buttons[playing ? "songRow-75" : "songRow-1"]
         XCTAssertTrue(initial.waitForExistence(timeout: 15))
+        let tablet = UIDevice.current.userInterfaceIdiom == .pad
+        let search = tablet ? app.textFields["tabletSearch"] : app.searchFields.firstMatch
         if searching {
-            let search = app.searchFields.firstMatch
             XCTAssertTrue(search.waitForExistence(timeout: 10)); search.tap(); search.typeText("Song")
+            if tablet {
+                // The persistent header moves to global Search. Select Songs
+                // there instead of testing the phone-only drawer on an iPad.
+                let scope = app.segmentedControls.buttons["Songs"]
+                XCTAssertTrue(scope.waitForExistence(timeout: 10)); scope.tap()
+                search.tap()
+            }
             XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 10))
         } else {
             // A real drag suspends automatic following and also exercises the
@@ -225,9 +230,9 @@ final class CatalogRotationTests: XCTestCase {
                 XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 12), .completed,
                                "Songs must survive rotation cycle \(cycle), orientation \(orientation.rawValue)")
                 if searching {
-                    XCTAssertTrue(app.searchFields.firstMatch.isHittable)
-                    app.searchFields.firstMatch.tap()
-                    app.searchFields.firstMatch.typeText(" ")
+                    XCTAssertTrue(search.isHittable)
+                    search.tap()
+                    search.typeText(" ")
                 } else {
                     let options = app.buttons["Library options"]
                     XCTAssertTrue(options.isHittable); options.tap()
@@ -238,11 +243,12 @@ final class CatalogRotationTests: XCTestCase {
                 }
             }
         }
-        if searching { app.searchFields.firstMatch.typeText("\n") }
+        if searching { search.typeText("\n") }
         let shot = XCTAttachment(screenshot: app.screenshot())
         shot.name = "Songs after twelve rotations; playing=\(playing), searching=\(searching)"
         shot.lifetime = .keepAlways; add(shot)
-        app.navigationBars["Songs"].buttons.firstMatch.tap()
+        if tablet && searching { app.buttons["Library"].firstMatch.tap() }
+        else { app.navigationBars["Songs"].buttons["BackButton"].tap() }
         XCTAssertTrue(app.navigationBars["Library"].waitForExistence(timeout: 10),
                       "The original navigation stack must still support Back")
     }
