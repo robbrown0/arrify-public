@@ -1,0 +1,61 @@
+name: Diagnose catalog rotation
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: catalog-rotation-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  rotate:
+    strategy:
+      fail-fast: false
+      matrix:
+        device: [iPhone, iPad]
+    runs-on: xcode-27
+    timeout-minutes: 45
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
+      SIMULATOR_RUNTIME: com.apple.CoreSimulator.SimRuntime.iOS-27-2
+      DEVICE_FAMILY: ${{ matrix.device }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Record toolchain and compile unchanged application with rotation regressions
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          xcodebuild -version
+          xcrun simctl list devices available -j > build/devices.json
+          DEVICE=$(python3 ios/tools/ci_simulator.py --family "$DEVICE_FAMILY" --runtime "$SIMULATOR_RUNTIME" < build/devices.json)
+          echo "DEVICE=$DEVICE" >> "$GITHUB_ENV"
+          xcrun simctl shutdown all
+          xcodebuild -jobs 1 -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator CODE_SIGNING_ALLOWED=NO -parallel-testing-enabled NO ENABLE_DEBUG_DYLIB=NO build-for-testing > build/compile.log 2>&1
+      - name: Boot fresh simulator and require healthy host
+        timeout-minutes: 22
+        run: |
+          set -euo pipefail
+          xcrun simctl erase "$DEVICE"
+          xcrun simctl bootstatus "$DEVICE" -b
+          python3 ios/tools/wait_for_host.py 2>&1 | tee build/host-readiness.log
+      - name: Repeated catalog rotation with playback, scrolling and keyboard
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          xcodebuild -jobs 1 -project ios/Arrify.xcodeproj -scheme Arrify -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator -resultBundlePath build/RotationTests.xcresult -only-testing:ArrifyUITests/CatalogRotationTests CODE_SIGNING_ALLOWED=NO -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 180 -maximum-test-execution-time-allowance 240 test-without-building 2>&1 | tee build/rotation.log
+      - name: Collect simulator crash classifications
+        if: always()
+        run: |
+          mkdir -p build/simulator-crashes
+          find "$HOME/Library/Logs/DiagnosticReports" -maxdepth 1 -name 'Arrify*' -type f -exec cp {} build/simulator-crashes/ \; || true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: catalog-rotation-${{ github.sha }}-${{ matrix.device }}
+          path: |
+            build/compile.log
+            build/host-readiness.*
+            build/rotation.log
+            build/RotationTests.xcresult
+            build/simulator-crashes
+          retention-days: 7
