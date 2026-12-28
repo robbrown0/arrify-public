@@ -248,7 +248,12 @@ actor UITestTransport: HTTPTransport {
             }
             if detail {
                 let id = Int(parameter("id")) ?? 1
-                let row: [String: Any] = ["id": id, "title": "Album song \(id)", "artist": "Fixture artist", "album": "Album \(id)"]
+                var row: [String: Any] = ["id": id, "title": "Album song \(id)", "artist": "Fixture artist", "album": "Album \(id)"]
+                if ProcessInfo.processInfo.environment["ARRIFY_UI_ROTATION_ROWS"] == "1" {
+                    row["title"] = "Album song \(id) — Long recording title for rotating album and artist details"
+                    row["artist"] = "An artist with a longer display name"
+                    row["popularity"] = ["doubloons": 3, "rising": true, "evidence": []]
+                }
                 return HTTPResult(status: 200, data: try JSONSerialization.data(withJSONObject: ["item": entry(id, kind: kind), "items": [row], "total": 1, "offset": 0, "revision": "paging", "next_offset": NSNull()]))
             }
             let ids = artist.isEmpty ? Array((offset + 1)...min(catalogTotal, offset + 50)) : [Int(artist) ?? 1]
