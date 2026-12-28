@@ -776,42 +776,20 @@ struct SongRow: View {
     private var favorites: FavoritesStore { model.favorites }
     @State private var showPopularity = false
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.layoutDirection) private var layoutDirection
     @ScaledMetric(relativeTo: .title3) private var statusIconSize: CGFloat = 20
     @ScaledMetric(relativeTo: .body) private var minimumTextWidth: CGFloat = 132
     let play: () -> Void
     var body: some View {
-        Group {
-            if typeSize.isAccessibilitySize {
-                VStack(alignment: .leading, spacing: 12) {
-                    playButton
-                    popularityButton
-                    HStack(spacing: 8) {
-                        Spacer(minLength: 0)
-                        downloadedBadge
-                        likeAndMore
-                    }
-                }
-            } else {
-                // Keep song information readable before spending horizontal
-                // space on secondary controls, including larger regular text.
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 0) {
-                        playButton
-                        popularityButton
-                        downloadedBadge
-                        likeAndMore
-                    }
-                    VStack(alignment: .leading, spacing: 8) {
-                        playButton
-                        HStack(spacing: 8) {
-                            popularityButton
-                            Spacer(minLength: 8)
-                            downloadedBadge
-                            likeAndMore
-                        }
-                    }
-                }
-            }
+        // One set of native controls and presentation state survives every
+        // width proposal. Do not ask ViewThatFits to size two copies of the
+        // same menu/sheet hierarchy while UIKit is rotating its list cells.
+        SongRowLayout(minimumInformationWidth: minimumTextWidth + 56,
+                      accessibility: typeSize.isAccessibilitySize,
+                      rightToLeft: layoutDirection == .rightToLeft) {
+            playButton
+            HStack(spacing: 0) { popularityButton }
+            HStack(spacing: 8) { downloadedBadge; likeAndMore }
         }
         .background {
             if track.id == model.playback.state?.currentTrackId, let onScroll {
@@ -872,6 +850,71 @@ struct SongRow: View {
         HStack(spacing: 8) {
             FavoriteButton(favorites: favorites, track: track)
             SongActionsMenu(track: track, model: model, controlIconSize: statusIconSize).equatable()
+        }
+    }
+}
+
+/// A bounded layout pass chooses placement, without changing child identity or
+/// publishing geometry into state. The three children are information,
+/// popularity, and actions; only the final two use their small intrinsic sizes.
+struct SongRowLayout: Layout {
+    var minimumInformationWidth: CGFloat
+    var accessibility = false
+    var rightToLeft = false
+
+    private struct Arrangement {
+        var width: CGFloat
+        var sizes: [CGSize]
+        var origins: [CGPoint]
+        var height: CGFloat
+    }
+    private func finite(_ size: CGSize) -> CGSize {
+        CGSize(width: size.width.isFinite ? max(0, size.width) : 0,
+               height: size.height.isFinite ? max(0, size.height) : 0)
+    }
+    private func arrangement(_ proposal: ProposedViewSize, _ subviews: Subviews) -> Arrangement {
+        guard subviews.count == 3 else { return Arrangement(width: 0, sizes: [], origins: [], height: 0) }
+        let popularity = finite(subviews[1].sizeThatFits(.unspecified))
+        let actions = finite(subviews[2].sizeThatFits(.unspecified))
+        let minimum = minimumInformationWidth.isFinite ? max(0, minimumInformationWidth) : 188
+        let idealWidth = minimum + popularity.width + actions.width
+        let width = proposal.width.flatMap { $0.isFinite ? max(0, $0) : nil } ?? idealWidth
+        let stacked = accessibility || width < idealWidth
+        let informationWidth = stacked ? width : max(0, width - popularity.width - actions.width)
+        let information = finite(subviews[0].sizeThatFits(ProposedViewSize(width: informationWidth, height: nil)))
+        if !stacked {
+            let height = max(information.height, popularity.height, actions.height)
+            return Arrangement(width: width, sizes: [CGSize(width: informationWidth, height: information.height), popularity, actions],
+                origins: [CGPoint(x: 0, y: (height-information.height)/2),
+                          CGPoint(x: informationWidth, y: (height-popularity.height)/2),
+                          CGPoint(x: width-actions.width, y: (height-actions.height)/2)], height: height)
+        }
+        if accessibility {
+            let hasPopularity = popularity.width > 0 && popularity.height > 0
+            let popularityY = information.height + (hasPopularity ? 12 : 0)
+            let actionsY = popularityY + (hasPopularity ? popularity.height : 0) + 12
+            return Arrangement(width: width, sizes: [CGSize(width: width, height: information.height), popularity, actions],
+                origins: [.zero, CGPoint(x: 0, y: popularityY), CGPoint(x: max(0, width-actions.width), y: actionsY)],
+                height: actionsY + actions.height)
+        }
+        let secondaryHeight = max(popularity.height, actions.height)
+        let secondaryY = information.height + 8
+        return Arrangement(width: width, sizes: [CGSize(width: width, height: information.height), popularity, actions],
+            origins: [.zero, CGPoint(x: 0, y: secondaryY+(secondaryHeight-popularity.height)/2),
+                      CGPoint(x: max(0, width-actions.width), y: secondaryY+(secondaryHeight-actions.height)/2)],
+            height: secondaryY + secondaryHeight)
+    }
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let value = arrangement(proposal, subviews)
+        return CGSize(width: value.width, height: value.height)
+    }
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let value = arrangement(ProposedViewSize(width: bounds.width, height: nil), subviews)
+        for (index, size) in value.sizes.enumerated() {
+            let point = value.origins[index]
+            let x = rightToLeft ? bounds.maxX-point.x-size.width : bounds.minX+point.x
+            subviews[index].place(at: CGPoint(x: x, y: bounds.minY+point.y), anchor: .topLeading,
+                                 proposal: ProposedViewSize(size))
         }
     }
 }
