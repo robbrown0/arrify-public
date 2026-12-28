@@ -11,7 +11,8 @@ final class PlayerCompatibilityLayoutTests: XCTestCase {
         window.rootViewController = host; window.makeKeyAndVisible()
         defer { window.isHidden = true }
         var originalMenu: UIView?
-        for width in Array(repeating: [320.0, 932, 390, 844], count: 3).flatMap({ $0 }) {
+        let widths: [CGFloat] = [320, 932, 390, 844]
+        for width in Array(repeating: widths, count: 3).flatMap({ $0 }) {
             window.frame.size.width = width
             host.view.frame = window.bounds
             host.view.setNeedsLayout(); host.view.layoutIfNeeded()
