@@ -14,7 +14,10 @@ final class CatalogRotationTests: XCTestCase {
         exerciseSongsRotation(playing: true, searching: false)
     }
 
-    @MainActor func testSongsRotationWithSearchKeyboardKeepsNavigationResponsive() {
+    @MainActor func testSongsRotationWithSearchKeyboardKeepsNavigationResponsive() throws {
+        guard UIDevice.current.userInterfaceIdiom != .pad else {
+            throw XCTSkip("The iPhone Songs drawer owns this keyboard; iPad has a separate persistent search header.")
+        }
         exerciseSongsRotation(playing: true, searching: true)
     }
 
