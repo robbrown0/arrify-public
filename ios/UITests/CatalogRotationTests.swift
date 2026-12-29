@@ -252,9 +252,11 @@ final class CatalogRotationTests: XCTestCase {
         let shot = XCTAttachment(screenshot: app.screenshot())
         shot.name = "Songs after twelve rotations; playing=\(playing), searching=\(searching)"
         shot.lifetime = .keepAlways; add(shot)
-        if tablet && searching { app.buttons["Library"].firstMatch.tap() }
+        // Songs is a sidebar destination on iPad, including when entered
+        // through Library. Its root does not expose the phone's Back button.
+        if tablet { app.buttons["Library"].firstMatch.tap() }
         else { app.navigationBars["Songs"].buttons["BackButton"].tap() }
         XCTAssertTrue(app.navigationBars["Library"].waitForExistence(timeout: 10),
-                      "The original navigation stack must still support Back")
+                      "The original catalog must still support returning to Library")
     }
 }
