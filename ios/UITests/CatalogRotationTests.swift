@@ -252,10 +252,19 @@ final class CatalogRotationTests: XCTestCase {
         let shot = XCTAttachment(screenshot: app.screenshot())
         shot.name = "Songs after twelve rotations; playing=\(playing), searching=\(searching)"
         shot.lifetime = .keepAlways; add(shot)
+        if searching && !tablet {
+            // Submitting a native search dismisses the keyboard but keeps its
+            // Close control in place of Back until search itself is closed.
+            let closeSearch = app.navigationBars["Songs"].buttons["Close"]
+            XCTAssertTrue(closeSearch.waitForExistence(timeout: 10)); closeSearch.tap()
+        }
         // Songs is a sidebar destination on iPad, including when entered
         // through Library. Its root does not expose the phone's Back button.
         if tablet { app.buttons["Library"].firstMatch.tap() }
-        else { app.navigationBars["Songs"].buttons["BackButton"].tap() }
+        else {
+            let back = app.navigationBars["Songs"].buttons["BackButton"]
+            XCTAssertTrue(back.waitForExistence(timeout: 10)); back.tap()
+        }
         XCTAssertTrue(app.navigationBars["Library"].waitForExistence(timeout: 10),
                       "The original catalog must still support returning to Library")
     }
