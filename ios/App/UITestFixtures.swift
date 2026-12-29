@@ -248,7 +248,12 @@ actor UITestTransport: HTTPTransport {
             }
             if detail {
                 let id = Int(parameter("id")) ?? 1
-                let row: [String: Any] = ["id": id, "title": "Album song \(id)", "artist": "Fixture artist", "album": "Album \(id)"]
+                var row: [String: Any] = ["id": id, "title": "Album song \(id)", "artist": "Fixture artist", "album": "Album \(id)"]
+                if ProcessInfo.processInfo.environment["ARRIFY_UI_ROTATION_ROWS"] == "1" {
+                    row["title"] = "Album song \(id) — Long recording title for rotating album and artist details"
+                    row["artist"] = "An artist with a longer display name"
+                    row["popularity"] = ["doubloons": 3, "rising": true, "evidence": []]
+                }
                 return HTTPResult(status: 200, data: try JSONSerialization.data(withJSONObject: ["item": entry(id, kind: kind), "items": [row], "total": 1, "offset": 0, "revision": "paging", "next_offset": NSNull()]))
             }
             let ids = artist.isEmpty ? Array((offset + 1)...min(catalogTotal, offset + 50)) : [Int(artist) ?? 1]
@@ -261,7 +266,15 @@ actor UITestTransport: HTTPTransport {
         if ProcessInfo.processInfo.environment["ARRIFY_UI_LONG_LIST"] == "1" {
             if path.hasSuffix("/catalog") && parameter("kind").isEmpty {
                 let offset = Int(parameter("around")).map { max(0, $0 - 26) } ?? Int(parameter("offset")) ?? 0
-                let rows = ((offset + 1)...min(120, offset + 50)).map { ["id": $0, "title": "Song \($0)", "artist": "Fixture artist", "album": "Album"] as [String: Any] }
+                let rows = ((offset + 1)...min(120, offset + 50)).map { number -> [String: Any] in
+                    var row: [String: Any] = ["id": number, "title": "Song \(number)", "artist": "Fixture artist", "album": "Album"]
+                    if ProcessInfo.processInfo.environment["ARRIFY_UI_ROTATION_ROWS"] == "1" {
+                        row["title"] = "Song \(number) — A long catalog title to exercise row reflow during rotation"
+                        row["artist"] = "An artist with a longer display name"
+                        row["popularity"] = ["doubloons": 3, "rising": true, "evidence": []]
+                    }
+                    return row
+                }
                 return HTTPResult(status: 200, data: try JSONSerialization.data(withJSONObject: ["items": rows, "total": 120, "revision": "long-list", "offset": offset, "previous_offset": offset > 0 ? max(0, offset - 50) as Any : NSNull(), "next_offset": offset + rows.count < 120 ? offset + rows.count as Any : NSNull()]))
             }
             if path.contains("/tracks/") {
