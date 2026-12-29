@@ -776,7 +776,6 @@ struct SongRow: View {
     private var favorites: FavoritesStore { model.favorites }
     @State private var showPopularity = false
     @Environment(\.dynamicTypeSize) private var typeSize
-    @Environment(\.layoutDirection) private var layoutDirection
     @ScaledMetric(relativeTo: .title3) private var statusIconSize: CGFloat = 20
     @ScaledMetric(relativeTo: .body) private var minimumTextWidth: CGFloat = 132
     let play: () -> Void
@@ -785,8 +784,7 @@ struct SongRow: View {
         // width proposal. Do not ask ViewThatFits to size two copies of the
         // same menu/sheet hierarchy while UIKit is rotating its list cells.
         SongRowLayout(minimumInformationWidth: minimumTextWidth + 56,
-                      accessibility: typeSize.isAccessibilitySize,
-                      rightToLeft: layoutDirection == .rightToLeft) {
+                      accessibility: typeSize.isAccessibilitySize) {
             playButton
             HStack(spacing: 0) { popularityButton }
             HStack(spacing: 8) { downloadedBadge; likeAndMore }
@@ -860,7 +858,6 @@ struct SongRow: View {
 struct SongRowLayout: Layout {
     var minimumInformationWidth: CGFloat
     var accessibility = false
-    var rightToLeft = false
 
     private struct Arrangement {
         var width: CGFloat
@@ -912,7 +909,9 @@ struct SongRowLayout: Layout {
         let value = arrangement(ProposedViewSize(width: bounds.width, height: nil), subviews)
         for (index, size) in value.sizes.enumerated() {
             let point = value.origins[index]
-            let x = rightToLeft ? bounds.maxX-point.x-size.width : bounds.minX+point.x
+            // SwiftUI mirrors each child's x position in an RTL environment.
+            // Reversing coordinates here would mirror a second time.
+            let x = bounds.minX+point.x
             subviews[index].place(at: CGPoint(x: x, y: bounds.minY+point.y), anchor: .topLeading,
                                  proposal: ProposedViewSize(size))
         }

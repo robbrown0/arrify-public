@@ -11,7 +11,8 @@ group. `SongRowLayout` measures the small control groups and places the same
 children beside or below the information using the proposed width. It does not
 create alternate menu/sheet trees, replace controls on width changes, or publish
 measured geometry into view state. Larger accessibility text uses separate rows;
-right-to-left layouts reverse placement. Existing action state and targets stay
+SwiftUI's automatic right-to-left placement reverses the same coordinates once,
+without an additional manual mirror. Existing action state and targets stay
 inside the same child views.
 
 The shared row is used in Songs, album and artist recording details, and search
@@ -20,7 +21,7 @@ layouts. Rotation does not introduce metadata requests, audio restarts or change
 to catalog identity, files, embedded tags or server integrations.
 
 Hosted layout regressions check one native menu across repeated width changes,
-non-overlap, target size, accessibility and right-to-left placement. UI regressions
+non-overlap, target size, accessibility and narrow/wide right-to-left placement. UI regressions
 cover idle/playing Songs, manual scrolling, populated rows, foreground return,
 phone and tablet search keyboards, Albums grid/list, artist albums and All songs,
 favorite/menu controls, collection actions, distinct selections and Back navigation.
@@ -39,4 +40,5 @@ simulator pass alone is insufficient.
 
 References: [Apple watchdog terminations](https://developer.apple.com/documentation/xcode/addressing-watchdog-terminations),
 [custom layouts](https://developer.apple.com/documentation/swiftui/layout),
-and [ViewThatFits](https://developer.apple.com/documentation/swiftui/viewthatfits).
+[ViewThatFits](https://developer.apple.com/documentation/swiftui/viewthatfits),
+and [automatic layout direction](https://developer.apple.com/documentation/swiftui/layoutdirection).
