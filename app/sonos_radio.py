@@ -110,9 +110,15 @@ class SonosRadio:
         # A cached queue does not extend account-scoped handoff permission.
         scoped = (self.service.program_handoffs.resolve(user, container)
                   if self.service.unpack(container)[0] == 'alexa-program' else None)
+        # A receiver can keep its playback ID longer than our idle queue TTL.
+        # Reuse only a live queue; ordinary startup can then create a new one,
+        # while late reports remain unable to resurrect an expired session.
+        session_sql = '''SELECT r.queue FROM sonos_radio_sessions r
+            JOIN speaker_queues q ON q.id=r.queue
+            WHERE r.family=? AND r.playback=? AND r.container=? AND q.expires>?'''
         with self.a.lock:
-            row = self.a.db.execute('SELECT queue FROM sonos_radio_sessions WHERE family=? AND playback=? AND container=?',
-                                   (user['family'], playback, container)).fetchone()
+            row = self.a.db.execute(session_sql,
+                (user['family'], playback, container, int(self.auth.now()))).fetchone()
         if row:
             return row['queue']
         if not create:
@@ -126,8 +132,8 @@ class SonosRadio:
         else:
             selected = self.selector.select_channel(user['id'], definition['name'])
         with self.a.transaction():
-            row = self.a.db.execute('SELECT queue FROM sonos_radio_sessions WHERE family=? AND playback=? AND container=?',
-                                   (user['family'], playback, container)).fetchone()
+            row = self.a.db.execute(session_sql,
+                (user['family'], playback, container, int(self.auth.now()))).fetchone()
             if row:
                 return row['queue']
             queue = self.queues.create(user, selected['ids'], label=selected['label'], content_id=container,

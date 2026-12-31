@@ -517,6 +517,44 @@ class SonosHTTPTests(test_alexa.AlexaHTTPTests):
         self.assertEqual(self.a.db.execute('SELECT count(*) FROM speaker_queues').fetchone()[0], 1)
         self.assertEqual(self.a.db.execute('SELECT count(*) FROM history').fetchone()[0], 0)
 
+    def test_radio_restarts_with_same_receiver_id_after_queue_and_access_expire(self):
+        from app.speaker_queues import QUEUE_SECONDS
+        self.library.music = SimpleNamespace(
+            playlist_definitions=[{'slug': 'the-spectrum', 'name': 'The Spectrum', 'section': 'channels'}],
+            collection_section=lambda slug: 'channels', playback_channel_tracks=lambda slug: [1, 2, 3],
+            radio_pick=lambda slug, history, candidates: history[-1] % 3 + 1 if history else 1)
+        login = self.linked_sonos()
+        service = self.http.sonos
+        self.addCleanup(service.close)
+        user = service.auth.identity(login['token'], self.home)
+        container = service.radio.program(user, service.radio.channels(user)[0])['id']
+        base = '/api/v1/sonos/radio/v2.1/' + quote(container, safe='')
+        headers = {'Authorization': 'Bearer ' + login['token'], 'X-Sonos-Playback-Id': 'persistent-living-room'}
+
+        def start():
+            status, raw = self.request('GET', base + '/context?contextVersion=&queueVersion=', headers=headers)
+            self.assertEqual(status, 200)
+            context = json.loads(raw)
+            status, raw = self.request('GET', base + '/itemWindow?' + urlencode({
+                'reason': 'load', 'isExplicit': 'true', 'contextVersion': context['contextVersion'],
+                'itemId': '', 'queueVersion': '', 'upcomingWindowSize': 1}), headers=headers)
+            self.assertEqual(status, 200)
+            return json.loads(raw)
+
+        original = start()
+        self.clock += QUEUE_SECONDS + 1
+        self.assertEqual(self.request('GET', base + '/context', headers=headers)[0], 401)
+        status, response = self.soap('refreshAuthToken', login=login)
+        self.assertEqual(status, 200)
+        headers['Authorization'] = 'Bearer ' + response.findtext('.//{' + NS + '}authToken')
+        restarted = start()
+        self.assertNotEqual(original['contextVersion'], restarted['contextVersion'])
+        self.assertNotEqual(original['items'][0]['id'], restarted['items'][0]['id'])
+        self.assertTrue(all(item['track']['durationMillis'] > 0 for item in restarted['items']))
+        self.assertEqual(self.a.db.execute('SELECT count(*) FROM sonos_families').fetchone()[0], 1)
+        self.assertEqual(self.a.db.execute('SELECT count(*) FROM sonos_radio_sessions').fetchone()[0], 1)
+        self.assertEqual(self.a.db.execute('SELECT count(*) FROM history').fetchone()[0], 0)
+
     def test_radio_refresh_retries_keep_occurrences_and_reports_idempotent(self):
         self.library.music = SimpleNamespace(
             playlist_definitions=[{'slug': 'the-spectrum', 'name': 'The Spectrum', 'section': 'channels'}],
