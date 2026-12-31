@@ -14,10 +14,12 @@ services:
       ARRIFY_ALLOWED_ORIGINS: ${ARRIFY_ALLOWED_ORIGINS:-http://localhost:8792,http://127.0.0.1:8792}
       ARRIFY_SECURE_COOKIE: ${ARRIFY_SECURE_COOKIE:-1}
       ARRIFY_REQUESTS_PER_DAY: ${ARRIFY_REQUESTS_PER_DAY:-0}
+      ARRIFY_METADATA_STATE: /metadata
       ARRIFY_PARTY_PUBLIC_ORIGIN: ${ARRIFY_PARTY_PUBLIC_ORIGIN:-}
       ARRIFY_IOS_APP_IDS: ${ARRIFY_IOS_APP_IDS:-}
     volumes:
       - /srv/arrify-example/arrify:/data
+      - /srv/arrify-example/metadata-health:/metadata
       - /srv/arrify-example/arrify-requests:/requests
       - /srv/music/library-a:/music/nas01:ro
       - /srv/music/library-b:/music/unr01:ro

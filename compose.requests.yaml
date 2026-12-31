@@ -16,8 +16,10 @@ services:
       DATA_DIR: /data
       REPORT_DIR: /reports
       REQUEST_DIR: /requests
+      ARRIFY_METADATA_STATE: /metadata
     volumes:
       - /srv/arrify-example/arrify-requests:/requests
+      - /srv/arrify-example/metadata-health:/metadata
       - /srv/arrify-example/hitdiscovery/data:/data
       - /srv/arrify-example/hitdiscovery/reports:/reports
       - /srv/arrify-example/hitdiscovery/secrets/lidarr_api_key:/run/secrets/lidarr_api_key:ro

@@ -4,12 +4,18 @@ from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from pathlib import Path
+import contextlib
+import os
+from urllib.parse import urlsplit
+from app.provider_pacing import provider_slot, state_directory
 
 class APIError(RuntimeError): pass
 
 class HTTP:
     def __init__(self, store=None):
         self.store=store; self.last={}
+        data=Path(store.path).parent if store is not None and str(store.path)!=':memory:' else Path(os.getenv('DATA_DIR','/data'))
+        self.provider_state=state_directory(data/'provider-health')
     def json(self,url,method='GET',body=None,headers=None,interval=0,cache_ttl=0):
         if cache_ttl and self.store:
             saved=self.store.cached(url,cache_ttl)
@@ -21,8 +27,11 @@ class HTTP:
             req=Request(url, data=None if body is None else json.dumps(body).encode(), method=method,
                         headers={'Accept':'application/json','Content-Type':'application/json',**(headers or {})})
             try:
-                with urlopen(req,timeout=45) as r:
-                    raw=r.read(); result=json.loads(raw) if raw else None
+                paced=urlsplit(url).hostname=='musicbrainz.org'
+                with provider_slot('musicbrainz',self.provider_state) if paced else contextlib.nullcontext() as slot:
+                    with urlopen(req,timeout=45) as r:
+                        if slot:slot.observe(getattr(r,'headers',{}))
+                        raw=r.read(); result=json.loads(raw) if raw else None
                 if cache_ttl and self.store: self.store.cache(url,result)
                 return result
             except HTTPError as e:

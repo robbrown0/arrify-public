@@ -5,9 +5,10 @@ from urllib.request import Request,urlopen
 from urllib.error import HTTPError,URLError
 from urllib.parse import urlparse,parse_qs
 from email.utils import parsedate_to_datetime
+from app.provider_pacing import provider_slot, ProviderDeferred
 
 ROOT=Path(os.getenv('ARRIFY_METADATA_STATE','/srv/arrify/data/metadata-health'))
-INTERVAL=1.5
+INTERVAL=4.0
 MAX_BYTES=8*1024*1024
 
 class Deferred(RuntimeError):
@@ -77,10 +78,14 @@ def fetch_json(url,headers=None,deadline=None,store=None,cache_ttl=86400,allow_s
                 state['last_request']=time.time();save(state)
                 req=Request(url,headers={'User-Agent':'ArrifyMetadata/1.0 (https://arrify.app)','Accept':'application/json',**(headers or {})})
                 try:
-                    with urlopen(req,timeout=max(.2,min(10,deadline-time.monotonic()))) as response:raw=response.read(MAX_BYTES+1)
+                    with provider_slot('musicbrainz',ROOT,deadline=deadline) as slot:
+                        with urlopen(req,timeout=max(.2,min(10,deadline-time.monotonic()))) as response:
+                            slot.observe(getattr(response,'headers',{}));raw=response.read(MAX_BYTES+1)
                     if len(raw)>MAX_BYTES:raise ValueError('Metadata response too large')
                     result=json.loads(raw)
                     if not isinstance(result,dict) or result.get('error'):raise ValueError('Invalid metadata response')
+                except ProviderDeferred as exc:
+                    raise Deferred(exc.retry_after,lane) from exc
                 except (HTTPError,URLError,TimeoutError,OSError,ValueError) as exc:
                     transient=not isinstance(exc,HTTPError) or exc.code in (429,500,502,503,504)
                     if not transient:raise

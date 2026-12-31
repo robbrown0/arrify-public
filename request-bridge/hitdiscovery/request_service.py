@@ -28,6 +28,7 @@ from .store import Store,now
 from .resolver import Resolver
 from .matching import key
 from .request_ownership import RequestOwnership
+from app.provider_pacing import provider_slot, state_directory
 from .song_route import ensure as ensure_song_route, active as song_route_active, hold_group as hold_song_group
 from .budget import Budget
 from .request_catalog import catalog,recording_selection,song_selection,album_tracks,album_for_song,artist_albums,album_for_group,explore_catalog
@@ -133,8 +134,9 @@ def search(config,query,offset=0,recording_id=None,song=None,album_selection=Non
                 request=Request(url,headers={'User-Agent':f'Arrify/0.2 ({config.contact})','Accept':'application/json','Content-Type':'application/json'})
                 for attempt in range(2):
                     try:
-                        with urlopen(request,timeout=max(.5,min(8,deadline-time.monotonic()))) as response:
-                            raw=response.read(8*1024*1024+1)
+                        with provider_slot('musicbrainz',state_directory(config.data/'provider-health'),deadline=deadline) as slot:
+                            with urlopen(request,timeout=max(.5,min(8,deadline-time.monotonic()))) as response:
+                                slot.observe(getattr(response,'headers',{}));raw=response.read(8*1024*1024+1)
                         break
                     except (HTTPError,URLError,TimeoutError,OSError) as exc:
                         if attempt or (isinstance(exc,HTTPError) and exc.code not in (429,500,502,503,504)) or deadline-time.monotonic()<3:raise
