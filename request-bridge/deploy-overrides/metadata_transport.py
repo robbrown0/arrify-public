@@ -27,7 +27,10 @@ def fallback_config():
     p=Path(os.getenv('ARRIFY_METADATA_FALLBACK_CONFIG',str(ROOT/'headphones.json')))
     try:
         fd=os.open(p,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
-    except FileNotFoundError:return None
+    except FileNotFoundError:
+        if os.getenv('ARRIFY_METADATA_FALLBACK_CONFIG'):
+            raise ConfigurationError('Required metadata proxy configuration is missing') from None
+        return None
     except OSError:raise ConfigurationError('Metadata fallback configuration is unreadable') from None
     try:
         info=os.fstat(fd)
@@ -43,7 +46,7 @@ def fallback_config():
     finally:
         if fd is not None:os.close(fd)
     if not isinstance(cfg,dict):raise ConfigurationError('Invalid metadata fallback configuration')
-    if cfg.get('enabled') is False:return None
+    enabled=cfg.get('enabled') is not False
     user,password=cfg.get('username'),cfg.get('password');proxy=cfg.get('proxy',{})
     if not isinstance(user,str) or not isinstance(password,str) or not user or not password or ':' in user or any(c in user+password for c in '\r\n'):
         raise ConfigurationError('Metadata mirror credentials are missing or invalid')
@@ -54,7 +57,7 @@ def fallback_config():
             raise ValueError()
     except (KeyError,TypeError,ValueError):raise ConfigurationError('Metadata VPN proxy is required') from None
     proxy_url='http://'+quote(pu,safe='')+':'+quote(pp,safe='')+'@'+host+':'+str(port)
-    return {'authorization':'Basic '+base64.b64encode((user+':'+password).encode()).decode(),'proxy_url':proxy_url}
+    return {'enabled':enabled,'authorization':'Basic '+base64.b64encode((user+':'+password).encode()).decode(),'proxy_url':proxy_url}
 
 def lane_for(url):return 'search' if 'query' in parse_qs(urlparse(url).query) else 'lookup'
 
@@ -99,7 +102,8 @@ def lane_snapshot(state,now):
 def snapshot():
     state=read_state();now=time.time();lanes=lane_snapshot(state,now)
     primary='available' if all(x['status']=='available' for x in lanes.values()) else 'degraded' if any(x['status'] in ('cooldown','degraded') for x in lanes.values()) else 'unknown'
-    try:configured=fallback_config() is not None;error=None
+    try:
+        cfg=fallback_config();configured=bool(cfg and cfg['enabled']);error=None
     except ConfigurationError:configured=False;error='ConfigurationError'
     mirror=lane_snapshot(state.get('headphones',{}),now)
     return {'status':primary,'lanes':lanes,'minimum_interval_seconds':INTERVAL,'observed_at':now,
@@ -123,7 +127,7 @@ def attempt(url,headers,deadline,lane,provider,cfg):
         cooldown=max(0,row.get('retry_at',0)-time.time())
         # With a backup configured, do not spend its request budget sleeping
         # behind a primary outage. The next caller probes the primary after expiry.
-        if cooldown and cfg is not None:raise Deferred(cooldown,lane)
+        if cooldown and cfg and cfg['enabled']:raise Deferred(cooldown,lane)
         wait=max(provider_state.get('last_request',0)+interval-time.time(),cooldown,0)
         if wait+1>deadline-time.monotonic():raise Deferred(wait,lane)
         if wait:time.sleep(wait)
@@ -163,7 +167,8 @@ def fetch_json(url,headers=None,deadline=None,store=None,cache_ttl=86400,allow_s
     deadline=deadline or time.monotonic()+40;lane=lane_for(url);cfg=fallback_config()
     try:
         failures=[]
-        for provider in (('musicbrainz','headphones') if cfg else ('musicbrainz',)*3):
+        backup_enabled=bool(cfg and cfg['enabled'])
+        for provider in (('musicbrainz','headphones') if backup_enabled else ('musicbrainz',)*3):
             try:result=attempt(url,headers,deadline,lane,provider,cfg)
             except Deferred as exc:
                 if exc.lane=='busy':raise
@@ -171,7 +176,7 @@ def fetch_json(url,headers=None,deadline=None,store=None,cache_ttl=86400,allow_s
             # Never hold the provider pacing lock while waiting for the cache DB.
             if store:store.cache_response(url,result)
             return result
-        if cfg:raise min(failures,key=lambda x:x.retry_after)
+        if backup_enabled:raise min(failures,key=lambda x:x.retry_after)
         # Preserve the legacy minimum cooldown after three failed primary attempts.
         with guard(deadline):
             state=read_state();row=state.setdefault(lane,{})

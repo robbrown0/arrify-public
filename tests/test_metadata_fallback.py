@@ -152,9 +152,18 @@ class FallbackTests(unittest.TestCase):
             self.assertEqual(m.fetch_json(SEARCH),{'id':'fixture-id'})
     def test_disabled_mirror_keeps_legacy_primary_retry(self):
         self.configure(enabled=False)
-        with patch.object(m,'urlopen',side_effect=[busy(),Response()]) as net:
+        with patch.object(m,'network',side_effect=[busy(),Response()]) as net:
             self.assertEqual(m.fetch_json(SEARCH),{'id':'fixture-id'})
         self.assertEqual(net.call_count,2)
+        for call in net.call_args_list:
+            self.assertIn('musicbrainz.org',call.args[0].full_url)
+            self.assertIsNotNone(call.args[2]['proxy_url'])
+        self.assertFalse(m.snapshot()['fallback']['configured'])
+    def test_missing_explicit_configuration_never_uses_direct_network(self):
+        (self.root/'headphones.json').unlink()
+        with patch.object(m,'network') as net,patch.object(m,'urlopen') as direct:
+            with self.assertRaises(m.ConfigurationError):m.fetch_json(SEARCH)
+        net.assert_not_called();direct.assert_not_called()
     def test_mirror_cooldown_does_not_prevent_primary_recovery(self):
         m.save({'headphones':{'search':{'failures':3,'retry_at':self.clock+3600}}})
         with patch.object(m,'network',return_value=Response()) as net:m.fetch_json(SEARCH)

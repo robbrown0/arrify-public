@@ -54,7 +54,10 @@ cooldowns, pacing, empty and missing results, private configuration, credential
 isolation, proxy bypass rejection, redirects, and cache writes outside the lock.
 Live canaries query metadata only, with isolated state and cache.
 
-To disable fallback, privately set `enabled` to false. Removing the file restores
-the original primary-only behavior. Credentials are read for each request so
+To disable fallback, privately set `enabled` to false; primary requests retain
+the configured VPN proxy. An explicitly configured file is required: removing
+it fails closed instead of permitting a direct connection. Existing installations
+with no explicit configuration retain their original primary-only behavior.
+Credentials are read for each request so
 rotation does not require a restart. Updating the Python code itself requires
 restarting only its helper processes; the player/native clients are unaffected.
