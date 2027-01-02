@@ -23,7 +23,7 @@ final class CarPlayPresentationTests: XCTestCase {
             return DownloadedSong(track:track,sourceRevision:String(repeating:"a",count:64),sizeBytes:3,mimeType:"audio/mpeg")
         }
         let saved=MusicDownloadCollection(id:MusicDownloads.key(source),source:source,
-            item:LibraryEntry(id:source.id,kind:source.kind,name:"Saved playlist",trackCount:3),revision:"fixture",songs:songs)
+            item:LibraryEntry(id:source.id,kind:source.kind,name:"Saved playlist",trackCount:3),revision:"fixture",songs:songs,userPaused:true)
         try await files.save(saved)
         // An incomplete playlist exposes only fully published songs locally.
         for song in [songs[0],songs[2]] {
