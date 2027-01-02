@@ -1,11 +1,57 @@
 import XCTest
 import ArrifyCore
+import CryptoKit
 @preconcurrency import AVFoundation
 @preconcurrency import CarPlay
 import UIKit
 @testable import Arrify
 
 final class CarPlayPresentationTests: XCTestCase {
+    @MainActor func testDownloadedMusicListsUseSavedMetadataWithoutServerReadsAndClearWithAccount() async throws {
+        let transport=CarPlayReadTransport()
+        let api=APIClient(transport:transport,store:UITestStore())
+        try await api.login(endpoint:"https://fixture.invalid",username:"fixture",password:"fixture",deviceName:"Test")
+        let base=FileManager.default.temporaryDirectory.appending(path:UUID().uuidString)
+        let scopeValue=await api.musicCacheScope(), scope=try XCTUnwrap(scopeValue)
+        let root=base.appending(path:SHA256.hash(data:Data(scope.utf8)).map { String(format:"%02x",$0) }.joined())
+        let files=MusicDownloadFiles(root:root,authority:MusicDownloadAuthority())
+        _ = try await files.load()
+        let source=LibrarySource(kind:"playlists",id:"saved-fixture")
+        let songs=try (1...3).map { id in
+            let track=try JSONDecoder().decode(Track.self,from:JSONSerialization.data(withJSONObject:
+                ["id":id,"title":"Saved song \(id)","artist":"Artist","album":"Album","releaseYear":1985]))
+            return DownloadedSong(track:track,sourceRevision:String(repeating:"a",count:64),sizeBytes:3,mimeType:"audio/mpeg")
+        }
+        let saved=MusicDownloadCollection(id:MusicDownloads.key(source),source:source,
+            item:LibraryEntry(id:source.id,kind:source.kind,name:"Saved playlist",trackCount:3),revision:"fixture",songs:songs)
+        try await files.save(saved)
+        // An incomplete playlist exposes only fully published songs locally.
+        for song in [songs[0],songs[2]] {
+            let staging=root.appending(path:"staging/"+UUID().uuidString+".tmp")
+            try Data("abc".utf8).write(to:staging)
+            _ = try await files.publish(staging,song:song)
+        }
+        let downloads=MusicDownloads(api:api,root:base,configuration:{ _ in .ephemeral })
+        await downloads.configure()
+        let model=AppModel(api:api,musicDownloads:downloads)
+        defer { model.books.clear(); model.playback.stop(); downloads.clear(); try? FileManager.default.removeItem(at:base) }
+        let scene=CarPlaySceneDelegate(model:model)
+        let list=CPListTemplate(title:"Downloads",sections:[])
+        await transport.reset()
+        scene.downloadedCollections(in:list)
+        XCTAssertEqual((list.sections.first?.items as? [CPListItem])?.compactMap(\.text),["Saved playlist"])
+        XCTAssertEqual((list.sections.first?.items.first as? CPListItem)?.detailText,"2 downloaded songs")
+        XCTAssertTrue(scene.downloadedTrackPage(saved.id,in:list))
+        let rows=try XCTUnwrap(list.sections.first?.items as? [CPListItem])
+        XCTAssertEqual(rows.compactMap(\.text),["Play","Shuffle","Saved song 1 (1985)","Saved song 3 (1985)"])
+        let requests=await transport.requests
+        XCTAssertEqual(requests,0,"Reading downloaded rows must not request or probe the catalog")
+        downloads.clear()
+        scene.downloadedCollections(in:list)
+        XCTAssertTrue(list.sections.isEmpty)
+        XCTAssertFalse(scene.downloadedTrackPage(saved.id,in:list))
+    }
+
     @MainActor func testSearchSupersededQueryCompletesOnceAndCannotReplaceNewResults() async throws {
         let fixture=HeldCarPlaySearch()
         let search=CarPlaySearchResults(search:fixture.search,valid:{ true },debounce:{})

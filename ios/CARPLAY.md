@@ -72,6 +72,14 @@ individual rows use existing track selection. Native Now Playing gets metadata a
 commands from the retained music/book sessions, including configured book skips.
 No separate queue, player, skip handler, or artwork credential is introduced.
 
+Library also exposes music Downloads directly. Its collections and song rows come
+from the signed-in account's saved download metadata, including completed songs
+in a partially downloaded selection. A fully downloaded ordinary playlist opens
+that local snapshot before any catalog request. These rows use the same explicit
+downloaded playback path as the iPhone's Downloads page; they do not claim server
+ownership or replace another device's queue. Incomplete server playlists continue
+to use ordinary catalog paging. Artwork remains optional and cannot gate music.
+
 The Connection button reports the existing coarse local/public/disconnected
 server status. It does not expose server URLs, identify an AirPlay receiver or
 change networking. Generic AirPlay remains the honest fallback when the playing
