@@ -414,6 +414,14 @@ import UIKit
         case "Channels": await loadCollections(in:template,channels:true)
         case "Library":
             render([
+                row("Downloads",detail:"Music saved on this iPhone",symbol:"arrow.down.circle") { owner in
+                    let list=CPListTemplate(title:"Downloads",sections:[])
+                    guard await owner.push(list) else { return }
+                    let token=owner.generation
+                    await owner.model.musicDownloads.configure()
+                    guard await owner.valid(token) else { return }
+                    owner.downloadedCollections(in:list)
+                },
                 row("Liked Songs",symbol:"heart.fill") { owner in
                     let list=CPListTemplate(title:"Liked Songs",sections:[])
                     guard await owner.push(list) else { return }
@@ -541,7 +549,14 @@ import UIKit
         let token=UUID(); reads[key]=token; return token
     }
     private func tracks(_ source: LibrarySource, in template: CPListTemplate, offset: Int = 0, revision: String? = nil, history: [Int] = []) async {
-        let token=generation, read=beginRead(template)
+        let token=generation
+        await model.musicDownloads.configure()
+        guard await valid(token) else { return }
+        // A saved collection's bytes and song list are already on this phone.
+        // Do not probe the server before opening that exact downloaded snapshot.
+        if let saved=model.musicDownloads.collection(for:source), model.musicDownloads.complete(saved),
+           downloadedTrackPage(saved.id,in:template) { return }
+        let read=beginRead(template)
         do {
             let page=try await model.api.detail(source,offset:offset,revision:revision)
             guard await valid(token), reads[ObjectIdentifier(template)]==read else { return }
@@ -553,6 +568,68 @@ import UIKit
             guard await valid(token), reads[ObjectIdentifier(template)]==read else { return }
             render([row("Couldn’t load songs",detail:"Tap to reload this collection",symbol:"arrow.clockwise") { [weak template] owner in if let template { await owner.tracks(source,in:template) } }],in:template)
         }
+    }
+    func downloadedCollections(in template: CPListTemplate, offset: Int = 0) {
+        let saved=model.musicDownloads.sortedCollections.filter { model.musicDownloads.readyCount($0)>0 }
+        guard let count=CarPlayListPage.capacity(limit:CPListTemplate.maximumItemCount,actions:0) else {
+            render([],in:template,empty:"Browsing is limited by this vehicle"); return
+        }
+        let selected=Array(saved.dropFirst(offset).prefix(count))
+        var rows=selected.map { collection in
+            let ready=model.musicDownloads.readyCount(collection)
+            return row(collection.item.name,detail:"\(ready) downloaded \(ready == 1 ? "song":"songs")",symbol:"arrow.down.circle") { owner in
+                let list=CPListTemplate(title:collection.item.name,sections:[])
+                guard await owner.push(list) else { return }
+                if !owner.downloadedTrackPage(collection.id,in:list) {
+                    owner.render([],in:list,empty:"No downloaded songs are available")
+                }
+            }
+        }
+        if offset>0 { rows.append(row("Previous page",symbol:"chevron.left") { [weak template] owner in
+            if let template { owner.downloadedCollections(in:template,offset:max(0,offset-count)) }
+        }) }
+        if offset+count<saved.count { rows.append(row("Next page",symbol:"chevron.right") { [weak template] owner in
+            if let template { owner.downloadedCollections(in:template,offset:offset+count) }
+        }) }
+        render(rows,in:template,empty:"Download music in Arrify on your iPhone")
+    }
+    @discardableResult func downloadedTrackPage(_ id: String, in template: CPListTemplate, offset: Int = 0) -> Bool {
+        guard let saved=model.musicDownloads.collections[id] else { return false }
+        let songs=saved.songs.filter { model.musicDownloads.isReady($0) }
+        guard !songs.isEmpty else { return false }
+        guard let count=CarPlayListPage.capacity(limit:CPListTemplate.maximumItemCount,actions:2) else {
+            render([],in:template,empty:"Browsing is limited by this vehicle"); return true
+        }
+        var rows=[row("Play",symbol:"play.fill") { await $0.playDownloadedMusic(id) },
+                  row("Shuffle",symbol:"shuffle") { await $0.playDownloadedMusic(id,shuffle:true) }]
+        let selected=Array(songs.dropFirst(offset).prefix(count))
+        let songRows=selected.map { song in
+            row(song.track.playbackTitle,detail:song.track.artist,symbol:"arrow.down.circle") {
+                await $0.playDownloadedMusic(id,startingKey:song.key)
+            }
+        }
+        rows += songRows
+        if offset>0 { rows.append(row("Previous songs",symbol:"chevron.left") { [weak template] owner in
+            if let template { owner.downloadedTrackPage(id,in:template,offset:max(0,offset-count)) }
+        }) }
+        if offset+count<songs.count { rows.append(row("More songs",symbol:"chevron.right") { [weak template] owner in
+            if let template { owner.downloadedTrackPage(id,in:template,offset:offset+count) }
+        }) }
+        let read=render(rows,in:template)
+        for (song,item) in zip(selected,songRows) {
+            loadArtwork(song.track.artwork,in:template,read:read,maximum:CPListItem.maximumImageSize) { [weak item] image in item?.setImage(image) }
+        }
+        return true
+    }
+    private func playDownloadedMusic(_ id: String, startingKey: String? = nil, shuffle: Bool = false) async {
+        let token=generation
+        guard let saved=model.musicDownloads.collections[id] else {
+            show("Download unavailable",detail:"Choose another downloaded collection."); return
+        }
+        await model.playback.playDownloaded(saved,startingKey:startingKey,shuffled:shuffle)
+        guard await valid(token) else { return }
+        if let message=model.playback.message { show("Playback needs attention",detail:message) }
+        else { await showNowPlaying() }
     }
     private func trackPage(_ page: LibraryDetail, source: LibrarySource, in template: CPListTemplate, start: Int, offset: Int, history: [Int]) {
         guard let count=CarPlayListPage.capacity(limit:CPListTemplate.maximumItemCount,actions:2) else { render([],in:template,empty:"Browsing is limited by this vehicle"); return }

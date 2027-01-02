@@ -86,6 +86,20 @@ final class PerformanceDiagnosticTests: XCTestCase, @unchecked Sendable {
         }
         XCTAssertEqual(PlaybackDiagnosticSanitizer.event("music-download-failed stage=secret kind=secret check=secret"), "music-download-failed")
     }
+    func testDownloadedPlaybackStagesSurviveSanitizationWithoutAccountOrSongDetails() {
+        for event in ["downloaded-playback-start stage=begin files=50",
+                      "downloaded-playback-start stage=storage files=50",
+                      "downloaded-playback-start stage=preparation source=system",
+                      "downloaded-playback-start stage=local-open",
+                      "downloaded-playback-ready stage=local-open cached=true",
+                      "downloaded-playback-failed stage=begin reason=authentication",
+                      "downloaded-playback-failed stage=local-open reason=file-missing",
+                      "downloaded-playback-failed stage=preparation domain=NSURLErrorDomain code=-1001"] {
+            let raw=event + " account=private title=private track_id=42 url=https://private.invalid grant=private.signature"
+            XCTAssertEqual(PlaybackDiagnosticSanitizer.event(raw),event)
+            XCTAssertEqual(PlaybackDiagnosticSanitizer.exportedLine(Substring("100 " + raw)),"100 " + event + "\n")
+        }
+    }
     func testCachedControlAndAuthenticationCooldownEvidenceRemainSanitized() {
         for event in ["cached-resume local playing=true cached=true op=4",
                       "auth-refresh-cancelled", "auth-refresh-deferred-network",

@@ -10,6 +10,54 @@ import ArrifyCore
 }
 
 extension PlaybackTransitionTests {
+    @MainActor func testDownloadedShuffleTogglesLocallyWhileServerReadRemainsHeld() async throws {
+        let (player, transport) = try await fixture(monitorNetwork: false)
+        let (downloads, collection, root) = try await permanentDownloads(player)
+        defer {
+            player.stop(); downloads.clear(); try? FileManager.default.removeItem(at: root)
+            Task { await transport.releaseStateRequests() }
+        }
+        await transport.holdStateRequests()
+        let refresh = Task { await player.reconcile(report: false) }
+        for _ in 0..<200 {
+            if await transport.stateRequestWaiting { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let held = await transport.stateRequestWaiting
+        XCTAssertTrue(held)
+        await player.playDownloaded(collection, shuffled: true)
+        for _ in 0..<500 where !player.isPlaying || !player.playbackProgressConfirmed {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(player.isPlaying && player.playbackProgressConfirmed,
+                      "A request that never responds must not prevent downloaded audio from progressing")
+        let engine = player.player, item = try XCTUnwrap(engine.currentItem)
+        let queue = try XCTUnwrap(player.downloadedQueue)
+        XCTAssertTrue(player.shuffleEnabled)
+
+        // This is the same Shuffle action used by the collection, full player,
+        // system controls and CarPlay. Build 90 trapped while evaluating its
+        // default argument inside a mutating access to downloadedQueue.
+        await player.shuffleSource(collection.source)
+        XCTAssertFalse(player.shuffleEnabled)
+        await player.send("shuffle")
+        XCTAssertTrue(player.shuffleEnabled)
+        await player.send("shuffle", shuffle: false)
+        XCTAssertFalse(player.shuffleEnabled)
+        await player.send("shuffle", shuffle: false)
+        XCTAssertFalse(player.shuffleEnabled)
+        XCTAssertEqual(player.downloadedQueue?.id, queue.id)
+        XCTAssertEqual(player.downloadedQueue?.occurrence, queue.occurrence)
+        XCTAssertEqual(player.currentTrackID, queue.current?.id)
+        XCTAssertTrue(player.player === engine && engine.currentItem === item)
+        XCTAssertTrue(player.isPlaying)
+        let stillHeld = await transport.stateRequestWaiting
+        XCTAssertTrue(stillHeld, "Local controls must finish before the held server response is released")
+        let nextRequests = await transport.nextRequests
+        XCTAssertEqual(nextRequests, 0)
+        await transport.releaseStateRequests(); await refresh.value
+    }
+
     @MainActor func testPrematureEOFRecreatesEngineBeforeRetryingHealthyCachedAudio() async throws {
         let (player, transport) = try await fixture(cachedNext: true, restrictDownloadsAfterWarmup: true, monitorNetwork: false)
         defer { player.stop() }

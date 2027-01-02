@@ -3734,14 +3734,26 @@ struct PlaybackNetworkSnapshot: Sendable {
     }
 
     func playDownloaded(_ collection: MusicDownloadCollection, startingKey: String? = nil, shuffled: Bool = false) async {
+        PlaybackDiagnostics.event("downloaded-playback-start stage=begin files=\(collection.songs.count)")
         adoptSoundTransitionIfNeeded(); cancelSoundTransition()
-        guard let downloads = musicDownloads, !permission.authorizationRevoked else { return }
+        guard let downloads = musicDownloads else {
+            PlaybackDiagnostics.event("downloaded-playback-failed stage=storage reason=unavailable")
+            return
+        }
+        guard !permission.authorizationRevoked else {
+            PlaybackDiagnostics.event("downloaded-playback-failed stage=begin reason=authentication")
+            message = Self.accountAccessMessage; return
+        }
         onUserPlaybackIntent?(); onExplicitMusic?(); externalOutput = false
         explicitPlaybackIntent = UUID(); startAdmission = UUID(); controlRevision += 1
         selectionToken = UUID(); pendingLocalStarts.removeAll()
         let requestedSession = sessionGeneration, requestedRevision = controlRevision, requestedIntent = explicitPlaybackIntent
-        guard let authentication = try? await api.sessionScope() else { return }
+        guard let authentication = try? await api.sessionScope() else {
+            PlaybackDiagnostics.event("downloaded-playback-failed stage=begin reason=authentication")
+            return
+        }
         await downloads.configure()
+        PlaybackDiagnostics.event("downloaded-playback-start stage=storage files=\(downloads.readyCount(collection))")
         guard authentication == (try? await api.sessionScope()), sessionGeneration == requestedSession,
               controlRevision == requestedRevision, explicitPlaybackIntent == requestedIntent, !Task.isCancelled else { return }
         persistMusicCheckpoint(force: true)
@@ -3755,9 +3767,13 @@ struct PlaybackNetworkSnapshot: Sendable {
             queue = restored; queue.setPlaying(true); initialPosition = checkpoint.position
         } else if let fresh = try? DownloadedMusicQueue(collection: collection, readySongs: ready, startingKey: startingKey, shuffled: shuffled) {
             queue = fresh
-        } else { message = "Download this song before playing it on this device."; return }
+        } else {
+            PlaybackDiagnostics.event("downloaded-playback-failed stage=selection reason=not-cached")
+            message = "Download this song before playing it on this device."; return
+        }
         guard
               let current = queue.current, downloads.file(current) != nil else {
+            PlaybackDiagnostics.event("downloaded-playback-failed stage=local-open reason=file-missing")
             message = "Download this song before playing it on this device."; return
         }
         let witnessed = !commandInFlight && !reconciling && cachedTransitions.isEmpty && cachedSyncTask == nil &&
@@ -3810,6 +3826,7 @@ struct PlaybackNetworkSnapshot: Sendable {
             }
             do {
                 if explicit && self.downloadedQueue?.playing == true {
+                    PlaybackDiagnostics.event("downloaded-playback-start stage=preparation source=system")
                     await self.deactivationTask?.value
                     guard current() else { return }
                     try await self.audioSession.activate()
@@ -3817,6 +3834,7 @@ struct PlaybackNetworkSnapshot: Sendable {
                     self.permission.userPlayAfterSessionActivation()
                 }
                 guard current() else { return }
+                PlaybackDiagnostics.event("downloaded-playback-start stage=local-open")
                 let key = "download:\(queue.id):\(occurrence)"
                 let item: AVPlayerItem
                 if !forceReplacement, self.loadedKey == key, let installed = self.player.currentItem, (installed.asset as? AVURLAsset)?.url == file,
@@ -3833,12 +3851,14 @@ struct PlaybackNetworkSnapshot: Sendable {
                 self.protectInstalledCache(); self.updateReceiverMetadata()
                 try await self.readyAndSeek(item, position: max(0, target))
                 guard current(), self.player.currentItem === item else { return }
+                PlaybackDiagnostics.event("downloaded-playback-ready stage=local-open cached=true")
                 self.busy = false; self.preparationSeeking = false; self.playbackFailed = false; self.resetProgressClock()
                 if self.permission.allowsPlayback(ownsOutput: true, serverPlaying: self.downloadedQueue?.playing == true, mediaReady: true) { self.player.play() }
                 self.refreshOutput(trigger: "downloaded-playback"); self.publishNowPlaying(); self.handPlaybackPriorityToMedia(priority)
                 await self.reconcileDownloadedMusic(report: true)
             } catch {
                 guard current(), !RequestCancellation.matches(error) else { return }
+                PlaybackDiagnostics.event("downloaded-playback-failed stage=preparation \(DiagnosticError.fields(error))")
                 self.failDownloadedItem()
             }
         }
@@ -3915,7 +3935,12 @@ struct PlaybackNetworkSnapshot: Sendable {
         case "seek":
             guard let seek, seek.isFinite else { return }
             downloadedVersion += 1; await loadDownloadedCurrent(position: timeline.duration.map { min($0, max(0, seek)) } ?? max(0, seek), explicit: false)
-        case "shuffle": downloadedQueue?.setShuffle(shuffle ?? !shuffleEnabled); downloadedVersion += 1
+        case "shuffle":
+            // Compute the toggle before opening the queue's mutating access.
+            // shuffleEnabled also reads downloadedQueue; evaluating it as an
+            // inout argument traps under Swift's runtime exclusivity checks.
+            let enabled = shuffle ?? !shuffleEnabled
+            downloadedQueue?.setShuffle(enabled); downloadedVersion += 1
         case "repeat": _ = downloadedQueue?.setRepeat(mode ?? "off"); downloadedVersion += 1
         case "queue_jump":
             if let index, let queue = downloadedQueue, queue.songs.indices.contains(index), downloadedQueue?.jump(to: queue.songs[index].key) == true {
